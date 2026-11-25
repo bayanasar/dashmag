@@ -7,8 +7,9 @@
 //!   cargo test -p dash-models --features mag,pytorch --test mag -- --include-ignored
 //!
 //! Both models run on the device the build has: Flex, or with `--features dash-mag/cuda` (or
-//! `dash-mag/rocm`) that card, which is also Burn's default device then. Off Flex, the logits
-//! are not held to the Burn module's bits: the difference is printed, and held to a bound.
+//! `dash-mag/rocm`) that card, which is also Burn's default device then. On macOS the gateway's
+//! model runs on MLX and the Burn module on Flex. Off Flex, the logits are not held to the Burn
+//! module's bits: the difference is printed, and held to a bound.
 
 use std::collections::BTreeMap;
 
@@ -83,8 +84,9 @@ fn device() -> Device {
     Device::default()
 }
 
+/// Whether both models run on Flex: on macOS the gateway runs on MLX, the Burn module on Flex.
 fn on_flex() -> bool {
-    device() == Device::flex()
+    !cfg!(target_os = "macos") && device() == Device::flex()
 }
 
 fn burn_logits(model: &BurnModel, input: &[f32], shape: [usize; 4]) -> Vec<Vec<f32>> {
