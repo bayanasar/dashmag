@@ -15,7 +15,8 @@
 //!
 //! Beside them, the modules training uses, each written once: [`loss`], a multi-head classifier's
 //! masked, class-weighted cross-entropy over [`Tensor`]; [`norm`], batch normalisation in training
-//! and in eval mode, from the tensor's own reductions; [`schedule`], `OneCycleLR`; and on the host,
+//! and in eval mode, from the tensor's own reductions; [`activation`], `relu`, `hard_sigmoid` and
+//! `hard_swish`, from its comparisons and arithmetic; [`schedule`], `OneCycleLR`; and on the host,
 //! [`metrics`] and [`calibrate`].
 //!
 //! This crate holds no model, generation loop or training algorithm: those are the application's.
@@ -54,6 +55,7 @@
 //! a device that would run f32 matmuls in TF32 refuses the first tensor) and `MLX_ENABLE_TF32=0`
 //! on MLX.
 
+pub mod activation;
 mod arm;
 mod autodiff;
 pub mod calibrate;
