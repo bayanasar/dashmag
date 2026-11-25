@@ -25,7 +25,7 @@ use burn::tensor::activation::{hard_sigmoid, hard_swish, relu};
 use burn::tensor::module::adaptive_avg_pool2d;
 use burn::tensor::{Device, Tensor};
 
-const BN_EPS: f64 = 1e-3;
+pub(crate) const BN_EPS: f64 = 1e-3;
 const BN_MOMENTUM: f64 = 0.01;
 /// Width of the shared layer between the pooled feature and the heads.
 pub const NECK: usize = 1024;
@@ -80,8 +80,8 @@ pub struct MobileNetV3Small {
     pub heads: Vec<Linear>,
 }
 
-#[derive(Clone, Copy)]
-enum Act {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Act {
     Relu,
     HardSwish,
     None,
@@ -98,14 +98,14 @@ impl Act {
 }
 
 /// One row of torchvision's `_mobilenet_v3_conf("mobilenet_v3_small")`, at width 1.0.
-struct Bneck {
-    input: usize,
-    kernel: usize,
-    expanded: usize,
-    out: usize,
-    se: bool,
-    act: Act,
-    stride: usize,
+pub(crate) struct Bneck {
+    pub(crate) input: usize,
+    pub(crate) kernel: usize,
+    pub(crate) expanded: usize,
+    pub(crate) out: usize,
+    pub(crate) se: bool,
+    pub(crate) act: Act,
+    pub(crate) stride: usize,
 }
 
 const fn bneck(
@@ -128,7 +128,7 @@ const fn bneck(
     }
 }
 
-const SMALL: [Bneck; 11] = [
+pub(crate) const SMALL: [Bneck; 11] = [
     bneck(16, 3, 16, 16, true, Act::Relu, 2),
     bneck(16, 3, 72, 24, false, Act::Relu, 2),
     bneck(24, 3, 88, 24, false, Act::Relu, 1),

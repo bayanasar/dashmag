@@ -2487,7 +2487,9 @@ dependencies = [
  "burn",
  "dash-core",
  "dash-image",
+ "dash-mag",
  "dash-tract",
+ "safetensors 0.8.0",
 ]
 
 [[package]]

@@ -1,4 +1,5 @@
-//! Model architectures as Burn modules.
+//! Model architectures as Burn modules, and with the `mag` feature as types over dash-mag's
+//! tensor ([`mag`]), which read the same weights.
 //!
 //! A model is a Rust type here, not a file: the graph is the code, and only weights move
 //! between machines (as safetensors, or a published PyTorch checkpoint read directly).
@@ -11,6 +12,8 @@
 //! numbers right; each architecture's module docs list the constants that differ from
 //! Burn's defaults and fail silently when missed.
 
+#[cfg(feature = "mag")]
+pub mod mag;
 pub mod mobilenet_v3;
 pub mod weights;
 

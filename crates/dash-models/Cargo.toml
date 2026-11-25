@@ -13,16 +13,30 @@ rust-version.workspace = true
 [features]
 # Read published PyTorch checkpoints (`.pth`) directly, in Rust.
 pytorch = ["burn/pytorch"]
+# The architectures over dash-mag's tensor (`mag`), beside the Burn modules. Which device dash-mag
+# runs on is its own features', chosen by the crate that builds the binary, as the Burn modules'
+# device is.
+mag = ["dep:dash-mag", "dep:safetensors"]
 
 [dependencies]
 burn = { workspace = true, features = ["safetensors"] }
 dash-core = { workspace = true }
+# Without its default device, Flex: the workspace's entry keeps it, which a member cannot drop.
+# dash-mag is not published yet, so a published dash-models will need it published first.
+dash-mag = { path = "../dash-mag", version = "0.0.1", default-features = false, optional = true }
+safetensors = { version = "0.8", optional = true }
 
 [dev-dependencies]
 burn = { workspace = true, features = ["flex", "pytorch"] }
 dash-image = { workspace = true }
+dash-mag = { workspace = true }
 dash-tract = { workspace = true }
+safetensors = "0.8"
 
 [[test]]
 name = "torchvision"
 required-features = ["pytorch"]
+
+[[test]]
+name = "mag"
+required-features = ["mag"]
