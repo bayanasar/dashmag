@@ -16,8 +16,9 @@
 //! Beside them, the modules training uses, each written once: [`loss`], a multi-head classifier's
 //! masked, class-weighted cross-entropy over [`Tensor`]; [`norm`], batch normalisation in training
 //! and in eval mode, from the tensor's own reductions; [`activation`], `relu`, `hard_sigmoid` and
-//! `hard_swish`, from its comparisons and arithmetic; [`schedule`], `OneCycleLR`; and on the host,
-//! [`metrics`] and [`calibrate`].
+//! `hard_swish`, from its comparisons and arithmetic; [`dropout`], from a mask drawn on the host;
+//! [`schedule`], `OneCycleLR`; and on the host, [`random`], a seeded generator for initial weights
+//! and dropout's masks, the same bits on every side, [`metrics`] and [`calibrate`].
 //!
 //! This crate holds no model, generation loop or training algorithm: those are the application's.
 //!
@@ -59,6 +60,7 @@ pub mod activation;
 mod arm;
 mod autodiff;
 pub mod calibrate;
+pub mod dropout;
 pub mod lora;
 pub mod loss;
 pub mod metrics;
@@ -66,6 +68,7 @@ pub mod norm;
 pub mod ops;
 pub mod optim;
 pub mod peft;
+pub mod random;
 pub mod rope;
 pub mod schedule;
 mod tensor;
