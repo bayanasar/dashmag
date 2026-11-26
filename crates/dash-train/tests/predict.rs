@@ -4,8 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use burn::tensor::Device;
-use dash_models::{MobileNetV3Small, weights};
+use dash_models::mag::MobileNetV3Small;
 use dash_train::data::{Split, npy_header_bytes};
 use dash_train::rng::Rng;
 use dash_train::train;
@@ -13,7 +12,7 @@ use serde_json::{Value, json};
 
 /// A model with untrained weights, written as `train` leaves one: two heads, the second
 /// named first in the alphabet.
-fn model_in(dir: &Path, device: &Device) {
+fn model_in(dir: &Path) {
     fs::create_dir_all(dir).unwrap();
     let description = json!({
         "arch": "mobilenet_v3_small",
@@ -23,10 +22,10 @@ fn model_in(dir: &Path, device: &Device) {
         "preprocessing": {"mean": [0.5, 0.5, 0.5], "std": [0.25, 0.25, 0.25]},
     });
     fs::write(dir.join("model.json"), description.to_string()).unwrap();
-    let model = MobileNetV3Small::new(&[3, 2], 0.0, device);
+    let model = MobileNetV3Small::init(&[3, 2], &mut Rng::new(3)).unwrap();
     fs::write(
         dir.join("model.safetensors"),
-        weights::to_safetensors(&model).unwrap(),
+        model.to_safetensors().unwrap(),
     )
     .unwrap();
 }
@@ -50,8 +49,8 @@ fn scratch(name: &str) -> PathBuf {
 
 #[test]
 fn each_frame_gets_each_heads_top_class() {
-    let (dir, device) = (scratch("predict"), Device::flex());
-    model_in(&dir.join("run"), &device);
+    let dir = scratch("predict");
+    model_in(&dir.join("run"));
     let masked = [-100, -100];
     let rows: Vec<Value> = ["a/1.jpg", "a/2.jpg", "b/3.jpg", "c/4.jpg", "c/5.jpg"]
         .iter()
@@ -59,10 +58,10 @@ fn each_frame_gets_each_heads_top_class() {
         .collect();
     split(&dir.join("cache"), "frames", &rows);
 
-    let t = train::load(&dir.join("run"), &device).unwrap();
-    let text = train::predictions(&t, &dir.join("cache"), "frames", 2, &device).unwrap();
+    let t = train::load(&dir.join("run")).unwrap();
+    let text = train::predictions(&t, &dir.join("cache"), "frames", 2).unwrap();
     let s = Split::open(&dir.join("cache"), "frames", 2).unwrap();
-    let pred = train::predict(&t.model, &s, t.mean, t.std, 5, &device).unwrap();
+    let pred = train::predict(&t.model, &s, t.mean, t.std, 5).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 5);
     for (i, line) in lines.iter().enumerate() {
@@ -78,15 +77,15 @@ fn each_frame_gets_each_heads_top_class() {
 
 #[test]
 fn a_row_without_an_image_cannot_be_written_down() {
-    let (dir, device) = (scratch("predict-no-image"), Device::flex());
-    model_in(&dir.join("run"), &device);
+    let dir = scratch("predict-no-image");
+    model_in(&dir.join("run"));
     let rows = [
         json!({"image": "a.jpg", "targets": [0, 1]}),
         json!({"targets": [1, 0]}),
     ];
     split(&dir.join("cache"), "val", &rows);
-    let t = train::load(&dir.join("run"), &device).unwrap();
-    let err = train::predictions(&t, &dir.join("cache"), "val", 8, &device).unwrap_err();
+    let t = train::load(&dir.join("run")).unwrap();
+    let err = train::predictions(&t, &dir.join("cache"), "val", 8).unwrap_err();
     let path = dir.join("cache/val.jsonl");
     assert_eq!(err, format!("{} row 2: no image", path.display()));
     fs::remove_dir_all(&dir).unwrap();

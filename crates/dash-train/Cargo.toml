@@ -1,6 +1,6 @@
 [package]
 name = "dash-train"
-description = "A training loop for multi-head classifiers on Burn modules, reproducing a PyTorch recipe with dash-mag's training modules and the Burn-tensor loss and AdamW it still needs. The loop and command line are moving to the application that uses them."
+description = "A training loop for multi-head classifiers over dash-mag, reproducing a PyTorch recipe with dash-mag's training modules. The loop and command line are moving to the application that uses them."
 readme = "README.md"
 keywords = ["burn", "training", "classification", "machine-learning"]
 categories = ["science"]
@@ -17,17 +17,20 @@ path = "src/main.rs"
 [features]
 default = ["flex"]
 # Flex trains on every core with SIMD; without `simd` and `rayon` it runs scalar on one core.
-flex = ["burn/flex", "burn/simd", "burn/rayon"]
+flex = ["burn/simd", "burn/rayon"]
+# The device dash-mag trains on; the Burn module beside it, the reference the tests hold the step
+# to, runs there too. On macOS dash-mag trains on MLX, with no feature.
 cuda = ["burn/cuda", "dash-mag/cuda"]
 rocm = ["burn/rocm", "dash-mag/rocm"]
-metal = ["burn/metal"]
 # Burn's lazy fusion and its autotune, as in dash-ops: off by default, for they change which
 # kernels, and so which low bits, every Burn crate in the same build runs.
 fusion = ["burn/fusion", "dash-mag/fusion"]
 autotune = ["burn/autotune", "dash-mag/autotune"]
 
 [dependencies]
-burn = { workspace = true, features = ["autodiff", "optim"] }
+# Burn on Flex reads torchvision's checkpoint into the Burn module, whose safetensors the model over
+# dash-mag reads.
+burn = { workspace = true, features = ["autodiff", "optim", "flex"] }
 dash-core = { workspace = true }
 # The training modules written once: the schedule, the class weights and the targets' mask, the
 # metrics and the choice of a calibration shift.
@@ -41,6 +44,6 @@ dash-cli = { path = "../dash-cli", version = "0.0.1", default-features = false }
 serde_json = "1"
 
 [dev-dependencies]
-# A run trained in a pool of a chosen size, and its weights read as Burn writes them.
+# A run trained in a pool of a chosen size, and the weights it writes read back.
 rayon = "1"
 safetensors = "0.8"

@@ -14,10 +14,9 @@
 use std::fs;
 use std::path::Path;
 
-use burn::tensor::{Device, Tensor, TensorData};
+use dash_mag::Tensor;
 use dash_mag::calibrate::{Point, choose};
 use dash_mag::loss::IGNORE;
-use dash_models::weights;
 use serde_json::json;
 
 use crate::data::{Split, batch};
@@ -32,7 +31,6 @@ pub fn calibrate(
     class: &str,
     shifts: &[f64],
     out: &Path,
-    device: &Device,
 ) -> Result<Point, String> {
     let Trained {
         mut model,
@@ -40,7 +38,7 @@ pub fn calibrate(
         mut description,
         mean,
         std,
-    } = load(model_dir, device)?;
+    } = load(model_dir)?;
     if !description["calibration_applied"].is_null() {
         return Err(format!("{} is calibrated already", model_dir.display()));
     }
@@ -63,14 +61,11 @@ pub fn calibrate(
     let mut logits = Vec::with_capacity(keep.len());
     for chunk in keep.chunks(256) {
         let b = batch(&val, chunk, None, mean, std)?;
-        let x = Tensor::<4>::from_data(TensorData::new(b.input, b.shape), device);
-        let out = model.forward(x).swap_remove(k);
-        let [n, w] = out.dims();
-        let v = out
-            .into_data()
-            .try_to_vec::<f32>()
-            .map_err(|e| format!("{e:?}"))?;
-        logits.extend((0..n).map(|i| v[i * w..(i + 1) * w].to_vec()));
+        let x = Tensor::from_f32(&b.input, &b.shape).map_err(|e| e.to_string())?;
+        let out = model.forward(&x).map_err(|e| e.to_string())?.swap_remove(k);
+        let w = out.shape()[1];
+        let v = out.to_f32().map_err(|e| e.to_string())?;
+        logits.extend(v.chunks_exact(w).map(<[f32]>::to_vec));
     }
     let truth: Vec<usize> = keep.iter().map(|&i| val.targets[i][k] as usize).collect();
     let (best, points) = choose(&logits, &truth, c, shifts);
@@ -88,16 +83,14 @@ pub fn calibrate(
     let width = desc.spec.outputs[k].classes.len();
     let mut delta = vec![0f32; width];
     delta[c] = best.shift as f32;
-    let delta = Tensor::<1>::from_data(TensorData::new(delta, [width]), device);
-    let bias = model.heads[k].bias.take().ok_or("the head has no bias")?;
-    model.heads[k].bias = Some(bias.map(|b| b + delta));
+    let layer = &mut model.heads[k];
+    layer.bias = Tensor::from_f32(&delta, &[width])
+        .and_then(|d| layer.bias.add(&d))
+        .map_err(|e| e.to_string())?;
 
     fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    fs::write(
-        out.join("model.safetensors"),
-        weights::to_safetensors(&model)?,
-    )
-    .map_err(|e| e.to_string())?;
+    let bytes = model.to_safetensors().map_err(|e| e.to_string())?;
+    fs::write(out.join("model.safetensors"), bytes).map_err(|e| e.to_string())?;
     description["calibration_applied"] = json!({
         "head": head,
         "class": class,

@@ -8,9 +8,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
 
-use burn::tensor::Device;
 use dash_cli::model_json;
 use dash_train::data::npy_header_bytes;
 use dash_train::rng::Rng;
@@ -28,12 +26,6 @@ fn split(cache: &Path, name: &str, size: usize, targets: &[[i64; 2]], rng: &mut 
         .collect();
     fs::write(cache.join(format!("{name}.jsonl")), rows).unwrap();
 }
-
-/// Flex draws initial weights and dropout masks from one generator per process, which
-/// `train` seeds, and building a module to load weights into draws from it too; a test
-/// running beside a training would shift its draws, so each test holds this for its whole
-/// body.
-static TRAINING: Mutex<()> = Mutex::new(());
 
 /// A two-epoch run from scratch in batches of `batch`, over a synthetic cache of 32 x 32
 /// frames with `targets` for training and two for validation, both in `dir`.
@@ -66,14 +58,12 @@ fn run_in(dir: &Path, targets: &[[i64; 2]], batch: usize) -> Run {
         init: Init::Scratch,
         out: dir.join("run"),
         description,
-        device: Device::flex().autodiff(),
     }
 }
 
 #[test]
 fn every_epoch_is_kept_and_the_best_is_at_the_top() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("every-epoch");
-    let _turn = TRAINING.lock().unwrap_or_else(PoisonError::into_inner);
     let run = run_in(&dir, &[[0, 0], [1, 1], [2, 0], [0, 1]], 2);
     let outcome = train::train(&run).unwrap();
     // The last epoch is not the best, so a run that wrote the top level after every epoch
@@ -89,7 +79,7 @@ fn every_epoch_is_kept_and_the_best_is_at_the_top() {
     let mut weights = Vec::new();
     for (epoch, report) in metrics.iter().enumerate() {
         let kept = epoch_dir(&run.out, epoch);
-        let t = train::load(&kept, &Device::flex()).unwrap();
+        let t = train::load(&kept).unwrap();
         assert_eq!(t.description["trained"]["epoch"], json!(epoch));
         assert_eq!(&t.description["val"], report, "epoch {epoch}'s own report");
         weights.push(fs::read(kept.join("model.safetensors")).unwrap());
@@ -107,7 +97,7 @@ fn every_epoch_is_kept_and_the_best_is_at_the_top() {
 }
 
 /// Every tensor of a safetensors file — name, dtype, shape and bytes — without the
-/// metadata, which Burn writes in hash order.
+/// metadata.
 fn tensors(path: &Path) -> Vec<(String, String, Vec<usize>, Vec<u8>)> {
     let bytes = fs::read(path).unwrap();
     let st = safetensors::SafeTensors::deserialize(&bytes).unwrap();
@@ -126,10 +116,10 @@ fn tensors(path: &Path) -> Vec<(String, String, Vec<usize>, Vec<u8>)> {
 /// Flex splits work across rayon's pool by the part of the output each task writes, so
 /// the size of the pool must not change a bit of what a seed trains. Its convolutions split
 /// at any size; batches of 16 also make the neck's matrix product (16 x 576 x 1024) large
-/// enough to split.
+/// enough to split. The initial weights and the dropout masks are drawn on the host, from the
+/// run's own generator, so the two runs may share the process.
 #[test]
 fn the_seed_fixes_the_weights_whatever_the_thread_count() {
-    let _turn = TRAINING.lock().unwrap_or_else(PoisonError::into_inner);
     let targets: Vec<[i64; 2]> = (0..32).map(|i| [i % 3, i % 2]).collect();
     let mut runs = Vec::new();
     for threads in [1, 4] {
@@ -154,4 +144,42 @@ fn the_seed_fixes_the_weights_whatever_the_thread_count() {
         }
         assert_eq!(one.len(), four.len());
     }
+}
+
+/// What a step changes reaches the saved weights: the running statistics batch norm moved in
+/// training, and the dropout mask, which a run without dropout does not draw.
+#[test]
+fn the_running_statistics_and_dropout_reach_the_weights() {
+    let targets: Vec<[i64; 2]> = (0..8).map(|i| [i % 3, i % 2]).collect();
+    let mut epochs = Vec::new();
+    for dropout in [0.2, 0.0] {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("dropout-{dropout}"));
+        let mut run = run_in(&dir, &targets, 4);
+        run.recipe.dropout = dropout;
+        train::train(&run).unwrap();
+        epochs.push(tensors(&epoch_dir(&run.out, 0).join("model.safetensors")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    for (name, _, shape, bytes) in &epochs[0] {
+        let values: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        if name.ends_with("running_mean") {
+            assert!(values.iter().any(|&v| v != 0.0), "{name} {shape:?} moved");
+        }
+        if name.ends_with("running_var") {
+            assert!(values.iter().any(|&v| v != 1.0), "{name} {shape:?} moved");
+        }
+    }
+    let differ = |name: &str| {
+        let pick = |run: &[(String, String, Vec<usize>, Vec<u8>)]| {
+            run.iter().find(|t| t.0 == name).unwrap().3.clone()
+        };
+        pick(&epochs[0]) != pick(&epochs[1])
+    };
+    assert!(
+        differ("heads.0.weight"),
+        "dropout changes what the heads learn"
+    );
 }

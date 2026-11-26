@@ -12,12 +12,15 @@
 //! `--meta` is the model's description (`dash --meta` reads the same file): its heads and
 //! classes, `arch`, and the preprocessing mean and std. A trained model's `model.json` is
 //! that description with what the run adds.
+//!
+//! The model runs on the side and device the build has, as dash-mag chooses at compile time:
+//! Flex, or with `--features cuda` or `rocm` that card (on macOS, MLX). `--device N` chooses
+//! among the cards the process sees, by index; Flex and MLX have one, 0.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{env, fs};
 
-use burn::tensor::Device;
 use dash_cli::model_json;
 use dash_train::calibrate;
 use dash_train::data::Split;
@@ -31,7 +34,7 @@ fn usage() -> ! {
   dash-train train --cache DIR --meta model.json --out DIR [--init torchvision.pth]
                    [--seed N] [--epochs N] [--batch N] [--lr X] [--backbone-lr-scale X]
                    [--weight-decay X] [--class-weight none|sqrt|inv] [--pct-start X]
-                   [--max-steps N] [--device flex|cuda:N|rocm:N|metal]
+                   [--max-steps N] [--device N]
   dash-train calibrate --model DIR --cache DIR --head NAME --class NAME --out DIR
                    [--grid LO:HI:STEP] [--device ...]
   dash-train evaluate --model DIR --cache DIR [--split val] [--device ...]
@@ -41,27 +44,13 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
-fn device(name: &str) -> Result<Device, String> {
-    let (kind, index) = match name.split_once(':') {
-        Some((k, i)) => (
-            k,
-            i.parse::<usize>()
-                .map_err(|_| format!("device index in {name:?}"))?,
-        ),
-        None => (name, 0),
-    };
-    let _ = index;
-    match kind {
-        #[cfg(feature = "flex")]
-        "flex" => Ok(Device::flex()),
-        #[cfg(feature = "cuda")]
-        "cuda" => Ok(Device::cuda(index)),
-        #[cfg(feature = "rocm")]
-        "rocm" => Ok(Device::rocm(index)),
-        #[cfg(feature = "metal")]
-        "metal" => Ok(Device::metal(burn::tensor::DeviceKind::DefaultDevice)),
-        _ => Err(format!("device {name:?} is not built into this binary")),
-    }
+/// Chooses the build's device `index` (a card among those the process sees), before the first
+/// tensor.
+fn device(index: &str) -> Result<(), String> {
+    let index = index
+        .parse::<usize>()
+        .map_err(|_| format!("--device {index:?} is a device index"))?;
+    dash_mag::use_device(index).map_err(|e| e.to_string())
 }
 
 struct Args(std::iter::Peekable<std::vec::IntoIter<String>>);
@@ -131,7 +120,7 @@ fn cache(mut a: Args) -> Result<(), String> {
 fn train_cmd(mut a: Args) -> Result<(), String> {
     let mut recipe = Recipe::default();
     let (mut cache, mut meta, mut out, mut init) = (None, None, None, None);
-    let mut dev = "flex".to_string();
+    let mut dev = "0".to_string();
     while let Some(f) = a.0.next() {
         match f.as_str() {
             "--cache" => cache = Some(a.value(&f)?),
@@ -162,8 +151,8 @@ fn train_cmd(mut a: Args) -> Result<(), String> {
         init: init.map_or(Init::Scratch, |p| Init::Torchvision(PathBuf::from(p))),
         out: PathBuf::from(required(out, "--out")?),
         description: serde_json::from_str(&text).map_err(|e| e.to_string())?,
-        device: device(&dev)?.autodiff(),
     };
+    device(&dev)?;
     let o = train::train(&run)?;
     match o.best_epoch {
         Some(e) => println!(
@@ -180,7 +169,7 @@ fn train_cmd(mut a: Args) -> Result<(), String> {
 fn calibrate_cmd(mut a: Args) -> Result<(), String> {
     let (mut model, mut cache, mut head, mut class, mut out) = (None, None, None, None, None);
     let mut grid = "0:4:0.25".to_string();
-    let mut dev = "flex".to_string();
+    let mut dev = "0".to_string();
     while let Some(f) = a.0.next() {
         match f.as_str() {
             "--model" => model = Some(a.value(&f)?),
@@ -203,6 +192,7 @@ fn calibrate_cmd(mut a: Args) -> Result<(), String> {
     let [lo, hi, step] = g[..] else {
         return Err(format!("--grid {grid:?} is LO:HI:STEP"));
     };
+    device(&dev)?;
     calibrate::calibrate(
         &PathBuf::from(required(model, "--model")?),
         &PathBuf::from(required(cache, "--cache")?),
@@ -210,7 +200,6 @@ fn calibrate_cmd(mut a: Args) -> Result<(), String> {
         &required(class, "--class")?,
         &dash_mag::calibrate::grid(lo, hi, step),
         &PathBuf::from(required(out, "--out")?),
-        &device(&dev)?,
     )?;
     Ok(())
 }
@@ -218,7 +207,7 @@ fn calibrate_cmd(mut a: Args) -> Result<(), String> {
 fn evaluate_cmd(mut a: Args) -> Result<(), String> {
     let (mut model, mut cache) = (None, None);
     let mut split = "val".to_string();
-    let mut dev = "flex".to_string();
+    let mut dev = "0".to_string();
     while let Some(f) = a.0.next() {
         match f.as_str() {
             "--model" => model = Some(a.value(&f)?),
@@ -228,14 +217,14 @@ fn evaluate_cmd(mut a: Args) -> Result<(), String> {
             _ => usage(),
         }
     }
-    let device = device(&dev)?;
-    let t = train::load(&PathBuf::from(required(model, "--model")?), &device)?;
+    device(&dev)?;
+    let t = train::load(&PathBuf::from(required(model, "--model")?))?;
     let s = Split::open(
         &PathBuf::from(required(cache, "--cache")?),
         &split,
         t.desc.spec.outputs.len(),
     )?;
-    let pred = train::predict(&t.model, &s, t.mean, t.std, 128, &device)?;
+    let pred = train::predict(&t.model, &s, t.mean, t.std, 128)?;
     let (report, _) = train::score(&t.desc.spec, &s, &pred);
     println!(
         "{}",
@@ -248,7 +237,7 @@ fn predict_cmd(mut a: Args) -> Result<(), String> {
     let (mut model, mut cache, mut out) = (None, None, None);
     let mut splits = Vec::new();
     let mut batch = 128;
-    let mut dev = "flex".to_string();
+    let mut dev = "0".to_string();
     while let Some(f) = a.0.next() {
         match f.as_str() {
             "--model" => model = Some(a.value(&f)?),
@@ -264,12 +253,12 @@ fn predict_cmd(mut a: Args) -> Result<(), String> {
         return Err("--split is required".into());
     }
     let out = required(out, "--out")?;
-    let device = device(&dev)?;
-    let t = train::load(&PathBuf::from(required(model, "--model")?), &device)?;
+    device(&dev)?;
+    let t = train::load(&PathBuf::from(required(model, "--model")?))?;
     let cache = PathBuf::from(required(cache, "--cache")?);
     let mut text = String::new();
     for split in &splits {
-        text += &train::predictions(&t, &cache, split, batch, &device)?;
+        text += &train::predictions(&t, &cache, split, batch)?;
     }
     fs::write(&out, text).map_err(|e| format!("{out}: {e}"))
 }
