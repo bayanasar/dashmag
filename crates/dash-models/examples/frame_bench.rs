@@ -5,6 +5,16 @@
 //! they can run in turn; each prints the median, the fastest and the slowest frame after warm-up,
 //! from the input's upload to the logits read back.
 //!
+//! Each frame uploads the input afresh on both sides, so neither starts from a tensor already on
+//! the device. The Burn module's side clones the 150,528 floats once into the `TensorData` it
+//! uploads. The gateway's side uploads from the slice: `Tensor::from_f32` writes the floats out
+//! as little-endian bytes and `from_bytes` copies those bytes once more into its `TensorData`, so
+//! it makes one copy of the input more than the Burn side; that copy's time has not been taken
+//! apart from the frame's.
+//!
+//! On Flex, `RAYON_NUM_THREADS` sets the number of threads, as in
+//! `RAYON_NUM_THREADS=4 cargo run ...`; unset, it is the machine's.
+//!
 //!   cargo run --release -p dash-models --features mag --example frame_bench -- gateway
 //!   cargo run --release -p dash-models --features mag --example frame_bench -- burn
 
