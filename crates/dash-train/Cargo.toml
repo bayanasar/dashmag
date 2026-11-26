@@ -18,13 +18,13 @@ path = "src/main.rs"
 default = ["flex"]
 # Flex trains on every core with SIMD; without `simd` and `rayon` it runs scalar on one core.
 flex = ["burn/flex", "burn/simd", "burn/rayon"]
-cuda = ["burn/cuda"]
-rocm = ["burn/rocm"]
+cuda = ["burn/cuda", "dash-mag/cuda"]
+rocm = ["burn/rocm", "dash-mag/rocm"]
 metal = ["burn/metal"]
 # Burn's lazy fusion and its autotune, as in dash-ops: off by default, for they change which
 # kernels, and so which low bits, every Burn crate in the same build runs.
-fusion = ["burn/fusion"]
-autotune = ["burn/autotune"]
+fusion = ["burn/fusion", "dash-mag/fusion"]
+autotune = ["burn/autotune", "dash-mag/autotune"]
 
 [dependencies]
 burn = { workspace = true, features = ["autodiff", "optim"] }
@@ -33,8 +33,9 @@ dash-core = { workspace = true }
 # metrics and the choice of a calibration shift.
 dash-mag = { workspace = true }
 dash-image = { workspace = true }
-# The published PyTorch checkpoint a run starts from is read directly.
-dash-models = { workspace = true, features = ["pytorch"] }
+# The published PyTorch checkpoint a run starts from is read directly, and the model over
+# dash-mag's tensor beside the Burn module.
+dash-models = { workspace = true, features = ["pytorch", "mag"] }
 # Only the library: the model description, read and written in one format.
 dash-cli = { path = "../dash-cli", version = "0.0.1", default-features = false }
 serde_json = "1"
