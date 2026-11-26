@@ -1,8 +1,8 @@
 //! The words of a link between two members, written as JSON and read back.
 
 use mag_by::{
-    Backend, CONTROL, Control, DeviceId, Dtype, Graph, Member, Offer, Open, Refusal, Tensor,
-    Tolerance, Trust, WIRE_VERSION,
+    Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Graph, Member, Offer, Open,
+    Place, Refusal, Tensor, Tolerance, Trust, WIRE_VERSION,
 };
 use serde_json::{Value, json};
 
@@ -16,7 +16,8 @@ where
 
 #[test]
 fn the_wire_has_its_own_version() {
-    assert_eq!(WIRE_VERSION, 1);
+    // 2: a join says where its member answers, and the coordinator says what is placed.
+    assert_eq!(WIRE_VERSION, 2);
 }
 
 #[test]
@@ -26,7 +27,7 @@ fn an_opening_names_its_wire_version_and_its_job() {
             wire: WIRE_VERSION,
             job: "label".into(),
         },
-        json!({ "wire": 1, "job": "label" }),
+        json!({ "wire": 2, "job": "label" }),
     );
     for bad in [
         json!({ "job": "label" }),
@@ -79,7 +80,7 @@ fn the_control_channel_is_for_no_job_a_name_no_job_may_have() {
             wire: WIRE_VERSION,
             job: CONTROL.into(),
         },
-        json!({ "wire": 1, "job": "" }),
+        json!({ "wire": 2, "job": "" }),
     );
     let mut graph = Graph::from_json(include_str!("../graphs/example.json")).unwrap();
     assert_eq!(graph.check(), Ok(()));
@@ -106,6 +107,7 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
             dtypes: vec![Dtype::F32],
             costs: vec![],
         }],
+        address: None,
     };
     round_trip(
         &join,
@@ -121,6 +123,20 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
             }]
         } }),
     );
+    // A member that answers says where.
+    let Control::Join { member, offers, .. } = join.clone() else {
+        unreachable!()
+    };
+    let answers = Control::Join {
+        member,
+        offers,
+        address: Some("192.0.2.7:7070".into()),
+    };
+    let mut written = serde_json::to_value(&join).unwrap();
+    written["join"]["address"] = json!("192.0.2.7:7070");
+    round_trip(&answers, written.clone());
+    written["join"]["address"] = Value::Null;
+    assert!(serde_json::from_value::<Control>(written).is_err());
     round_trip(&Control::Joined, json!("joined"));
     round_trip(&Control::Leave, json!("leave"));
     // The coordinator's word to give a device back, and the member's that it has.
@@ -150,13 +166,78 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
         json!({ "join": { "offers": [] } }),
         json!({ "join": {
             "member": { "name": "laptop", "trust": "site", "give_back_seconds": 2.0 },
-            "offers": [], "address": "192.0.2.1:7340"
+            "offers": [], "listen": "192.0.2.1:7340"
         } }),
         json!("join"),
         json!({ "leave": {} }),
         json!({ "joined": {} }),
         json!({ "joined": { "devices": [] } }),
         json!("stay"),
+    ] {
+        assert!(
+            serde_json::from_value::<Control>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() {
+    let device = |member: &str, index| DeviceId {
+        member: member.into(),
+        index,
+    };
+    let placed = Control::Placed {
+        jobs: vec![Arrangement {
+            job: "label".into(),
+            places: vec![
+                Place::On(device("laptop", 0)),
+                Place::Copies(vec![device("server", 0), device("server", 1)]),
+                Place::Waiting,
+            ],
+        }],
+        peers: vec![
+            Announced {
+                member: "server".into(),
+                address: Some("192.0.2.7:7070".into()),
+                serial: "4f0a".into(),
+            },
+            Announced {
+                member: "phone".into(),
+                address: None,
+                serial: "77".into(),
+            },
+        ],
+    };
+    let written = json!({ "placed": {
+        "jobs": [{ "job": "label", "places": [
+            { "on": { "member": "laptop", "index": 0 } },
+            { "copies": [{ "member": "server", "index": 0 }, { "member": "server", "index": 1 }] },
+            "waiting"
+        ] }],
+        "peers": [
+            { "member": "server", "address": "192.0.2.7:7070", "serial": "4f0a" },
+            { "member": "phone", "serial": "77" }
+        ]
+    } });
+    round_trip(&placed, written.clone());
+    // Nothing placed, and no one to share it with: said too, when the last job leaves.
+    round_trip(
+        &Control::Placed {
+            jobs: vec![],
+            peers: vec![],
+        },
+        json!({ "placed": { "jobs": [], "peers": [] } }),
+    );
+    for bad in [
+        json!({ "placed": { "jobs": [] } }),
+        json!({ "placed": { "jobs": [], "peers": [{ "member": "server" }] } }),
+        json!({ "placed": { "jobs": [], "peers": [
+            { "member": "server", "address": null, "serial": "4f0a" }
+        ] } }),
+        json!({ "placed": { "jobs": [], "peers": [
+            { "member": "server", "serial": "4f0a", "trust": "owner" }
+        ] } }),
     ] {
         assert!(
             serde_json::from_value::<Control>(bad.clone()).is_err(),

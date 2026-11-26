@@ -54,6 +54,7 @@ mod frame;
 #[cfg(feature = "issue")]
 pub mod issue;
 pub mod member;
+pub mod placed;
 mod tls;
 
 use std::fmt;

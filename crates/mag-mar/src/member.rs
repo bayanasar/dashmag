@@ -24,7 +24,13 @@
 //!    once, since no part runs on it yet, and says it has (`mag_by::Control::GaveBack`). It keeps
 //!    its other devices and its lease: a member whose last device is taken stays a member with
 //!    none until the host ends its lease, which is the host's to do by name.
-//! 6. On notice, SIGTERM from the host ([`Notice`]), it says `mag_by::Control::Leave`, closes its
+//! 6. The coordinator tells it what is placed on it whenever that changes
+//!    (`mag_by::Control::Placed`): each job with a part on its devices, and the members that hold
+//!    that job's other parts, where they answer and the certificate each joined on. A channel
+//!    another member opens to it for a job is taken only as that says ([`crate::placed`]); no
+//!    part runs yet, so one taken is closed at once. What it was told stands while the
+//!    coordinator cannot be reached.
+//! 7. On notice, SIGTERM from the host ([`Notice`]), it says `mag_by::Control::Leave`, closes its
 //!    way of the control channel, and waits for the coordinator to close the other way, the sign
 //!    that the leaving is recorded. Then it returns, and the program exits 0. It dials no more.
 //!
@@ -32,21 +38,21 @@
 //! ([`crate::coordinator`]), which takes the other members' joins and leaves into the pool and its
 //! ledger, until its own notice.
 //!
-//! The member's `give_back_seconds` bound step 6 whatever any peer does. The notice sets a
+//! The member's `give_back_seconds` bound step 7 whatever any peer does. The notice sets a
 //! deadline on a thread of its own, at a tenth of them before their end and never more than 1 s
 //! before it ([`deadline`]), and at that deadline the process exits 0, wherever [`run`] is
 //! waiting: on a coordinator that stopped answering, on a dial, on anything. A link's keepalive
 //! cannot promise this, since TCP does not probe while data is unacknowledged.
 //!
-//! Not built yet: running the parts placed on it, channels to other members for their jobs,
-//! giving back with the parts' state, reporting what it measured while the coordinator was gone,
+//! Not built yet: running the parts placed on it, opening channels to other members for their
+//! jobs and carrying tensors on them, giving back with the parts' state, reporting what it measured while the coordinator was gone,
 //! and stopping its parts once it has been cut off from the coordinator for as long as the
 //! coordinator keeps its devices for it.
 
 use std::fmt;
 use std::io;
-use std::sync::Arc;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -482,7 +488,14 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         });
     }
     let next = || events.recv().expect("this thread holds a sender");
+    let answers_at = link.local_addr().map(|a| a.to_string());
     let link = Arc::new(link);
+    // What the coordinator last said is placed here; with it, the channels other members open to
+    // this one are taken or refused.
+    let placed = Arc::new(Mutex::new(crate::placed::Placed::default()));
+    if answers_at.is_some() {
+        crate::placed::serve(link.clone(), name.clone(), placed.clone());
+    }
     let redial = |wait| {
         dial(
             link.clone(),
@@ -509,6 +522,7 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                 let join = Control::Join {
                     member: me.clone(),
                     offers: offers.clone(),
+                    address: answers_at.clone(),
                 };
                 match sending.send_word(&join) {
                     Ok(()) => {
@@ -580,6 +594,18 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     );
                 }
             }
+            Event::Heard(Control::Placed { jobs, peers }) => {
+                let now = crate::placed::Placed { jobs, peers };
+                say(
+                    &name,
+                    format_args!(
+                        "is told what is placed on it: {} jobs, shared with {}",
+                        now.jobs.len(),
+                        crate::coordinator::sharing(&now)
+                    ),
+                );
+                *placed.lock().unwrap_or_else(|e| e.into_inner()) = now;
+            }
             Event::Heard(word) => say(
                 &name,
                 format_args!("a word from the coordinator this member does not take: {word:?}"),
@@ -608,20 +634,27 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         }
     }
 
-    let Some(mut sending) = control else {
+    let Some(sending) = control else {
         say(&name, "has no control channel: no one to tell it leaves");
         return Ok(Ended::Alone);
     };
+    Ok(leave(&name, sending, next))
+}
+
+/// Says the member leaves on its control channel's sending half, closes it, and waits, by
+/// `next`, for the coordinator to close its way: the leaving is recorded then. Only a failed send
+/// is a leaving not sent; a failed close is said, and the coordinator's close still decides.
+fn leave<S: Sender>(name: &str, mut sending: S, mut next: impl FnMut() -> Event) -> Ended {
     if let Err(e) = sending.send_word(&Control::Leave) {
-        say(&name, format_args!("its leaving was not sent ({e})"));
-        return Ok(Ended::Unheard(e));
+        say(name, format_args!("its leaving was not sent ({e})"));
+        return Ended::Unheard(e);
     }
     // Then its own way closed. The coordinator may have read the leaving, recorded it and closed
     // both ways already, and the close then fails (not connected): whether the leaving was heard
     // is the coordinator's close, which the channel's receiving half reports below, either way.
     if let Err(e) = sending.close() {
         say(
-            &name,
+            name,
             format_args!("its own way of the control channel did not close cleanly ({e})"),
         );
     }
@@ -630,15 +663,15 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
     loop {
         match next() {
             Event::Ended(LinkError::Closed) => {
-                say(&name, "left: the coordinator recorded it");
-                return Ok(Ended::Left);
+                say(name, "left: the coordinator recorded it");
+                return Ended::Left;
             }
             Event::Ended(e) => {
                 say(
-                    &name,
+                    name,
                     format_args!("the control channel failed as it left ({e})"),
                 );
-                return Ok(Ended::Unheard(e));
+                return Ended::Unheard(e);
             }
             Event::Dialled(_) | Event::Heard(_) | Event::Notice => {}
         }
@@ -648,6 +681,63 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A control channel's sending half that sends, and fails to close as one whose other end has
+    /// closed both ways already does: not connected.
+    struct Closing {
+        peer: crate::Identity,
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl crate::ChannelEnd for Closing {
+        fn peer(&self) -> &crate::Identity {
+            &self.peer
+        }
+        fn job(&self) -> &str {
+            CONTROL
+        }
+        fn rate(&self) -> crate::Rate {
+            crate::Rate::default()
+        }
+    }
+
+    impl Sender for Closing {
+        fn send(&mut self, header: &[u8], _: &[u8]) -> Result<(), LinkError> {
+            self.sent.push(header.to_vec());
+            Ok(())
+        }
+        fn close(self) -> Result<(), LinkError> {
+            Err(LinkError::Io(io::Error::from(io::ErrorKind::NotConnected)))
+        }
+    }
+
+    #[test]
+    fn a_leave_the_coordinator_closed_on_is_recorded_though_its_own_close_fails() {
+        let closing = Closing {
+            peer: crate::Identity {
+                member: "workstation".into(),
+                serial: vec![1],
+            },
+            sent: vec![],
+        };
+        let mut heard = vec![Event::Ended(LinkError::Closed)].into_iter();
+        let ended = leave("laptop", closing, || heard.next().unwrap());
+        assert!(matches!(ended, Ended::Left), "{ended:?}");
+        // The coordinator's way failing instead is a leaving unheard.
+        let closing = Closing {
+            peer: crate::Identity {
+                member: "workstation".into(),
+                serial: vec![1],
+            },
+            sent: vec![],
+        };
+        let mut heard = vec![Event::Ended(LinkError::Truncated)].into_iter();
+        let ended = leave("laptop", closing, || heard.next().unwrap());
+        assert!(
+            matches!(ended, Ended::Unheard(LinkError::Truncated)),
+            "{ended:?}"
+        );
+    }
 
     #[test]
     fn a_member_waits_twice_as_long_after_each_dial_that_fails_up_to_the_longest() {

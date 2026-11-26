@@ -15,8 +15,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mag_by::{
-    Asks, Backend, CONTROL, Change, Control, Description, DeviceId, DeviceKind, DoorAnswer,
-    DoorRefusal, Dtype, Ledger, Member, Offer, Peer, Place, Record, Start, Tolerance, Trust,
+    Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
+    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Ledger, Member, Offer, Peer, Place, Record, Start,
+    Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
 use mag_mar::{ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
@@ -219,10 +220,13 @@ fn steady_address() -> String {
     const SPAN: u16 = 10_000;
     assert!(low > SPAN + 1024, "ephemeral ports begin at {low}");
     // A place of this process's own and this call's to begin from, so that copies of these
-    // tests run at once seldom try the same ports.
+    // tests run at once seldom try the same ports: the process id, the call, and the clock.
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos()));
     let seed = u64::from(std::process::id()) * 7919
         + CALLS.fetch_add(1, Ordering::Relaxed) * 104_729
-        + u64::from(Instant::now().elapsed().subsec_nanos());
+        + clock;
     (0..u64::from(SPAN))
         .map(|i| low - SPAN + ((seed + i) % u64::from(SPAN)) as u16)
         .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
@@ -470,7 +474,9 @@ fn a_member_binds_joins_with_its_offers_and_leaves_on_sigterm_once_recorded() {
         other => panic!("{other:?}"),
     }
     match next(&seen) {
-        Seen::Word(Control::Join { member: m, offers }) => {
+        Seen::Word(Control::Join {
+            member: m, offers, ..
+        }) => {
             assert_eq!(m, member("server", Trust::Owner, PATIENT));
             assert_eq!(
                 offers,
@@ -486,6 +492,8 @@ fn a_member_binds_joins_with_its_offers_and_leaves_on_sigterm_once_recorded() {
     let (status, took) = program.terminate(patiently());
     assert!(matches!(next(&seen), Seen::Word(Control::Leave)));
     assert_eq!(status.code(), Some(0), "{:#?}", program.said);
+    // Within its time; that it ended then and not at its deadline, 54 s, is what the lines
+    // below assert, not the time.
     assert!(took < patiently(), "{took:?}");
     assert!(
         program.said("left: the coordinator recorded it"),
@@ -548,7 +556,9 @@ fn a_start_file_without_a_listen_address_dials_only() {
         other => panic!("{other:?}"),
     }
     match next(&seen) {
-        Seen::Word(Control::Join { member: m, offers }) => {
+        Seen::Word(Control::Join {
+            member: m, offers, ..
+        }) => {
             assert_eq!(m, member("laptop", Trust::Site, GIVE_BACK));
             assert_eq!(offers, vec![offer("laptop", 0, 4 << 30)]);
         }
@@ -773,6 +783,8 @@ fn a_member_leaving_on_sigterm_is_recorded_before_it_is_told_and_the_ledger_repl
     // its time to give back.
     let (status, took) = server.terminate(patiently());
     assert_eq!(status.code(), Some(0), "{:#?}", server.said);
+    // Within its time; that it ended on the coordinator's close and not at its deadline is what
+    // the lines below assert.
     assert!(took < patiently(), "{took:?}");
     assert!(
         server.said("left: the coordinator recorded it"),
@@ -865,6 +877,7 @@ fn a_join_whose_names_are_not_its_certificates_or_whose_member_is_held_is_refuse
     let join = |name: &str, devices: &[(&str, u32)]| Control::Join {
         member: member(name, Trust::Owner, GIVE_BACK),
         offers: devices.iter().map(|(m, i)| offer(m, *i, 1 << 30)).collect(),
+        address: None,
     };
 
     // Refused for good, each closed without `Joined`. The server's certificate, joining as the
@@ -898,12 +911,12 @@ fn a_join_whose_names_are_not_its_certificates_or_whose_member_is_held_is_refuse
     );
     closed(&mut c);
     coordinating.says("`workstation` is the coordinator");
-    // On a channel for a job, not the control channel: cut short as it opens, before any join.
-    // Nothing is said on it: the coordinator does not read it, and a word sent may meet the cut
-    // first and fail.
+    // On a channel for a job, not the control channel: cut short as it opens, before any join,
+    // as no part of the job is on the coordinator's member. Nothing is said on it: the
+    // coordinator does not read it, and a word sent may meet the cut first and fail.
     let mut c = open_as(&pool, "server", &at, "j");
     cut_short(&mut c);
-    coordinating.says("no job is placed yet");
+    coordinating.says("for the job `j`: the job has no part here");
     assert_eq!(read_ledger(&pool).0.entries.len(), 0);
 
     // As itself, with its own device: taken, and told so.
@@ -1008,6 +1021,7 @@ fn a_member_with_no_offers_is_recorded_nowhere_and_its_leave_is_answered() {
     coordinating.says("`server` joined with 0 devices");
     let (status, took) = server.terminate(patiently());
     assert_eq!(status.code(), Some(0));
+    // Within its time; the line below, not the time, says it ended on the coordinator's close.
     assert!(took < patiently(), "{took:?}");
     assert!(
         server.said("left: the coordinator recorded it"),
@@ -1888,6 +1902,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
         &Control::Join {
             member: member("server", Trust::Owner, GIVE_BACK),
             offers: vec![offer("server", 0, 16 << 30)],
+            address: None,
         },
     );
     ledger_of(&pool, 1);
@@ -1945,6 +1960,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
         &Control::Join {
             member: member("laptop", Trust::Site, GIVE_BACK),
             offers: vec![offer("laptop", 0, 16 << 30), offer("laptop", 1, 16 << 30)],
+            address: None,
         },
     );
     ledger_of(&pool, 4);
@@ -2238,6 +2254,7 @@ fn a_member_that_joins_again_within_its_grace_keeps_its_devices_and_one_gone_pas
             .iter()
             .map(|&i| offer("laptop", i, 4 << 30))
             .collect(),
+        address: None,
     };
     let laptop = join_as(&pool, "laptop", &at, &join(&[0]));
     assert_eq!(read_ledger(&pool).0.entries.len(), 1);
@@ -2521,4 +2538,205 @@ fn a_member_that_cannot_reach_the_coordinator_dials_again_less_and_less_often() 
         "{:#?}",
         program.said
     );
+}
+
+// What is placed, said to the members, and the channels it lets them open to each other.
+
+/// Opens a channel to the coordinator at `at` on `credentials`, for `job`, and says nothing.
+fn open_on(credentials: Credentials, at: &str, job: &str) -> mag_mar::TlsChannel {
+    TlsLink::new(credentials)
+        .unwrap()
+        .with_silence(Some(Duration::from_secs(10)))
+        .open("workstation", at, job)
+        .unwrap()
+}
+
+/// Opens a control channel on `credentials` and says `word` on it.
+fn say_on(credentials: Credentials, at: &str, word: &Control) -> mag_mar::TlsChannel {
+    let mut channel = open_on(credentials, at, CONTROL);
+    channel.send_word(word).unwrap();
+    channel
+}
+
+/// The same, as a join the coordinator takes: it says `Joined` next.
+fn join_on(credentials: Credentials, at: &str, word: &Control) -> mag_mar::TlsChannel {
+    let mut channel = say_on(credentials, at, word);
+    assert_eq!(channel.recv_word::<Control>().unwrap(), Control::Joined);
+    channel
+}
+
+/// `name`'s join with its device 0, of `memory_bytes`, answering at `address` if given.
+fn join_with(name: &str, trust: Trust, memory_bytes: u64, address: Option<&str>) -> Control {
+    Control::Join {
+        member: member(name, trust, GIVE_BACK),
+        offers: vec![offer(name, 0, memory_bytes)],
+        address: address.map(String::from),
+    }
+}
+
+/// A job of two parts, the first pinned to the server and the second to the laptop, the data
+/// kept at `site` so that both may hold it.
+fn two_parts(pool: &Pool, job: &str) -> PathBuf {
+    let part = |name: &str, member: &str| {
+        serde_json::json!({
+            "name": name,
+            "unit": { "name": name, "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 1 << 20,
+            "weights": [],
+            "tolerance": "exact",
+            "pin": { "member": member }
+        })
+    };
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": job, "priority": 1 },
+        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+        "parts": [part("split", "server"), part("sum", "laptop")],
+        "chains": [],
+        "edges": [
+            { "from": "numbers", "to": "split", "dtype": "f32", "bytes": 4096 },
+            { "from": "split", "to": "sum", "dtype": "f32", "bytes": 4096 },
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let path = pool.dir.join(format!("{job}.json"));
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_with() {
+    let pool = Pool::new("placed");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let (on_server, on_laptop) = (pool.credentials("server"), pool.credentials("laptop"));
+    let (server_serial, laptop_serial) = (
+        on_server.identity().serial_hex(),
+        on_laptop.identity().serial_hex(),
+    );
+    let mut server = join_on(
+        on_server,
+        &at,
+        &join_with("server", Trust::Owner, 16 << 30, Some("192.0.2.7:7070")),
+    );
+    let mut laptop = join_on(
+        on_laptop,
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+
+    // Placed on both: each is told the job, where each part is, and the other member, where it
+    // answers and the certificate it joined on. Nothing was said before: nothing was placed.
+    let graph = two_parts(&pool, "two");
+    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
+    let arrangement = Arrangement {
+        job: "two".into(),
+        places: vec![
+            Place::On(device("server", 0)),
+            Place::On(device("laptop", 0)),
+        ],
+    };
+    assert_eq!(
+        server.recv_word::<Control>().unwrap(),
+        Control::Placed {
+            jobs: vec![arrangement.clone()],
+            peers: vec![Announced {
+                member: "laptop".into(),
+                address: None,
+                serial: laptop_serial,
+            }],
+        }
+    );
+    assert_eq!(
+        laptop.recv_word::<Control>().unwrap(),
+        Control::Placed {
+            jobs: vec![arrangement],
+            peers: vec![Announced {
+                member: "server".into(),
+                address: Some("192.0.2.7:7070".into()),
+                serial: server_serial,
+            }],
+        }
+    );
+    coordinating.says("tells `server` what is placed on it: 1 jobs, shared with `laptop`");
+
+    // Ended: nothing is placed on either, and each is told so.
+    assert_eq!(door(&start, &["end", "two"]).code, Some(0));
+    for channel in [&mut server, &mut laptop] {
+        assert_eq!(
+            channel.recv_word::<Control>().unwrap(),
+            Control::Placed {
+                jobs: vec![],
+                peers: vec![],
+            }
+        );
+    }
+}
+
+#[test]
+fn a_member_takes_a_jobs_channel_only_from_a_member_placed_with_it_on_the_certificate_it_joined_on()
+{
+    let pool = Pool::new("takes");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let (_coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    let mut server = Program::start(Some(&server_start));
+    let line = server.says("answers at ");
+    let server_at = line.rsplit("answers at ").next().unwrap().to_string();
+    server.says("joined the pool");
+    let on_laptop = pool.credentials("laptop");
+    let _laptop = join_on(
+        on_laptop.clone(),
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let graph = two_parts(&pool, "two");
+    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
+    server.says("is told what is placed on it: 1 jobs, shared with `laptop`");
+
+    let dial = |credentials: Credentials, job: &str| {
+        TlsLink::new(credentials)
+            .unwrap()
+            .with_silence(Some(Duration::from_secs(10)))
+            .open("server", &server_at, job)
+            .unwrap()
+    };
+    // The laptop, on the certificate it joined on, for the job they share: taken, and closed,
+    // since no part runs yet.
+    closed(&mut dial(on_laptop.clone(), "two"));
+    server.says("takes the channel for the job `two` from `laptop`");
+    // Each of the others cut short as it opens, and said why.
+    cut_short(&mut dial(on_laptop, "other"));
+    server.says("for the job `other`: the job has no part here");
+    cut_short(&mut dial(pool.credentials("laptop"), "two"));
+    server.says("its certificate is not the one it joined on");
+    cut_short(&mut dial(pool.credentials("workstation"), "two"));
+    server.says("it holds no part of the job");
+    cut_short(&mut dial(pool.credentials("laptop"), CONTROL));
+    server.says("a control channel, and this member does not coordinate");
+}
+
+#[test]
+fn a_member_that_left_does_not_join_again_on_the_certificate_it_left_on() {
+    let pool = Pool::new("ended-lease");
+    let (mut coordinating, at) = coordinator(&pool);
+    let first = pool.credentials("laptop");
+    let serial = first.identity().serial_hex();
+    let join = join_with("laptop", Trust::Site, 4 << 30, None);
+    let mut laptop = join_on(first.clone(), &at, &join);
+    laptop.send_word(&Control::Leave).unwrap();
+    closed(&mut laptop);
+    coordinating.says("`laptop` left, its 1 devices recorded");
+
+    // On the same certificate: refused for good, closed without `Joined`.
+    closed(&mut say_on(first, &at, &join));
+    coordinating.says(&format!("`laptop` left on the certificate {serial}"));
+    // On a new one, as the host issues with a new lease: taken in.
+    let _again = join_on(pool.credentials("laptop"), &at, &join);
+    coordinating.says_times("`laptop` joined with 1 devices", 2);
 }

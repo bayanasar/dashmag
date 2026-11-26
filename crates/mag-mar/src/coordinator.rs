@@ -92,22 +92,23 @@
 //! the coordinator for its grace stopping them, so that the pool placing them again at the
 //! grace's end never has a part live in two places.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mag_by::{
-    CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal, DoorRequest, Ledger,
-    LedgerError, Member, Offer, Record, TakeBack, Trust,
+    Announced, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
+    DoorRequest, Ledger, LedgerError, Member, Offer, Record, TakeBack, Trust,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
 use crate::member::{Ended, MemberError, Notice, give_back_by, say};
+use crate::placed::Placed;
 use crate::{Channel, TlsSender};
 use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsLink, TlsReceiver};
 
@@ -182,6 +183,9 @@ pub enum JoinRefused {
     Coordinator(String),
     /// The channel has joined already.
     Twice,
+    /// The member left on this certificate: its lease ended, and a lease the host gives it again
+    /// comes with a new certificate.
+    Ended { member: String, serial: String },
 }
 
 impl JoinRefused {
@@ -194,7 +198,8 @@ impl JoinRefused {
         match self {
             JoinRefused::NotItself { .. }
             | JoinRefused::NotItsDevice { .. }
-            | JoinRefused::Coordinator(_) => true,
+            | JoinRefused::Coordinator(_)
+            | JoinRefused::Ended { .. } => true,
             JoinRefused::Held(_) | JoinRefused::Twice => false,
         }
     }
@@ -220,6 +225,11 @@ impl fmt::Display for JoinRefused {
             }
             JoinRefused::Coordinator(member) => write!(f, "`{member}` is the coordinator"),
             JoinRefused::Twice => write!(f, "it joined already on this channel"),
+            JoinRefused::Ended { member, serial } => write!(
+                f,
+                "`{member}` left on the certificate {serial}: its lease ended, and a new one comes \
+                 with a new certificate"
+            ),
         }
     }
 }
@@ -672,10 +682,86 @@ struct Attached {
     sending: Option<TlsSender>,
     /// The devices it joined with, once it has joined: none for a member with no offers.
     joined: Option<Vec<DeviceId>>,
+    /// Where it answers other members, as its join said.
+    address: Option<String>,
+    /// What it was last told is placed on it.
+    told: Option<Placed>,
 }
 
-/// Takes channels on a thread of its own, and hands each control channel on.
-fn take(link: TlsLink, name: String, events: mpsc::Sender<Event>) {
+/// Says to each joined member what is placed on it ([`Placed::of`]), when that differs from what
+/// it was last told, nothing placed counting as told; and keeps what is placed on the
+/// coordinator's own member, `me`, for the channels other members open to it.
+fn tell(
+    name: &str,
+    members: &mut BTreeMap<u64, Attached>,
+    pool: &Description,
+    me: &Announced,
+    own: &Mutex<Placed>,
+) {
+    let announced: BTreeMap<String, Announced> = members
+        .values()
+        .filter(|m| m.joined.is_some())
+        .map(|m| Announced {
+            member: m.peer.member.clone(),
+            address: m.address.clone(),
+            serial: m.peer.serial_hex(),
+        })
+        .chain(std::iter::once(me.clone()))
+        .map(|a| (a.member.clone(), a))
+        .collect();
+    let announce = |member: &str| announced.get(member).cloned();
+    *own.lock().unwrap_or_else(|e| e.into_inner()) = Placed::of(&me.member, pool, announce);
+    for m in members.values_mut().filter(|m| m.joined.is_some()) {
+        let placed = Placed::of(&m.peer.member, pool, announce);
+        if m.told.as_ref().unwrap_or(&Placed::default()) == &placed {
+            continue;
+        }
+        let word = Control::Placed {
+            jobs: placed.jobs.clone(),
+            peers: placed.peers.clone(),
+        };
+        match m.sending.as_mut().map(|s| s.send_word(&word)) {
+            Some(Ok(())) => {
+                say(
+                    name,
+                    format_args!(
+                        "tells `{}` what is placed on it: {} jobs, shared with {}",
+                        m.peer.member,
+                        placed.jobs.len(),
+                        sharing(&placed)
+                    ),
+                );
+                m.told = Some(placed);
+            }
+            Some(Err(e)) => say(
+                name,
+                format_args!(
+                    "could not tell `{}` what is placed on it ({e})",
+                    m.peer.member
+                ),
+            ),
+            None => {}
+        }
+    }
+}
+
+/// The members a member shares its jobs with, as said.
+pub(crate) fn sharing(placed: &Placed) -> String {
+    if placed.peers.is_empty() {
+        return "no one".into();
+    }
+    placed
+        .peers
+        .iter()
+        .map(|p| format!("`{}`", p.member))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Takes channels on a thread of its own, and hands each control channel on. A channel for a job
+/// is taken or refused as what is placed on the coordinator's own member says
+/// ([`crate::placed::answer`]).
+fn take(link: TlsLink, name: String, events: mpsc::Sender<Event>, own: Arc<Mutex<Placed>>) {
     thread::spawn(move || {
         let mut id = 0;
         loop {
@@ -689,14 +775,7 @@ fn take(link: TlsLink, name: String, events: mpsc::Sender<Event>) {
                     }
                     hear(id, receiving, events.clone());
                 }
-                Ok(channel) => say(
-                    &name,
-                    format_args!(
-                        "refuses a channel from `{}` for the job `{}`: no job is placed yet",
-                        channel.peer().member,
-                        channel.job()
-                    ),
-                ),
+                Ok(channel) => crate::placed::answer(&name, &own, channel),
                 Err(LinkError::Io(e)) => {
                     say(&name, format_args!("takes no channel ({e})"));
                     thread::sleep(Duration::from_millis(100));
@@ -1050,11 +1129,28 @@ pub(crate) fn run(
         })?;
         say(&name, format_args!("serves the door at {}", start.door));
     }
-    take(link, name.clone(), events_tx);
+    // The coordinator's own member, as it is announced to the others.
+    let me_announced = Announced {
+        member: name.clone(),
+        address: link.local_addr().map(|a| a.to_string()),
+        serial: link.credentials().identity().serial_hex(),
+    };
+    let own = Arc::new(Mutex::new(Placed::default()));
+    take(link, name.clone(), events_tx, own.clone());
 
     let mut members: BTreeMap<u64, Attached> = BTreeMap::new();
     let mut giving: Vec<Giving> = Vec::new();
+    // The certificates members left on, each with its member: a join on one is refused. Kept
+    // while this coordinator runs; one started again on the ledger does not know them.
+    let mut ended: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
     loop {
+        tell(
+            &name,
+            &mut members,
+            &keeper.pool.describe(),
+            &me_announced,
+            &own,
+        );
         // The next event, or the first deadline: of a device being given back, or of a member's
         // grace.
         let first = giving
@@ -1122,17 +1218,29 @@ pub(crate) fn run(
                         peer,
                         sending: Some(sending),
                         joined: None,
+                        address: None,
+                        told: None,
                     },
                 );
             }
             Event::Said {
                 id,
-                word: Control::Join { member, offers },
+                word:
+                    Control::Join {
+                        member,
+                        offers,
+                        address,
+                    },
             } => {
                 let Some(m) = members.get(&id) else { continue };
                 let who = m.peer.member.clone();
                 let refused = if m.joined.is_some() {
                     Err(JoinRefused::Twice)
+                } else if ended.contains(&(who.clone(), m.peer.serial.clone())) {
+                    Err(JoinRefused::Ended {
+                        member: who.clone(),
+                        serial: m.peer.serial_hex(),
+                    })
                 } else {
                     check_join(&who, &member, &offers).and_then(|()| {
                         if who == name {
@@ -1209,6 +1317,7 @@ pub(crate) fn run(
                 }
                 if let Some(m) = members.get_mut(&id) {
                     m.joined = Some(devices);
+                    m.address = address;
                     // Written and synced first: only now is the member told it is in.
                     if let Some(Err(e)) = m.sending.as_mut().map(|s| s.send_word(&Control::Joined))
                     {
@@ -1224,6 +1333,9 @@ pub(crate) fn run(
                     continue;
                 };
                 let who = m.peer.member.clone();
+                if m.joined.is_some() {
+                    ended.insert((who.clone(), m.peer.serial.clone()));
+                }
                 let devices = m.joined.take().unwrap_or_default();
                 let sending = m.sending.take();
                 // Written and synced first: the close below is the acknowledgement.
@@ -1351,7 +1463,7 @@ pub(crate) fn run(
             }
             Event::Said {
                 id,
-                word: word @ (Control::GiveBack { .. } | Control::Joined),
+                word: word @ (Control::GiveBack { .. } | Control::Joined | Control::Placed { .. }),
             } => {
                 let who = members.get(&id).map(|m| m.peer.member.clone());
                 say(

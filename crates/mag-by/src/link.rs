@@ -11,11 +11,11 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "graph")]
 use crate::graph::present;
-use crate::{DeviceId, Dtype, Member, Offer};
+use crate::{Arrangement, DeviceId, Dtype, Member, Offer};
 
 /// The version of the words members send each other on a link. Its own, apart from each file's
 /// version and from the crate's.
-pub const WIRE_VERSION: u64 = 1;
+pub const WIRE_VERSION: u64 = 2;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may
 /// have ([`crate::Graph::check`] refuses it). A member opens one to the coordinator when its
@@ -68,7 +68,8 @@ pub struct Tensor {
 
 /// The words on a member's control channel to the coordinator ([`CONTROL`]): the member's,
 /// [`Control::Join`], [`Control::Leave`] and [`Control::GaveBack`], and the coordinator's,
-/// [`Control::Joined`] and [`Control::GiveBack`]. Each end takes only the other's.
+/// [`Control::Joined`], [`Control::Placed`] and [`Control::GiveBack`]. Each end takes only the
+/// other's.
 ///
 /// When its lease begins, a member dials the coordinator and joins; the host tells the
 /// coordinator nothing. The coordinator says [`Control::Joined`] once the join is in its ledger;
@@ -78,7 +79,9 @@ pub struct Tensor {
 /// closes its way of the channel, and waits for the coordinator to close the other way, the sign
 /// that the leaving is recorded, until its `give_back_seconds` are up. When the host takes a
 /// device back by need at the door, and the pool chooses one of this member's, the coordinator
-/// tells it to give that device back, and the member says when it has.
+/// tells it to give that device back, and the member says when it has. Whenever what is placed on
+/// a member's devices changes, or a member it shares a job with, the coordinator tells it the
+/// whole of it again ([`Control::Placed`]).
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",
@@ -92,7 +95,21 @@ pub enum Control {
     /// The member joins the pool: itself as its start file's pool describes it (its trust and its
     /// time to give a device back, as the host wrote them), and what each of its devices offers.
     /// Its name is the one its certificate carries, which the coordinator checks.
-    Join { member: Member, offers: Vec<Offer> },
+    /// `address` is where it answers other members, its start file's `listen` as bound, or
+    /// `None` for a member that only dials.
+    Join {
+        member: Member,
+        offers: Vec<Offer>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(
+                default,
+                deserialize_with = "present",
+                skip_serializing_if = "Option::is_none"
+            )
+        )]
+        address: Option<String>,
+    },
     /// The coordinator's word: the join is in the ledger, or was already, and the member is in
     /// the pool with the devices it offered.
     Joined,
@@ -108,4 +125,37 @@ pub enum Control {
     /// The member has given this device back, as the coordinator told it to: it offers it no
     /// longer.
     GaveBack { device: DeviceId },
+    /// The coordinator's word: every job with a part on this member's devices, where each of its
+    /// parts is, and the other members that hold its parts. It is the whole of it each time,
+    /// said when it changes: a job not in it has nothing here, and a member not in `peers` may
+    /// open no job's channel to this one.
+    Placed {
+        jobs: Vec<Arrangement>,
+        peers: Vec<Announced>,
+    },
+}
+
+/// A member the coordinator announces to another, as sharing a job with it: where it answers, if
+/// it does, and the serial of the certificate it joined on. A channel for the job is taken from
+/// it only on that certificate: an ended lease does not come back on its old one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Announced {
+    pub member: String,
+    /// Where it answers; `None` for a member that only dials, which dials this one instead.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub address: Option<String>,
+    /// Its certificate's serial, in hexadecimal.
+    pub serial: String,
 }

@@ -24,21 +24,30 @@ start file (`mag-by`'s `Start`):
 - **It joins.** Unless it is the coordinator, it dials the coordinator at the address its peer
   entry gives, and opens a control channel: a channel for no job, `mag_by::CONTROL`, the empty
   name, which no job may have. On it, it says `mag_by::Control::Join`, with itself as its start
-  file describes it (its trust and its `give_back_seconds`, as the host wrote them) and what its
-  devices offer. The offers are those the start file's pool gives for its devices, until the
-  member measures its own. The coordinator answers `mag_by::Control::Joined` once the join is in
-  its ledger. While the coordinator cannot be reached, it dials again, after 250 ms, then twice
-  as long each time, up to 2 s.
+  file describes it (its trust and its `give_back_seconds`, as the host wrote them), what its
+  devices offer, and the address it answers at, if it answers. The offers are those the start
+  file's pool gives for its devices, until the member measures its own. The coordinator answers
+  `mag_by::Control::Joined` once the join is in its ledger. While the coordinator cannot be
+  reached, it dials again, after 250 ms, then twice as long each time, up to 2 s.
 - **It joins again.** When its control channel ends and it is not leaving, as when the
   coordinator stops or the network between them fails, it runs on, dials again the same way, and
   joins again, offering the devices it still holds. A coordinator that comes back, or one that
   takes up its ledger, takes it back in with them. A join the coordinator refuses for good, which
   it answers by closing the channel without `Joined`, it does not make again: it stays out of the
   pool until the host ends its lease. After SIGTERM it dials no more.
+- **It is told what is placed on it, and takes a job's channel only as that says.** Whenever it
+  changes, the coordinator says `mag_by::Control::Placed`: every job with a part on this member's
+  devices, where each part is, and the members holding those jobs' other parts, each with where it
+  answers and the serial of the certificate it joined on. A channel another member opens for a
+  job is taken only if the job is placed here, that member holds a part of it, and it opened the
+  channel on the certificate it joined on; any other is refused, cut short as it opens, and so is
+  a control channel to a member that does not coordinate. No part runs yet, so a channel taken is
+  closed at once. What it was told stands while the coordinator cannot be reached.
 - **On SIGTERM it gives back.** It says `mag_by::Control::Leave`, closes its way of the control
   channel, and waits for the coordinator to close the other way, the sign that the leaving is
-  recorded. Then it exits 0. With no control channel open, before it joined or after the channel
-  ended, it exits 0 at once.
+  recorded. A close of its own way that fails, as when the coordinator has closed both ways
+  already, does not change that. Then it exits 0. With no control channel open, before it joined
+  or after the channel ended, it exits 0 at once.
 - **Its `give_back_seconds` hold whatever any peer does.** The signal sets a deadline on a thread
   of its own, a tenth of the time before its end and never more than 1 s before it, and at that
   deadline the process exits 0, wherever the program is waiting: on a coordinator that stopped
@@ -88,15 +97,25 @@ program (`mag_mar::coordinator`):
 - **It takes a control channel from any member of the pool.** `Link::accept_any` takes whoever
   holds a certificate the pool's authority signed naming exactly one member, and reports that
   member. A member that joins later than the coordinator began is named by nothing the
-  coordinator was told, only by its certificate. A channel for a job is refused, since no job is
-  placed yet.
+  coordinator was told, only by its certificate. A channel for a job is taken or refused as what
+  is placed on the coordinator's own member says, as any member's is (below).
 - **It checks a join.** The member a `Join` names, and the member of every device it offers, must
   be the member the certificate names. That member may hold no other live control channel, and
-  may not be the coordinator itself. A join refused for good, as another member's name or device
-  or the coordinator's, is answered by closing the coordinator's way of the channel without
+  may not be the coordinator itself, nor join on a certificate it left on: its lease ended there,
+  and the host gives a new lease a new certificate. Those certificates are kept while the
+  coordinator runs, not in the ledger, so one started again does not know them. A join refused
+  for good, as another member's name or device, the coordinator's, or an ended lease's, is
+  answered by closing the coordinator's way of the channel without
   `Joined`, and the member dials no more. A join refused for now, of a member that holds another
   channel the coordinator has not yet found ended, or a second join on one channel, ends the
   channel cut short, unclosed, and the member dials again.
+- **It tells each member what is placed on it.** After each event it takes, it works out, for
+  each joined member, the jobs with a part on its devices and the members holding their other
+  parts (`mag_mar::placed::Placed::of`), and says `Control::Placed` to each whose view changed:
+  when a job is placed, moved or ended, and when a member it shares a job with joins or goes. A
+  member gone within its grace is left out of the others' views until it joins again, and so is
+  refused their channels. What is placed on the coordinator's own member decides the channels
+  members open to it.
 - **It records a join, then says `Joined`.** For each device offered that the pool does not hold
   as it is offered, a `Change::Join`; for each device of the member the pool holds and the join
   no longer offers, a `Change::Leave`; for a device the pool holds as offered, nothing. So a
@@ -246,7 +265,8 @@ machine, with the coordinator's start file, asks the pool there:
   stream takes it, so a tensor of several gigabytes is never held twice.
 - **Who the other end is**: the member its certificate names, and that certificate's serial.
   Every certificate has a new serial, so a certificate issued after a lease ended can be told
-  from the one it ended on. Refusing the old one is the coordinator's, and not built yet.
+  from the one it ended on. Refusing the old one is the coordinator's: a member that left on a
+  certificate does not join again on it, while that coordinator runs.
 - **Any member of the pool**: `accept` takes only the members a caller expects; `accept_any`
   takes any member the pool's authority signed a certificate for, and refuses a certificate that
   names more than one member, which could stand for either.
@@ -313,7 +333,12 @@ SIGTERM in the ledger as the member exits, within its time, and the ledger repla
 on a job's channel, as the coordinator, and for a member already joined; an unlisted member at
 `outside`; a member with no offers recorded nowhere; a member killed recorded as left; a ledger
 already there left as it is; and, on Linux, a leave whose ledger line cannot be written never
-acknowledged. And it runs the door, the command as a process of its own against the coordinator
+acknowledged. What is placed: a job of two parts pinned to two members, each told the job and the
+other, where it answers and its certificate's serial, and told nothing is placed once the job
+ends; a member program taking that job's channel from the other on the certificate it joined on,
+and refusing a job not placed there, another certificate of the same member, a member holding no
+part, and a control channel; a member that left refused on the same certificate and taken on a
+new one. And it runs the door, the command as a process of its own against the coordinator
 with members joined: the status before, a job submitted with its stamp, placed, and in the ledger
 as the command has its answer, the status showing it, its end in the ledger as it is answered, and
 the ledger replayed to the status the door gave last; a socket of mode 0600 only; a job that waits,
@@ -389,7 +414,6 @@ sending (2026-11-25, three runs).
   deadline, and writing their state, before it says it gave the device back.
 - The door's own take-back by name of a single device, which SIGTERM cannot say, since it ends
   the whole lease.
-- The coordinator's words to members: announcing a member to its peers, and sending placements.
 - Once parts run, a member cut off from the coordinator for its grace stopping them at a step
   and writing their state, so that the pool, placing them again at the grace's end, never has a
   part live on two devices; and the member reporting, when it joins again, what it measured
@@ -397,9 +421,10 @@ sending (2026-11-25, three runs).
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.
-- Running the parts placed on a member, channels to other members for their jobs, and giving
-  back with the parts' state at a step.
-- Refusing a member whose lease ended until it has a new certificate.
+- Running the parts placed on a member, opening channels to other members for their jobs and
+  carrying tensors on them, and giving back with the parts' state at a step. A channel taken is
+  closed at once.
+- Refusing a member whose lease ended on its old certificate once the coordinator is started
+  again: the certificates members left on are kept in memory, not in the ledger, which is
+  ledger version 3's, waiting on a ruling.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.
-- Which member may open which job's channel: a member takes a channel for any job from any member
-  it expects, until the member program has a placement to check it against.

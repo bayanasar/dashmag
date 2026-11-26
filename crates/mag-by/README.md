@@ -73,18 +73,22 @@ the files kept in [`tests/v1`](tests/v1) show:
   authority and its members' certificates.
 - `is_member_name`: a member's name is a DNS name in lower case, the last label not all digits,
   since its certificate carries it as one. The pool file and the start file refuse any other.
-- The words of a link between two members, at `WIRE_VERSION` 1: `Open`, which each end says
+- The words of a link between two members, at `WIRE_VERSION` 2: `Open`, which each end says
   once on a channel for one job, and `Tensor`, the value of one edge at one step, whose bytes
   follow it on the channel. A member's control channel to the coordinator is opened for no job,
   `CONTROL`, the empty name, which no job may have; on it the member says `Control::Join`, with
-  itself as its start file describes it and its devices' offers, when its lease begins, and
+  itself as its start file describes it, its devices' offers and the address it answers other
+  members at (none for a member that only dials), when its lease begins, and
   `Control::Leave` when it ends. The coordinator says `Control::Joined` once the join is in its
   ledger, so that the member knows it is in; a join it refuses it ends by closing its way of the
-  channel without it, and the member does not join again. `WIRE_VERSION` stays 1 with it, as with
-  the other control words: no published program speaks them yet. The coordinator says
-  `Control::GiveBack` on it, with a device
-  and a deadline, when the host takes that device back by need, and the member answers
-  `Control::GaveBack` once it offers the device no longer. With the `graph` feature they are
+  channel without it, and the member does not join again. The coordinator says
+  `Control::GiveBack` on it, with a device and a deadline, when the host takes that device back
+  by need, and the member answers `Control::GaveBack` once it offers the device no longer. And
+  whenever what is placed on a member changes, the coordinator says `Control::Placed`: every job
+  with a part on its devices, as `Arrangement`s, and the members holding those jobs' other parts,
+  each `Announced` with where it answers and the serial of the certificate it joined on. The
+  version went to 2 with the join's address and `Placed`: a member and a coordinator of
+  different versions close their channels as they open. With the `graph` feature they are
   JSON, as the files' words are.
 - The words of the door, the coordinator's local socket, where a command run on its machine
   asks the pool: a `DoorRequest`, to submit a graph with its stamp, end a job by its name, ask
