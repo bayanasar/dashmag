@@ -45,9 +45,9 @@
 //! cannot promise this, since TCP does not probe while data is unacknowledged.
 //!
 //! Not built yet: running the parts placed on it, opening channels to other members for their
-//! jobs and carrying tensors on them, giving back with the parts' state, reporting what it measured while the coordinator was gone,
-//! and stopping its parts once it has been cut off from the coordinator for as long as the
-//! coordinator keeps its devices for it.
+//! jobs and carrying tensors on them, giving back with the parts' state, reporting what it
+//! measured while the coordinator was gone, and stopping its parts once it has been cut off from
+//! the coordinator for as long as the coordinator keeps its devices for it.
 
 use std::fmt;
 use std::io;
