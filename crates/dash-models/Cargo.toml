@@ -41,6 +41,10 @@ required-features = ["pytorch"]
 name = "mag"
 required-features = ["mag"]
 
+[[test]]
+name = "mag_train"
+required-features = ["mag"]
+
 [[example]]
 name = "frame_bench"
 required-features = ["mag"]

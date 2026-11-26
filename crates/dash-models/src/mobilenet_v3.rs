@@ -26,7 +26,7 @@ use burn::tensor::module::adaptive_avg_pool2d;
 use burn::tensor::{Device, Tensor};
 
 pub(crate) const BN_EPS: f64 = 1e-3;
-const BN_MOMENTUM: f64 = 0.01;
+pub(crate) const BN_MOMENTUM: f64 = 0.01;
 /// Width of the shared layer between the pooled feature and the heads.
 pub const NECK: usize = 1024;
 /// Channels of the pooled feature the neck reads.
