@@ -29,6 +29,17 @@ written changing. The built-in ones hold no weights and no state between items:
 A unit not carried, a number of weights or inputs it does not take, or an input of another dtype
 or with bytes its shape does not hold, is a typed `UnitError` that says which.
 
+## The blobs it keeps
+
+A job's inputs, a part's weights and its results are blobs, named by their content's hash as the
+graph names them. `mag_mar::store::Store` keeps them in a directory, of mode 0700 when it makes
+it, each a file named by its hash's digits. A hash is `sha256:` and the 64 lowercase hexadecimal
+digits of the content's SHA-256. A blob is kept only once its bytes are checked: written to a
+file of their own in the store and hashed as they are written, the file moved to its name only
+when both their count and their hash are the blob's, so that no reader finds one half written
+or wrong. Bytes that are not the blob's leave nothing behind, and a hash of another form, which
+could not be checked, keeps nothing.
+
 ## The member program
 
 The host starts `mag-mar` on each member, with the environment variable `MAG_START` naming its
@@ -348,7 +359,12 @@ closed at once, and a member's opens once one of the two has gone. The built-in 
 giving the same bytes as two rows and refusing an odd count, `sum` adding `2^24 + 1 + 1` to
 `2^24 + 2` (in `f32` each 1 would be lost) and an empty tensor to `+0.0` by its bits, each
 refusing no inputs, two, another dtype, too few bytes and too many, and any weight; a unit not
-carried, by name or by version; and one registered again replacing the one carried there.
+carried, by name or by version; and one registered again replacing the one carried there. The
+store: the SHA-256 of `abc` and of nothing as FIPS 180-2 gives them; a blob of three chunks and
+17 bytes kept, found by its hash and read back, kept again as it was, and kept from a file; too
+few bytes, too many and other bytes refused, each leaving no file; and hashes of seven other
+forms (no prefix, `sha512:`, upper case, a digit short or over, a letter past `f`, a path)
+neither kept nor found.
 It runs the member program as a process of its own against a stand-in coordinator: the member
 joins with its offers and leaves on SIGTERM; it exits 0 within its give-back time when the
 coordinator stops answering, and when it is still opening its channel to one that never answers;
@@ -450,6 +466,8 @@ sending (2026-11-25, three runs).
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.
+- Fetching a blob from the member that holds it, and the start file's state directory where a
+  member keeps them.
 - Running the parts placed on a member with the units above, opening channels to other members
   for their jobs and carrying tensors on them, and giving back with the parts' state at a step. A
   channel taken is closed at once. Which units a member carries is not yet part of its offer.

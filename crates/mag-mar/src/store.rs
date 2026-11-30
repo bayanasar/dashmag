@@ -1,0 +1,338 @@
+//! The blobs a member keeps, by hash: a job's inputs, a part's weights and results, each named by
+//! its content's hash as the graph names it (`mag_by::Blob`).
+//!
+//! A hash is `sha256:` and the 64 lowercase hexadecimal digits of the content's SHA-256. A blob
+//! is kept only once its bytes are checked against it: they are written to a file of their own in
+//! the store, hashed as they are written, and only when both their count and their hash are the
+//! blob's is the file moved to its name, so that no reader ever finds a blob half written or
+//! wrong. A hash of another form cannot be checked, and no blob is kept under it.
+//!
+//! The store is a directory of mode 0700 on Unix, each blob a file named by its hash's digits.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use mag_by::Blob;
+use ring::digest;
+
+/// The form every hash a blob is kept under has: this, then 64 lowercase hexadecimal digits.
+pub const SHA256: &str = "sha256:";
+
+/// The bytes read at a time while a blob is kept.
+const CHUNK: usize = 1 << 20;
+
+/// The blobs a member keeps.
+#[derive(Debug)]
+pub struct Store {
+    dir: PathBuf,
+    /// Counts the files blobs are written to before they are checked, so that two at once in one
+    /// process never share one.
+    writing: AtomicU64,
+}
+
+impl Store {
+    /// The store in `dir`, made if it is not there, and of mode 0700 on Unix when made.
+    pub fn open(dir: impl Into<PathBuf>) -> io::Result<Store> {
+        let dir = dir.into();
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        Ok(Store {
+            dir,
+            writing: AtomicU64::new(0),
+        })
+    }
+
+    /// Where the blob of `hash` is, if it is kept.
+    pub fn path(&self, hash: &str) -> Option<PathBuf> {
+        let path = self.dir.join(digits(hash).ok()?);
+        path.is_file().then_some(path)
+    }
+
+    /// Keeps `blob`, its bytes read from `from` to its end, once they are checked; where it is
+    /// kept. A blob already kept is kept as it is, and `from` is read and checked all the same.
+    pub fn keep(&self, blob: &Blob, from: &mut dyn Read) -> Result<PathBuf, StoreError> {
+        let name = digits(&blob.hash)?;
+        let kept = self.dir.join(name);
+        let writing = self.dir.join(format!(
+            ".writing-{}-{}",
+            std::process::id(),
+            self.writing.fetch_add(1, Ordering::Relaxed)
+        ));
+        let checked = (|| {
+            let mut file = File::create(&writing)?;
+            let (bytes, hash) = copy_hashing(from, &mut file)?;
+            if bytes != blob.bytes {
+                return Ok(Err(StoreError::Bytes {
+                    hash: blob.hash.clone(),
+                    expected: blob.bytes,
+                    read: bytes,
+                }));
+            }
+            if hash != blob.hash {
+                return Ok(Err(StoreError::Hash {
+                    expected: blob.hash.clone(),
+                    read: hash,
+                }));
+            }
+            file.sync_all()?;
+            fs::rename(&writing, &kept)?;
+            Ok(Ok(kept.clone()))
+        })();
+        match checked {
+            Ok(Ok(kept)) => Ok(kept),
+            Ok(Err(e)) => {
+                let _ = fs::remove_file(&writing);
+                Err(e)
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&writing);
+                Err(StoreError::Io(e))
+            }
+        }
+    }
+
+    /// Keeps `blob` from the file at `path`, as [`Store::keep`] does.
+    pub fn keep_file(&self, blob: &Blob, path: &Path) -> Result<PathBuf, StoreError> {
+        let mut file = File::open(path).map_err(|error| StoreError::Open {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+        })?;
+        self.keep(blob, &mut file)
+    }
+}
+
+/// The hash of `bytes`, in the form blobs are kept under.
+pub fn hash_of(bytes: &[u8]) -> String {
+    hex(digest::digest(&digest::SHA256, bytes).as_ref())
+}
+
+/// Copies `from` to its end into `to`, hashing it: the bytes copied and their hash.
+fn copy_hashing(from: &mut dyn Read, to: &mut dyn Write) -> io::Result<(u64, String)> {
+    let mut context = digest::Context::new(&digest::SHA256);
+    let mut buf = vec![0; CHUNK];
+    let mut bytes = 0u64;
+    loop {
+        let n = match from.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        context.update(&buf[..n]);
+        to.write_all(&buf[..n])?;
+        bytes += n as u64;
+    }
+    Ok((bytes, hex(context.finish().as_ref())))
+}
+
+fn hex(digest: &[u8]) -> String {
+    let mut s = String::with_capacity(SHA256.len() + 2 * digest.len());
+    s.push_str(SHA256);
+    for b in digest {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// The digits of a hash of the form blobs are kept under.
+fn digits(hash: &str) -> Result<&str, StoreError> {
+    hash.strip_prefix(SHA256)
+        .filter(|d| d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| StoreError::Form(hash.to_string()))
+}
+
+/// Why a blob was not kept.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StoreError {
+    /// The hash is not `sha256:` and 64 lowercase hexadecimal digits, so the bytes cannot be
+    /// checked against it.
+    Form(String),
+    /// The bytes read were not as many as the blob has.
+    Bytes {
+        hash: String,
+        expected: u64,
+        read: u64,
+    },
+    /// The bytes read were as many as the blob has, and their hash another.
+    Hash { expected: String, read: String },
+    /// The file to keep it from could not be opened.
+    Open { path: PathBuf, error: String },
+    /// Writing it to the store failed.
+    Io(io::Error),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Form(hash) => write!(
+                f,
+                "the hash `{hash}` is not {SHA256} and 64 lowercase hexadecimal digits, so no \
+                 bytes can be checked against it"
+            ),
+            StoreError::Bytes {
+                hash,
+                expected,
+                read,
+            } => write!(
+                f,
+                "the blob {hash} has {expected} bytes, and {read} were read"
+            ),
+            StoreError::Hash { expected, read } => {
+                write!(f, "the bytes read for the blob {expected} hash to {read}")
+            }
+            StoreError::Open { path, error } => write!(f, "{}: {error}", path.display()),
+            StoreError::Io(error) => write!(f, "the store: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mag_by::Trust;
+
+    /// A store in a directory of its own under the system's temporary directory, removed after.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let dir =
+                std::env::temp_dir().join(format!("mag-mar-store-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            Temp(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn blob(bytes: &[u8]) -> Blob {
+        Blob {
+            hash: hash_of(bytes),
+            bytes: bytes.len() as u64,
+            keep: Trust::Site,
+        }
+    }
+
+    /// The files in the store, by name, the ones being written among them.
+    fn files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn the_hash_is_sha256_in_lowercase_hexadecimal() {
+        // FIPS 180-2's example, "abc".
+        assert_eq!(
+            hash_of(b"abc"),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hash_of(b""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn a_blob_is_kept_under_its_hash_once_checked_and_found_by_it() {
+        let temp = Temp::new("kept");
+        let store = Store::open(&temp.0).unwrap();
+        let bytes: Vec<u8> = (0..3 * CHUNK + 17).map(|i| (i % 251) as u8).collect();
+        let b = blob(&bytes);
+        assert_eq!(store.path(&b.hash), None);
+        let kept = store.keep(&b, &mut &bytes[..]).unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), bytes);
+        assert_eq!(store.path(&b.hash), Some(kept.clone()));
+        assert_eq!(files(&temp.0), [b.hash[SHA256.len()..].to_string()]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&temp.0).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // Kept again: the same file, the same bytes.
+        assert_eq!(store.keep(&b, &mut &bytes[..]).unwrap(), kept);
+        assert_eq!(fs::read(&kept).unwrap(), bytes);
+        // From a file.
+        let source = temp.0.join("source");
+        fs::write(&source, b"abc").unwrap();
+        let abc = store.keep_file(&blob(b"abc"), &source).unwrap();
+        assert_eq!(fs::read(abc).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn bytes_that_are_not_the_blobs_are_not_kept_and_leave_nothing() {
+        let temp = Temp::new("refused");
+        let store = Store::open(&temp.0).unwrap();
+        let b = blob(b"the blob's bytes");
+        // Too few, too many.
+        for wrong in [&b"the blob's byte"[..], &b"the blob's bytes!"[..]] {
+            match store.keep(&b, &mut &wrong[..]) {
+                Err(StoreError::Bytes { expected, read, .. }) => {
+                    assert_eq!((expected, read), (16, wrong.len() as u64))
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        // As many, and other bytes.
+        match store.keep(&b, &mut &b"the blob's BYTES"[..]) {
+            Err(StoreError::Hash { expected, read }) => {
+                assert_eq!(expected, b.hash);
+                assert_eq!(read, hash_of(b"the blob's BYTES"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(store.path(&b.hash), None);
+        assert!(files(&temp.0).is_empty(), "{:?}", files(&temp.0));
+        // A file that is not there.
+        assert!(matches!(
+            store.keep_file(&b, &temp.0.join("missing")),
+            Err(StoreError::Open { .. })
+        ));
+    }
+
+    #[test]
+    fn a_hash_of_another_form_is_neither_kept_nor_found() {
+        let temp = Temp::new("form");
+        let store = Store::open(&temp.0).unwrap();
+        let good = hash_of(b"x");
+        let digits = &good[SHA256.len()..];
+        for hash in [
+            digits.to_string(),
+            format!("sha512:{digits}"),
+            format!("{SHA256}{}", digits.to_uppercase()),
+            format!("{SHA256}{}", &digits[1..]),
+            format!("{SHA256}{digits}0"),
+            format!("{SHA256}{}g", &digits[1..]),
+            format!("{SHA256}../{}", &digits[3..]),
+        ] {
+            let b = Blob {
+                hash: hash.clone(),
+                bytes: 1,
+                keep: Trust::Site,
+            };
+            assert!(
+                matches!(store.keep(&b, &mut &b"x"[..]), Err(StoreError::Form(h)) if h == hash),
+                "{hash}"
+            );
+            assert_eq!(store.path(&hash), None, "{hash}");
+        }
+        assert!(files(&temp.0).is_empty());
+    }
+}

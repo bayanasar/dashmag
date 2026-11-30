@@ -26,7 +26,9 @@ serde_json = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
 # Making a pool's authority and its members' certificates: the host's, not every member's.
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "crypto", "x509-parser"], optional = true }
-ring = { version = "0.17.14", optional = true }
+# SHA-256, to check a blob kept by its hash. Already in the tree as rustls's provider, so it adds
+# no crate.
+ring = "0.17.14"
 time = { version = "0.3.47", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -37,7 +39,7 @@ libc = "0.2.189"
 [features]
 # Issuing certificates: what the host runs, for the `certs` command. Off, a member links no
 # certificate generator.
-issue = ["dep:rcgen", "dep:ring", "dep:time"]
+issue = ["dep:rcgen", "dep:time"]
 
 [dev-dependencies]
 mag-mar = { path = ".", features = ["issue"] }
