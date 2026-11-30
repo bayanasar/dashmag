@@ -207,12 +207,18 @@ fn patient() -> Description {
     pool
 }
 
-/// An address on loopback at a port below the system's ephemeral ports, free when chosen. A
-/// coordinator stopped and started again binds it again: no connection's own port and no bind
-/// of port 0 can take it meanwhile, as they can a port from that range under load.
+/// An address on loopback at a port below the system's ephemeral ports, free when chosen, and
+/// never given twice in this process. A coordinator stopped and started again binds it again: no
+/// connection's own port and no bind of port 0 can take it meanwhile, as they can a port from
+/// that range under load, and no other test here is given it. (Before ports were kept, two tests
+/// running at once could each find one port free in turn, and the second coordinator found it
+/// taken: `Address already in use`, once in 30 runs of the suite in the CI image.)
 fn steady_address() -> String {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     static CALLS: AtomicU64 = AtomicU64::new(0);
+    static GIVEN: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
     // Linux's range begins at 32768 by default, macOS's at 49152.
     let low: u16 = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
         .ok()
@@ -228,13 +234,14 @@ fn steady_address() -> String {
     let seed = u64::from(std::process::id()) * 7919
         + CALLS.fetch_add(1, Ordering::Relaxed) * 104_729
         + clock;
-    (0..u64::from(SPAN))
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    let port = (0..u64::from(SPAN))
         .map(|i| low - SPAN + ((seed + i) % u64::from(SPAN)) as u16)
-        .find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
-        .expect("no free port below the ephemeral ones")
-        .local_addr()
-        .unwrap()
-        .to_string()
+        .filter(|port| !given.contains(port))
+        .find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
+        .expect("no free port below the ephemeral ones");
+    given.insert(port);
+    format!("127.0.0.1:{port}")
 }
 
 /// The member program, running, its standard error read a line at a time. Killed if dropped
