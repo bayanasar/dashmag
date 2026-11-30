@@ -1268,7 +1268,22 @@ fn describe(change: &Change) -> String {
         Change::Leave { device } => format!("the leave of {device}"),
         Change::Submit { graph, .. } => format!("the job `{}`", graph.job.name),
         Change::End { job } => format!("the end of `{job}`"),
+        Change::Ended { member, serial } => {
+            format!("the end of `{member}`'s lease on the certificate {serial}")
+        }
     }
+}
+
+/// The certificates leases ended on in `ledger`, each with its member, the serial in hexadecimal.
+fn ended_of(ledger: &Ledger) -> BTreeSet<(String, String)> {
+    ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Ended { member, serial } => Some((member.clone(), serial.clone())),
+            _ => None,
+        })
+        .collect()
 }
 
 /// When the grace of `member` ends, counted from now: see [`grace`]. A member the pool was not
@@ -1495,9 +1510,9 @@ pub(crate) fn run(
 
     let mut members: BTreeMap<u64, Attached> = BTreeMap::new();
     let mut giving: Vec<Giving> = Vec::new();
-    // The certificates members left on, each with its member: a join on one is refused. Kept
-    // while this coordinator runs; one started again on the ledger does not know them.
-    let mut ended: BTreeSet<(String, Vec<u8>)> = BTreeSet::new();
+    // The certificates members left on, each with its member: a join on one is refused. In the
+    // ledger, so that one started again on it refuses them too.
+    let mut ended = ended_of(keeper.pool.ledger());
     loop {
         tell(
             &name,
@@ -1594,7 +1609,7 @@ pub(crate) fn run(
                 let who = m.peer.member.clone();
                 let refused = if m.joined.is_some() {
                     Err(JoinRefused::Twice)
-                } else if ended.contains(&(who.clone(), m.peer.serial.clone())) {
+                } else if ended.contains(&(who.clone(), m.peer.serial_hex())) {
                     Err(JoinRefused::Ended {
                         member: who.clone(),
                         serial: m.peer.serial_hex(),
@@ -1691,13 +1706,20 @@ pub(crate) fn run(
                     continue;
                 };
                 let who = m.peer.member.clone();
-                if m.joined.is_some() {
-                    ended.insert((who.clone(), m.peer.serial.clone()));
-                }
+                let joined = m.joined.is_some();
                 let devices = m.joined.take().unwrap_or_default();
                 let sending = m.sending.take();
+                let mut changes = leaves(&devices);
+                if joined {
+                    let serial = m.peer.serial_hex();
+                    ended.insert((who.clone(), serial.clone()));
+                    changes.push(Change::Ended {
+                        member: who.clone(),
+                        serial,
+                    });
+                }
                 // Written and synced first: the close below is the acknowledgement.
-                keeper.record(leaves(&devices))?;
+                keeper.record(changes)?;
                 // Leaving, it gives back every device, the one it was told to give back too.
                 let (left, waiting) = giving.into_iter().partition(|g| g.id == id);
                 giving = waiting;

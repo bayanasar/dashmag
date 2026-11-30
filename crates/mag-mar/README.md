@@ -146,16 +146,16 @@ program (`mag_mar::coordinator`):
   member. A member that joins later than the coordinator began is named by nothing the
   coordinator was told, only by its certificate. A channel for a job is taken or refused as what
   is placed on the coordinator's own member says, as any member's is (below).
-- **It checks a join.** The member a `Join` names, and the member of every device it offers, must
-  be the member the certificate names. That member may hold no other live control channel, and
-  may not be the coordinator itself, nor join on a certificate it left on: its lease ended there,
-  and the host gives a new lease a new certificate. Those certificates are kept while the
-  coordinator runs, not in the ledger, so one started again does not know them. A join refused
-  for good, as another member's name or device, the coordinator's, or an ended lease's, is
-  answered by closing the coordinator's way of the channel without
-  `Joined`, and the member dials no more. A join refused for now, of a member that holds another
-  channel the coordinator has not yet found ended, or a second join on one channel, ends the
-  channel cut short, unclosed, and the member dials again.
+- **It checks a join.** The member a `Join` names, and the member of every device it offers, must be
+  the member the certificate names. That member may hold no other live control channel, and may not
+  be the coordinator itself, nor join on a certificate it left on: its lease ended there, and the
+  host gives a new lease a new certificate. Each lease's end is in the ledger with the certificate's
+  serial (`Change::Ended`, ledger version 3), written with the leave, so a coordinator started again
+  on the ledger, or one that follows it, refuses them too. A join refused for good, as another
+  member's name or device, the coordinator's, or an ended lease's, is answered by closing the
+  coordinator's way of the channel without `Joined`, and the member dials no more. A join refused
+  for now, of a member that holds another channel the coordinator has not yet found ended, or a
+  second join on one channel, ends the channel cut short, unclosed, and the member dials again.
 - **It tells each member what is placed on it.** After each event it takes, it works out, for
   each joined member, the jobs with a part on its devices and the members holding their other
   parts (`mag_mar::placed::Placed::of`), and says `Control::Placed` to each whose view changed:
@@ -377,51 +377,49 @@ anything new. `certs help` says the same.
 
 ## Measured
 
-`cargo test -p mag-mar` runs two members over loopback, each refusal, two jobs' channels, a
-tensor of 64 MiB byte for byte, and both ends of one channel sending 64 MiB at the same moment.
-Behind five peers that connect and say nothing, a member's channel opens within a second, by
-`accept_any` and by `accept`, and a member joins the coordinator within five, where taking one
-connection at a time held each for 10 s; past a limit of two openings, a third connection is
-closed at once, and a member's opens once one of the two has gone. The built-in units: `split`
-giving the same bytes as two rows and refusing an odd count, `sum` adding `2^24 + 1 + 1` to
-`2^24 + 2` (in `f32` each 1 would be lost) and an empty tensor to `+0.0` by its bits, each
-refusing no inputs, two, another dtype, too few bytes and too many, and any weight; a unit not
-carried, by name or by version; and one registered again replacing the one carried there. The
-store: the SHA-256 of `abc` and of nothing as FIPS 180-2 gives them; a blob of three chunks and
-17 bytes kept, found by its hash and read back, kept again as it was, and kept from a file; too
-few bytes, too many and other bytes refused, each leaving no file; and hashes of seven other
-forms (no prefix, `sha512:`, upper case, a digit short or over, a letter past `f`, a path)
-neither kept nor found.
-It runs the member program as a process of its own against a stand-in coordinator: the member
-joins with its offers and leaves on SIGTERM; it exits 0 within its give-back time when the
-coordinator stops answering, and when it is still opening its channel to one that never answers;
-a start file without `listen` dials only. And it runs the program as coordinator, with members
-as processes of their own: two members' joins in its ledger, one entry per device; a leave on
-SIGTERM in the ledger as the member exits, within its time, and the ledger replayed by
-`mag_mortar::Pool::replay` to the same lines; joins refused for another member's name or device,
-on a job's channel, as the coordinator, and for a member already joined; an unlisted member at
-`outside`; a member with no offers recorded nowhere; a member killed recorded as left; a ledger
-already there left as it is; and, on Linux, a leave whose ledger line cannot be written never
-acknowledged. What is placed: a job of two parts pinned to two members, each told the job and the
-other, where it answers and its certificate's serial, and told nothing is placed once the job
-ends; a coordinator and a member listening on every interface, each announced at the address the
-other member reached or came from; a member that joins again told the job again, and told nothing is
-placed once the job ended while it was away; a member whose part reads the items handed in told
-each, with the coordinator as holder and among its peers at its trust; a member program fetching
-those items from the coordinator and keeping them under their hashes; the coordinator giving a
-blob to its named reader with its bytes in the body, saying why it does not give one the reader
-is not named for and keeping the channel open, closing at once the channel of a member that reads
-nothing it holds, and cutting short one on another certificate; and, against a stand-in holder, a
-member asking only for its own blob and not another member's, not asking again for one it holds,
-and keeping neither a blob given short of its count nor one whose bytes are not the blob's; a member
-program taking a job's channel from the other member placed with it on the certificate it joined on,
-and refusing a job not placed there, another certificate of the same member, a member holding no
-part, and a control channel; a member that left refused on the same certificate and taken on a new
-one. And it runs the door, the command as a process of its own against the coordinator with members
-joined: the status before, a job submitted with its stamp, placed, and in the ledger as the command
-has its answer, the status showing it, its end in the ledger as it is answered, and the ledger
-replayed to the status the door gave last; a socket of mode 0600 only; a job that waits, with exit
-3; a second job of one name, a stamp of ceiling 0 and the end of a job the pool does not hold
+`cargo test -p mag-mar` runs two members over loopback, each refusal, two jobs' channels, a tensor
+of 64 MiB byte for byte, and both ends of one channel sending 64 MiB at the same moment. Behind five
+peers that connect and say nothing, a member's channel opens within a second, by `accept_any` and by
+`accept`, and a member joins the coordinator within five, where taking one connection at a time held
+each for 10 s; past a limit of two openings, a third connection is closed at once, and a member's
+opens once one of the two has gone. The built-in units: `split` giving the same bytes as two rows
+and refusing an odd count, `sum` adding `2^24 + 1 + 1` to `2^24 + 2` (in `f32` each 1 would be lost)
+and an empty tensor to `+0.0` by its bits, each refusing no inputs, two, another dtype, too few
+bytes and too many, and any weight; a unit not carried, by name or by version; and one registered
+again replacing the one carried there. The store: the SHA-256 of `abc` and of nothing as FIPS 180-2
+gives them; a blob of three chunks and 17 bytes kept, found by its hash and read back, kept again as
+it was, and kept from a file; too few bytes, too many and other bytes refused, each leaving no file;
+and hashes of seven other forms (no prefix, `sha512:`, upper case, a digit short or over, a letter
+past `f`, a path) neither kept nor found. It runs the member program as a process of its own against
+a stand-in coordinator: the member joins with its offers and leaves on SIGTERM; it exits 0 within
+its give-back time when the coordinator stops answering, and when it is still opening its channel to
+one that never answers; a start file without `listen` dials only. And it runs the program as
+coordinator, with members as processes of their own: two members' joins in its ledger, one entry per
+device; a leave on SIGTERM in the ledger as the member exits, within its time, and the ledger
+replayed by `mag_mortar::Pool::replay` to the same lines; joins refused for another member's name or
+device, on a job's channel, as the coordinator, and for a member already joined; an unlisted member
+at `outside`; a member with no offers recorded only by its lease's end; a member killed recorded as
+left; a ledger already there left as it is; and, on Linux, a leave whose ledger line cannot be
+written never acknowledged. What is placed: a job of two parts pinned to two members, each told the
+job and the other, where it answers and its certificate's serial, and told nothing is placed once
+the job ends; a coordinator and a member listening on every interface, each announced at the address
+the other member reached or came from; a member that joins again told the job again, and told
+nothing is placed once the job ended while it was away; a member whose part reads the items handed
+in told each, with the coordinator as holder and among its peers at its trust; a member program
+fetching those items from the coordinator and keeping them under their hashes; the coordinator
+giving a blob to its named reader with its bytes in the body, saying why it does not give one the
+reader is not named for and keeping the channel open, closing at once the channel of a member that
+reads nothing it holds, and cutting short one on another certificate; and, against a stand-in
+holder, a member asking only for its own blob and not another member's, not asking again for one it
+holds, and keeping neither a blob given short of its count nor one whose bytes are not the blob's; a
+member program taking a job's channel from the other member placed with it on the certificate it
+joined on, and refusing a job not placed there, another certificate of the same member, a member
+holding no part, and a control channel; a member that left refused on the same certificate and taken
+on a new one. And it runs the door, the command as a process of its own against the coordinator with
+members joined: the status before, a job submitted with its stamp, placed, and in the ledger as the
+command has its answer, the status showing it, its end in the ledger as it is answered, and the
+ledger replayed to the status the door gave last; a socket of mode 0600 only; a job that waits, with
+exit 3; a second job of one name, a stamp of ceiling 0 and the end of a job the pool does not hold
 refused, with exit 4, and nothing written; a line that is no request, and one longer than the door
 reads, answered as unreadable; six submissions at once while two members join, every line whole and
 the ledger replayed to the same lines; the command with no coordinator failing at once, with exit 5,
@@ -461,26 +459,27 @@ whose header says another version wrote it is kept beside its place as `.1`, and
 this version follows it, the members and devices as they were and the job held submitted again,
 placed where it was, the ended one not, the members joining again with nothing written; started
 again on that, it replays it. A ledger this version wrote under a header of version 2 is written
-again whole in version 3, its old lines kept as `.1`, and goes on in version 3. Killed with a job
-whose items were handed in, and started again on its ledger and state directory, it knows the job's
-data and tells a member joining again where the items its part reads are. A ledger of this version
-that does not replay, a submission written twice, is refused with the entry, and left as it is; so
-are a file that is no ledger, an empty one, a header cut short and lines that are not text. A second
-coordinator on a ledger another one writes, at another door, is refused. Started again with a device
-of its own offered otherwise and one new, it records both, and a member that does not come back is
-recorded as left at the end of its grace, counted from when the ledger was taken up. A member whose
-channel is cut joins again within its grace and keeps its device with nothing written, even past the
-end of the grace it had; back with another device in place of its first, the first leaves and the
-other joins; gone past its grace, its leave is recorded at its end, 5 s, and not before. A member
-killed is recorded as left only then. On Linux, with the coordinator's files held by `prlimit` to
-its ledger's header, a join is never told `Joined`, and the coordinator exits 3. Against a stand-in
-coordinator, a member whose channel is cut, before `Joined` or after it, dials again within 2 s and
-joins again with the same offers, and one whose join is closed without `Joined` dials no more, and
-exits 0 at once on SIGTERM. A member that cannot reach the coordinator says it dials again in 0.25
-s, 0.5 s and 1 s.
+again whole in version 3, its old lines kept as `.1`, and goes on in version 3. Killed after a
+member left, and started again, it refuses the certificate the member left on, and takes a new one.
+Killed with a job whose items were handed in, and started again on its ledger and state directory,
+it knows the job's data and tells a member joining again where the items its part reads are. A
+ledger of this version that does not replay, a submission written twice, is refused with the entry,
+and left as it is; so are a file that is no ledger, an empty one, a header cut short and lines that
+are not text. A second coordinator on a ledger another one writes, at another door, is refused.
+Started again with a device of its own offered otherwise and one new, it records both, and a member
+that does not come back is recorded as left at the end of its grace, counted from when the ledger
+was taken up. A member whose channel is cut joins again within its grace and keeps its device with
+nothing written, even past the end of the grace it had; back with another device in place of its
+first, the first leaves and the other joins; gone past its grace, its leave is recorded at its end,
+5 s, and not before. A member killed is recorded as left only then. On Linux, with the coordinator's
+files held by `prlimit` to its ledger's header, a join is never told `Joined`, and the coordinator
+exits 3. Against a stand-in coordinator, a member whose channel is cut, before `Joined` or after it,
+dials again within 2 s and joins again with the same offers, and one whose join is closed without
+`Joined` dials no more, and exits 0 at once on SIGTERM. A member that cannot reach the coordinator
+says it dials again in 0.25 s, 0.5 s and 1 s.
 
-`loopback` sends one tensor of any size and reports the rate and the memory the link took beyond
-the two buffers:
+`loopback` sends one tensor of any size and reports the rate and the memory the link took beyond the
+two buffers:
 
     cargo run --release -p mag-mar --features issue --example loopback -- 4
 
@@ -508,7 +507,4 @@ sending (2026-11-25, three runs).
 - Running the parts placed on a member with the units above, opening channels to other members
   for their jobs and carrying tensors on them, and giving back with the parts' state at a step. A
   channel taken is closed at once. Which units a member carries is not yet part of its offer.
-- Refusing a member whose lease ended on its old certificate once the coordinator is started
-  again: the certificates members left on are kept in memory, not in the ledger, which is
-  ledger version 3's, waiting on a ruling.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.

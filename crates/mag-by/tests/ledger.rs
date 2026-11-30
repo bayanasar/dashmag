@@ -255,6 +255,50 @@ fn a_ledger_written_as_lines_reads_back_and_writes_back_byte_for_byte() {
 }
 
 #[test]
+fn the_end_of_a_lease_is_written_and_read_back() {
+    let mut ledger = sample();
+    ledger.entries.push(Entry {
+        at: 3.0,
+        change: Change::Ended {
+            member: "b".into(),
+            serial: "4f0a".into(),
+        },
+        record: Record {
+            event: Event::LeaseEnded { member: "b".into() },
+            candidates: vec![],
+            chosen: None,
+            greedy: false,
+            lowered: vec![],
+        },
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.contains(r#""change":{"ended":{"member":"b","serial":"4f0a"}}"#),
+        "{last}"
+    );
+    assert!(
+        last.contains(r#""event":{"lease_ended":{"member":"b"}}"#),
+        "{last}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    // Under a header of version 2: refused, at its line.
+    let mut two = sample();
+    if let Change::Submit { items, .. } = &mut two.entries[0].change {
+        items.clear();
+    }
+    two.entries.push(ledger.entries.last().unwrap().clone());
+    let lines = two
+        .to_lines()
+        .replacen(r#""version":3"#, r#""version":2"#, 1);
+    let err = Ledger::from_lines(&lines).unwrap_err();
+    assert!(
+        matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + two.entries.len()),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn what_version_3_adds_is_refused_under_an_earlier_header() {
     let two = sample()
         .to_lines()

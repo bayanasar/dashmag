@@ -27,7 +27,8 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// in its header the version of `mag-mortar` that wrote it and the ledger it follows.
 ///
 /// Version 3 only adds to version 2, so that every line of version 2 is a line of version 3: a
-/// submission's data, by hash ([`InputItems`]). It is open until the milestone that writes it
+/// submission's data, by hash ([`InputItems`]), and the end of a member's lease on a certificate
+/// ([`Change::Ended`]). It is open until the milestone that writes it
 /// ships, and takes what else that milestone records with it.
 pub const LEDGER_VERSION: u64 = 3;
 
@@ -202,6 +203,8 @@ pub enum Event {
     Drift { job: String, part: String },
     /// A job's deadline comes at risk.
     DeadlineAtRisk { job: String },
+    /// A member's lease ended on a certificate: the loop does not run on it.
+    LeaseEnded { member: String },
 }
 
 /// How a candidate changes the current arrangement.
@@ -466,6 +469,10 @@ pub enum Change {
     },
     /// A device leaves, or the host takes it back.
     Leave { device: DeviceId },
+    /// A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said
+    /// when it left: a join on that certificate is refused for the pool's life, by any coordinator
+    /// that takes up the ledger (version 3). Its devices' leaves are entries of their own.
+    Ended { member: String, serial: String },
 }
 
 /// One input's items as a submission handed them in: the input, by its name in the graph, and the

@@ -413,6 +413,7 @@ impl Pool {
             .map(|o| (o.device.clone(), o.clone()))
             .collect();
         let mut jobs: Vec<(Graph, Stamp, Vec<InputItems>)> = Vec::new();
+        let mut ended: Vec<Change> = Vec::new();
         for e in &old.entries {
             match &e.change {
                 Change::Join { member, offer } => {
@@ -430,10 +431,16 @@ impl Pool {
                     items,
                 } => jobs.push((graph.clone(), stamp.clone(), items.clone())),
                 Change::End { job } => jobs.retain(|(g, _, _)| &g.job.name != job),
+                Change::Ended { .. } => ended.push(e.change.clone()),
             }
         }
         let mut pool = Pool::begin(members, offers.into_values().collect(), at);
         pool.ledger.follows = Some(follows.into());
+        // The leases that ended, so that their certificates stay refused.
+        for change in ended {
+            pool.take(change, at)
+                .expect("an end of a lease is always taken");
+        }
         let mut refused = Vec::new();
         for (graph, stamp, items) in jobs {
             let job = graph.job.name.clone();
@@ -718,6 +725,18 @@ impl Pool {
             Change::End { job } => self.finish(job, at),
             Change::Join { member, offer } => self.add_device(member.clone(), offer.clone(), at),
             Change::Leave { device } => self.remove_device(device, at),
+            Change::Ended { member, .. } => {
+                self.advance(at);
+                Record {
+                    event: Event::LeaseEnded {
+                        member: member.clone(),
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                }
+            }
         };
         // A member that held a part held it until now: one that holds a part after this change is
         // among those holding before the next, and is not idle meanwhile. A member whose first

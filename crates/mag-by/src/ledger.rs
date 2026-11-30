@@ -313,6 +313,7 @@ fn entry(text: &str, line: usize, version: u64) -> Result<Entry, LedgerError> {
 fn version_3(entry: &Entry) -> Option<&'static str> {
     match &entry.change {
         crate::Change::Submit { items, .. } if !items.is_empty() => Some("a submission's `items`"),
+        crate::Change::Ended { .. } => Some("the end of a lease (`ended`)"),
         _ => None,
     }
 }

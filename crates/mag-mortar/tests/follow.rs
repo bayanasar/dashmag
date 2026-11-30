@@ -164,3 +164,33 @@ fn a_ledger_of_no_entries_is_followed_by_its_header_alone() {
     assert_eq!(followed.ledger().entries, []);
     assert_eq!(followed.ledger().follows.as_deref(), Some("first"));
 }
+
+#[test]
+fn the_leases_an_old_ledger_ended_are_ended_in_the_one_that_follows_it() {
+    let mut pool = Pool::new(vec![member("a", Owner)], vec![cuda("a", 0, 16)]);
+    let ended = |member: &str, serial: &str| Change::Ended {
+        member: member.into(),
+        serial: serial.into(),
+    };
+    pool.apply(ended("b", "01"), 1.0).unwrap();
+    pool.apply(ended("c", "02"), 2.0).unwrap();
+    // Taken without the loop running, and replayed so.
+    let record = &pool.ledger().entries[0].record;
+    assert_eq!(record.candidates, []);
+    assert_eq!(record.chosen, None);
+    assert_eq!(Pool::replay(pool.ledger()).unwrap().ledger(), pool.ledger());
+
+    let (followed, refused) = Pool::follow(pool.ledger(), "old", 7.0);
+    assert_eq!(refused, []);
+    let changes: Vec<Change> = followed
+        .ledger()
+        .entries
+        .iter()
+        .map(|e| e.change.clone())
+        .collect();
+    assert_eq!(changes, [ended("b", "01"), ended("c", "02")]);
+    assert_eq!(
+        Pool::replay(followed.ledger()).unwrap().ledger(),
+        followed.ledger()
+    );
+}

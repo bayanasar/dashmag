@@ -241,6 +241,32 @@
             "leave"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said\nwhen it left: a join on that certificate is refused for the pool's life, by any coordinator\nthat takes up the ledger (version 3). Its devices' leaves are entries of their own.",
+          "properties": {
+            "ended": {
+              "additionalProperties": false,
+              "properties": {
+                "member": {
+                  "type": "string"
+                },
+                "serial": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "member",
+                "serial"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "ended"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -527,6 +553,28 @@
           },
           "required": [
             "deadline_at_risk"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A member's lease ended on a certificate: the loop does not run on it.",
+          "properties": {
+            "lease_ended": {
+              "additionalProperties": false,
+              "properties": {
+                "member": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "member"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "lease_ended"
           ],
           "type": "object"
         }

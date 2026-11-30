@@ -652,8 +652,8 @@ fn ledger_of(pool: &Pool, entries: usize) -> Ledger {
         let path = pool.dir.join("ledger.jsonl");
         if path.exists() {
             let (ledger, text) = read_ledger(pool);
-            assert!(ledger.entries.len() <= entries, "{text}");
-            if ledger.entries.len() == entries {
+            assert!(counted(&ledger) <= entries, "{text}");
+            if counted(&ledger) == entries {
                 return ledger;
             }
         }
@@ -672,11 +672,34 @@ fn device(member: &str, index: u32) -> DeviceId {
     }
 }
 
+/// The entries of a ledger but the ends of leases, which every member that leaves adds and which
+/// the tests of them count apart.
+fn counted(ledger: &Ledger) -> usize {
+    ledger
+        .entries
+        .iter()
+        .filter(|e| !matches!(e.change, Change::Ended { .. }))
+        .count()
+}
+
+/// The members whose lease a ledger says ended, in order.
+fn ended(ledger: &Ledger) -> Vec<String> {
+    ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Ended { member, .. } => Some(member.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// The changes in a ledger, each a join as (its member, its device) or a leave as its device.
 fn changes(ledger: &Ledger) -> Vec<(Option<Member>, DeviceId, bool)> {
     ledger
         .entries
         .iter()
+        .filter(|e| !matches!(e.change, Change::Ended { .. }))
         .map(|e| match &e.change {
             Change::Join { member, offer } => (member.clone(), offer.device.clone(), true),
             Change::Leave { device } => (None, device.clone(), false),
@@ -795,7 +818,8 @@ fn a_member_leaving_on_sigterm_is_recorded_before_it_is_told_and_the_ledger_repl
     assert!(!server.said("at its deadline"), "{:#?}", server.said);
     // Told only once written: the file holds the leave as the member exits.
     let (ledger, text) = read_ledger(&pool);
-    assert_eq!(ledger.entries.len(), 5, "{text}");
+    assert_eq!(counted(&ledger), 5, "{text}");
+    assert_eq!(ended(&ledger), ["server"]);
     assert_eq!(
         changes(&ledger)[3..],
         [
@@ -1045,7 +1069,10 @@ fn a_member_with_no_offers_is_recorded_nowhere_and_its_leave_is_answered() {
         server.said
     );
     coordinating.says("`server` left, its 0 devices recorded");
-    assert_eq!(read_ledger(&pool).0.entries.len(), 0);
+    // No device in the ledger: only the end of its lease, so that its certificate stays refused.
+    let (ledger, _) = read_ledger(&pool);
+    assert_eq!(counted(&ledger), 0);
+    assert_eq!(ended(&ledger), ["server"]);
 }
 
 #[test]
@@ -1831,11 +1858,13 @@ fn a_device_taken_back_by_need_is_written_its_member_told_and_the_door_answered(
         ledger.entries[6..]
             .iter()
             .map(|e| e.change.clone())
+            .filter(|c| !matches!(c, Change::Ended { .. }))
             .collect::<Vec<_>>(),
         [Change::Leave {
             device: device("server", 1)
         }]
     );
+    assert_eq!(ended(&ledger), ["laptop", "server"]);
 }
 
 #[test]
@@ -1966,7 +1995,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
     coordinating.says("which no take-back waits for");
     server.send_word(&Control::Leave).unwrap();
     coordinating.says("`server` left, its 0 devices recorded");
-    assert_eq!(read_ledger(&pool).0.entries.len(), 2);
+    assert_eq!(counted(&read_ledger(&pool).0), 2);
 
     // A member told to give a device back that leaves instead gives it back with the rest: the
     // door is answered at once. Its devices are larger than the coordinator's, which, holding
@@ -1998,9 +2027,12 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
     // Its other device's leave, and not the first's again.
     let (ledger, _) = read_ledger(&pool);
     assert_eq!(
-        ledger.entries[4..]
+        ledger
+            .entries
             .iter()
             .map(|e| e.change.clone())
+            .filter(|c| !matches!(c, Change::Ended { .. }))
+            .skip(4)
             .collect::<Vec<_>>(),
         [
             Change::Leave {
@@ -2122,7 +2154,7 @@ fn a_coordinator_killed_and_started_again_takes_up_its_ledger_and_its_members_jo
     let (status, _) = second.terminate(Duration::from_secs(10));
     assert_eq!(status.code(), Some(0), "{:#?}", second.said);
     let (ledger, text) = read_ledger(&pool);
-    assert_eq!(ledger.entries.len(), 7, "{text}");
+    assert_eq!(counted(&ledger), 7, "{text}");
     let replayed = mag_mortar::Pool::replay(&ledger).unwrap();
     assert_eq!(replayed.ledger().to_lines(), text);
 }
@@ -3157,6 +3189,35 @@ fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goe
             .1
             .starts_with(r#"{"format":"mag-ledger","version":3,"#)
     );
+}
+
+#[test]
+fn a_coordinator_started_again_refuses_the_certificate_a_lease_ended_on() {
+    let pool = Pool::new("restart-ended");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    let (mut first, at) = coordinator_from(Program::command(Some(&start)));
+    let on_laptop = pool.credentials("laptop");
+    let serial = on_laptop.identity().serial_hex();
+    let join = join_with("laptop", Trust::Site, 4 << 30, None);
+    let mut laptop = join_on(on_laptop.clone(), &at, &join);
+    laptop.send_word(&Control::Leave).unwrap();
+    closed(&mut laptop);
+    first.says("`laptop` left, its 1 devices recorded");
+    let (ledger, _) = read_ledger(&pool);
+    assert!(ledger.entries.iter().any(|e| e.change
+        == Change::Ended {
+            member: "laptop".into(),
+            serial: serial.clone(),
+        }));
+
+    // Killed and started again on its ledger: the old certificate is refused for good still.
+    kill(&mut first);
+    let mut again = Program::spawn(Program::command(Some(&start)));
+    again.says("coordinates");
+    closed(&mut say_on(on_laptop, &at, &join));
+    again.says(&format!("`laptop` left on the certificate {serial}"));
+    // A new one, as the host issues with a new lease, is taken in.
+    let _new = join_on(pool.credentials("laptop"), &at, &join);
 }
 
 /// The address `answers at` in `program`'s output gave.
