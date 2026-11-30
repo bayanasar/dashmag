@@ -63,8 +63,9 @@ the files kept in [`tests/v1`](tests/v1) show:
   (left out for a member that only dials), the pool's description, the pool's authority
   certificate, the peers with an address where they have one, the coordinator, where
   the ledger goes, the door's local address, the idle time after which the pool offers a member
-  back, and the paths of this member's certificate and private key files. The key itself is
-  never in it. Each pool has its own certificate authority, held by the host, which signs every
+  back, the paths of this member's certificate and private key files, and, optional, the
+  directory where it keeps the blobs it holds for the pool. The key itself is never in it. Each
+  pool has its own certificate authority, held by the host, which signs every
   member's certificate and names the member in it; a link is taken only from a certificate the
   authority signed that names the member expected, so a member that joins later proves itself
   by its certificate. A coordinator that is a peer must have an address, and one that is this

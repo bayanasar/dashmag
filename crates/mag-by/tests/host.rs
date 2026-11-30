@@ -214,7 +214,22 @@ fn the_example_start_file_reads_and_writes_back_byte_for_byte() {
     assert!(s.authority.ends_with("-----END CERTIFICATE-----\n"));
     assert_eq!(s.certificate_file, "/etc/mag/server.pem");
     assert_eq!(s.key_file, "/etc/mag/server.key");
+    assert_eq!(s.state_directory.as_deref(), Some("/var/lib/mag"));
     assert_eq!(s.to_json(), EXAMPLE);
+}
+
+#[test]
+fn a_start_file_without_a_state_directory_keeps_nothing_and_writes_none_back() {
+    let keeps_nothing = changed(|v| {
+        v.as_object_mut().unwrap().remove("state_directory");
+    });
+    let s = Start::from_json(&keeps_nothing).unwrap();
+    assert_eq!(s.state_directory, None);
+    assert!(!s.to_json().contains("state_directory"));
+    assert_eq!(Start::from_json(&s.to_json()).unwrap(), s);
+    // Given, it is a path: null is refused, as for every optional field.
+    let null = changed(|v| v["state_directory"] = Value::Null);
+    assert!(Start::from_json(&null).is_err());
 }
 
 #[test]

@@ -269,6 +269,18 @@ pub struct Start {
     /// The path of this member's private key file, in PEM. The key itself is never in a start
     /// file.
     pub key_file: String,
+    /// The directory where this member keeps what it holds for the pool: the blobs its parts read
+    /// and give, by hash, in `blobs` under it. Left out, it keeps none. An optional field, so
+    /// that every start file of version 1 reads as it did.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub state_directory: Option<String>,
 }
 
 /// Another member, as this one reaches it. It is known by the certificate it presents, signed by

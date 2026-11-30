@@ -440,6 +440,10 @@
       "$ref": "#/$defs/Description",
       "description": "The pool as the host describes it, as a pool file does: its members, each with its trust\nand its time to give a device back, and any offers the host knows."
     },
+    "state_directory": {
+      "description": "The directory where this member keeps what it holds for the pool: the blobs its parts read\nand give, by hash, in `blobs` under it. Left out, it keeps none. An optional field, so\nthat every start file of version 1 reads as it did.",
+      "type": "string"
+    },
     "version": {
       "const": 1
     }

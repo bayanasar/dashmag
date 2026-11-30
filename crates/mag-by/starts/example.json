@@ -50,5 +50,6 @@
   "door": "/run/mag/door.sock",
   "idle_seconds": 900.0,
   "certificate_file": "/etc/mag/server.pem",
-  "key_file": "/etc/mag/server.key"
+  "key_file": "/etc/mag/server.key",
+  "state_directory": "/var/lib/mag"
 }

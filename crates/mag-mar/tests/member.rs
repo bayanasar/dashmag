@@ -135,6 +135,7 @@ impl Pool {
             idle_seconds: 900.0,
             certificate_file,
             key_file,
+            state_directory: None,
         };
         let path = self.dir.join(format!("{member}.json"));
         std::fs::write(&path, start.to_json()).unwrap();
