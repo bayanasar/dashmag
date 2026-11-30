@@ -50,11 +50,12 @@
 //! And the units the program carries ([`mod@unit`]): the functions a part runs, by the name and
 //! version the graph gives, each made with its part's weights and run one item at a time. The
 //! built-in ones are `split` and `sum`. And the blobs a member keeps by hash ([`store`]), each
-//! checked against its SHA-256 before it is kept. Running the parts placed on a member, and
-//! fetching blobs between members, is not built yet.
+//! checked against its SHA-256 before it is kept, which a member fetches from the member holding
+//! each on the job's channel. Running the parts placed on a member is not built yet.
 
 pub mod coordinator;
 pub mod door;
+mod fetch;
 mod frame;
 #[cfg(feature = "issue")]
 pub mod issue;

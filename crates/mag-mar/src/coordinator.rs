@@ -809,7 +809,13 @@ pub(crate) fn sharing(placed: &Placed) -> String {
 /// Takes channels on a thread of its own, and hands each control channel on. A channel for a job
 /// is taken or refused as what is placed on the coordinator's own member says
 /// ([`crate::placed::answer`]).
-fn take(link: TlsLink, name: String, events: mpsc::Sender<Event>, own: Arc<Mutex<Placed>>) {
+fn take(
+    link: TlsLink,
+    name: String,
+    events: mpsc::Sender<Event>,
+    own: Arc<Mutex<Placed>>,
+    store: Option<Arc<Store>>,
+) {
     thread::spawn(move || {
         let mut id = 0;
         loop {
@@ -823,7 +829,7 @@ fn take(link: TlsLink, name: String, events: mpsc::Sender<Event>, own: Arc<Mutex
                     }
                     hear(id, receiving, events.clone());
                 }
-                Ok(channel) => crate::placed::answer(&name, &own, channel),
+                Ok(channel) => crate::placed::answer(&name, &own, store.as_ref(), channel),
                 Err(LinkError::Io(e)) => {
                     say(&name, format_args!("takes no channel ({e})"));
                     thread::sleep(Duration::from_millis(100));
@@ -862,8 +868,9 @@ struct Keeper {
     idle_seconds: f64,
     /// Its own member's trust: what it may keep, and hand back.
     trust: Trust,
-    /// Its store of blobs, if its start file names a state directory.
-    store: Option<Store>,
+    /// Its store of blobs, if its start file names a state directory; shared with the thread that
+    /// gives them to members.
+    store: Option<Arc<Store>>,
     /// The data each live job reads, as handed in at the door. Kept in memory only: a
     /// coordinator started again has none of it, since the ledger does not carry it yet.
     data: BTreeMap<String, Data>,
@@ -1074,11 +1081,11 @@ impl Keeper {
                 weights,
             } => {
                 let job = graph.job.name.clone();
-                let data = match hand_in(&graph, &inputs, &weights, self.trust, self.store.as_ref())
-                {
-                    Ok(data) => data,
-                    Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
-                };
+                let data =
+                    match hand_in(&graph, &inputs, &weights, self.trust, self.store.as_deref()) {
+                        Ok(data) => data,
+                        Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
+                    };
                 match self.take(Change::Submit { graph, stamp })? {
                     Ok(record) => {
                         if data != Data::default() {
@@ -1311,7 +1318,7 @@ pub(crate) fn run(
                 error,
             })?;
             say(&name, format_args!("keeps blobs in {}", blobs.display()));
-            Some(store)
+            Some(Arc::new(store))
         }
         None => None,
     };
@@ -1383,7 +1390,13 @@ pub(crate) fn run(
         trust: me.trust,
     };
     let own = Arc::new(Mutex::new(Placed::default()));
-    take(link, name.clone(), events_tx, own.clone());
+    take(
+        link,
+        name.clone(),
+        events_tx,
+        own.clone(),
+        keeper.store.clone(),
+    );
 
     let mut members: BTreeMap<u64, Attached> = BTreeMap::new();
     let mut giving: Vec<Giving> = Vec::new();

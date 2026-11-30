@@ -1,8 +1,8 @@
 //! The words of a link between two members, written as JSON and read back.
 
 use mag_by::{
-    Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Graph, Holding, Member,
-    Offer, Open, Place, Refusal, Tensor, Tolerance, Trust, WIRE_VERSION,
+    Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Fetch, Graph, Holding,
+    Member, Offer, Open, Place, Refusal, Tensor, Tolerance, Trust, WIRE_VERSION,
 };
 use serde_json::{Value, json};
 
@@ -182,6 +182,41 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
     ] {
         assert!(
             serde_json::from_value::<Control>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_reader_asks_a_holder_for_a_blob_and_is_given_it_or_told_why_not() {
+    round_trip(
+        &Fetch::Ask {
+            hash: "sha256:00".into(),
+        },
+        json!({ "ask": { "hash": "sha256:00" } }),
+    );
+    round_trip(
+        &Fetch::Blob {
+            hash: "sha256:00".into(),
+            bytes: 4096,
+        },
+        json!({ "blob": { "hash": "sha256:00", "bytes": 4096 } }),
+    );
+    round_trip(
+        &Fetch::NotGiven {
+            hash: "sha256:00".into(),
+            reason: "not named for it".into(),
+        },
+        json!({ "not_given": { "hash": "sha256:00", "reason": "not named for it" } }),
+    );
+    for bad in [
+        json!({ "ask": {} }),
+        json!({ "blob": { "hash": "sha256:00" } }),
+        json!({ "not_given": { "hash": "sha256:00" } }),
+        json!({ "ask": { "hash": "sha256:00", "job": "two" } }),
+    ] {
+        assert!(
+            serde_json::from_value::<Fetch>(bad.clone()).is_err(),
             "{bad}"
         );
     }

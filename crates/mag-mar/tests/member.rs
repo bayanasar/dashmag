@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use mag_by::{
     Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
-    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Holding, Ledger, Member, Offer, Peer, Place,
+    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Fetch, Holding, Ledger, Member, Offer, Peer, Place,
     Record, Start, Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
@@ -2829,6 +2829,237 @@ fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Two items of 4096 bytes in the pool's directory, `a` of 1s and `b` of 2s: their paths.
+fn two_items(pool: &Pool) -> (PathBuf, PathBuf) {
+    let (a, b) = (pool.dir.join("a"), pool.dir.join("b"));
+    std::fs::write(&a, vec![1; 4096]).unwrap();
+    std::fs::write(&b, vec![2; 4096]).unwrap();
+    (a, b)
+}
+
+#[test]
+fn a_member_fetches_the_items_its_part_reads_from_the_coordinator_and_keeps_them_checked() {
+    let pool = Pool::new("fetches");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    let laptop_state = with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    let (a, b) = two_items(&pool);
+    let graph = two_parts_on(&pool, "two", ["laptop", "workstation"]);
+    let taken = door(
+        &start,
+        &[
+            "submit",
+            path(&graph),
+            "--item",
+            "numbers",
+            path(&a),
+            "--item",
+            "numbers",
+            path(&b),
+        ],
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    for bytes in [vec![1; 4096], vec![2; 4096]] {
+        let hash = mag_mar::store::hash_of(&bytes);
+        laptop.says(&format!(
+            "fetched {hash}, 4096 bytes, for the job `two` from `workstation`"
+        ));
+        coordinating.says(&format!(
+            "gives `laptop` {hash}, 4096 bytes, for the job `two`"
+        ));
+        let kept = laptop_state.join("blobs").join(&hash["sha256:".len()..]);
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn the_holder_gives_a_blob_only_to_a_reader_named_for_it() {
+    let pool = Pool::new("gives");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let on_laptop = pool.credentials("laptop");
+    let mut laptop = join_on(
+        on_laptop.clone(),
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let on_server = pool.credentials("server");
+    let _server = join_on(
+        on_server.clone(),
+        &at,
+        &join_with("server", Trust::Owner, 16 << 30, None),
+    );
+    let (a, b) = two_items(&pool);
+    // `split` on the laptop reads the items; `sum` on the server reads none.
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = door(
+        &start,
+        &[
+            "submit",
+            path(&graph),
+            "--item",
+            "numbers",
+            path(&a),
+            "--item",
+            "numbers",
+            path(&b),
+        ],
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    assert!(matches!(
+        laptop.recv_word::<Control>().unwrap(),
+        Control::Placed { blobs, .. } if blobs.len() == 2
+    ));
+    let a_hash = mag_mar::store::hash_of(&[1; 4096]);
+
+    // The laptop, named its reader: given it, its bytes in the body.
+    let mut channel = open_on(on_laptop.clone(), &at, "two");
+    channel
+        .send_word(&Fetch::Ask {
+            hash: a_hash.clone(),
+        })
+        .unwrap();
+    let incoming = channel.recv().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Fetch>(&incoming.header).unwrap(),
+        Fetch::Blob {
+            hash: a_hash.clone(),
+            bytes: 4096
+        }
+    );
+    let mut body = vec![0; 4096];
+    channel.read_body(&mut body).unwrap();
+    assert_eq!(body, vec![1; 4096]);
+    // A blob it is not named a reader of: not given, and said why; the channel stays open.
+    let other = mag_mar::store::hash_of(b"other");
+    channel
+        .send_word(&Fetch::Ask {
+            hash: other.clone(),
+        })
+        .unwrap();
+    match channel.recv_word::<Fetch>().unwrap() {
+        Fetch::NotGiven { hash, reason } => {
+            assert_eq!(hash, other);
+            assert!(reason.contains("is not named a reader"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    coordinating.says(&format!("does not give `laptop` {other}"));
+    channel.close().unwrap();
+
+    // The server, which holds a part but reads none of the coordinator's blobs: its channel is
+    // taken and closed at once, as before.
+    closed(&mut open_on(on_server, &at, "two"));
+    // The laptop on another certificate: cut short as it opens.
+    cut_short(&mut open_on(pool.credentials("laptop"), &at, "two"));
+}
+
+#[test]
+fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_check() {
+    let pool = Pool::new("fetch-checks");
+    let link = TlsLink::bind(pool.credentials("workstation"), "127.0.0.1:0").unwrap();
+    let at = link.local_addr().unwrap().to_string();
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    let laptop_state = with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    let mut control = link.accept(&["laptop"]).unwrap();
+    assert!(matches!(
+        control.recv_word::<Control>().unwrap(),
+        Control::Join { .. }
+    ));
+    control.send_word(&Control::Joined).unwrap();
+    laptop.says("joined the pool");
+
+    let holding = |bytes: &[u8], n: u64, reader: &str| Holding {
+        job: "two".into(),
+        hash: mag_mar::store::hash_of(bytes),
+        bytes: n,
+        keep: Trust::Site,
+        holder: "workstation".into(),
+        reader: reader.into(),
+    };
+    let (good, short) = (b"good blob".to_vec(), b"8 bytes!".to_vec());
+    let placed = |blobs: Vec<Holding>| Control::Placed {
+        jobs: vec![Arrangement {
+            job: "two".into(),
+            places: vec![Place::On(device("laptop", 0))],
+        }],
+        peers: vec![Announced {
+            member: "workstation".into(),
+            address: Some(at.clone()),
+            serial: "01".into(),
+            trust: Trust::Owner,
+        }],
+        blobs,
+    };
+    // Asked on the job's channel: the hash, and the channel.
+    let asked = |link: &TlsLink| {
+        let mut channel = link.accept(&["laptop"]).unwrap();
+        assert_eq!(channel.job(), "two");
+        match channel.recv_word::<Fetch>().unwrap() {
+            Fetch::Ask { hash } => (hash, channel),
+            other => panic!("{other:?}"),
+        }
+    };
+    let give = |channel: &mut mag_mar::TlsChannel, hash: &str, body: &[u8]| {
+        let word = Fetch::Blob {
+            hash: hash.into(),
+            bytes: body.len() as u64,
+        };
+        channel
+            .send(&serde_json::to_vec(&word).unwrap(), body)
+            .unwrap();
+    };
+
+    // Its own blob, and one the server's part reads: only its own is asked for.
+    control
+        .send_word(&placed(vec![
+            holding(&good, good.len() as u64, "laptop"),
+            holding(b"the server's", 12, "server"),
+        ]))
+        .unwrap();
+    let (hash, mut channel) = asked(&link);
+    assert_eq!(hash, mag_mar::store::hash_of(&good));
+    give(&mut channel, &hash, &good);
+    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    laptop.says(&format!(
+        "fetched {hash}, 9 bytes, for the job `two` from `workstation`"
+    ));
+    assert_eq!(
+        std::fs::read(laptop_state.join("blobs").join(&hash[7..])).unwrap(),
+        good
+    );
+
+    // Told again, with a blob it lacks: only that one is asked for, the one held not again. Given
+    // fewer bytes than the coordinator said: not kept.
+    let short_hash = mag_mar::store::hash_of(&short);
+    control
+        .send_word(&placed(vec![
+            holding(&good, good.len() as u64, "laptop"),
+            holding(&short, 8, "laptop"),
+        ]))
+        .unwrap();
+    let (hash, mut channel) = asked(&link);
+    assert_eq!(hash, short_hash);
+    give(&mut channel, &hash, b"8by");
+    laptop.says("it gave 3 bytes, and the coordinator says the blob has 8");
+    drop(channel);
+    // And again: given 8 bytes that are not the blob's, not kept either.
+    control
+        .send_word(&placed(vec![holding(&short, 8, "laptop")]))
+        .unwrap();
+    let (hash, mut channel) = asked(&link);
+    assert_eq!(hash, short_hash);
+    give(&mut channel, &hash, b"8 BYTES!");
+    laptop.says("hash to");
+    assert!(!laptop_state.join("blobs").join(&short_hash[7..]).exists());
 }
 
 /// The address `answers at` in `program`'s output gave.

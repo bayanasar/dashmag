@@ -502,8 +502,22 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
     // What the coordinator last said is placed here; with it, the channels other members open to
     // this one are taken or refused.
     let placed = Arc::new(Mutex::new(crate::placed::Placed::default()));
+    // Where it keeps the blobs its parts read, fetched from their holders.
+    let store = match &start.state_directory {
+        Some(dir) => {
+            let blobs = std::path::Path::new(dir).join("blobs");
+            let store = crate::store::Store::open(&blobs).map_err(|error| MemberError::Store {
+                path: blobs.display().to_string(),
+                error,
+            })?;
+            say(&name, format_args!("keeps blobs in {}", blobs.display()));
+            Some(Arc::new(store))
+        }
+        None => None,
+    };
+    let fetching = crate::fetch::Fetching::default();
     if answers_at.is_some() {
-        crate::placed::serve(link.clone(), name.clone(), placed.clone());
+        crate::placed::serve(link.clone(), name.clone(), placed.clone(), store.clone());
     }
     let redial = |wait| {
         dial(
@@ -613,6 +627,17 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         crate::coordinator::sharing(&now)
                     ),
                 );
+                match &store {
+                    Some(store) => {
+                        crate::fetch::fetch(&name, &link, &start.peers, &now, store, &fetching)
+                    }
+                    None if now.blobs.iter().any(|b| b.reader == name) => say(
+                        &name,
+                        "keeps no blobs, its start file naming no state directory: the blobs its \
+                         parts read are not fetched",
+                    ),
+                    None => {}
+                }
                 *placed.lock().unwrap_or_else(|e| e.into_inner()) = now;
             }
             Event::Heard(word) => say(

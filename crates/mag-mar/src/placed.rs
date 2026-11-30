@@ -18,10 +18,11 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mag_by::{Announced, Arrangement, Blob, CONTROL, Description, DeviceId, Holding, Place};
+use mag_by::{Announced, Arrangement, Blob, CONTROL, Description, DeviceId, Fetch, Holding, Place};
 
 use crate::member::say;
-use crate::{ChannelEnd, Identity, Link, LinkError, Sender, TlsChannel, TlsLink};
+use crate::store::Store;
+use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsChannel, TlsLink};
 
 /// What is placed on one member: every job with a part on its devices or a blob it holds for
 /// one, where each part of it is, the other members that hold those jobs' parts or the blobs its
@@ -123,6 +124,48 @@ impl Placed {
     }
 }
 
+impl Placed {
+    /// Whether `me`, holding blobs, gives `peer` the blob `hash` for `job`: the holding that names
+    /// `peer` its reader there, announced at the blob's `keep` or above; or why not, in words.
+    pub fn may_give(
+        &self,
+        me: &str,
+        peer: &Identity,
+        job: &str,
+        hash: &str,
+    ) -> Result<&Holding, String> {
+        let holding = self
+            .blobs
+            .iter()
+            .find(|b| b.job == job && b.hash == hash && b.holder == me && b.reader == peer.member)
+            .ok_or_else(|| {
+                format!(
+                    "`{}` is not named a reader of {hash} for the job `{job}` here",
+                    peer.member
+                )
+            })?;
+        let announced = self
+            .peers
+            .iter()
+            .find(|p| p.member == peer.member)
+            .ok_or_else(|| format!("`{}` is not announced", peer.member))?;
+        if announced.trust < holding.keep {
+            return Err(format!(
+                "`{}` is announced at `{}`, below the blob's `{}`",
+                peer.member, announced.trust, holding.keep
+            ));
+        }
+        Ok(holding)
+    }
+
+    /// Whether this member holds a blob that `peer`'s parts read for `job`.
+    fn holds_for(&self, me: &str, peer: &str, job: &str) -> bool {
+        self.blobs
+            .iter()
+            .any(|b| b.job == job && b.holder == me && b.reader == peer)
+    }
+}
+
 /// The members that hold a part of a job, a member once for each part or copy it holds.
 fn holders(arrangement: &Arrangement) -> impl Iterator<Item = &str> {
     arrangement
@@ -177,15 +220,38 @@ impl fmt::Display for NotTaken {
 }
 
 /// Takes or refuses a channel for a job that another member opened, as `placed` says. One taken
-/// is closed, since no part runs yet; one refused is dropped unclosed.
-pub(crate) fn answer(name: &str, placed: &Mutex<Placed>, channel: TlsChannel) {
+/// from a member whose parts read blobs this member holds for the job is served on a thread of
+/// its own, giving each blob asked for as `placed` allows ([`give`]); any other taken is closed,
+/// since no part runs yet. One refused is dropped unclosed.
+pub(crate) fn answer(
+    name: &str,
+    placed: &Arc<Mutex<Placed>>,
+    store: Option<&Arc<Store>>,
+    channel: TlsChannel,
+) {
     let (peer, job) = (channel.peer().clone(), channel.job().to_string());
-    let may = placed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .may_open(&peer, &job);
-    match may {
-        Ok(()) => {
+    let (may, serves) = {
+        let placed = placed.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            placed.may_open(&peer, &job),
+            placed.holds_for(name, &peer.member, &job),
+        )
+    };
+    match (may, store) {
+        (Ok(()), Some(store)) if serves => {
+            say(
+                name,
+                format_args!(
+                    "takes the channel for the job `{job}` from `{}`, certificate {}, to give it \
+                     the blobs it reads",
+                    peer.member,
+                    peer.serial_hex()
+                ),
+            );
+            let (name, placed, store) = (name.to_string(), placed.clone(), store.clone());
+            thread::spawn(move || give(&name, &placed, &store, channel));
+        }
+        (Ok(()), _) => {
             let closed = channel.close();
             say(
                 name,
@@ -201,7 +267,7 @@ pub(crate) fn answer(name: &str, placed: &Mutex<Placed>, channel: TlsChannel) {
                 ),
             );
         }
-        Err(why) => say(
+        (Err(why), _) => say(
             name,
             format_args!(
                 "refuses a channel from `{}`, certificate {}, for {}: {why}",
@@ -217,13 +283,100 @@ pub(crate) fn answer(name: &str, placed: &Mutex<Placed>, channel: TlsChannel) {
     }
 }
 
+/// Gives the blobs a reader asks for on `channel`, each as `placed` allows when it is asked
+/// ([`Placed::may_give`]), until the reader closes the channel.
+fn give(name: &str, placed: &Mutex<Placed>, store: &Store, mut channel: TlsChannel) {
+    let (peer, job) = (channel.peer().clone(), channel.job().to_string());
+    loop {
+        let hash = match channel.recv_word::<Fetch>() {
+            Ok(Fetch::Ask { hash }) => hash,
+            Ok(other) => {
+                say(
+                    name,
+                    format_args!(
+                        "`{}` said {other:?} on the job `{job}`'s channel, where it may only ask \
+                         for blobs: closed",
+                        peer.member
+                    ),
+                );
+                break;
+            }
+            Err(LinkError::Closed) => return,
+            Err(e) => {
+                say(
+                    name,
+                    format_args!(
+                        "the job `{job}`'s channel from `{}` ended ({e})",
+                        peer.member
+                    ),
+                );
+                return;
+            }
+        };
+        let allowed = placed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .may_give(name, &peer, &job, &hash)
+            .cloned();
+        let read = allowed.and_then(|holding| {
+            let path = store
+                .path(&hash)
+                .ok_or_else(|| format!("{hash} is not in this member's store"))?;
+            std::fs::read(&path)
+                .map(|bytes| (holding, bytes))
+                .map_err(|e| format!("{}: {e}", path.display()))
+        });
+        let sent = match read {
+            Ok((holding, bytes)) => {
+                let word = Fetch::Blob {
+                    hash: hash.clone(),
+                    bytes: bytes.len() as u64,
+                };
+                let header = serde_json::to_vec(&word).expect("a word is JSON");
+                channel.send(&header, &bytes).map(|()| {
+                    say(
+                        name,
+                        format_args!(
+                            "gives `{}` {hash}, {} bytes, for the job `{}`",
+                            peer.member, holding.bytes, holding.job
+                        ),
+                    )
+                })
+            }
+            Err(reason) => {
+                say(
+                    name,
+                    format_args!("does not give `{}` {hash}: {reason}", peer.member),
+                );
+                channel.send_word(&Fetch::NotGiven { hash, reason })
+            }
+        };
+        if let Err(e) = sent {
+            say(
+                name,
+                format_args!(
+                    "the job `{job}`'s channel to `{}` failed ({e})",
+                    peer.member
+                ),
+            );
+            return;
+        }
+    }
+    let _ = channel.close();
+}
+
 /// Takes the channels other members open to this one, on a thread of its own, each as
 /// [`answer`] does.
-pub(crate) fn serve(link: Arc<TlsLink>, name: String, placed: Arc<Mutex<Placed>>) {
+pub(crate) fn serve(
+    link: Arc<TlsLink>,
+    name: String,
+    placed: Arc<Mutex<Placed>>,
+    store: Option<Arc<Store>>,
+) {
     thread::spawn(move || {
         loop {
             match link.accept_any() {
-                Ok(channel) => answer(&name, &placed, channel),
+                Ok(channel) => answer(&name, &placed, store.as_ref(), channel),
                 Err(LinkError::Io(e)) => {
                     say(&name, format_args!("takes no channel ({e})"));
                     thread::sleep(Duration::from_millis(100));
@@ -352,6 +505,56 @@ mod tests {
         let nothing = Placed::of("workstation", &pool, announce, |_, _| vec![], "workstation");
         assert!(nothing.jobs.is_empty() && nothing.blobs.is_empty());
         assert_eq!(nothing.may_open(&laptop, "tally"), Err(NotTaken::NotPlaced));
+    }
+
+    #[test]
+    fn the_holder_gives_a_blob_only_to_its_named_reader_announced_at_its_keep_or_above() {
+        let pool = pool(vec![
+            Place::On(device("laptop", 0)),
+            Place::On(device("server", 0)),
+        ]);
+        let laptop = Identity {
+            member: "laptop".into(),
+            serial: vec![1],
+        };
+        let holder = Placed::of("workstation", &pool, announce, reads, "workstation");
+        assert_eq!(
+            holder.may_give("workstation", &laptop, "tally", "w"),
+            Ok(&holding("w", "laptop"))
+        );
+        // Another blob, another job, another reader, another holder: not named.
+        let server = Identity {
+            member: "server".into(),
+            serial: vec![1],
+        };
+        for (me, peer, job, hash) in [
+            ("workstation", &laptop, "tally", "y"),
+            ("workstation", &laptop, "other", "w"),
+            ("workstation", &server, "tally", "w"),
+            ("server", &laptop, "tally", "w"),
+        ] {
+            let refused = holder.may_give(me, peer, job, hash).unwrap_err();
+            assert!(refused.contains("is not named a reader"), "{refused}");
+        }
+        // Named, and announced below the blob's level: not given.
+        let outside = |member: &str| {
+            announce(member).map(|a| Announced {
+                trust: Trust::Outside,
+                ..a
+            })
+        };
+        let holder = Placed::of("workstation", &pool, outside, reads, "workstation");
+        assert_eq!(
+            holder.may_give("workstation", &laptop, "tally", "w"),
+            Err("`laptop` is announced at `outside`, below the blob's `site`".into())
+        );
+        // At it: given.
+        let at_keep = Placed::of("workstation", &pool, announce, reads, "workstation");
+        assert!(
+            at_keep
+                .may_give("workstation", &laptop, "tally", "x")
+                .is_ok()
+        );
     }
 
     #[test]

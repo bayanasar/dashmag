@@ -145,6 +145,29 @@ pub enum Control {
     },
 }
 
+/// The words on a job's channel by which a member whose part reads a blob fetches it from the
+/// member that holds it ([`Holding`]): the reader asks for it by hash, and the holder answers with
+/// the blob, its bytes in the body, or says why it does not give it. The holder gives a blob only
+/// to a reader the coordinator named for it, announced at the blob's `keep` or above. The reader
+/// checks the bytes against the hash before it keeps them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(
+    feature = "graph",
+    serde(rename_all = "snake_case", deny_unknown_fields)
+)]
+pub enum Fetch {
+    /// The reader's: the blob of this hash.
+    Ask { hash: String },
+    /// The holder's: the blob, its `bytes` following in the body.
+    Blob { hash: String, bytes: u64 },
+    /// The holder's: it does not give the blob, and why, in words.
+    NotGiven { hash: String, reason: String },
+}
+
 /// A blob a part reads, as the coordinator says where it is: the job, the blob, the member that
 /// holds it, and the member whose part reads it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
