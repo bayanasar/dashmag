@@ -96,7 +96,9 @@ the files kept in [`tests/v1`](tests/v1) show:
   different versions close their channels as they open. With the `graph` feature they are
   JSON, as the files' words are.
 - The words of the door, the coordinator's local socket, where a command run on its machine
-  asks the pool: a `DoorRequest`, to submit a graph with its stamp, end a job by its name, ask
+  asks the pool: a `DoorRequest`, to submit a graph with its stamp and, as files on the
+  coordinator's machine, the data it reads (each input's `Items` in order, and weights' files),
+  end a job by its name, ask
   the pool's status, or take a device back (a `TakeBack`); and the coordinator's `DoorAnswer`:
   the record of the loop's run and where the job's parts are, each on a device or waiting, the
   record of an end, the pool's `Description` with what it `Asks` of the host, left out by a
@@ -104,8 +106,11 @@ the files kept in [`tests/v1`](tests/v1) show:
   whether its member said it gave it back before the deadline; or a `DoorRefusal`: a request it
   does not read, a change the pool refuses, an end of a job it does not hold, a need nothing in
   the pool meets (`Unmet`, with the devices of the kind whose members take longer than the
-  deadline), or a take-back by name (`ByName`). With the `graph` feature each is one line of
-  JSON on the socket.
+  deadline), a take-back by name (`ByName`), data handed in to a coordinator that keeps none
+  (`NoStore`), data that does not hold together with its graph (`Data`), a weight no member
+  holds and the submission does not hand in (`NotHeld`), or an input, weight or result kept
+  above the coordinator's own trust (`AboveCoordinator`). With the `graph` feature each is one
+  line of JSON on the socket.
 
 To print a graph file's DOT, or why the file is refused:
 

@@ -2,7 +2,7 @@
 
 use mag_by::{
     Arrangement, Asks, Backend, Description, DeviceId, DeviceKind, DoorAnswer, DoorRefusal,
-    DoorRequest, Event, Graph, Place, Record, Stamp, TakeBack,
+    DoorRequest, Event, Graph, Items, Place, Record, Stamp, TakeBack, Trust,
 };
 use serde_json::{Value, json};
 
@@ -46,6 +46,8 @@ fn a_request_submits_a_graph_with_its_stamp_ends_a_job_or_asks_the_status() {
     let submit = DoorRequest::Submit {
         graph: graph.clone(),
         stamp: stamp.clone(),
+        inputs: vec![],
+        weights: vec![],
     };
     round_trip(
         &submit,
@@ -54,6 +56,34 @@ fn a_request_submits_a_graph_with_its_stamp_ends_a_job_or_asks_the_status() {
             "stamp": { "by": "ops", "priority_ceiling": 2 }
         } }),
     );
+    // With the data it reads: each input's items in order, and the files of weights.
+    let with_data = DoorRequest::Submit {
+        graph: graph.clone(),
+        stamp: stamp.clone(),
+        inputs: vec![Items {
+            input: "frames".into(),
+            files: vec!["/srv/a.bin".into(), "/srv/b.bin".into()],
+        }],
+        weights: vec!["/srv/w.safetensors".into()],
+    };
+    round_trip(
+        &with_data,
+        json!({ "submit": {
+            "graph": serde_json::to_value(&graph).unwrap(),
+            "stamp": { "by": "ops", "priority_ceiling": 2 },
+            "inputs": [{ "input": "frames", "files": ["/srv/a.bin", "/srv/b.bin"] }],
+            "weights": ["/srv/w.safetensors"]
+        } }),
+    );
+    for bad in [
+        json!([{ "input": "frames" }]),
+        json!([{ "input": "frames", "files": ["/srv/a.bin"], "keep": "site" }]),
+        json!([{ "files": [] }]),
+    ] {
+        let mut v = serde_json::to_value(&with_data).unwrap();
+        v["submit"]["inputs"] = bad.clone();
+        assert!(serde_json::from_value::<DoorRequest>(v).is_err(), "{bad}");
+    }
     round_trip(
         &DoorRequest::End {
             job: "label-frames".into(),
@@ -214,6 +244,29 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
             json!({ "unmet": { "slow": [{ "member": "laptop", "index": 0 }] } }),
         ),
         (DoorRefusal::ByName, json!("by_name")),
+        (DoorRefusal::NoStore, json!("no_store")),
+        (
+            DoorRefusal::Data {
+                reason: "no input named `pixels`".into(),
+            },
+            json!({ "data": { "reason": "no input named `pixels`" } }),
+        ),
+        (
+            DoorRefusal::NotHeld {
+                hash: "sha256:00".into(),
+            },
+            json!({ "not_held": { "hash": "sha256:00" } }),
+        ),
+        (
+            DoorRefusal::AboveCoordinator {
+                what: "the input `frames`".into(),
+                keep: Trust::Owner,
+                coordinator: Trust::Site,
+            },
+            json!({ "above_coordinator": {
+                "what": "the input `frames`", "keep": "owner", "coordinator": "site"
+            } }),
+        ),
     ] {
         round_trip(
             &DoorAnswer::Refused {
@@ -242,6 +295,15 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
          longer than the deadline to give a device back"
     );
     assert!(DoorRefusal::ByName.to_string().contains("SIGTERM"));
+    assert_eq!(
+        DoorRefusal::AboveCoordinator {
+            what: "the input `frames`".into(),
+            keep: Trust::Owner,
+            coordinator: Trust::Site,
+        }
+        .to_string(),
+        "the input `frames` is kept at `owner`, above the coordinator's own trust, `site`"
+    );
 
     // A device taken back: the one chosen, the record of its leave, and whether its member said
     // it gave it back in time.

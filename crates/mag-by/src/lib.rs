@@ -65,7 +65,7 @@ mod pool;
 #[cfg(feature = "graph")]
 mod v1;
 
-pub use door::{DoorAnswer, DoorRefusal, DoorRequest};
+pub use door::{DoorAnswer, DoorRefusal, DoorRequest, Items};
 pub use graph::{
     Backend, Blob, Chain, Dtype, Edge, GRAPH_FORMAT, GRAPH_VERSION, Graph, Input, Job, Mark, Need,
     Part, Pin, Refusal, Step, Tolerance, Unit,

@@ -2694,6 +2694,84 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
     }
 }
 
+/// Gives the start file at `start` a state directory in the pool's directory: its path.
+fn with_state(pool: &Pool, start: &Path) -> PathBuf {
+    let mut s = Start::from_json(&std::fs::read_to_string(start).unwrap()).unwrap();
+    let state = pool.dir.join(format!("state-{}", s.member));
+    s.state_directory = Some(path(&state).into());
+    std::fs::write(start, s.to_json()).unwrap();
+    state
+}
+
+#[test]
+fn a_jobs_data_handed_in_at_the_door_is_kept_by_the_coordinator_by_hash() {
+    let pool = Pool::new("hand-in");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let state = with_state(&pool, &start);
+    let (mut coordinating, _) = coordinator_from(Program::command(Some(&start)));
+    coordinating.says(&format!("keeps blobs in {}", path(&state.join("blobs"))));
+    let graph = two_parts_on(&pool, "two", ["workstation", "workstation"]);
+    let item = |name: &str, byte: u8, n: usize| {
+        let p = pool.dir.join(name);
+        std::fs::write(&p, vec![byte; n]).unwrap();
+        p
+    };
+    let (a, b, short) = (
+        item("a", 1, 4096),
+        item("b", 2, 4096),
+        item("short", 3, 4095),
+    );
+
+    // An item of another size: refused, nothing in the ledger.
+    let refused = door(
+        &start,
+        &[
+            "submit",
+            path(&graph),
+            "--item",
+            "numbers",
+            path(&a),
+            "--item",
+            "numbers",
+            path(&short),
+        ],
+    );
+    assert_eq!(refused.code, Some(4), "{}", refused.said);
+    assert!(
+        matches!(
+            &refused.answer,
+            Some(DoorAnswer::Refused {
+                refusal: DoorRefusal::Data { reason }
+            }) if reason.contains("has 4095 bytes")
+        ),
+        "{:?}",
+        refused.answer
+    );
+    assert!(status_at(&start).jobs.is_empty());
+
+    // Its items in order: kept, each under its hash.
+    let taken = door(
+        &start,
+        &[
+            "submit",
+            path(&graph),
+            "--item",
+            "numbers",
+            path(&b),
+            "--item",
+            "numbers",
+            path(&a),
+        ],
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    coordinating.says("keeps the job `two`'s data: 2 items, 0 weights handed in");
+    for bytes in [vec![1; 4096], vec![2; 4096]] {
+        let hash = mag_mar::store::hash_of(&bytes);
+        let kept = state.join("blobs").join(&hash["sha256:".len()..]);
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+    }
+}
+
 /// The address `answers at` in `program`'s output gave.
 fn answers_at(program: &mut Program) -> SocketAddr {
     let line = program.says("answers at ");

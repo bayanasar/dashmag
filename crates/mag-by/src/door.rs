@@ -16,7 +16,9 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "graph")]
 use crate::graph::present;
-use crate::{Arrangement, Asks, Description, DeviceId, Graph, Place, Record, Stamp, TakeBack};
+use crate::{
+    Arrangement, Asks, Description, DeviceId, Graph, Place, Record, Stamp, TakeBack, Trust,
+};
 
 /// What a command asks at the door.
 // One request is made for each command, so a graph held inline costs nothing worth a box.
@@ -32,8 +34,27 @@ use crate::{Arrangement, Asks, Description, DeviceId, Graph, Place, Record, Stam
 )]
 pub enum DoorRequest {
     /// A job, with the host's stamp on it: the pool places it against the jobs it holds, or it
-    /// waits.
-    Submit { graph: Graph, stamp: Stamp },
+    /// waits. With it, the data the job reads, as files on the coordinator's machine, which the
+    /// coordinator reads and keeps by hash: each input's items, and the file of each weight the
+    /// graph names that the pool does not hold. The door's caller is the host, on a socket only
+    /// its owner reaches, so a file it names is one it may hand in.
+    Submit {
+        graph: Graph,
+        stamp: Stamp,
+        /// Each input's items, by the input's name: in order, each one file of the input's
+        /// `bytes`. A part works through them one item at a time.
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        inputs: Vec<Items>,
+        /// Files of weights the graph names, each found by its content's hash.
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        weights: Vec<String>,
+    },
     /// A job ends, by its name: it finishes, or is withdrawn.
     End { job: String },
     /// The pool as one virtual device, with its jobs.
@@ -43,6 +64,19 @@ pub enum DoorRequest {
     /// the member's program, not the door's: a coordinator answers a request by name
     /// [`DoorRefusal::ByName`].
     TakeBack(TakeBack),
+}
+
+/// One input's items at a submission: the input, by its name in the graph, and the paths of its
+/// items' files on the coordinator's machine, in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Items {
+    pub input: String,
+    pub files: Vec<String>,
 }
 
 /// The coordinator's answer to one [`DoorRequest`].
@@ -138,6 +172,23 @@ pub enum DoorRefusal {
     /// program, which gives all its devices back within its time to give back. The door takes
     /// back by need only.
     ByName,
+    /// The submission hands in data or needs some, and the coordinator keeps none: its start file
+    /// names no state directory.
+    NoStore,
+    /// The data the submission hands in does not hold together with its graph: an input with no
+    /// items, given twice or not in the graph, an item of another size than its input's, a
+    /// weight's file the graph does not name, or a file that cannot be read. Why, in words.
+    Data { reason: String },
+    /// A weight the graph names is held by no member, and the submission does not hand it in.
+    NotHeld { hash: String },
+    /// What the submission hands in or makes is kept above the coordinator's own member's trust,
+    /// whose machine would hold it: an input or a weight, which it keeps, or a result, which it
+    /// is to hand back. `what` names it.
+    AboveCoordinator {
+        what: String,
+        keep: Trust,
+        coordinator: Trust,
+    },
 }
 
 impl core::fmt::Display for DoorRefusal {
@@ -169,6 +220,23 @@ impl core::fmt::Display for DoorRefusal {
                 f,
                 "the door takes a device back by need only; by name, send the member's program \
                  SIGTERM"
+            ),
+            DoorRefusal::NoStore => write!(
+                f,
+                "the coordinator keeps no data: its start file names no state directory"
+            ),
+            DoorRefusal::Data { reason } => write!(f, "the data handed in: {reason}"),
+            DoorRefusal::NotHeld { hash } => write!(
+                f,
+                "no member holds the weight {hash}, and the submission does not hand it in"
+            ),
+            DoorRefusal::AboveCoordinator {
+                what,
+                keep,
+                coordinator,
+            } => write!(
+                f,
+                "{what} is kept at `{keep}`, above the coordinator's own trust, `{coordinator}`"
             ),
         }
     }

@@ -57,34 +57,56 @@ impl Store {
     /// Keeps `blob`, its bytes read from `from` to its end, once they are checked; where it is
     /// kept. A blob already kept is kept as it is, and `from` is read and checked all the same.
     pub fn keep(&self, blob: &Blob, from: &mut dyn Read) -> Result<PathBuf, StoreError> {
-        let name = digits(&blob.hash)?;
-        let kept = self.dir.join(name);
+        digits(&blob.hash)?;
+        self.write(from, |bytes, hash| {
+            if bytes != blob.bytes {
+                Err(StoreError::Bytes {
+                    hash: blob.hash.clone(),
+                    expected: blob.bytes,
+                    read: bytes,
+                })
+            } else if hash != blob.hash {
+                Err(StoreError::Hash {
+                    expected: blob.hash.clone(),
+                    read: hash.to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        })
+        .map(|(path, _, _)| path)
+    }
+
+    /// Keeps what `from` holds to its end under its own hash, as the door does with a file the
+    /// host hands in: where it is kept, its hash and its bytes.
+    pub fn put(&self, from: &mut dyn Read) -> Result<(PathBuf, String, u64), StoreError> {
+        self.write(from, |_, _| Ok(()))
+    }
+
+    /// Writes `from` to a file of its own, hashing it, and moves it to its hash's name once
+    /// `check` takes its count and hash; removes it otherwise.
+    fn write(
+        &self,
+        from: &mut dyn Read,
+        check: impl FnOnce(u64, &str) -> Result<(), StoreError>,
+    ) -> Result<(PathBuf, String, u64), StoreError> {
         let writing = self.dir.join(format!(
             ".writing-{}-{}",
             std::process::id(),
             self.writing.fetch_add(1, Ordering::Relaxed)
         ));
-        let checked = (|| {
+        let written = (|| {
             let mut file = File::create(&writing)?;
             let (bytes, hash) = copy_hashing(from, &mut file)?;
-            if bytes != blob.bytes {
-                return Ok(Err(StoreError::Bytes {
-                    hash: blob.hash.clone(),
-                    expected: blob.bytes,
-                    read: bytes,
-                }));
-            }
-            if hash != blob.hash {
-                return Ok(Err(StoreError::Hash {
-                    expected: blob.hash.clone(),
-                    read: hash,
-                }));
+            if let Err(e) = check(bytes, &hash) {
+                return Ok(Err(e));
             }
             file.sync_all()?;
+            let kept = self.dir.join(&hash[SHA256.len()..]);
             fs::rename(&writing, &kept)?;
-            Ok(Ok(kept.clone()))
+            Ok(Ok((kept, hash, bytes)))
         })();
-        match checked {
+        match written {
             Ok(Ok(kept)) => Ok(kept),
             Ok(Err(e)) => {
                 let _ = fs::remove_file(&writing);
@@ -99,12 +121,27 @@ impl Store {
 
     /// Keeps `blob` from the file at `path`, as [`Store::keep`] does.
     pub fn keep_file(&self, blob: &Blob, path: &Path) -> Result<PathBuf, StoreError> {
-        let mut file = File::open(path).map_err(|error| StoreError::Open {
-            path: path.to_path_buf(),
-            error: error.to_string(),
-        })?;
-        self.keep(blob, &mut file)
+        self.keep(blob, &mut open(path)?)
     }
+
+    /// Keeps the file at `path` under its own hash, as [`Store::put`] does.
+    pub fn put_file(&self, path: &Path) -> Result<(PathBuf, String, u64), StoreError> {
+        self.put(&mut open(path)?)
+    }
+}
+
+fn open(path: &Path) -> Result<File, StoreError> {
+    File::open(path).map_err(|error| StoreError::Open {
+        path: path.to_path_buf(),
+        error: error.to_string(),
+    })
+}
+
+/// The hash of the file at `path`, in the form blobs are kept under, and its bytes, read without
+/// keeping it: to know which blob a file is before it is taken in.
+pub fn hash_file(path: &Path) -> Result<(String, u64), StoreError> {
+    let (bytes, hash) = copy_hashing(&mut open(path)?, &mut io::sink()).map_err(StoreError::Io)?;
+    Ok((hash, bytes))
 }
 
 /// The hash of `bytes`, in the form blobs are kept under.
@@ -273,7 +310,33 @@ mod tests {
         let source = temp.0.join("source");
         fs::write(&source, b"abc").unwrap();
         let abc = store.keep_file(&blob(b"abc"), &source).unwrap();
-        assert_eq!(fs::read(abc).unwrap(), b"abc");
+        assert_eq!(fs::read(&abc).unwrap(), b"abc");
+        // Put under its own hash: the same file as kept by it.
+        assert_eq!(
+            store.put_file(&source).unwrap(),
+            (abc.clone(), hash_of(b"abc"), 3)
+        );
+        assert_eq!(
+            store.put(&mut &b"put"[..]).unwrap(),
+            (
+                temp.0.join(&hash_of(b"put")[SHA256.len()..]),
+                hash_of(b"put"),
+                3
+            )
+        );
+        assert_eq!(
+            store.path(&hash_of(b"put")),
+            Some(temp.0.join(&hash_of(b"put")[7..]))
+        );
+        assert!(matches!(
+            store.put_file(&temp.0.join("missing")),
+            Err(StoreError::Open { .. })
+        ));
+        assert_eq!(hash_file(&source).unwrap(), (hash_of(b"abc"), 3));
+        assert!(matches!(
+            hash_file(&temp.0.join("missing")),
+            Err(StoreError::Open { .. })
+        ));
     }
 
     #[test]

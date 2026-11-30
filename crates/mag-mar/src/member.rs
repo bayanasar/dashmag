@@ -131,6 +131,9 @@ pub enum MemberError {
     /// The coordinator could not write a line of its ledger, and stopped: the path, and why.
     /// Nothing after the last line written was acknowledged.
     LedgerUnwritten { path: String, error: io::Error },
+    /// The member could not make its store of blobs in the start file's state directory: the
+    /// path, and why.
+    Store { path: String, error: io::Error },
     /// The coordinator could not serve its door at the start file's `door`: the path, and why.
     /// Another coordinator serving it is one reason.
     Door {
@@ -170,6 +173,9 @@ impl fmt::Display for MemberError {
             ),
             MemberError::Door { path, error } => {
                 write!(f, "the door {path} cannot be served: {error}")
+            }
+            MemberError::Store { path, error } => {
+                write!(f, "the store of blobs {path} cannot be made: {error}")
             }
         }
     }

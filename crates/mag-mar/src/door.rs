@@ -35,7 +35,7 @@ use std::fmt;
 use std::io;
 use std::time::Duration;
 
-use mag_by::{Asks, DeviceKind, DoorAnswer, DoorRequest, Graph, Stamp, TakeBack};
+use mag_by::{Asks, DeviceKind, DoorAnswer, DoorRequest, Graph, Items, TakeBack};
 
 /// The longest request line the coordinator reads, in bytes: a graph is a few kilobytes, and
 /// even a large one far less than this.
@@ -414,7 +414,8 @@ pub const REFUSED: u8 = 4;
 /// No coordinator answered: none at the door, or it closed without answering.
 pub const NO_ANSWER: u8 = 5;
 
-const USAGE: &str = "usage: mag-mar door submit GRAPH.json [--stamp STAMP.json]\n       \
+const USAGE: &str = "usage: mag-mar door submit GRAPH.json [--stamp STAMP.json] \
+                     [--item INPUT FILE]... [--weight FILE]...\n       \
                      mag-mar door end JOB\n       mag-mar door status\n       \
                      mag-mar door take-back KIND SECONDS";
 
@@ -529,22 +530,62 @@ fn request(args: &[String]) -> Result<DoorRequest, String> {
             }))
         }
         [submit, graph, rest @ ..] if submit == "submit" => {
-            let stamp = match rest {
-                [] => Stamp::default(),
-                [flag, path] if flag == "--stamp" => serde_json::from_str(&read(path)?)
-                    .map_err(|e| format!("{path}: not a stamp ({e})"))?,
-                _ => return Err(USAGE.into()),
-            };
+            let mut stamp = None;
+            let mut inputs: Vec<Items> = Vec::new();
+            let mut weights = Vec::new();
+            let mut rest = rest;
+            while !rest.is_empty() {
+                rest = match rest {
+                    [flag, path, more @ ..] if flag == "--stamp" && stamp.is_none() => {
+                        stamp = Some(
+                            serde_json::from_str(&read(path)?)
+                                .map_err(|e| format!("{path}: not a stamp ({e})"))?,
+                        );
+                        more
+                    }
+                    [flag, input, path, more @ ..] if flag == "--item" => {
+                        let file = absolute(path)?;
+                        match inputs.iter_mut().find(|i| &i.input == input) {
+                            Some(items) => items.files.push(file),
+                            None => inputs.push(Items {
+                                input: input.clone(),
+                                files: vec![file],
+                            }),
+                        }
+                        more
+                    }
+                    [flag, path, more @ ..] if flag == "--weight" => {
+                        weights.push(absolute(path)?);
+                        more
+                    }
+                    _ => return Err(USAGE.into()),
+                };
+            }
             let graph = Graph::from_json(&read(graph)?).map_err(|e| format!("{graph}: {e}"))?;
-            Ok(DoorRequest::Submit { graph, stamp })
+            Ok(DoorRequest::Submit {
+                graph,
+                stamp: stamp.unwrap_or_default(),
+                inputs,
+                weights,
+            })
         }
         _ => Err(USAGE.into()),
     }
 }
 
+/// `path` as the coordinator is to read it: absolute, since the coordinator does not run in this
+/// command's directory, and with every link followed, so that a file not there is said here.
+fn absolute(path: &str) -> Result<String, String> {
+    let full = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    full.into_os_string()
+        .into_string()
+        .map_err(|full| format!("{}: not a path in UTF-8", full.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mag_by::Stamp;
 
     fn args(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
@@ -665,12 +706,97 @@ mod tests {
         }
         let graph = concat!(env!("CARGO_MANIFEST_DIR"), "/../mag-by/graphs/example.json");
         match request(&args(&["submit", graph])) {
-            Ok(DoorRequest::Submit { graph, stamp }) => {
+            Ok(DoorRequest::Submit {
+                graph,
+                stamp,
+                inputs,
+                weights,
+            }) => {
                 assert_eq!(graph.job.name, "label-frames");
                 assert_eq!(stamp, Stamp::default());
+                assert!(inputs.is_empty() && weights.is_empty());
             }
             other => panic!("{other:?}"),
         }
+        // Items in order, by input, and weights, each made absolute with its links followed.
+        let dir = std::env::temp_dir().join(format!("mag-mar-door-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a", "b", "c", "w"] {
+            std::fs::write(dir.join(f), f).unwrap();
+        }
+        let file = |f: &str| {
+            std::fs::canonicalize(dir.join(f))
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        // Absolute, not yet canonical: `dir/./f`.
+        let in_dir = |f: &str| dir.join(".").join(f).to_str().unwrap().to_string();
+        std::fs::write(dir.join("stamp.json"), "{}").unwrap();
+        let stamp = dir.join("stamp.json");
+        let stamp = stamp.to_str().unwrap();
+        let words = [
+            "submit",
+            graph,
+            "--item",
+            "frames",
+            &in_dir("a"),
+            "--weight",
+            &in_dir("w"),
+            "--item",
+            "labels",
+            &in_dir("c"),
+            "--item",
+            "frames",
+            &in_dir("b"),
+        ];
+        match request(&args(&words)) {
+            Ok(DoorRequest::Submit {
+                inputs, weights, ..
+            }) => {
+                assert_eq!(
+                    inputs,
+                    [
+                        Items {
+                            input: "frames".into(),
+                            files: vec![file("a"), file("b")],
+                        },
+                        Items {
+                            input: "labels".into(),
+                            files: vec![file("c")],
+                        },
+                    ]
+                );
+                assert_eq!(weights, [file("w")]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let missing = dir.join("missing");
+        let refused = request(&args(&[
+            "submit",
+            graph,
+            "--weight",
+            missing.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(refused.starts_with(missing.to_str().unwrap()), "{refused}");
+        // Relative to this command's directory, which the tests run in: made absolute.
+        match request(&args(&["submit", graph, "--weight", "Cargo.toml"])) {
+            Ok(DoorRequest::Submit { weights, .. }) => assert_eq!(
+                weights,
+                [concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")]
+            ),
+            other => panic!("{other:?}"),
+        }
+        for bad in [
+            &["submit", graph, "--item", "frames"][..],
+            &["submit", graph, "--weight"],
+            &["submit", graph, "--stamp", stamp, "--stamp", stamp],
+        ] {
+            assert_eq!(request(&args(bad)), Err(USAGE.into()), "{bad:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(
             request(&args(&["submit", graph, "--stamp"])),
             Err(USAGE.into())

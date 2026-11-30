@@ -204,7 +204,8 @@ The coordinator serves the door, a Unix socket at its start file's `door`. A com
 machine, with the coordinator's start file, asks the pool there:
 
     MAG_START=workstation.json mag-mar door status
-    MAG_START=workstation.json mag-mar door submit GRAPH.json [--stamp STAMP.json]
+    MAG_START=workstation.json mag-mar door submit GRAPH.json [--stamp STAMP.json] \
+        [--item INPUT FILE]... [--weight FILE]...
     MAG_START=workstation.json mag-mar door end JOB
     MAG_START=workstation.json mag-mar door take-back KIND SECONDS
 
@@ -224,6 +225,18 @@ machine, with the coordinator's start file, asks the pool there:
     nothing. The coordinator applies `Change::Submit` to the pool, writes its line to the ledger
     and syncs it, and only then answers, with the loop's record and where each part is, on a
     device or waiting.
+  - **The data a job reads** goes with `submit` as files on the coordinator's machine, which the
+    coordinator reads into its store of blobs (its start file's `state_directory`, under
+    `blobs`): `--item INPUT FILE` once for each item of an input, in order, each a file of the
+    input's `bytes`, and `--weight FILE` for each weight the graph names that the pool does not
+    hold. The command makes each path absolute, since the coordinator does not run in its
+    directory. A submission that hands in anything must hand in all: items for every input, and
+    every weight kept already or handed in. A result kept above the coordinator's own member's
+    trust is refused, since the coordinator could not hand it back; so is an input or a weight
+    handed in above it, before it is read. What is kept for a job, each item and weight by hash,
+    is held in the coordinator's memory until the job ends: a coordinator started again has none
+    of it, since the ledger does not carry it yet. A submission that hands in nothing is placed as
+    before; running its parts will need its data.
   - **`end`** ends a job by its name: `Change::End`, written and synced before it is answered,
     with the loop's record. A job the pool does not hold is refused, rather than written as the
     end of nothing.
@@ -466,8 +479,9 @@ sending (2026-11-25, three runs).
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.
-- Fetching a blob from the member that holds it, and the start file's state directory where a
-  member keeps them.
+- Fetching a blob from the member that holds it, and a member other than the coordinator
+  keeping blobs in its state directory.
+- The data handed in for a job, in the ledger, so that a coordinator started again has it.
 - Running the parts placed on a member with the units above, opening channels to other members
   for their jobs and carrying tensors on them, and giving back with the parts' state at a step. A
   channel taken is closed at once. Which units a member carries is not yet part of its offer.

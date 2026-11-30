@@ -103,13 +103,14 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mag_by::{
-    Announced, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
-    DoorRequest, Ledger, LedgerError, Member, Offer, Record, TakeBack, Trust,
+    Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
+    DoorRequest, Graph, Items, Ledger, LedgerError, Member, Offer, Record, TakeBack, Trust,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
 use crate::member::{Ended, MemberError, Notice, give_back_by, say};
 use crate::placed::Placed;
+use crate::store::{Store, hash_file};
 use crate::{Channel, TlsSender};
 use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsLink, TlsReceiver};
 
@@ -834,6 +835,132 @@ struct Keeper {
     ledger: LedgerFile,
     /// The start file's idle time, after which the pool offers a member back.
     idle_seconds: f64,
+    /// Its own member's trust: what it may keep, and hand back.
+    trust: Trust,
+    /// Its store of blobs, if its start file names a state directory.
+    store: Option<Store>,
+    /// The data each live job reads, as handed in at the door. Kept in memory only: a
+    /// coordinator started again has none of it, since the ledger does not carry it yet.
+    data: BTreeMap<String, Data>,
+}
+
+/// The data a job reads, as the coordinator keeps it: each input's items, in order, and the
+/// weights handed in, each by hash.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Data {
+    pub inputs: Vec<(String, Vec<String>)>,
+    pub weights: Vec<String>,
+}
+
+/// Takes in the data a submission hands in, as the door does before the job reaches the pool:
+/// what is kept, or why the submission is refused. `trust` is the coordinator's own member's,
+/// and `store` its store.
+///
+/// A result kept above `trust` is refused, whatever is handed in: the coordinator could not hand
+/// it back. A submission that hands in nothing is taken as before, with no data. One that hands in
+/// anything must hand in all: items for every input, each of the input's `bytes`, and every weight
+/// the graph names either kept already or handed in. An input or a weight handed in is refused if
+/// kept above `trust`, before it is read into the store. Files are read into the store only once
+/// every check that needs no reading has passed; a refusal after that leaves what was read there,
+/// kept by hash, which no job names.
+pub fn hand_in(
+    graph: &Graph,
+    inputs: &[Items],
+    weights: &[String],
+    trust: Trust,
+    store: Option<&Store>,
+) -> Result<Data, DoorRefusal> {
+    let data = |reason: String| DoorRefusal::Data { reason };
+    let above = |what: String, keep: Trust| DoorRefusal::AboveCoordinator {
+        what,
+        keep,
+        coordinator: trust,
+    };
+    // A graph the pool refuses gets the pool's refusal, after this.
+    if let Ok(keeps) = graph.keeps() {
+        for (edge, &keep) in graph.edges.iter().zip(&keeps.edges) {
+            if edge.to.is_none() && keep > trust {
+                return Err(above(format!("the result of `{}`", edge.from), keep));
+            }
+        }
+    }
+    if inputs.is_empty() && weights.is_empty() {
+        return Ok(Data::default());
+    }
+    let store = store.ok_or(DoorRefusal::NoStore)?;
+    for (i, items) in inputs.iter().enumerate() {
+        let Some(input) = graph.inputs.iter().find(|g| g.name == items.input) else {
+            return Err(data(format!("the graph has no input `{}`", items.input)));
+        };
+        if inputs[..i]
+            .iter()
+            .any(|earlier| earlier.input == items.input)
+        {
+            return Err(data(format!("the input `{}` is given twice", items.input)));
+        }
+        if input.keep > trust {
+            return Err(above(format!("the input `{}`", input.name), input.keep));
+        }
+    }
+    for input in &graph.inputs {
+        if !inputs
+            .iter()
+            .any(|i| i.input == input.name && !i.files.is_empty())
+        {
+            return Err(data(format!("the input `{}` has no items", input.name)));
+        }
+    }
+    let named: Vec<&Blob> = graph.parts.iter().flat_map(|p| &p.weights).collect();
+    let mut given: Vec<(&Blob, &str)> = Vec::new();
+    for file in weights {
+        let (hash, _) = hash_file(Path::new(file)).map_err(|e| data(e.to_string()))?;
+        let Some(&blob) = named.iter().find(|b| b.hash == hash) else {
+            return Err(data(format!(
+                "{file}: its hash, {hash}, is no weight the graph names"
+            )));
+        };
+        if blob.keep > trust {
+            return Err(above(format!("the weight {hash}"), blob.keep));
+        }
+        given.push((blob, file));
+    }
+    let mut kept = Data::default();
+    for items in inputs {
+        let input = graph
+            .inputs
+            .iter()
+            .find(|g| g.name == items.input)
+            .expect("checked above");
+        let mut hashes = Vec::new();
+        for (n, file) in items.files.iter().enumerate() {
+            let (_, hash, bytes) = store
+                .put_file(Path::new(file))
+                .map_err(|e| data(e.to_string()))?;
+            if bytes != input.bytes {
+                return Err(data(format!(
+                    "{file}, item {n} of the input `{}`, has {bytes} bytes, and the input's \
+                     items have {}",
+                    input.name, input.bytes
+                )));
+            }
+            hashes.push(hash);
+        }
+        kept.inputs.push((items.input.clone(), hashes));
+    }
+    for (blob, file) in given {
+        store
+            .keep_file(blob, Path::new(file))
+            .map_err(|e| data(format!("{file}: {e}")))?;
+        kept.weights.push(blob.hash.clone());
+    }
+    for blob in named {
+        if store.path(&blob.hash).is_none() {
+            return Err(DoorRefusal::NotHeld {
+                hash: blob.hash.clone(),
+            });
+        }
+    }
+    Ok(kept)
 }
 
 impl Keeper {
@@ -884,22 +1011,48 @@ impl Keeper {
             },
         };
         Ok(Answering::Now(match request {
-            DoorRequest::Submit { graph, stamp } => {
+            DoorRequest::Submit {
+                graph,
+                stamp,
+                inputs,
+                weights,
+            } => {
                 let job = graph.job.name.clone();
+                let data = match hand_in(&graph, &inputs, &weights, self.trust, self.store.as_ref())
+                {
+                    Ok(data) => data,
+                    Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
+                };
                 match self.take(Change::Submit { graph, stamp })? {
-                    Ok(record) => DoorAnswer::Submitted {
-                        record,
-                        arrangement: self
-                            .pool
-                            .arrangement(&job)
-                            .expect("the pool holds a job it took")
-                            .clone(),
-                    },
+                    Ok(record) => {
+                        if data != Data::default() {
+                            say(
+                                &self.name,
+                                format_args!(
+                                    "keeps the job `{job}`'s data: {} items, {} weights handed in",
+                                    data.inputs.iter().map(|(_, h)| h.len()).sum::<usize>(),
+                                    data.weights.len()
+                                ),
+                            );
+                            self.data.insert(job.clone(), data);
+                        }
+                        DoorAnswer::Submitted {
+                            record,
+                            arrangement: self
+                                .pool
+                                .arrangement(&job)
+                                .expect("the pool holds a job it took")
+                                .clone(),
+                        }
+                    }
                     Err(e) => refused(e),
                 }
             }
-            DoorRequest::End { job } => match self.take(Change::End { job })? {
-                Ok(record) => DoorAnswer::Ended { record },
+            DoorRequest::End { job } => match self.take(Change::End { job: job.clone() })? {
+                Ok(record) => {
+                    self.data.remove(&job);
+                    DoorAnswer::Ended { record }
+                }
                 Err(ChangeError::NoJob { job }) => DoorAnswer::Refused {
                     refusal: DoorRefusal::NoJob { job },
                 },
@@ -1094,11 +1247,26 @@ pub(crate) fn run(
             }
         }
     }
+    let store = match &start.state_directory {
+        Some(dir) => {
+            let blobs = Path::new(dir).join("blobs");
+            let store = Store::open(&blobs).map_err(|error| MemberError::Store {
+                path: blobs.display().to_string(),
+                error,
+            })?;
+            say(&name, format_args!("keeps blobs in {}", blobs.display()));
+            Some(store)
+        }
+        None => None,
+    };
     let mut keeper = Keeper {
         name: name.clone(),
         pool,
         ledger,
         idle_seconds: start.idle_seconds,
+        trust: me.trust,
+        store,
+        data: BTreeMap::new(),
     };
     // Its own devices join again, as a member's do: nothing is written for a device the pool holds
     // as offered.
@@ -1535,6 +1703,290 @@ pub(crate) fn run(
 mod tests {
     use super::*;
     use mag_by::Backend;
+
+    /// A directory of its own under the system's temporary directory, removed after.
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let dir =
+                std::env::temp_dir().join(format!("mag-mar-hand-in-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+
+        /// A file of `bytes` in it, by its path.
+        fn file(&self, name: &str, bytes: &[u8]) -> String {
+            let path = self.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path.to_str().unwrap().into()
+        }
+
+        fn store(&self) -> Store {
+            Store::open(self.0.join("blobs")).unwrap()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `numbers`, of items of 8 bytes kept at `input`, into `split`, which holds `weight` if
+    /// given, into `sum`, whose result is released to `release` if given.
+    fn graph(input: Trust, weight: Option<(&[u8], u64, Trust)>, release: Option<Trust>) -> Graph {
+        let weights: Vec<serde_json::Value> = weight
+            .map(|(bytes, n, keep)| {
+                serde_json::json!({
+                    "hash": crate::store::hash_of(bytes), "bytes": n, "keep": keep.to_string()
+                })
+            })
+            .into_iter()
+            .collect();
+        let part = |name: &str, weights: &[serde_json::Value]| {
+            serde_json::json!({
+                "name": name, "unit": { "name": name, "version": 1 }, "mark": "atomic",
+                "step": "item", "memory_bytes": 1024, "weights": weights, "tolerance": "exact"
+            })
+        };
+        let mut result = serde_json::json!({ "from": "sum", "dtype": "f32", "bytes": 4 });
+        if let Some(to) = release {
+            result["release"] = to.to_string().into();
+        }
+        let graph = serde_json::json!({
+            "format": "mag-graph", "version": 2,
+            "job": { "name": "tally", "priority": 1 },
+            "inputs": [{ "name": "numbers", "bytes": 8, "keep": input.to_string() }],
+            "parts": [part("split", &weights), part("sum", &[])],
+            "chains": [],
+            "edges": [
+                { "from": "numbers", "to": "split", "dtype": "f32", "bytes": 8 },
+                { "from": "split", "to": "sum", "dtype": "f32", "bytes": 8 },
+                result
+            ]
+        });
+        Graph::from_json(&graph.to_string()).unwrap()
+    }
+
+    fn items(input: &str, files: &[&str]) -> Items {
+        Items {
+            input: input.into(),
+            files: files.iter().map(|f| f.to_string()).collect(),
+        }
+    }
+
+    fn reason(refused: Result<Data, DoorRefusal>) -> String {
+        match refused {
+            Err(DoorRefusal::Data { reason }) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_submission_handing_in_nothing_is_taken_as_before_with_no_store() {
+        let g = graph(Trust::Site, Some((b"w", 1, Trust::Site)), None);
+        assert_eq!(
+            hand_in(&g, &[], &[], Trust::Owner, None),
+            Ok(Data::default())
+        );
+    }
+
+    #[test]
+    fn a_result_kept_above_the_coordinators_trust_is_refused_unless_released() {
+        let g = graph(Trust::Owner, None, None);
+        assert_eq!(
+            hand_in(&g, &[], &[], Trust::Site, None),
+            Err(DoorRefusal::AboveCoordinator {
+                what: "the result of `sum`".into(),
+                keep: Trust::Owner,
+                coordinator: Trust::Site,
+            })
+        );
+        let released = graph(Trust::Owner, None, Some(Trust::Site));
+        assert_eq!(
+            hand_in(&released, &[], &[], Trust::Site, None),
+            Ok(Data::default())
+        );
+    }
+
+    #[test]
+    fn data_handed_in_is_kept_by_hash_in_order() {
+        let temp = Temp::new("kept");
+        let store = temp.store();
+        let (a, b) = (temp.file("a", b"aaaaaaaa"), temp.file("b", b"bbbbbbbb"));
+        let w = temp.file("w", b"weights");
+        let g = graph(Trust::Site, Some((b"weights", 7, Trust::Site)), None);
+        let data = hand_in(
+            &g,
+            &[items("numbers", &[&b, &a])],
+            &[w],
+            Trust::Site,
+            Some(&store),
+        )
+        .unwrap();
+        let hash = crate::store::hash_of;
+        assert_eq!(
+            data,
+            Data {
+                inputs: vec![("numbers".into(), vec![hash(b"bbbbbbbb"), hash(b"aaaaaaaa")])],
+                weights: vec![hash(b"weights")],
+            }
+        );
+        for h in [hash(b"aaaaaaaa"), hash(b"bbbbbbbb"), hash(b"weights")] {
+            assert!(store.path(&h).is_some(), "{h}");
+        }
+        // The weight kept now: items alone are enough.
+        let a = temp.file("a", b"aaaaaaaa");
+        assert!(
+            hand_in(
+                &g,
+                &[items("numbers", &[&a])],
+                &[],
+                Trust::Site,
+                Some(&store)
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn data_that_does_not_hold_together_with_its_graph_is_refused_and_says_why() {
+        let temp = Temp::new("refused");
+        let store = temp.store();
+        let a = temp.file("a", b"aaaaaaaa");
+        let g = graph(Trust::Site, None, None);
+        let at = |inputs: &[Items], weights: &[String]| {
+            hand_in(&g, inputs, weights, Trust::Site, Some(&store))
+        };
+        assert_eq!(
+            hand_in(&g, &[items("numbers", &[&a])], &[], Trust::Site, None),
+            Err(DoorRefusal::NoStore)
+        );
+        assert_eq!(
+            reason(at(&[items("numbers", &[&a]), items("pixels", &[&a])], &[])),
+            "the graph has no input `pixels`"
+        );
+        assert_eq!(
+            reason(at(&[items("numbers", &[&a]), items("numbers", &[&a])], &[])),
+            "the input `numbers` is given twice"
+        );
+        assert_eq!(
+            reason(at(&[items("numbers", &[])], &[])),
+            "the input `numbers` has no items"
+        );
+        // Weights alone: the input still needs its items.
+        let w = temp.file("w", b"w");
+        let with_weight = graph(Trust::Site, Some((b"w", 1, Trust::Site)), None);
+        assert_eq!(
+            reason(hand_in(
+                &with_weight,
+                &[],
+                std::slice::from_ref(&w),
+                Trust::Site,
+                Some(&store)
+            )),
+            "the input `numbers` has no items"
+        );
+        let short = temp.file("short", b"aaaa");
+        assert_eq!(
+            reason(at(&[items("numbers", &[&a, &short])], &[])),
+            format!(
+                "{short}, item 1 of the input `numbers`, has 4 bytes, and the input's items \
+                 have 8"
+            )
+        );
+        let missing = temp.0.join("missing");
+        let missing = missing.to_str().unwrap();
+        assert!(reason(at(&[items("numbers", &[missing])], &[])).starts_with(missing));
+        assert_eq!(
+            reason(at(&[items("numbers", &[&a])], std::slice::from_ref(&w))),
+            format!(
+                "{w}: its hash, {}, is no weight the graph names",
+                crate::store::hash_of(b"w")
+            )
+        );
+        assert!(
+            reason(at(&[items("numbers", &[&a])], &[missing.to_string()])).starts_with(missing)
+        );
+        // A weight whose bytes are not as many as the graph says.
+        let wrong = graph(Trust::Site, Some((b"w", 2, Trust::Site)), None);
+        assert!(
+            reason(hand_in(
+                &wrong,
+                &[items("numbers", &[&a])],
+                &[w],
+                Trust::Site,
+                Some(&store)
+            ))
+            .contains("has 2 bytes, and 1 were read")
+        );
+    }
+
+    #[test]
+    fn a_weight_neither_kept_nor_handed_in_is_refused() {
+        let temp = Temp::new("not-held");
+        let store = temp.store();
+        let a = temp.file("a", b"aaaaaaaa");
+        let g = graph(Trust::Site, Some((b"absent", 6, Trust::Site)), None);
+        assert_eq!(
+            hand_in(
+                &g,
+                &[items("numbers", &[&a])],
+                &[],
+                Trust::Site,
+                Some(&store)
+            ),
+            Err(DoorRefusal::NotHeld {
+                hash: crate::store::hash_of(b"absent")
+            })
+        );
+    }
+
+    #[test]
+    fn data_kept_above_the_coordinators_trust_is_refused_before_it_is_read_in() {
+        let temp = Temp::new("above");
+        let store = temp.store();
+        let a = temp.file("a", b"aaaaaaaa");
+        let owner = graph(Trust::Owner, None, Some(Trust::Site));
+        assert_eq!(
+            hand_in(
+                &owner,
+                &[items("numbers", &[&a])],
+                &[],
+                Trust::Site,
+                Some(&store)
+            ),
+            Err(DoorRefusal::AboveCoordinator {
+                what: "the input `numbers`".into(),
+                keep: Trust::Owner,
+                coordinator: Trust::Site,
+            })
+        );
+        let w = temp.file("w", b"w");
+        let owners_weight = graph(
+            Trust::Site,
+            Some((b"w", 1, Trust::Owner)),
+            Some(Trust::Site),
+        );
+        assert_eq!(
+            hand_in(
+                &owners_weight,
+                &[items("numbers", &[&a])],
+                &[w],
+                Trust::Site,
+                Some(&store)
+            ),
+            Err(DoorRefusal::AboveCoordinator {
+                what: format!("the weight {}", crate::store::hash_of(b"w")),
+                keep: Trust::Owner,
+                coordinator: Trust::Site,
+            })
+        );
+        // Nothing was read in.
+        assert_eq!(std::fs::read_dir(temp.0.join("blobs")).unwrap().count(), 0);
+    }
 
     #[test]
     fn a_member_answers_where_its_channel_came_from_at_the_port_it_gave() {
