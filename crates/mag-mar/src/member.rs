@@ -603,8 +603,8 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     );
                 }
             }
-            Event::Heard(Control::Placed { jobs, peers }) => {
-                let now = crate::placed::Placed { jobs, peers };
+            Event::Heard(Control::Placed { jobs, peers, blobs }) => {
+                let now = crate::placed::Placed { jobs, peers, blobs };
                 say(
                     &name,
                     format_args!(

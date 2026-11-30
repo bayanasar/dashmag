@@ -1,8 +1,8 @@
 //! The words of a link between two members, written as JSON and read back.
 
 use mag_by::{
-    Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Graph, Member, Offer, Open,
-    Place, Refusal, Tensor, Tolerance, Trust, WIRE_VERSION,
+    Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Graph, Holding, Member,
+    Offer, Open, Place, Refusal, Tensor, Tolerance, Trust, WIRE_VERSION,
 };
 use serde_json::{Value, json};
 
@@ -207,13 +207,23 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
                 member: "server".into(),
                 address: Some("192.0.2.7:7070".into()),
                 serial: "4f0a".into(),
+                trust: Trust::Owner,
             },
             Announced {
                 member: "phone".into(),
                 address: None,
                 serial: "77".into(),
+                trust: Trust::Outside,
             },
         ],
+        blobs: vec![Holding {
+            job: "label".into(),
+            hash: "sha256:00".into(),
+            bytes: 4096,
+            keep: Trust::Site,
+            holder: "server".into(),
+            reader: "laptop".into(),
+        }],
     };
     let written = json!({ "placed": {
         "jobs": [{ "job": "label", "places": [
@@ -222,9 +232,11 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
             "waiting"
         ] }],
         "peers": [
-            { "member": "server", "address": "192.0.2.7:7070", "serial": "4f0a" },
-            { "member": "phone", "serial": "77" }
-        ]
+            { "member": "server", "address": "192.0.2.7:7070", "serial": "4f0a", "trust": "owner" },
+            { "member": "phone", "serial": "77", "trust": "outside" }
+        ],
+        "blobs": [{ "job": "label", "hash": "sha256:00", "bytes": 4096, "keep": "site",
+                    "holder": "server", "reader": "laptop" }]
     } });
     round_trip(&placed, written.clone());
     // Nothing placed, and no one to share it with: said too, when the last job leaves.
@@ -232,17 +244,25 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
         &Control::Placed {
             jobs: vec![],
             peers: vec![],
+            blobs: vec![],
         },
-        json!({ "placed": { "jobs": [], "peers": [] } }),
+        json!({ "placed": { "jobs": [], "peers": [], "blobs": [] } }),
     );
     for bad in [
-        json!({ "placed": { "jobs": [] } }),
-        json!({ "placed": { "jobs": [], "peers": [{ "member": "server" }] } }),
-        json!({ "placed": { "jobs": [], "peers": [
-            { "member": "server", "address": null, "serial": "4f0a" }
+        json!({ "placed": { "jobs": [], "peers": [] } }),
+        json!({ "placed": { "jobs": [], "blobs": [] } }),
+        json!({ "placed": { "jobs": [], "peers": [{ "member": "server" }], "blobs": [] } }),
+        json!({ "placed": { "jobs": [], "blobs": [], "peers": [
+            { "member": "server", "address": null, "serial": "4f0a", "trust": "owner" }
         ] } }),
-        json!({ "placed": { "jobs": [], "peers": [
-            { "member": "server", "serial": "4f0a", "trust": "owner" }
+        json!({ "placed": { "jobs": [], "blobs": [], "peers": [
+            { "member": "server", "serial": "4f0a" }
+        ] } }),
+        json!({ "placed": { "jobs": [], "blobs": [], "peers": [
+            { "member": "server", "serial": "4f0a", "trust": "owner", "keep": "owner" }
+        ] } }),
+        json!({ "placed": { "jobs": [], "peers": [], "blobs": [
+            { "job": "label", "hash": "sha256:00", "bytes": 1, "keep": "site", "holder": "server" }
         ] } }),
     ] {
         assert!(

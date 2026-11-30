@@ -707,41 +707,66 @@ fn answers_at(came_from: Option<SocketAddr>, port: Option<u16>) -> Option<String
 /// its channel, even if nothing is, or when that differs from what it was last told; and keeps
 /// what is placed on the coordinator's own member, `me`, for the channels other members open to
 /// it. The coordinator is announced to each member at the address that member reached it at.
+/// The blobs each part reads are `data`'s, which the coordinator holds.
 fn tell(
     name: &str,
     members: &mut BTreeMap<u64, Attached>,
     pool: &Description,
+    data: &BTreeMap<String, Data>,
     me: &Announced,
     own: &Mutex<Placed>,
 ) {
+    let trust = |member: &str| {
+        pool.members
+            .iter()
+            .find(|m| m.name == member)
+            .map(|m| m.trust)
+    };
     let announced: BTreeMap<String, Announced> = members
         .values()
         .filter(|m| m.joined.is_some())
-        .map(|m| Announced {
-            member: m.peer.member.clone(),
-            address: m.address.clone(),
-            serial: m.peer.serial_hex(),
+        .filter_map(|m| {
+            Some(Announced {
+                member: m.peer.member.clone(),
+                address: m.address.clone(),
+                serial: m.peer.serial_hex(),
+                trust: trust(&m.peer.member)?,
+            })
         })
         .chain(std::iter::once(me.clone()))
         .map(|a| (a.member.clone(), a))
         .collect();
     let announce = |member: &str| announced.get(member).cloned();
-    *own.lock().unwrap_or_else(|e| e.into_inner()) = Placed::of(&me.member, pool, announce);
+    let reads = |job: &str, part: usize| {
+        data.get(job)
+            .and_then(|d| d.reads.get(part))
+            .cloned()
+            .unwrap_or_default()
+    };
+    *own.lock().unwrap_or_else(|e| e.into_inner()) =
+        Placed::of(&me.member, pool, announce, reads, &me.member);
     for m in members.values_mut().filter(|m| m.joined.is_some()) {
         let reached = m.reached.map(|a| a.to_string());
-        let placed = Placed::of(&m.peer.member, pool, |member: &str| {
-            let mut a = announce(member)?;
-            if a.member == me.member {
-                a.address = reached.clone().or(a.address);
-            }
-            Some(a)
-        });
+        let placed = Placed::of(
+            &m.peer.member,
+            pool,
+            |member: &str| {
+                let mut a = announce(member)?;
+                if a.member == me.member {
+                    a.address = reached.clone().or(a.address);
+                }
+                Some(a)
+            },
+            reads,
+            &me.member,
+        );
         if m.told.as_ref() == Some(&placed) {
             continue;
         }
         let word = Control::Placed {
             jobs: placed.jobs.clone(),
             peers: placed.peers.clone(),
+            blobs: placed.blobs.clone(),
         };
         match m.sending.as_mut().map(|s| s.send_word(&word)) {
             Some(Ok(())) => {
@@ -845,11 +870,13 @@ struct Keeper {
 }
 
 /// The data a job reads, as the coordinator keeps it: each input's items, in order, and the
-/// weights handed in, each by hash.
+/// weights handed in, each by hash; and the blobs each part reads, by the part's index in the
+/// graph: its weights, and the items of each input with an edge into it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Data {
     pub inputs: Vec<(String, Vec<String>)>,
     pub weights: Vec<String>,
+    pub reads: Vec<Vec<Blob>>,
 }
 
 /// Takes in the data a submission hands in, as the door does before the job reaches the pool:
@@ -960,6 +987,35 @@ pub fn hand_in(
             });
         }
     }
+    kept.reads = graph
+        .parts
+        .iter()
+        .map(|part| {
+            let mut reads = part.weights.clone();
+            for edge in graph
+                .edges
+                .iter()
+                .filter(|e| e.to.as_ref() == Some(&part.name))
+            {
+                let Some(input) = graph.inputs.iter().find(|i| i.name == edge.from) else {
+                    continue;
+                };
+                let (_, hashes) = kept
+                    .inputs
+                    .iter()
+                    .find(|(name, _)| *name == input.name)
+                    .expect("every input has its items");
+                reads.extend(hashes.iter().map(|hash| Blob {
+                    hash: hash.clone(),
+                    bytes: input.bytes,
+                    keep: input.keep,
+                }));
+            }
+            reads.sort_by(|a, b| a.hash.cmp(&b.hash));
+            reads.dedup_by(|a, b| a.hash == b.hash);
+            reads
+        })
+        .collect();
     Ok(kept)
 }
 
@@ -1324,6 +1380,7 @@ pub(crate) fn run(
         member: name.clone(),
         address: link.local_addr().map(|a| a.to_string()),
         serial: link.credentials().identity().serial_hex(),
+        trust: me.trust,
     };
     let own = Arc::new(Mutex::new(Placed::default()));
     take(link, name.clone(), events_tx, own.clone());
@@ -1338,6 +1395,7 @@ pub(crate) fn run(
             &name,
             &mut members,
             &keeper.pool.describe(),
+            &keeper.data,
             &me_announced,
             &own,
         );
@@ -1832,6 +1890,25 @@ mod tests {
             Data {
                 inputs: vec![("numbers".into(), vec![hash(b"bbbbbbbb"), hash(b"aaaaaaaa")])],
                 weights: vec![hash(b"weights")],
+                // `split` reads its weight and the input's items, by hash; `sum` reads nothing
+                // the coordinator holds.
+                reads: vec![
+                    {
+                        let blob = |bytes: &[u8], n| Blob {
+                            hash: hash(bytes),
+                            bytes: n,
+                            keep: Trust::Site,
+                        };
+                        let mut split = vec![
+                            blob(b"weights", 7),
+                            blob(b"aaaaaaaa", 8),
+                            blob(b"bbbbbbbb", 8),
+                        ];
+                        split.sort_by(|a, b| a.hash.cmp(&b.hash));
+                        split
+                    },
+                    vec![],
+                ],
             }
         );
         for h in [hash(b"aaaaaaaa"), hash(b"bbbbbbbb"), hash(b"weights")] {

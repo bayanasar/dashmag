@@ -87,14 +87,15 @@ the files kept in [`tests/v1`](tests/v1) show:
   by need, and the member answers `Control::GaveBack` once it offers the device no longer. And
   after each join, and whenever what is placed on a member changes, the coordinator says
   `Control::Placed`: every job with a part on its devices, as `Arrangement`s, and the members
-  holding those jobs' other parts, each `Announced` with where it answers and the serial of the
-  certificate it joined on. Where a member answers is the address its control channel came from,
-  with the port its join gave, since a `listen` on every interface names no address another
-  member could dial; the coordinator is announced to each member where that member reached it. A
-  member whose start file gives a peer an address dials that one, as the host wrote it. The
-  version went to 2 with the join's port and `Placed`: a member and a coordinator of
-  different versions close their channels as they open. With the `graph` feature they are
-  JSON, as the files' words are.
+  holding those jobs' other parts, each `Announced` with where it answers, the serial of the
+  certificate it joined on and its trust; and, as `Holding`s, the blobs its parts read with the
+  member holding each, and the blobs it holds with the member whose part reads each. Where a member
+  answers is the address its control channel came from, with the port its join gave, since a
+  `listen` on every interface names no address another member could dial; the coordinator is
+  announced to each member where that member reached it. A member whose start file gives a peer an
+  address dials that one, as the host wrote it. The version went to 2 with the join's port and
+  `Placed`: a member and a coordinator of different versions close their channels as they open. With
+  the `graph` feature they are JSON, as the files' words are.
 - The words of the door, the coordinator's local socket, where a command run on its machine
   asks the pool: a `DoorRequest`, to submit a graph with its stamp and, as files on the
   coordinator's machine, the data it reads (each input's `Items` in order, and weights' files),

@@ -76,7 +76,7 @@ pub use json::{PoolFileError, ReadError, StartFileError, graph_schema, pool_sche
 pub use keep::{Keeps, Trust};
 #[cfg(feature = "graph")]
 pub use ledger::{LedgerError, ReadLedger, ledger_schema};
-pub use link::{Announced, CONTROL, Control, Open, Tensor, WIRE_VERSION};
+pub use link::{Announced, CONTROL, Control, Holding, Open, Tensor, WIRE_VERSION};
 pub use pool::{
     Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Format, Held,
     LEDGER_FORMAT, LEDGER_VERSION, Ledger, Member, Move, Offer, POOL_FORMAT, POOL_VERSION, Place,

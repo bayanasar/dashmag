@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "graph")]
 use crate::graph::present;
-use crate::{Arrangement, DeviceId, Dtype, Member, Offer};
+use crate::{Arrangement, DeviceId, Dtype, Member, Offer, Trust};
 
 /// The version of the words members send each other on a link. Its own, apart from each file's
 /// version and from the crate's.
@@ -133,10 +133,33 @@ pub enum Control {
     /// nothing here, and a member not in `peers` may open no job's channel to this one. So a
     /// member that joins again holds nothing it was told on a channel before, unless it is said
     /// again.
+    ///
+    /// `blobs` are the blobs this member's parts read that another member holds, each with its
+    /// holder, and the blobs this member holds that another member's parts read, each with its
+    /// reader: the reader fetches each from the holder on the job's channel, and the holder gives
+    /// it only to a reader that `blobs` names, announced at the blob's `keep` or above.
     Placed {
         jobs: Vec<Arrangement>,
         peers: Vec<Announced>,
+        blobs: Vec<Holding>,
     },
+}
+
+/// A blob a part reads, as the coordinator says where it is: the job, the blob, the member that
+/// holds it, and the member whose part reads it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Holding {
+    pub job: String,
+    pub hash: String,
+    pub bytes: u64,
+    pub keep: Trust,
+    pub holder: String,
+    pub reader: String,
 }
 
 /// A member the coordinator announces to another, as sharing a job with it: where it answers, if
@@ -167,4 +190,7 @@ pub struct Announced {
     pub address: Option<String>,
     /// Its certificate's serial, in hexadecimal.
     pub serial: String,
+    /// Its trust, as the pool holds it: a holder gives it a blob only at the blob's `keep` or
+    /// above.
+    pub trust: Trust,
 }

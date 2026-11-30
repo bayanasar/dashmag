@@ -3,10 +3,12 @@
 //!
 //! The coordinator works out, for each member, every job with a part on that member's devices and
 //! the other members that hold that job's parts ([`Placed::of`]), and says it whenever it
-//! changes. A member takes a channel for a job only from a member the coordinator announced as
-//! holding a part of that job, on the certificate it joined on ([`Placed::may_open`]): a channel
-//! for a job not placed here, from a member that holds none of its parts, or on another
-//! certificate of that member, is refused, whatever the dialling end says.
+//! changes. With it, the blobs that member's parts read and who holds them, and the blobs it holds
+//! and whose parts read them: the coordinator, holding a job's data, takes the channels of the
+//! job's readers though it runs no part of it. A member takes a channel for a job only from a
+//! member the coordinator announced as holding a part of that job, on the certificate it joined on
+//! ([`Placed::may_open`]): a channel for a job not placed here, from a member that holds none of
+//! its parts, or on another certificate of that member, is refused, whatever the dialling end says.
 //!
 //! No part runs yet, so a channel taken is closed at once ([`answer`]): the dialling end finds it
 //! closed, where it finds a refused one cut short.
@@ -16,45 +18,85 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mag_by::{Announced, Arrangement, CONTROL, Description, Place};
+use mag_by::{Announced, Arrangement, Blob, CONTROL, Description, DeviceId, Holding, Place};
 
 use crate::member::say;
 use crate::{ChannelEnd, Identity, Link, LinkError, Sender, TlsChannel, TlsLink};
 
-/// What is placed on one member: every job with a part on its devices, where each part of it is,
-/// and the other members that hold those jobs' parts, as far as the coordinator can announce
-/// them.
+/// What is placed on one member: every job with a part on its devices or a blob it holds for
+/// one, where each part of it is, the other members that hold those jobs' parts or the blobs its
+/// parts read, as far as the coordinator can announce them, and those blobs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Placed {
     pub jobs: Vec<Arrangement>,
     pub peers: Vec<Announced>,
+    /// The blobs its parts read that `holder` holds, and those it holds that others' parts read.
+    pub blobs: Vec<Holding>,
 }
 
 impl Placed {
     /// What is placed on `member` in `pool`. `announce` gives the members the coordinator can
-    /// announce, where each answers and the serial it joined on; a member that holds a part but
-    /// is not attached now (gone, within its grace) is left out of `peers` until it joins again.
+    /// announce, where each answers, the serial it joined on and its trust; a member that holds a
+    /// part but is not attached now (gone, within its grace) is left out of `peers` until it
+    /// joins again. `reads` gives the blobs a job's part reads, by the part's index in the graph,
+    /// and `holder` is the member that holds them all, the coordinator: a part on it reads them
+    /// where they are, and needs no `Holding`.
     pub fn of(
         member: &str,
         pool: &Description,
         announce: impl Fn(&str) -> Option<Announced>,
+        reads: impl Fn(&str, usize) -> Vec<Blob>,
+        holder: &str,
     ) -> Placed {
+        let mut blobs = Vec::new();
+        for arrangement in pool.jobs.iter().map(|held| &held.arrangement) {
+            for (part, place) in arrangement.places.iter().enumerate() {
+                let mut readers: Vec<&str> = devices(place).map(|d| d.member.as_str()).collect();
+                // A member holding two copies is told once: `blobs` is deduplicated below.
+                readers.retain(|r| *r != holder && (*r == member || holder == member));
+                if readers.is_empty() {
+                    continue;
+                }
+                for blob in reads(&arrangement.job, part) {
+                    for reader in &readers {
+                        blobs.push(Holding {
+                            job: arrangement.job.clone(),
+                            hash: blob.hash.clone(),
+                            bytes: blob.bytes,
+                            keep: blob.keep,
+                            holder: holder.into(),
+                            reader: (*reader).into(),
+                        });
+                    }
+                }
+            }
+        }
+        blobs.sort();
+        blobs.dedup();
         let jobs: Vec<Arrangement> = pool
             .jobs
             .iter()
             .map(|held| &held.arrangement)
-            .filter(|a| holders(a).any(|m| m == member))
+            .filter(|a| {
+                holders(a).any(|m| m == member)
+                    || blobs.iter().any(|b| b.job == a.job && b.holder == member)
+            })
             .cloned()
             .collect();
         let mut others: Vec<&str> = jobs
             .iter()
             .flat_map(holders)
+            .chain(
+                blobs
+                    .iter()
+                    .flat_map(|b| [b.holder.as_str(), b.reader.as_str()]),
+            )
             .filter(|m| *m != member)
             .collect();
         others.sort_unstable();
         others.dedup();
         let peers = others.into_iter().filter_map(announce).collect();
-        Placed { jobs, peers }
+        Placed { jobs, peers, blobs }
     }
 
     /// Whether `peer` may open a channel for `job` to this member: the job is placed here, the
@@ -83,14 +125,21 @@ impl Placed {
 
 /// The members that hold a part of a job, a member once for each part or copy it holds.
 fn holders(arrangement: &Arrangement) -> impl Iterator<Item = &str> {
-    arrangement.places.iter().flat_map(|place| {
-        let devices = match place {
-            Place::Waiting => &[][..],
-            Place::On(device) => std::slice::from_ref(device),
-            Place::Copies(devices) => devices.as_slice(),
-        };
-        devices.iter().map(|d| d.member.as_str())
-    })
+    arrangement
+        .places
+        .iter()
+        .flat_map(devices)
+        .map(|d| d.member.as_str())
+}
+
+/// The devices a part is on: none while it waits.
+fn devices(place: &Place) -> impl Iterator<Item = &DeviceId> {
+    match place {
+        Place::Waiting => &[][..],
+        Place::On(device) => std::slice::from_ref(device),
+        Place::Copies(devices) => devices.as_slice(),
+    }
+    .iter()
 }
 
 /// Why a channel another member opened is not taken.
@@ -183,4 +232,153 @@ pub(crate) fn serve(link: Arc<TlsLink>, name: String, placed: Arc<Mutex<Placed>>
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mag_by::{Held, Trust};
+
+    fn device(member: &str, index: u32) -> DeviceId {
+        DeviceId {
+            member: member.into(),
+            index,
+        }
+    }
+
+    /// A pool holding the job `tally`, its parts at `places`.
+    fn pool(places: Vec<Place>) -> Description {
+        Description {
+            at: 0.0,
+            members: vec![],
+            offers: vec![],
+            jobs: vec![Held {
+                arrangement: Arrangement {
+                    job: "tally".into(),
+                    places,
+                },
+                priority: 1,
+                waited_seconds: 0.0,
+            }],
+            formats: vec![],
+        }
+    }
+
+    fn announce(member: &str) -> Option<Announced> {
+        Some(Announced {
+            member: member.into(),
+            address: None,
+            serial: "01".into(),
+            trust: Trust::Site,
+        })
+    }
+
+    fn blob(hash: &str) -> Blob {
+        Blob {
+            hash: hash.into(),
+            bytes: 8,
+            keep: Trust::Site,
+        }
+    }
+
+    /// Part 0 reads `w` and `x`; part 1 reads nothing the coordinator holds.
+    fn reads(job: &str, part: usize) -> Vec<Blob> {
+        match (job, part) {
+            ("tally", 0) => vec![blob("w"), blob("x")],
+            _ => vec![],
+        }
+    }
+
+    fn holding(hash: &str, reader: &str) -> Holding {
+        Holding {
+            job: "tally".into(),
+            hash: hash.into(),
+            bytes: 8,
+            keep: Trust::Site,
+            holder: "workstation".into(),
+            reader: reader.into(),
+        }
+    }
+
+    fn names(placed: &Placed) -> Vec<&str> {
+        placed.peers.iter().map(|p| p.member.as_str()).collect()
+    }
+
+    #[test]
+    fn a_reader_is_told_the_blobs_its_parts_read_and_their_holder() {
+        let pool = pool(vec![
+            Place::Copies(vec![device("laptop", 0), device("server", 0)]),
+            Place::On(device("server", 1)),
+        ]);
+        let laptop = Placed::of("laptop", &pool, announce, reads, "workstation");
+        assert_eq!(
+            laptop.blobs,
+            [holding("w", "laptop"), holding("x", "laptop")]
+        );
+        // The holder among its peers, so that it may dial it; the other copy's member too.
+        assert_eq!(names(&laptop), ["server", "workstation"]);
+        assert_eq!(laptop.jobs.len(), 1);
+    }
+
+    #[test]
+    fn the_holder_is_told_each_reader_and_takes_their_channels_though_it_runs_no_part() {
+        let pool = pool(vec![
+            Place::Copies(vec![device("laptop", 0), device("server", 0)]),
+            Place::On(device("server", 1)),
+        ]);
+        let holder = Placed::of("workstation", &pool, announce, reads, "workstation");
+        assert_eq!(
+            holder.blobs,
+            [
+                holding("w", "laptop"),
+                holding("w", "server"),
+                holding("x", "laptop"),
+                holding("x", "server"),
+            ]
+        );
+        assert_eq!(holder.jobs.len(), 1);
+        assert_eq!(names(&holder), ["laptop", "server"]);
+        let laptop = Identity {
+            member: "laptop".into(),
+            serial: vec![1],
+        };
+        assert_eq!(holder.may_open(&laptop, "tally"), Ok(()));
+        let phone = Identity {
+            member: "phone".into(),
+            serial: vec![1],
+        };
+        assert_eq!(holder.may_open(&phone, "tally"), Err(NotTaken::HoldsNoPart));
+        // With nothing read, the holder has no part in the job, and takes none of its channels.
+        let nothing = Placed::of("workstation", &pool, announce, |_, _| vec![], "workstation");
+        assert!(nothing.jobs.is_empty() && nothing.blobs.is_empty());
+        assert_eq!(nothing.may_open(&laptop, "tally"), Err(NotTaken::NotPlaced));
+    }
+
+    #[test]
+    fn a_part_on_the_holder_or_waiting_reads_nothing_from_another_member() {
+        let on_holder = pool(vec![
+            Place::On(device("workstation", 0)),
+            Place::On(device("laptop", 0)),
+        ]);
+        for member in ["workstation", "laptop"] {
+            let placed = Placed::of(member, &on_holder, announce, reads, "workstation");
+            assert!(placed.blobs.is_empty(), "{member}: {:?}", placed.blobs);
+        }
+        let waiting = pool(vec![Place::Waiting, Place::On(device("laptop", 0))]);
+        let holder = Placed::of("workstation", &waiting, announce, reads, "workstation");
+        assert!(holder.blobs.is_empty() && holder.jobs.is_empty());
+        // A member that reads nothing is told none of another's blobs.
+        let server = Placed::of(
+            "server",
+            &pool(vec![
+                Place::On(device("laptop", 0)),
+                Place::On(device("server", 0)),
+            ]),
+            announce,
+            reads,
+            "workstation",
+        );
+        assert!(server.blobs.is_empty());
+        assert_eq!(names(&server), ["laptop"]);
+    }
 }

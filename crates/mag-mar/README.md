@@ -70,12 +70,15 @@ start file (`mag-by`'s `Start`):
   join, even if nothing is placed, and whenever it changes, the coordinator says
   `mag_by::Control::Placed`: every job with a part on this member's devices, where each part is,
   and the members holding those jobs' other parts, each with where it answers and the serial of
-  the certificate it joined on. So a member that joins again keeps nothing of a job ended while it
-  was away. A channel another member opens for a job is taken only if the job is placed here,
+  the certificate it joined on, and its trust; and the blobs its parts read, each with the member
+  holding it, which is the coordinator for the data handed in at the door. The coordinator is told,
+  for the blobs it holds, which member's part reads each, and takes that member's channel for the
+  job though it holds no part of it. So a member that joins again keeps nothing of a job ended while
+  it was away. A channel another member opens for a job is taken only if the job is placed here,
   that member holds a part of it, and it opened the channel on the certificate it joined on; any
   other is refused, cut short as it opens, and so is a control channel to a member that does not
-  coordinate. No part runs yet, so a channel taken is closed at once. What it was told stands
-  while the coordinator cannot be reached.
+  coordinate. No part runs yet, so a channel taken is closed at once. What it was told stands while
+  the coordinator cannot be reached.
 - **On SIGTERM it gives back.** It says `mag_by::Control::Leave`, closes its way of the control
   channel, and waits for the coordinator to close the other way, the sign that the leaving is
   recorded. A close of its own way that fails, as when the coordinator has closed both ways
@@ -391,46 +394,44 @@ already there left as it is; and, on Linux, a leave whose ledger line cannot be 
 acknowledged. What is placed: a job of two parts pinned to two members, each told the job and the
 other, where it answers and its certificate's serial, and told nothing is placed once the job
 ends; a coordinator and a member listening on every interface, each announced at the address the
-other member reached or came from; a member that joins again told the job again, and told
-nothing is placed once the job ended while it was away; a member program taking a job's channel
-from the other member placed with it on the certificate it joined on, and refusing a job not
-placed there, another certificate of the same member, a member holding no part, and a control
-channel; a member that left refused on the same certificate and taken on a
-new one. And it runs the door, the command as a process of its own against the coordinator
-with members joined: the status before, a job submitted with its stamp, placed, and in the ledger
-as the command has its answer, the status showing it, its end in the ledger as it is answered, and
-the ledger replayed to the status the door gave last; a socket of mode 0600 only; a job that waits,
-with exit 3; a second job of one name, a stamp of ceiling 0 and the end of a job the pool does not
-hold refused, with exit 4, and nothing written; a line that is no request, and one longer than
-the door reads, answered as unreadable;
-six submissions at once while two members join, every line whole and the ledger replayed to the
-same lines; the command with no coordinator failing at once, with exit 5, at a path with nothing
-and at a socket no one answers; an argument other than `door` refused, with exit 2; a second
-coordinator at the door refused, by its lock with the socket moved away, and by the socket
-answering with the lock removed, its ledger not begun; a door a killed coordinator left
-replaced; something other than a socket at the path refused and left; a path one byte longer
-than a socket can be bound at refused before anything is made, and one of exactly the longest
-served; on Linux, a submission
-whose ledger line cannot be written never answered; and the status's asks, with an idle time of
-0: before any job, no device wanted and both members offered back, never the coordinator; a job
-pinned to CUDA, which no member offers, asking for a CUDA device of its memory, of a member
-trusted at `owner` as its input is kept, meeting its tolerance class and computing its edges'
-dtype; a job placed taking its member out of those offered back; and the ledger replayed to the
-same asks. And taking a device back by need at the door: any device, with a job placed, the
-laptop's, holding nothing and offering least memory, its leave in the ledger as the record the
-door answers with, the laptop told and saying it gave it back before the deadline, and staying a
-member with no device until SIGTERM, when no second leave is written; a device of 16 GiB, the
-server's first, which holds the job, at no loss, the job placed again on its second; the ledger
-replayed to the devices the door shows; a need of a backend no device has, and one no member
-can meet in 1 s, refused with exit 4 and the devices too slow, and nothing written; a take-back
-by name, of a device or a member, refused; a kind or a time the command cannot read refused with
-exit 2; with no other member, the coordinator's own device given up, and not recorded again on
-its notice; a member told that says nothing, the leave in the ledger as it is told and the door
-answered at the 2 s deadline, not given back, its late word only noted; a member told that
-leaves instead, answered as given back at once, with its other device's leave and not the first
-again; of two devices holding nothing, a member's larger one given up before the coordinator's
-smaller one; and, against a stand-in coordinator, a member told to give back another member's
-device giving back nothing for it, and only its own.
+other member reached or came from; a member that joins again told the job again, and told nothing is
+placed once the job ended while it was away; a member whose part reads the items handed in told
+each, with the coordinator as holder and among its peers at its trust; a member program taking a
+job's channel from the other member placed with it on the certificate it joined on, and refusing a
+job not placed there, another certificate of the same member, a member holding no part, and a
+control channel; a member that left refused on the same certificate and taken on a new one. And it
+runs the door, the command as a process of its own against the coordinator with members joined: the
+status before, a job submitted with its stamp, placed, and in the ledger as the command has its
+answer, the status showing it, its end in the ledger as it is answered, and the ledger replayed to
+the status the door gave last; a socket of mode 0600 only; a job that waits, with exit 3; a second
+job of one name, a stamp of ceiling 0 and the end of a job the pool does not hold refused, with exit
+4, and nothing written; a line that is no request, and one longer than the door reads, answered as
+unreadable; six submissions at once while two members join, every line whole and the ledger replayed
+to the same lines; the command with no coordinator failing at once, with exit 5, at a path with
+nothing and at a socket no one answers; an argument other than `door` refused, with exit 2; a second
+coordinator at the door refused, by its lock with the socket moved away, and by the socket answering
+with the lock removed, its ledger not begun; a door a killed coordinator left replaced; something
+other than a socket at the path refused and left; a path one byte longer than a socket can be bound
+at refused before anything is made, and one of exactly the longest served; on Linux, a submission
+whose ledger line cannot be written never answered; and the status's asks, with an idle time of 0:
+before any job, no device wanted and both members offered back, never the coordinator; a job pinned
+to CUDA, which no member offers, asking for a CUDA device of its memory, of a member trusted at
+`owner` as its input is kept, meeting its tolerance class and computing its edges' dtype; a job
+placed taking its member out of those offered back; and the ledger replayed to the same asks. And
+taking a device back by need at the door: any device, with a job placed, the laptop's, holding
+nothing and offering least memory, its leave in the ledger as the record the door answers with, the
+laptop told and saying it gave it back before the deadline, and staying a member with no device
+until SIGTERM, when no second leave is written; a device of 16 GiB, the server's first, which holds
+the job, at no loss, the job placed again on its second; the ledger replayed to the devices the door
+shows; a need of a backend no device has, and one no member can meet in 1 s, refused with exit 4 and
+the devices too slow, and nothing written; a take-back by name, of a device or a member, refused; a
+kind or a time the command cannot read refused with exit 2; with no other member, the coordinator's
+own device given up, and not recorded again on its notice; a member told that says nothing, the
+leave in the ledger as it is told and the door answered at the 2 s deadline, not given back, its
+late word only noted; a member told that leaves instead, answered as given back at once, with its
+other device's leave and not the first again; of two devices holding nothing, a member's larger one
+given up before the coordinator's smaller one; and, against a stand-in coordinator, a member told to
+give back another member's device giving back nothing for it, and only its own.
 
 And a coordinator that stops and is started again. Killed (SIGKILL) with two members joined
 and a job placed: the members run on and dial again, the door answers no one meanwhile (exit

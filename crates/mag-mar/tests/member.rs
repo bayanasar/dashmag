@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use mag_by::{
     Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
-    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Ledger, Member, Offer, Peer, Place, Record, Start,
-    Tolerance, Trust,
+    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Holding, Ledger, Member, Offer, Peer, Place,
+    Record, Start, Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
 use mag_mar::{ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
@@ -858,6 +858,7 @@ fn join_as(pool: &Pool, member: &str, at: &str, word: &Control) -> mag_mar::TlsC
 const NOTHING_PLACED: Control = Control::Placed {
     jobs: vec![],
     peers: vec![],
+    blobs: vec![],
 };
 
 /// What a join the coordinator takes hears next: `Joined`, then `placed`, which it is told after
@@ -2671,7 +2672,9 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
                 member: "laptop".into(),
                 address: None,
                 serial: laptop_serial,
+                trust: Trust::Site,
             }],
+            blobs: vec![],
         }
     );
     assert_eq!(
@@ -2682,7 +2685,9 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
                 member: "server".into(),
                 address: Some("127.0.0.1:7070".into()),
                 serial: server_serial,
+                trust: Trust::Owner,
             }],
+            blobs: vec![],
         }
     );
     coordinating.says("tells `server` what is placed on it: 1 jobs, shared with `laptop`");
@@ -2772,6 +2777,60 @@ fn a_jobs_data_handed_in_at_the_door_is_kept_by_the_coordinator_by_hash() {
     }
 }
 
+#[test]
+fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
+    let pool = Pool::new("told-holder");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (_coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let on_laptop = pool.credentials("laptop");
+    let mut laptop = join_on(
+        on_laptop,
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let (a, b) = (pool.dir.join("a"), pool.dir.join("b"));
+    std::fs::write(&a, vec![1; 4096]).unwrap();
+    std::fs::write(&b, vec![2; 4096]).unwrap();
+    // `split` on the laptop reads the items; `sum`, on the coordinator, reads nothing from it.
+    let graph = two_parts_on(&pool, "two", ["laptop", "workstation"]);
+    let taken = door(
+        &start,
+        &[
+            "submit",
+            path(&graph),
+            "--item",
+            "numbers",
+            path(&a),
+            "--item",
+            "numbers",
+            path(&b),
+        ],
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let holding = |bytes: &[u8]| Holding {
+        job: "two".into(),
+        hash: mag_mar::store::hash_of(bytes),
+        bytes: 4096,
+        keep: Trust::Site,
+        holder: "workstation".into(),
+        reader: "laptop".into(),
+    };
+    let mut expected = vec![holding(&[1; 4096]), holding(&[2; 4096])];
+    expected.sort();
+    match laptop.recv_word::<Control>().unwrap() {
+        Control::Placed { jobs, peers, blobs } => {
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(blobs, expected);
+            assert_eq!(peers.len(), 1, "{peers:?}");
+            assert_eq!(peers[0].member, "workstation");
+            assert_eq!(peers[0].trust, Trust::Owner);
+            assert_eq!(peers[0].address.as_deref(), Some(at.as_str()));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The address `answers at` in `program`'s output gave.
 fn answers_at(program: &mut Program) -> SocketAddr {
     let line = program.says("answers at ");
@@ -2844,7 +2903,7 @@ fn a_member_that_joins_again_is_told_what_is_placed_on_it_even_if_nothing_is() {
     assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
     // What the laptop is told: the job, and the server among its peers or not.
     let mut told_laptop = |with_server: bool| match laptop.recv_word::<Control>().unwrap() {
-        Control::Placed { jobs, peers } => {
+        Control::Placed { jobs, peers, .. } => {
             assert_eq!(jobs.len(), 1, "{jobs:?}");
             let named: Vec<&str> = peers.iter().map(|p| p.member.as_str()).collect();
             let want: &[&str] = if with_server { &["server"] } else { &[] };
