@@ -183,3 +183,34 @@ fn the_running_statistics_and_dropout_reach_the_weights() {
         "dropout changes what the heads learn"
     );
 }
+
+/// The recipe's weight decay reaches the optimiser: AdamW scales each parameter by `1 - lr *
+/// weight_decay` before its update, so at a decay large enough to stand out over four steps the
+/// backbone's weights come out smaller than a run without decay leaves them. Adam's update moves
+/// each by about the learning rate whatever the gradient's size, too little to close the gap; a
+/// loop that left the decay out of its optimiser trains both runs alike.
+#[test]
+fn the_recipes_weight_decay_shrinks_the_weights() {
+    let targets: Vec<[i64; 2]> = (0..8).map(|i| [i % 3, i % 2]).collect();
+    let mut norms = Vec::new();
+    for weight_decay in [0.0, 100.0] {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("decay-{weight_decay}"));
+        let mut run = run_in(&dir, &targets, 4);
+        run.recipe.weight_decay = weight_decay;
+        train::train(&run).unwrap();
+        let squares: f64 = tensors(&epoch_dir(&run.out, 1).join("model.safetensors"))
+            .iter()
+            .filter(|t| t.0.starts_with("features.") && t.0.ends_with(".weight"))
+            .flat_map(|t| {
+                t.3.chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            })
+            .map(|v| f64::from(v) * f64::from(v))
+            .sum();
+        norms.push(squares);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    let ratio = norms[1] / norms[0];
+    println!("the backbone's squared norm with decay over without: {ratio}");
+    assert!(ratio < 0.98, "decay shrinks the weights: ratio {ratio}");
+}
