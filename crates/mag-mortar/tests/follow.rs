@@ -21,6 +21,7 @@ fn submit(graph: Graph) -> Change {
     Change::Submit {
         graph,
         stamp: Stamp::default(),
+        items: vec![],
     }
 }
 
@@ -141,6 +142,7 @@ fn a_job_this_version_refuses_is_left_out_and_returned_with_why() {
                 priority_ceiling: Some(0),
                 ..Stamp::default()
             },
+            items: vec![],
         },
         record: old.entries.last().unwrap().record.clone(),
     });

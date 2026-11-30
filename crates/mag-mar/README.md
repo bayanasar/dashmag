@@ -247,10 +247,10 @@ machine, with the coordinator's start file, asks the pool there:
     directory. A submission that hands in anything must hand in all: items for every input, and
     every weight kept already or handed in. A result kept above the coordinator's own member's
     trust is refused, since the coordinator could not hand it back; so is an input or a weight
-    handed in above it, before it is read. What is kept for a job, each item and weight by hash,
-    is held in the coordinator's memory until the job ends: a coordinator started again has none
-    of it, since the ledger does not carry it yet. A submission that hands in nothing is placed as
-    before; running its parts will need its data.
+    handed in above it, before it is read. Each input's items, by hash, are in the ledger with the
+    job's arrival (ledger version 3), so a coordinator started again on its ledger and its state
+    directory knows them, and tells the members whose parts read them where they are. A
+    submission that hands in nothing is placed as before; running its parts will need its data.
   - **`end`** ends a job by its name: `Change::End`, written and synced before it is answered,
     with the loop's record. A job the pool does not hold is refused, rather than written as the
     end of nothing.
@@ -451,30 +451,33 @@ member's larger one given up before the coordinator's smaller one; and, against 
 coordinator, a member told to give back another member's device giving back nothing for it, and only
 its own.
 
-And a coordinator that stops and is started again. Killed (SIGKILL) with two members joined
-and a job placed: the members run on and dial again, the door answers no one meanwhile (exit
-5), and the coordinator started again on the same ledger and address replays its four entries,
-the members join again within their grace, nothing is written, and the door's status is the
-pool as it was before, the job where it was; the ledger then goes on, and replays to the same
-lines. A last line cut short is dropped and said, the file cut back to its whole lines, and the
-next line follows them. A ledger whose header says another version wrote it is kept beside its
-place as `.1`, and a new ledger of this version follows it, the members and devices as they were
-and the job held submitted again, placed where it was, the ended one not, the members joining
-again with nothing written; started again on that, it replays it. A ledger of this version that
-does not replay, a submission written twice, is refused with the entry, and left as it is; so
-are a file that is no ledger, an empty one, a header cut short and lines that are not text. A
-second coordinator on a ledger another one writes, at another door, is refused. Started again
-with a device of its own offered otherwise and one new, it records both, and a member that does
-not come back is recorded as left at the end of its grace, counted from when the ledger was
-taken up. A member whose channel is cut joins again within its grace and keeps its device with
-nothing written, even past the end of the grace it had; back with another device in place of
-its first, the first leaves and the other joins; gone past its grace, its leave is recorded at
-its end, 5 s, and not before. A member killed is recorded as left only then. On Linux, with the
-coordinator's files held by `prlimit` to its ledger's header, a join is never told `Joined`,
-and the coordinator exits 3. Against a stand-in coordinator, a member whose channel is cut,
-before `Joined` or after it, dials again within 2 s and joins again with the same offers, and
-one whose join is closed without `Joined` dials no more, and exits 0 at once on SIGTERM. A member
-that cannot reach the coordinator says it dials again in 0.25 s, 0.5 s and 1 s.
+And a coordinator that stops and is started again. Killed (SIGKILL) with two members joined and a
+job placed: the members run on and dial again, the door answers no one meanwhile (exit 5), and the
+coordinator started again on the same ledger and address replays its four entries, the members join
+again within their grace, nothing is written, and the door's status is the pool as it was before,
+the job where it was; the ledger then goes on, and replays to the same lines. A last line cut short
+is dropped and said, the file cut back to its whole lines, and the next line follows them. A ledger
+whose header says another version wrote it is kept beside its place as `.1`, and a new ledger of
+this version follows it, the members and devices as they were and the job held submitted again,
+placed where it was, the ended one not, the members joining again with nothing written; started
+again on that, it replays it. A ledger this version wrote under a header of version 2 is written
+again whole in version 3, its old lines kept as `.1`, and goes on in version 3. Killed with a job
+whose items were handed in, and started again on its ledger and state directory, it knows the job's
+data and tells a member joining again where the items its part reads are. A ledger of this version
+that does not replay, a submission written twice, is refused with the entry, and left as it is; so
+are a file that is no ledger, an empty one, a header cut short and lines that are not text. A second
+coordinator on a ledger another one writes, at another door, is refused. Started again with a device
+of its own offered otherwise and one new, it records both, and a member that does not come back is
+recorded as left at the end of its grace, counted from when the ledger was taken up. A member whose
+channel is cut joins again within its grace and keeps its device with nothing written, even past the
+end of the grace it had; back with another device in place of its first, the first leaves and the
+other joins; gone past its grace, its leave is recorded at its end, 5 s, and not before. A member
+killed is recorded as left only then. On Linux, with the coordinator's files held by `prlimit` to
+its ledger's header, a join is never told `Joined`, and the coordinator exits 3. Against a stand-in
+coordinator, a member whose channel is cut, before `Joined` or after it, dials again within 2 s and
+joins again with the same offers, and one whose join is closed without `Joined` dials no more, and
+exits 0 at once on SIGTERM. A member that cannot reach the coordinator says it dials again in 0.25
+s, 0.5 s and 1 s.
 
 `loopback` sends one tensor of any size and reports the rate and the memory the link took beyond
 the two buffers:
@@ -502,7 +505,6 @@ sending (2026-11-25, three runs).
   it is given and while it is fetched, so a weight larger than a member's memory cannot be.
 - A member other than the coordinator holding blobs for others: the coordinator holds all the
   data handed in, and is the only holder.
-- The data handed in for a job, in the ledger, so that a coordinator started again has it.
 - Running the parts placed on a member with the units above, opening channels to other members
   for their jobs and carrying tensors on them, and giving back with the parts' state at a step. A
   channel taken is closed at once. Which units a member carries is not yet part of its offer.

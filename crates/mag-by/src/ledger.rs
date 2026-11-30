@@ -1,7 +1,7 @@
 //! The ledger's lines: a [`Ledger`] in JSON Lines, as the host of a pool appends it and reads it
 //! back.
 //!
-//! The first line is the header: `format` `"mag-ledger"`, `version` 2, the time the pool began
+//! The first line is the header: `format` `"mag-ledger"`, `version` 3, the time the pool began
 //! at, the version of `mag-mortar` that wrote it and the ledger it follows, if those are known,
 //! and the members and offers the pool began with. Each line after it is one [`Entry`], written
 //! when the pool takes its change. A line is one JSON object and ends with its newline; JSON
@@ -15,9 +15,11 @@
 //! so is what the graph file's reader refuses: another format, a newer version, an unknown field,
 //! a key repeated in one object, a `null`.
 //!
-//! A ledger of version 1 is read to the same meaning, every line of it in version 1's words. Its
-//! lines are not version 2's, so a host that goes on from one writes it again whole, as version
-//! 2, before it appends to it: a version 2 entry under a version 1 header would not be read.
+//! A ledger of version 1 is read to the same meaning, every line of it in version 1's words. A
+//! ledger of version 2 is read as it is: version 3 only adds to it, so its lines are version 3's,
+//! and what version 3 adds is refused under a header of version 2. So a host that goes on from a
+//! ledger of version 1 or 2 writes it again whole, as version 3, before it appends to it: a line
+//! of version 3 under an older header would not be read.
 //!
 //! Every `f64` is written in the shortest form that reads back to the same bits, and is read back
 //! to them, so that a replayed record can be compared with the one logged.
@@ -41,7 +43,7 @@ pub enum LedgerError {
     /// The first line's `format` is not `"mag-ledger"`, it is not an object, or there is no first
     /// line. The JSON found, if any.
     Format { found: Option<String> },
-    /// The header's `version` is not 1 or 2. The JSON found, if any.
+    /// The header's `version` is not 1, 2 or 3. The JSON found, if any.
     Version { found: Option<String> },
     /// A line is not JSON, or not a header or an entry: a field missing, unknown, `null` or of
     /// the wrong type.
@@ -54,6 +56,13 @@ pub enum LedgerError {
     RepeatedKey { line: usize, at: String },
     /// A line other than the last was cut short: its JSON ends early.
     Torn { line: usize },
+    /// A line holds what a later version added, under the header of an earlier one: `what`, and
+    /// the version that added it.
+    Later {
+        line: usize,
+        what: &'static str,
+        version: u64,
+    },
 }
 
 impl fmt::Display for LedgerError {
@@ -74,6 +83,15 @@ impl fmt::Display for LedgerError {
             LedgerError::RepeatedKey { line, at } => write!(
                 f,
                 "line {line}: `{at}` is given twice; a key may appear once in an object"
+            ),
+            LedgerError::Later {
+                line,
+                what,
+                version,
+            } => write!(
+                f,
+                "line {line}: {what} is version {version}'s, and the header says an earlier \
+                 version"
             ),
             LedgerError::Torn { line } => write!(
                 f,
@@ -177,7 +195,7 @@ impl Ledger {
         text
     }
 
-    /// Reads a ledger from its lines, of version 2 or 1, dropping a last line cut short.
+    /// Reads a ledger from its lines, of version 3, 2 or 1, dropping a last line cut short.
     pub fn from_lines(text: &str) -> Result<ReadLedger, LedgerError> {
         let mut lines: Vec<&str> = text.split('\n').collect();
         // What follows the last newline: nothing, when the last line is whole.
@@ -278,7 +296,25 @@ fn entry(text: &str, line: usize, version: u64) -> Result<Entry, LedgerError> {
     if version == 1 {
         v1::entry(&mut value).map_err(json)?;
     }
-    serde_json::from_value(value).map_err(json)
+    let entry: Entry = serde_json::from_value(value).map_err(json)?;
+    if version < 3
+        && let Some(what) = version_3(&entry)
+    {
+        return Err(LedgerError::Later {
+            line,
+            what,
+            version: 3,
+        });
+    }
+    Ok(entry)
+}
+
+/// What in `entry` version 3 added, if anything: refused under an earlier header.
+fn version_3(entry: &Entry) -> Option<&'static str> {
+    match &entry.change {
+        crate::Change::Submit { items, .. } if !items.is_empty() => Some("a submission's `items`"),
+        _ => None,
+    }
 }
 
 /// The JSON Schema (draft 2020-12) of one line of a ledger, header or entry, as text with a

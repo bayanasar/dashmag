@@ -19,13 +19,17 @@ use crate::{Backend, Dtype, Graph, Stamp, Tolerance, Trust, Unit};
 /// The ledger's `format`.
 pub const LEDGER_FORMAT: &str = "mag-ledger";
 
-/// The ledger's `version` this crate writes. It reads version 1 too, to the same meaning.
+/// The ledger's `version` this crate writes. It reads versions 1 and 2 too, to the same meaning.
 ///
 /// Version 2 carries the graph file's version 2 in its submissions, each with the host's
 /// [`Stamp`]; a member's `trust` where version 1 had `remote`; the levels in a guard's removal
 /// and the new removal by a stamp; a record's `lowered` where version 1 had `marked_remote`; and
 /// in its header the version of `mag-mortar` that wrote it and the ledger it follows.
-pub const LEDGER_VERSION: u64 = 2;
+///
+/// Version 3 only adds to version 2, so that every line of version 2 is a line of version 3: a
+/// submission's data, by hash ([`InputItems`]). It is open until the milestone that writes it
+/// ships, and takes what else that milestone records with it.
+pub const LEDGER_VERSION: u64 = 3;
 
 /// The pool file's `format`: a pool's [`Description`].
 pub const POOL_FORMAT: &str = "mag-pool";
@@ -434,8 +438,17 @@ pub struct Description {
     serde(rename_all = "snake_case", deny_unknown_fields)
 )]
 pub enum Change {
-    /// A job arrives, with the host's stamp on it.
-    Submit { graph: Graph, stamp: Stamp },
+    /// A job arrives, with the host's stamp on it, and the data it reads that the submission
+    /// handed in, each input's items by hash (version 3; none in versions 1 and 2).
+    Submit {
+        graph: Graph,
+        stamp: Stamp,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        items: Vec<InputItems>,
+    },
     /// A job finishes, or is withdrawn.
     End { job: String },
     /// A device joins, with its member's report if the member has one to make.
@@ -453,6 +466,19 @@ pub enum Change {
     },
     /// A device leaves, or the host takes it back.
     Leave { device: DeviceId },
+}
+
+/// One input's items as a submission handed them in: the input, by its name in the graph, and the
+/// hash of each item, in order, as the coordinator keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct InputItems {
+    pub input: String,
+    pub items: Vec<String>,
 }
 
 /// One change a pool took, at the time it was told of it, with the record the loop made of it.

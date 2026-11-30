@@ -85,9 +85,9 @@ use std::fmt;
 
 use mag_by::{
     Arrangement, Asks, Backend, Candidate, Change, Cost, Description, DeviceId, DeviceKind, Dtype,
-    Entry, Event, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held, Keeps, LEDGER_FORMAT,
-    LEDGER_VERSION, Ledger, Mark, Member, Move, Offer, POOL_FORMAT, POOL_VERSION, Pin, Place,
-    Record, Refusal, Removal, Stamp, Trust, Unit,
+    Entry, Event, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held, InputItems, Keeps,
+    LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark, Member, Move, Offer, POOL_FORMAT, POOL_VERSION,
+    Pin, Place, Record, Refusal, Removal, Stamp, Trust, Unit,
 };
 
 /// This crate's version, which a ledger it begins records as `written_by`.
@@ -412,7 +412,7 @@ impl Pool {
             .iter()
             .map(|o| (o.device.clone(), o.clone()))
             .collect();
-        let mut jobs: Vec<(Graph, Stamp)> = Vec::new();
+        let mut jobs: Vec<(Graph, Stamp, Vec<InputItems>)> = Vec::new();
         for e in &old.entries {
             match &e.change {
                 Change::Join { member, offer } => {
@@ -424,16 +424,27 @@ impl Pool {
                 Change::Leave { device } => {
                     offers.remove(device);
                 }
-                Change::Submit { graph, stamp } => jobs.push((graph.clone(), stamp.clone())),
-                Change::End { job } => jobs.retain(|(g, _)| &g.job.name != job),
+                Change::Submit {
+                    graph,
+                    stamp,
+                    items,
+                } => jobs.push((graph.clone(), stamp.clone(), items.clone())),
+                Change::End { job } => jobs.retain(|(g, _, _)| &g.job.name != job),
             }
         }
         let mut pool = Pool::begin(members, offers.into_values().collect(), at);
         pool.ledger.follows = Some(follows.into());
         let mut refused = Vec::new();
-        for (graph, stamp) in jobs {
+        for (graph, stamp, items) in jobs {
             let job = graph.job.name.clone();
-            if let Err(e) = pool.apply(Change::Submit { graph, stamp }, at) {
+            if let Err(e) = pool.apply(
+                Change::Submit {
+                    graph,
+                    stamp,
+                    items,
+                },
+                at,
+            ) {
                 refused.push((job, e));
             }
         }
@@ -703,7 +714,7 @@ impl Pool {
         }
         let (holding, present) = (self.holders(), self.present());
         let record = match &change {
-            Change::Submit { graph, stamp } => self.arrive(graph.clone(), stamp.clone(), at)?,
+            Change::Submit { graph, stamp, .. } => self.arrive(graph.clone(), stamp.clone(), at)?,
             Change::End { job } => self.finish(job, at),
             Change::Join { member, offer } => self.add_device(member.clone(), offer.clone(), at),
             Change::Leave { device } => self.remove_device(device, at),
@@ -728,7 +739,14 @@ impl Pool {
     /// one. A graph that fails [`Graph::check`], a stamp with a ceiling of 0 or an empty list of
     /// devices, or a second job of a name the pool holds, is refused and the pool is unchanged.
     pub fn submit(&mut self, graph: Graph, stamp: Stamp, at: f64) -> Result<&Record, ChangeError> {
-        self.apply(Change::Submit { graph, stamp }, at)
+        self.apply(
+            Change::Submit {
+                graph,
+                stamp,
+                items: vec![],
+            },
+            at,
+        )
     }
 
     /// A job ends at `at` seconds; the jobs waiting are placed again where they now fit. A job

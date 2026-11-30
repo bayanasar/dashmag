@@ -168,7 +168,7 @@ fn a_ledger_of_version_1_reads_to_the_same_meaning() {
         .collect();
     assert_eq!(trust, [("house", Owner), ("rented", Outside)]);
     assert_eq!(l.entries.len(), 6);
-    let Change::Submit { graph, stamp } = &l.entries[0].change else {
+    let Change::Submit { graph, stamp, .. } = &l.entries[0].change else {
         panic!("the first entry is a submission");
     };
     assert_eq!(stamp, &Stamp::default());
@@ -214,12 +214,12 @@ fn a_ledger_of_version_1_reads_to_the_same_meaning() {
         .collect();
     assert_eq!(guards.len(), 19);
     assert!(guards.iter().all(|&g| g == (Owner, Outside)));
-    // Written again whole, it is version 2, and reads back as the same ledger.
+    // Written again whole, it is version 3, and reads back as the same ledger.
     let again = l.to_lines();
-    assert!(again.starts_with(r#"{"format":"mag-ledger","version":2,"#));
+    assert!(again.starts_with(r#"{"format":"mag-ledger","version":3,"#));
     assert!(!again.contains("local_only") && !again.contains("remote"));
     let back = Ledger::from_lines(&again).unwrap();
-    assert_eq!((back.ledger, back.version), (l, 2));
+    assert_eq!((back.ledger, back.version), (l, 3));
 }
 
 /// The lines of a ledger of version 1 with one line's JSON changed.

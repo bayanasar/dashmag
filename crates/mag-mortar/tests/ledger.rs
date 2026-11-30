@@ -45,6 +45,7 @@ fn submit(graph: Graph) -> Change {
     Change::Submit {
         graph,
         stamp: Stamp::default(),
+        items: vec![],
     }
 }
 

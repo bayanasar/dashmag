@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use mag_by::{
     Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
-    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Fetch, Holding, Ledger, Member, Offer, Peer, Place,
-    Record, Start, Tolerance, Trust,
+    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Fetch, Holding, InputItems, Ledger, Member, Offer,
+    Peer, Place, Record, Start, Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
 use mag_mar::{ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
@@ -1310,7 +1310,9 @@ fn a_job_submitted_at_the_door_is_written_before_it_is_answered_ended_and_replay
     assert_eq!(ledger.entries.len(), 4);
     let submitted = &ledger.entries[3];
     match &submitted.change {
-        Change::Submit { graph: g, stamp: s } => {
+        Change::Submit {
+            graph: g, stamp: s, ..
+        } => {
             assert_eq!(g.job.name, "tally");
             assert_eq!(s.by.as_deref(), Some("ops"));
             assert_eq!(s.priority_ceiling, Some(1));
@@ -3060,6 +3062,101 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
     give(&mut channel, &hash, b"8 BYTES!");
     laptop.says("hash to");
     assert!(!laptop_state.join("blobs").join(&short_hash[7..]).exists());
+}
+
+#[test]
+fn a_coordinator_started_again_knows_each_jobs_data_from_its_ledger() {
+    let pool = Pool::new("restart-data");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    let state = with_state(&pool, &start);
+    let (mut first, at) = coordinator_from(Program::command(Some(&start)));
+    let on_laptop = pool.credentials("laptop");
+    let join = join_with("laptop", Trust::Site, 4 << 30, None);
+    let laptop = join_on(on_laptop.clone(), &at, &join);
+    let (a, b) = two_items(&pool);
+    let graph = two_parts_on(&pool, "two", ["laptop", "workstation"]);
+    let taken = door(
+        &start,
+        &[
+            "submit",
+            path(&graph),
+            "--item",
+            "numbers",
+            path(&a),
+            "--item",
+            "numbers",
+            path(&b),
+        ],
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    // The items, by hash, in the job's arrival in the ledger.
+    let (ledger, _) = read_ledger(&pool);
+    let hashes: Vec<String> = [vec![1u8; 4096], vec![2; 4096]]
+        .iter()
+        .map(|b| mag_mar::store::hash_of(b))
+        .collect();
+    assert!(ledger.entries.iter().any(|e| matches!(
+        &e.change,
+        Change::Submit { items, .. } if items == &[InputItems {
+            input: "numbers".into(),
+            items: hashes.clone(),
+        }]
+    )));
+
+    // Killed, and started again on its ledger and its state directory: it knows the job's data,
+    // and tells the laptop, joining again, where the items it reads are.
+    kill(&mut first);
+    drop(laptop);
+    let mut again = Program::spawn(Program::command(Some(&start)));
+    again.says("knows the data of 1 jobs from the ledger: `two`");
+    again.says("coordinates");
+    let mut laptop = say_on(on_laptop, &at, &join);
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    match laptop.recv_word::<Control>().unwrap() {
+        Control::Placed { blobs, .. } => {
+            let mut told: Vec<&str> = blobs.iter().map(|b| b.hash.as_str()).collect();
+            told.sort_unstable();
+            let mut expected: Vec<&str> = hashes.iter().map(String::as_str).collect();
+            expected.sort_unstable();
+            assert_eq!(told, expected);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(state.join("blobs").read_dir().unwrap().count() >= 2);
+}
+
+#[test]
+fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goes_on() {
+    let pool = Pool::new("rewrite-2");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let (mut first, _) = coordinator_from(Program::command(Some(&start)));
+    let graph = two_parts_on(&pool, "two", ["workstation", "workstation"]);
+    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
+    kill(&mut first);
+    // Its header made version 2's: its lines are version 2's too, since it holds no data.
+    let (_, text) = read_ledger(&pool);
+    let two = text.replacen(r#""version":3"#, r#""version":2"#, 1);
+    assert_ne!(two, text);
+    std::fs::write(ledger_path(&pool), &two).unwrap();
+
+    let (_again, _) = coordinator_from(Program::command(Some(&start)));
+    let (ledger, now) = read_ledger(&pool);
+    assert_eq!(now, text);
+    assert_eq!(ledger.entries.len(), 1);
+    let moved = format!("{}.1", path(&ledger_path(&pool)));
+    assert_eq!(std::fs::read_to_string(&moved).unwrap(), two);
+    // And goes on in version 3: a second job, placed or waiting, in the ledger.
+    let graph = two_parts_on(&pool, "three", ["workstation", "workstation"]);
+    assert!(matches!(
+        door(&start, &["submit", path(&graph)]).code,
+        Some(0 | 3)
+    ));
+    assert_eq!(read_ledger(&pool).0.entries.len(), 2);
+    assert!(
+        read_ledger(&pool)
+            .1
+            .starts_with(r#"{"format":"mag-ledger","version":3,"#)
+    );
 }
 
 /// The address `answers at` in `program`'s output gave.

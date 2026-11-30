@@ -215,6 +215,7 @@ fn a_description_shows_where_each_job_is_how_long_each_waited_and_the_lower_trus
             ("mag-graph", 2),
             ("mag-ledger", 1),
             ("mag-ledger", 2),
+            ("mag-ledger", 3),
             ("mag-pool", 1),
             ("mag-pool", 2)
         ]

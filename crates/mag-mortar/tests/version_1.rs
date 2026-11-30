@@ -24,9 +24,9 @@ fn a_ledger_of_version_1_replays_to_the_records_it_logged() {
     assert_eq!(read.version, 1);
     let pool = Pool::replay(&read.ledger).unwrap();
     assert_eq!(pool.ledger(), &read.ledger);
-    // Written again whole as version 2, it reads back and replays the same.
+    // Written again whole as version 3, it reads back and replays the same.
     let again = Ledger::from_lines(&pool.ledger().to_lines()).unwrap();
-    assert_eq!(again.version, 2);
+    assert_eq!(again.version, 3);
     assert_eq!(
         Pool::replay(&again.ledger).unwrap().describe(),
         pool.describe()

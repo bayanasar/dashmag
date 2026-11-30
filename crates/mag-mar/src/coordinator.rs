@@ -10,8 +10,10 @@
 //!    there is one a coordinator left when it stopped, and this one takes it up:
 //!    - written by this version of `mag-mortar`, the pool is replayed from it
 //!      (`mag_mortar::Pool::replay`), each record checked against the one logged, and the ledger
-//!      is appended to. A record that differs, or a change the pool refuses, is a defect: the
-//!      coordinator does not start, and says which entry;
+//!      is appended to, once written again whole if it is of an earlier version of the format
+//!      (its old lines copied beside it, as when it follows one). A record that differs, or a
+//!      change the pool refuses, is a defect: the coordinator does not start, and says which
+//!      entry;
 //!    - written by another version, or by one that did not say, it is read for its facts alone.
 //!      It is copied beside its place, at the first free name with `.1`, `.2`, ..., added, and a
 //!      new ledger takes its place, whose header names the copy as the ledger it follows
@@ -104,7 +106,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mag_by::{
     Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
-    DoorRequest, Graph, Items, Ledger, LedgerError, Member, Offer, Record, TakeBack, Trust,
+    DoorRequest, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer, Record, TakeBack,
+    Trust,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
@@ -299,8 +302,12 @@ pub enum Begun {
     /// Nothing was at its place: it began a ledger there.
     New,
     /// This version of `mag-mortar` wrote the ledger there: replayed, its `entries` each checked,
-    /// and appended to.
-    Replayed { entries: usize },
+    /// and appended to. A ledger of an earlier version of the format is first written again
+    /// whole in this one's, its old lines copied to `rewritten`'s name, with their version.
+    Replayed {
+        entries: usize,
+        rewritten: Option<(u64, String)>,
+    },
     /// Another version wrote the ledger there, `written_by`, or one that did not say: read for its
     /// facts, copied to `moved`, and a new ledger begun in its place following it, with each job
     /// it held submitted again but those `refused`, each with why.
@@ -476,6 +483,22 @@ fn take_up_locked(
     let old = read.ledger;
     if old.written_by.as_deref() == Some(mag_mortar::VERSION) {
         let pool = Pool::replay(&old).map_err(|e| failed(TakeUpError::Replay(e)))?;
+        if read.version < mag_by::LEDGER_VERSION {
+            // Its lines are read as this version's, and a line of this version under its header
+            // would not be: written again whole first, the old lines kept beside it.
+            let moved = free_name(path);
+            let entries = old.entries.len();
+            let file = replace(path, &moved, pool.ledger()).map_err(|e| failed(e.into()))?;
+            return Ok(TakenUp {
+                pool,
+                file,
+                begun: Begun::Replayed {
+                    entries,
+                    rewritten: Some((read.version, moved)),
+                },
+                dropped: read.dropped,
+            });
+        }
         let file = OpenOptions::new()
             .append(true)
             .open(path)
@@ -494,14 +517,14 @@ fn take_up_locked(
         return Ok(TakenUp {
             pool,
             file,
-            begun: Begun::Replayed { entries },
+            begun: Begun::Replayed {
+                entries,
+                rewritten: None,
+            },
             dropped: read.dropped,
         });
     }
-    let moved = (1..)
-        .map(|n| format!("{path}.{n}"))
-        .find(|p| !Path::new(p).exists())
-        .expect("a free name");
+    let moved = free_name(path);
     let (pool, refused) = Pool::follow(&old, &moved, at);
     let jobs = pool.ledger().entries.len();
     let file = replace(path, &moved, pool.ledger()).map_err(|e| failed(e.into()))?;
@@ -516,6 +539,14 @@ fn take_up_locked(
         },
         dropped: read.dropped,
     })
+}
+
+/// The first of `path`.1, `path`.2, ... that nothing is at.
+fn free_name(path: &str) -> String {
+    (1..)
+        .map(|n| format!("{path}.{n}"))
+        .find(|p| !Path::new(p).exists())
+        .expect("a free name")
 }
 
 /// Puts `ledger` in the place of the ledger at `path`, which it follows, as `moved`: the old one
@@ -871,17 +902,19 @@ struct Keeper {
     /// Its store of blobs, if its start file names a state directory; shared with the thread that
     /// gives them to members.
     store: Option<Arc<Store>>,
-    /// The data each live job reads, as handed in at the door. Kept in memory only: a
-    /// coordinator started again has none of it, since the ledger does not carry it yet.
+    /// The data each live job reads, as handed in at the door, its items in the ledger with the
+    /// job's arrival: a coordinator that takes up the ledger reads them back.
     data: BTreeMap<String, Data>,
 }
 
 /// The data a job reads, as the coordinator keeps it: each input's items, in order, and the
 /// weights handed in, each by hash; and the blobs each part reads, by the part's index in the
-/// graph: its weights, and the items of each input with an edge into it.
+/// graph: its weights, and the items of each input with an edge into it. The items are in the
+/// ledger with the job's arrival; the weights handed in are not, and a coordinator that takes up a
+/// ledger knows only that each weight the graph names was kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Data {
-    pub inputs: Vec<(String, Vec<String>)>,
+    pub inputs: Vec<InputItems>,
     pub weights: Vec<String>,
     pub reads: Vec<Vec<Blob>>,
 }
@@ -979,7 +1012,10 @@ pub fn hand_in(
             }
             hashes.push(hash);
         }
-        kept.inputs.push((items.input.clone(), hashes));
+        kept.inputs.push(InputItems {
+            input: items.input.clone(),
+            items: hashes,
+        });
     }
     for (blob, file) in given {
         store
@@ -994,7 +1030,14 @@ pub fn hand_in(
             });
         }
     }
-    kept.reads = graph
+    kept.reads = reads_of(graph, &kept.inputs);
+    Ok(kept)
+}
+
+/// The blobs each part of `graph` reads, by the part's index: its weights, and the items `inputs`
+/// gives for each input with an edge into it, each once, in order of hash.
+fn reads_of(graph: &Graph, inputs: &[InputItems]) -> Vec<Vec<Blob>> {
+    graph
         .parts
         .iter()
         .map(|part| {
@@ -1007,12 +1050,10 @@ pub fn hand_in(
                 let Some(input) = graph.inputs.iter().find(|i| i.name == edge.from) else {
                     continue;
                 };
-                let (_, hashes) = kept
-                    .inputs
-                    .iter()
-                    .find(|(name, _)| *name == input.name)
-                    .expect("every input has its items");
-                reads.extend(hashes.iter().map(|hash| Blob {
+                let Some(items) = inputs.iter().find(|i| i.input == input.name) else {
+                    continue;
+                };
+                reads.extend(items.items.iter().map(|hash| Blob {
                     hash: hash.clone(),
                     bytes: input.bytes,
                     keep: input.keep,
@@ -1022,8 +1063,32 @@ pub fn hand_in(
             reads.dedup_by(|a, b| a.hash == b.hash);
             reads
         })
-        .collect();
-    Ok(kept)
+        .collect()
+}
+
+/// The data each job `ledger` holds live reads, as its submission recorded it: what a coordinator
+/// that takes up the ledger keeps, as the one that wrote it did.
+fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
+    let mut data = BTreeMap::new();
+    for entry in &ledger.entries {
+        match &entry.change {
+            Change::Submit { graph, items, .. } if !items.is_empty() => {
+                data.insert(
+                    graph.job.name.clone(),
+                    Data {
+                        inputs: items.clone(),
+                        weights: vec![],
+                        reads: reads_of(graph, items),
+                    },
+                );
+            }
+            Change::End { job } => {
+                data.remove(job);
+            }
+            _ => {}
+        }
+    }
+    data
 }
 
 impl Keeper {
@@ -1086,14 +1151,19 @@ impl Keeper {
                         Ok(data) => data,
                         Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
                     };
-                match self.take(Change::Submit { graph, stamp })? {
+                let items = data.inputs.clone();
+                match self.take(Change::Submit {
+                    graph,
+                    stamp,
+                    items,
+                })? {
                     Ok(record) => {
                         if data != Data::default() {
                             say(
                                 &self.name,
                                 format_args!(
                                     "keeps the job `{job}`'s data: {} items, {} weights handed in",
-                                    data.inputs.iter().map(|(_, h)| h.len()).sum::<usize>(),
+                                    data.inputs.iter().map(|i| i.items.len()).sum::<usize>(),
                                     data.weights.len()
                                 ),
                             );
@@ -1276,11 +1346,19 @@ pub(crate) fn run(
                 mine.len()
             ),
         ),
-        Begun::Replayed { entries } => say(
+        Begun::Replayed { entries, rewritten } => say(
             &name,
             format_args!(
                 "coordinates: takes up the ledger {path}, which this version wrote: its {entries} \
-                 entries replayed, each record as logged, and appended to"
+                 entries replayed, each record as logged, and appended to{}",
+                match rewritten {
+                    Some((version, moved)) => format!(
+                        ", once written again whole in version {} (its lines of version \
+                         {version} copied to {moved})",
+                        mag_by::LEDGER_VERSION
+                    ),
+                    None => String::new(),
+                }
             ),
         ),
         Begun::Followed {
@@ -1331,6 +1409,23 @@ pub(crate) fn run(
         store,
         data: BTreeMap::new(),
     };
+    // The data of each job it holds, as the ledger it took up recorded it.
+    keeper.data = data_of(keeper.pool.ledger());
+    if !keeper.data.is_empty() {
+        say(
+            &name,
+            format_args!(
+                "knows the data of {} jobs from the ledger: {}",
+                keeper.data.len(),
+                keeper
+                    .data
+                    .keys()
+                    .map(|j| format!("`{j}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
     // Its own devices join again, as a member's do: nothing is written for a device the pool holds
     // as offered.
     let own = join_changes(&keeper.pool.describe(), &me, &offers);
@@ -1856,6 +1951,60 @@ mod tests {
     }
 
     #[test]
+    fn the_data_of_each_live_job_is_read_back_from_the_ledger() {
+        let g = graph(Trust::Site, Some((b"w", 1, Trust::Site)), None);
+        let items = vec![InputItems {
+            input: "numbers".into(),
+            items: vec!["sha256:b".into(), "sha256:a".into()],
+        }];
+        let entry = |change| mag_by::Entry {
+            at: 0.0,
+            change,
+            record: Record {
+                event: mag_by::Event::End { job: "x".into() },
+                candidates: vec![],
+                chosen: None,
+                greedy: false,
+                lowered: vec![],
+            },
+        };
+        let submit = |name: &str, items: Vec<InputItems>| {
+            let mut graph = g.clone();
+            graph.job.name = name.into();
+            entry(Change::Submit {
+                graph,
+                stamp: Default::default(),
+                items,
+            })
+        };
+        let ledger = Ledger {
+            entries: vec![
+                submit("tally", items.clone()),
+                submit("ended", items.clone()),
+                submit("no-data", vec![]),
+                entry(Change::End {
+                    job: "ended".into(),
+                }),
+            ],
+            ..Ledger::default()
+        };
+        let data = data_of(&ledger);
+        assert_eq!(data.keys().collect::<Vec<_>>(), ["tally"]);
+        let tally = &data["tally"];
+        assert_eq!(tally.inputs, items);
+        // `split` reads its weight and both items, in order of hash; `sum` reads nothing.
+        let hashes: Vec<&str> = tally.reads[0].iter().map(|b| b.hash.as_str()).collect();
+        let mut expected = vec![
+            "sha256:a".to_string(),
+            "sha256:b".to_string(),
+            crate::store::hash_of(b"w"),
+        ];
+        expected.sort();
+        assert_eq!(hashes, expected);
+        assert!(tally.reads[1].is_empty());
+    }
+
+    #[test]
     fn a_submission_handing_in_nothing_is_taken_as_before_with_no_store() {
         let g = graph(Trust::Site, Some((b"w", 1, Trust::Site)), None);
         assert_eq!(
@@ -1901,7 +2050,10 @@ mod tests {
         assert_eq!(
             data,
             Data {
-                inputs: vec![("numbers".into(), vec![hash(b"bbbbbbbb"), hash(b"aaaaaaaa")])],
+                inputs: vec![InputItems {
+                    input: "numbers".into(),
+                    items: vec![hash(b"bbbbbbbb"), hash(b"aaaaaaaa")],
+                }],
                 weights: vec![hash(b"weights")],
                 // `split` reads its weight and the input's items, by hash; `sum` reads nothing
                 // the coordinator holds.

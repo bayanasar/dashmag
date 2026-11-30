@@ -138,5 +138,6 @@ pub fn tick(name: &str) -> Change {
             devices: Some(vec![device("nobody", 0)]),
             ..Stamp::default()
         },
+        items: vec![],
     }
 }
