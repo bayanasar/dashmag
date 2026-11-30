@@ -45,8 +45,11 @@
 //! the ledger of one that stopped takes it up, and its members, which ran on and dialled again,
 //! join again within their grace. It serves the door, a local socket
 //! where a command run on its machine ([`door::command`], `mag-mar door`) submits a job, ends one
-//! or asks the pool's status, each change written to the ledger before it is answered. Running
-//! the parts placed on a member is not built yet.
+//! or asks the pool's status, each change written to the ledger before it is answered.
+//!
+//! And the units the program carries ([`mod@unit`]): the functions a part runs, by the name and
+//! version the graph gives, each made with its part's weights and run one item at a time. The
+//! built-in ones are `split` and `sum`. Running the parts placed on a member is not built yet.
 
 pub mod coordinator;
 pub mod door;
@@ -56,6 +59,7 @@ pub mod issue;
 pub mod member;
 pub mod placed;
 mod tls;
+pub mod unit;
 
 use std::fmt;
 use std::io;

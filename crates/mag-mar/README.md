@@ -7,8 +7,27 @@ once one answers. On the member that coordinates, it takes the members' joins an
 pool and writes the pool's ledger, takes up the ledger of a coordinator that stopped, and serves
 the door, where a command
 run on its machine submits a job, ends one, asks the pool's status, or takes a device back by
-need, which the member holding it is told to give back. Running the parts placed on a member is
-not built yet.
+need, which the member holding it is told to give back. It carries the units a part runs, by
+name and version: `split` and `sum`, built in. Running the parts placed on a member is not built
+yet.
+
+## The units it carries
+
+A part's unit is a function built into the program, found by the name and version the graph
+gives. `mag_mar::unit::Registry` maps each to a constructor, which takes the part's weights (each
+a blob and the file holding it) and returns the unit; the unit runs one item at a time,
+`Unit::step`, its inputs in the order of the part's edges in and its outputs in the order of its
+edges out. A value is `mag_mar::unit::Value`, a tensor in host memory today and non-exhaustive,
+so that a tensor on a device can be one when units over `dash-mag` come, without a unit already
+written changing. The built-in ones hold no weights and no state between items:
+
+- `split`, version 1: one `f32` tensor of `n` elements, `n` even, to one of shape `[2, n/2]`, the
+  same bytes as two rows.
+- `sum`, version 1: one `f32` tensor of any shape to its sum, of shape `[]`, the elements added
+  in order in `f64` from `+0.0` and rounded to `f32` once.
+
+A unit not carried, a number of weights or inputs it does not take, or an input of another dtype
+or with bytes its shape does not hold, is a typed `UnitError` that says which.
 
 ## The member program
 
@@ -325,7 +344,11 @@ tensor of 64 MiB byte for byte, and both ends of one channel sending 64 MiB at t
 Behind five peers that connect and say nothing, a member's channel opens within a second, by
 `accept_any` and by `accept`, and a member joins the coordinator within five, where taking one
 connection at a time held each for 10 s; past a limit of two openings, a third connection is
-closed at once, and a member's opens once one of the two has gone.
+closed at once, and a member's opens once one of the two has gone. The built-in units: `split`
+giving the same bytes as two rows and refusing an odd count, `sum` adding `2^24 + 1 + 1` to
+`2^24 + 2` (in `f32` each 1 would be lost) and an empty tensor to `+0.0` by its bits, each
+refusing no inputs, two, another dtype, too few bytes and too many, and any weight; a unit not
+carried, by name or by version; and one registered again replacing the one carried there.
 It runs the member program as a process of its own against a stand-in coordinator: the member
 joins with its offers and leaves on SIGTERM; it exits 0 within its give-back time when the
 coordinator stops answering, and when it is still opening its channel to one that never answers;
@@ -427,9 +450,9 @@ sending (2026-11-25, three runs).
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.
-- Running the parts placed on a member, opening channels to other members for their jobs and
-  carrying tensors on them, and giving back with the parts' state at a step. A channel taken is
-  closed at once.
+- Running the parts placed on a member with the units above, opening channels to other members
+  for their jobs and carrying tensors on them, and giving back with the parts' state at a step. A
+  channel taken is closed at once. Which units a member carries is not yet part of its offer.
 - Refusing a member whose lease ended on its old certificate once the coordinator is started
   again: the certificates members left on are kept in memory, not in the ledger, which is
   ledger version 3's, waiting on a ruling.
