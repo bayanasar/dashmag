@@ -96,6 +96,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -682,15 +683,29 @@ struct Attached {
     sending: Option<TlsSender>,
     /// The devices it joined with, once it has joined: none for a member with no offers.
     joined: Option<Vec<DeviceId>>,
-    /// Where it answers other members, as its join said.
+    /// Where it answers other members: the address its channel came from, with the port its
+    /// join gave.
     address: Option<String>,
-    /// What it was last told is placed on it.
+    /// Where its channel came from.
+    came_from: Option<SocketAddr>,
+    /// Where it reached the coordinator, which is where the coordinator is announced to it.
+    reached: Option<SocketAddr>,
+    /// What it was last told is placed on it on this channel: `None` until it is first told.
     told: Option<Placed>,
 }
 
-/// Says to each joined member what is placed on it ([`Placed::of`]), when that differs from what
-/// it was last told, nothing placed counting as told; and keeps what is placed on the
-/// coordinator's own member, `me`, for the channels other members open to it.
+/// Where a member answers: the address its control channel `came_from`, with the `port` its join
+/// gave, or `None` for a member that only dials. An IPv4 address taken on an IPv6 socket is
+/// written as IPv4.
+fn answers_at(came_from: Option<SocketAddr>, port: Option<u16>) -> Option<String> {
+    let ip = came_from?.ip().to_canonical();
+    Some(SocketAddr::new(ip, port?).to_string())
+}
+
+/// Says to each joined member what is placed on it ([`Placed::of`]) when it was not told yet on
+/// its channel, even if nothing is, or when that differs from what it was last told; and keeps
+/// what is placed on the coordinator's own member, `me`, for the channels other members open to
+/// it. The coordinator is announced to each member at the address that member reached it at.
 fn tell(
     name: &str,
     members: &mut BTreeMap<u64, Attached>,
@@ -712,8 +727,15 @@ fn tell(
     let announce = |member: &str| announced.get(member).cloned();
     *own.lock().unwrap_or_else(|e| e.into_inner()) = Placed::of(&me.member, pool, announce);
     for m in members.values_mut().filter(|m| m.joined.is_some()) {
-        let placed = Placed::of(&m.peer.member, pool, announce);
-        if m.told.as_ref().unwrap_or(&Placed::default()) == &placed {
+        let reached = m.reached.map(|a| a.to_string());
+        let placed = Placed::of(&m.peer.member, pool, |member: &str| {
+            let mut a = announce(member)?;
+            if a.member == me.member {
+                a.address = reached.clone().or(a.address);
+            }
+            Some(a)
+        });
+        if m.told.as_ref() == Some(&placed) {
             continue;
         }
         let word = Control::Placed {
@@ -1216,6 +1238,8 @@ pub(crate) fn run(
                     id,
                     Attached {
                         peer,
+                        came_from: sending.peer_addr(),
+                        reached: sending.local_addr(),
                         sending: Some(sending),
                         joined: None,
                         address: None,
@@ -1229,7 +1253,7 @@ pub(crate) fn run(
                     Control::Join {
                         member,
                         offers,
-                        address,
+                        port,
                     },
             } => {
                 let Some(m) = members.get(&id) else { continue };
@@ -1317,7 +1341,7 @@ pub(crate) fn run(
                 }
                 if let Some(m) = members.get_mut(&id) {
                     m.joined = Some(devices);
-                    m.address = address;
+                    m.address = answers_at(m.came_from, port);
                     // Written and synced first: only now is the member told it is in.
                     if let Some(Err(e)) = m.sending.as_mut().map(|s| s.send_word(&Control::Joined))
                     {
@@ -1511,6 +1535,27 @@ pub(crate) fn run(
 mod tests {
     use super::*;
     use mag_by::Backend;
+
+    #[test]
+    fn a_member_answers_where_its_channel_came_from_at_the_port_it_gave() {
+        let from = |a: &str| Some(a.parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            answers_at(from("192.0.2.7:51000"), Some(7070)).as_deref(),
+            Some("192.0.2.7:7070")
+        );
+        // Taken on an IPv6 socket that also takes IPv4: written as the IPv4 address it is.
+        assert_eq!(
+            answers_at(from("[::ffff:192.0.2.7]:51000"), Some(7070)).as_deref(),
+            Some("192.0.2.7:7070")
+        );
+        assert_eq!(
+            answers_at(from("[2001:db8::7]:51000"), Some(7070)).as_deref(),
+            Some("[2001:db8::7]:7070")
+        );
+        // A member that only dials, or a channel whose address is not known: nowhere.
+        assert_eq!(answers_at(from("192.0.2.7:51000"), None), None);
+        assert_eq!(answers_at(None, Some(7070)), None);
+    }
 
     fn member(name: &str, trust: Trust, give_back_seconds: f64) -> Member {
         Member {

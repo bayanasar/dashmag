@@ -25,8 +25,9 @@ start file (`mag-by`'s `Start`):
   entry gives, and opens a control channel: a channel for no job, `mag_by::CONTROL`, the empty
   name, which no job may have. On it, it says `mag_by::Control::Join`, with itself as its start
   file describes it (its trust and its `give_back_seconds`, as the host wrote them), what its
-  devices offer, and the address it answers at, if it answers. The offers are those the start
-  file's pool gives for its devices, until the member measures its own. The coordinator answers
+  devices offer, and the port it answers at, if it answers; the coordinator announces it at the
+  address the channel came from, with that port. The offers are those the start file's pool
+  gives for its devices, until the member measures its own. The coordinator answers
   `mag_by::Control::Joined` once the join is in its ledger. While the coordinator cannot be
   reached, it dials again, after 250 ms, then twice as long each time, up to 2 s.
 - **It joins again.** When its control channel ends and it is not leaving, as when the
@@ -35,14 +36,16 @@ start file (`mag-by`'s `Start`):
   takes up its ledger, takes it back in with them. A join the coordinator refuses for good, which
   it answers by closing the channel without `Joined`, it does not make again: it stays out of the
   pool until the host ends its lease. After SIGTERM it dials no more.
-- **It is told what is placed on it, and takes a job's channel only as that says.** Whenever it
-  changes, the coordinator says `mag_by::Control::Placed`: every job with a part on this member's
-  devices, where each part is, and the members holding those jobs' other parts, each with where it
-  answers and the serial of the certificate it joined on. A channel another member opens for a
-  job is taken only if the job is placed here, that member holds a part of it, and it opened the
-  channel on the certificate it joined on; any other is refused, cut short as it opens, and so is
-  a control channel to a member that does not coordinate. No part runs yet, so a channel taken is
-  closed at once. What it was told stands while the coordinator cannot be reached.
+- **It is told what is placed on it, and takes a job's channel only as that says.** After each
+  join, even if nothing is placed, and whenever it changes, the coordinator says
+  `mag_by::Control::Placed`: every job with a part on this member's devices, where each part is,
+  and the members holding those jobs' other parts, each with where it answers and the serial of
+  the certificate it joined on. So a member that joins again keeps nothing of a job ended while it
+  was away. A channel another member opens for a job is taken only if the job is placed here,
+  that member holds a part of it, and it opened the channel on the certificate it joined on; any
+  other is refused, cut short as it opens, and so is a control channel to a member that does not
+  coordinate. No part runs yet, so a channel taken is closed at once. What it was told stands
+  while the coordinator cannot be reached.
 - **On SIGTERM it gives back.** It says `mag_by::Control::Leave`, closes its way of the control
   channel, and waits for the coordinator to close the other way, the sign that the leaving is
   recorded. A close of its own way that fails, as when the coordinator has closed both ways
@@ -335,9 +338,12 @@ on a job's channel, as the coordinator, and for a member already joined; an unli
 already there left as it is; and, on Linux, a leave whose ledger line cannot be written never
 acknowledged. What is placed: a job of two parts pinned to two members, each told the job and the
 other, where it answers and its certificate's serial, and told nothing is placed once the job
-ends; a member program taking that job's channel from the other on the certificate it joined on,
-and refusing a job not placed there, another certificate of the same member, a member holding no
-part, and a control channel; a member that left refused on the same certificate and taken on a
+ends; a coordinator and a member listening on every interface, each announced at the address the
+other member reached or came from; a member that joins again told the job again, and told
+nothing is placed once the job ended while it was away; a member program taking a job's channel
+from the other member placed with it on the certificate it joined on, and refusing a job not
+placed there, another certificate of the same member, a member holding no part, and a control
+channel; a member that left refused on the same certificate and taken on a
 new one. And it runs the door, the command as a process of its own against the coordinator
 with members joined: the status before, a job submitted with its stamp, placed, and in the ledger
 as the command has its answer, the status showing it, its end in the ledger as it is answered, and

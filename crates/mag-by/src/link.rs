@@ -79,9 +79,9 @@ pub struct Tensor {
 /// closes its way of the channel, and waits for the coordinator to close the other way, the sign
 /// that the leaving is recorded, until its `give_back_seconds` are up. When the host takes a
 /// device back by need at the door, and the pool chooses one of this member's, the coordinator
-/// tells it to give that device back, and the member says when it has. Whenever what is placed on
-/// a member's devices changes, or a member it shares a job with, the coordinator tells it the
-/// whole of it again ([`Control::Placed`]).
+/// tells it to give that device back, and the member says when it has. After each join, and
+/// whenever what is placed on a member's devices changes, or a member it shares a job with, the
+/// coordinator tells it the whole of it again ([`Control::Placed`]).
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",
@@ -95,8 +95,10 @@ pub enum Control {
     /// The member joins the pool: itself as its start file's pool describes it (its trust and its
     /// time to give a device back, as the host wrote them), and what each of its devices offers.
     /// Its name is the one its certificate carries, which the coordinator checks.
-    /// `address` is where it answers other members, its start file's `listen` as bound, or
-    /// `None` for a member that only dials.
+    /// `port` is the port its start file's `listen` is bound to, where it answers other
+    /// members, or `None` for a member that only dials. It names no host: a `listen` on every
+    /// interface has none another member could dial. The coordinator announces the member at
+    /// the address its control channel came from, with this port.
     Join {
         member: Member,
         offers: Vec<Offer>,
@@ -108,7 +110,7 @@ pub enum Control {
                 skip_serializing_if = "Option::is_none"
             )
         )]
-        address: Option<String>,
+        port: Option<u16>,
     },
     /// The coordinator's word: the join is in the ledger, or was already, and the member is in
     /// the pool with the devices it offered.
@@ -127,8 +129,10 @@ pub enum Control {
     GaveBack { device: DeviceId },
     /// The coordinator's word: every job with a part on this member's devices, where each of its
     /// parts is, and the other members that hold its parts. It is the whole of it each time,
-    /// said when it changes: a job not in it has nothing here, and a member not in `peers` may
-    /// open no job's channel to this one.
+    /// said after each `Joined`, empty or not, and whenever it changes: a job not in it has
+    /// nothing here, and a member not in `peers` may open no job's channel to this one. So a
+    /// member that joins again holds nothing it was told on a channel before, unless it is said
+    /// again.
     Placed {
         jobs: Vec<Arrangement>,
         peers: Vec<Announced>,
@@ -138,6 +142,11 @@ pub enum Control {
 /// A member the coordinator announces to another, as sharing a job with it: where it answers, if
 /// it does, and the serial of the certificate it joined on. A channel for the job is taken from
 /// it only on that certificate: an ended lease does not come back on its old one.
+///
+/// Where it answers is the address its control channel came from, with the port its join gave;
+/// for the coordinator itself, the address the member told reached it at. A member whose own
+/// start file gives the announced member an address dials that one instead, as the host wrote
+/// it, as it always does the coordinator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",

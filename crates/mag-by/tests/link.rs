@@ -107,7 +107,7 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
             dtypes: vec![Dtype::F32],
             costs: vec![],
         }],
-        address: None,
+        port: None,
     };
     round_trip(
         &join,
@@ -123,19 +123,25 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
             }]
         } }),
     );
-    // A member that answers says where.
+    // A member that answers says at which port.
     let Control::Join { member, offers, .. } = join.clone() else {
         unreachable!()
     };
     let answers = Control::Join {
         member,
         offers,
-        address: Some("192.0.2.7:7070".into()),
+        port: Some(7070),
     };
     let mut written = serde_json::to_value(&join).unwrap();
-    written["join"]["address"] = json!("192.0.2.7:7070");
+    written["join"]["port"] = json!(7070);
     round_trip(&answers, written.clone());
-    written["join"]["address"] = Value::Null;
+    for bad in [Value::Null, json!(70000), json!("192.0.2.7:7070")] {
+        written["join"]["port"] = bad;
+        assert!(serde_json::from_value::<Control>(written.clone()).is_err());
+    }
+    // Where it answers is the coordinator's to say: a join naming an address is refused.
+    let mut written = serde_json::to_value(&join).unwrap();
+    written["join"]["address"] = json!("192.0.2.7:7070");
     assert!(serde_json::from_value::<Control>(written).is_err());
     round_trip(&Control::Joined, json!("joined"));
     round_trip(&Control::Leave, json!("leave"));

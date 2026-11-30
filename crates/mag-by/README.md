@@ -77,17 +77,21 @@ the files kept in [`tests/v1`](tests/v1) show:
   once on a channel for one job, and `Tensor`, the value of one edge at one step, whose bytes
   follow it on the channel. A member's control channel to the coordinator is opened for no job,
   `CONTROL`, the empty name, which no job may have; on it the member says `Control::Join`, with
-  itself as its start file describes it, its devices' offers and the address it answers other
+  itself as its start file describes it, its devices' offers and the port it answers other
   members at (none for a member that only dials), when its lease begins, and
   `Control::Leave` when it ends. The coordinator says `Control::Joined` once the join is in its
   ledger, so that the member knows it is in; a join it refuses it ends by closing its way of the
   channel without it, and the member does not join again. The coordinator says
   `Control::GiveBack` on it, with a device and a deadline, when the host takes that device back
   by need, and the member answers `Control::GaveBack` once it offers the device no longer. And
-  whenever what is placed on a member changes, the coordinator says `Control::Placed`: every job
-  with a part on its devices, as `Arrangement`s, and the members holding those jobs' other parts,
-  each `Announced` with where it answers and the serial of the certificate it joined on. The
-  version went to 2 with the join's address and `Placed`: a member and a coordinator of
+  after each join, and whenever what is placed on a member changes, the coordinator says
+  `Control::Placed`: every job with a part on its devices, as `Arrangement`s, and the members
+  holding those jobs' other parts, each `Announced` with where it answers and the serial of the
+  certificate it joined on. Where a member answers is the address its control channel came from,
+  with the port its join gave, since a `listen` on every interface names no address another
+  member could dial; the coordinator is announced to each member where that member reached it. A
+  member whose start file gives a peer an address dials that one, as the host wrote it. The
+  version went to 2 with the join's port and `Placed`: a member and a coordinator of
   different versions close their channels as they open. With the `graph` feature they are
   JSON, as the files' words are.
 - The words of the door, the coordinator's local socket, where a command run on its machine

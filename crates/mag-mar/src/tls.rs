@@ -701,6 +701,8 @@ impl TlsLink {
         let end = End {
             peer,
             job,
+            local: tcp.local_addr().ok(),
+            remote: tcp.peer_addr().ok(),
             rates: self.rates.clone(),
         };
         Ok(TlsChannel {
@@ -1225,11 +1227,14 @@ impl Read for Inbound {
     }
 }
 
-/// Who a half's channel is with and what it is for, and the link's rates by member.
+/// Who a half's channel is with and what it is for, the two ends' addresses as the connection
+/// has them, and the link's rates by member.
 #[derive(Clone)]
 struct End {
     peer: Identity,
     job: String,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
     rates: Arc<Mutex<BTreeMap<String, Rate>>>,
 }
 
@@ -1261,6 +1266,19 @@ pub struct TlsSender {
     outbound: Outbound,
     end: End,
     sent: Measure,
+}
+
+impl TlsSender {
+    /// This end's address on the connection: for a channel taken, where the other end reached
+    /// this one.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.end.local
+    }
+
+    /// The other end's address on the connection: for a channel taken, where it came from.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.end.remote
+    }
 }
 
 /// The receiving half of a [`TlsChannel`].

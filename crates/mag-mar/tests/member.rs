@@ -7,7 +7,7 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -845,11 +845,25 @@ fn open_as(pool: &Pool, member: &str, at: &str, job: &str) -> mag_mar::TlsChanne
         .unwrap()
 }
 
-/// The same, as a join the coordinator takes: it says `Joined` next.
+/// The same, as a join the coordinator takes: it says `Joined` next, then what is placed on the
+/// member, which is nothing.
 fn join_as(pool: &Pool, member: &str, at: &str, word: &Control) -> mag_mar::TlsChannel {
     let mut channel = say_as(pool, member, at, CONTROL, word);
-    assert_eq!(channel.recv_word::<Control>().unwrap(), Control::Joined);
+    told_joined(&mut channel, NOTHING_PLACED);
     channel
+}
+
+/// What a member is told is placed on it when nothing is.
+const NOTHING_PLACED: Control = Control::Placed {
+    jobs: vec![],
+    peers: vec![],
+};
+
+/// What a join the coordinator takes hears next: `Joined`, then `placed`, which it is told after
+/// each join even if nothing is placed on it.
+fn told_joined(channel: &mut mag_mar::TlsChannel, placed: Control) {
+    assert_eq!(channel.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(channel.recv_word::<Control>().unwrap(), placed);
 }
 
 /// What the channel hears next: a join refused for now ends it unclosed, so that the member dials
@@ -877,7 +891,7 @@ fn a_join_whose_names_are_not_its_certificates_or_whose_member_is_held_is_refuse
     let join = |name: &str, devices: &[(&str, u32)]| Control::Join {
         member: member(name, Trust::Owner, GIVE_BACK),
         offers: devices.iter().map(|(m, i)| offer(m, *i, 1 << 30)).collect(),
-        address: None,
+        port: None,
     };
 
     // Refused for good, each closed without `Joined`. The server's certificate, joining as the
@@ -1902,7 +1916,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
         &Control::Join {
             member: member("server", Trust::Owner, GIVE_BACK),
             offers: vec![offer("server", 0, 16 << 30)],
-            address: None,
+            port: None,
         },
     );
     ledger_of(&pool, 1);
@@ -1960,7 +1974,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
         &Control::Join {
             member: member("laptop", Trust::Site, GIVE_BACK),
             offers: vec![offer("laptop", 0, 16 << 30), offer("laptop", 1, 16 << 30)],
-            address: None,
+            port: None,
         },
     );
     ledger_of(&pool, 4);
@@ -2254,7 +2268,7 @@ fn a_member_that_joins_again_within_its_grace_keeps_its_devices_and_one_gone_pas
             .iter()
             .map(|&i| offer("laptop", i, 4 << 30))
             .collect(),
-        address: None,
+        port: None,
     };
     let laptop = join_as(&pool, "laptop", &at, &join(&[0]));
     assert_eq!(read_ledger(&pool).0.entries.len(), 1);
@@ -2558,25 +2572,31 @@ fn say_on(credentials: Credentials, at: &str, word: &Control) -> mag_mar::TlsCha
     channel
 }
 
-/// The same, as a join the coordinator takes: it says `Joined` next.
+/// The same, as a join the coordinator takes while nothing is placed on the member: it says
+/// `Joined` next, then that nothing is placed.
 fn join_on(credentials: Credentials, at: &str, word: &Control) -> mag_mar::TlsChannel {
     let mut channel = say_on(credentials, at, word);
-    assert_eq!(channel.recv_word::<Control>().unwrap(), Control::Joined);
+    told_joined(&mut channel, NOTHING_PLACED);
     channel
 }
 
-/// `name`'s join with its device 0, of `memory_bytes`, answering at `address` if given.
-fn join_with(name: &str, trust: Trust, memory_bytes: u64, address: Option<&str>) -> Control {
+/// `name`'s join with its device 0, of `memory_bytes`, answering at `port` if given.
+fn join_with(name: &str, trust: Trust, memory_bytes: u64, port: Option<u16>) -> Control {
     Control::Join {
         member: member(name, trust, GIVE_BACK),
         offers: vec![offer(name, 0, memory_bytes)],
-        address: address.map(String::from),
+        port,
     }
 }
 
 /// A job of two parts, the first pinned to the server and the second to the laptop, the data
 /// kept at `site` so that both may hold it.
 fn two_parts(pool: &Pool, job: &str) -> PathBuf {
+    two_parts_on(pool, job, ["server", "laptop"])
+}
+
+/// A job of two parts, pinned to the members `on`, the data kept at `site`.
+fn two_parts_on(pool: &Pool, job: &str, on: [&str; 2]) -> PathBuf {
     let part = |name: &str, member: &str| {
         serde_json::json!({
             "name": name,
@@ -2594,7 +2614,7 @@ fn two_parts(pool: &Pool, job: &str) -> PathBuf {
         "version": 2,
         "job": { "name": job, "priority": 1 },
         "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
-        "parts": [part("split", "server"), part("sum", "laptop")],
+        "parts": [part("split", on[0]), part("sum", on[1])],
         "chains": [],
         "edges": [
             { "from": "numbers", "to": "split", "dtype": "f32", "bytes": 4096 },
@@ -2622,7 +2642,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
     let mut server = join_on(
         on_server,
         &at,
-        &join_with("server", Trust::Owner, 16 << 30, Some("192.0.2.7:7070")),
+        &join_with("server", Trust::Owner, 16 << 30, Some(7070)),
     );
     let mut laptop = join_on(
         on_laptop,
@@ -2631,7 +2651,8 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
     );
 
     // Placed on both: each is told the job, where each part is, and the other member, where it
-    // answers and the certificate it joined on. Nothing was said before: nothing was placed.
+    // answers and the certificate it joined on. Each was told nothing was placed as it joined.
+    // The server is announced at the address its channel came from, with the port it gave.
     let graph = two_parts(&pool, "two");
     assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
     let arrangement = Arrangement {
@@ -2658,7 +2679,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
             jobs: vec![arrangement],
             peers: vec![Announced {
                 member: "server".into(),
-                address: Some("192.0.2.7:7070".into()),
+                address: Some("127.0.0.1:7070".into()),
                 serial: server_serial,
             }],
         }
@@ -2668,14 +2689,113 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
     // Ended: nothing is placed on either, and each is told so.
     assert_eq!(door(&start, &["end", "two"]).code, Some(0));
     for channel in [&mut server, &mut laptop] {
-        assert_eq!(
-            channel.recv_word::<Control>().unwrap(),
-            Control::Placed {
-                jobs: vec![],
-                peers: vec![],
-            }
-        );
+        assert_eq!(channel.recv_word::<Control>().unwrap(), NOTHING_PLACED);
     }
+}
+
+/// The address `answers at` in `program`'s output gave.
+fn answers_at(program: &mut Program) -> SocketAddr {
+    let line = program.says("answers at ");
+    line.rsplit("answers at ").next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn members_on_every_interface_are_announced_where_each_was_reached() {
+    let pool = Pool::new("every-interface");
+    // The coordinator and the server listen on every interface: neither address as bound is one
+    // another member could dial.
+    let start = pool.start("workstation", Some("0.0.0.0:0"), None);
+    let mut coordinating = Program::spawn(Program::command(Some(&start)));
+    let bound = answers_at(&mut coordinating);
+    coordinating.says("coordinates");
+    assert!(bound.ip().is_unspecified(), "{bound}");
+    let at = format!("127.0.0.1:{}", bound.port());
+    let server_start = pool.start_in("server", Some("0.0.0.0:0"), Some(&at), description());
+    let mut server = Program::start(Some(&server_start));
+    let server_bound = answers_at(&mut server);
+    assert!(server_bound.ip().is_unspecified(), "{server_bound}");
+    server.says("joined the pool");
+    let mut laptop = join_on(
+        pool.credentials("laptop"),
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let peer = |laptop: &mut mag_mar::TlsChannel| match laptop.recv_word::<Control>().unwrap() {
+        Control::Placed { peers, .. } => {
+            assert_eq!(peers.len(), 1, "{peers:?}");
+            peers.into_iter().next().unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // The server, at the address its channel came from and the port it is bound to.
+    let graph = two_parts_on(&pool, "two", ["server", "laptop"]);
+    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
+    let server_peer = peer(&mut laptop);
+    assert_eq!(server_peer.member, "server");
+    assert_eq!(
+        server_peer.address,
+        Some(format!("127.0.0.1:{}", server_bound.port()))
+    );
+    assert_eq!(door(&start, &["end", "two"]).code, Some(0));
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), NOTHING_PLACED);
+
+    // The coordinator, at the address the laptop reached it at.
+    let graph = two_parts_on(&pool, "three", ["workstation", "laptop"]);
+    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
+    let coordinator_peer = peer(&mut laptop);
+    assert_eq!(coordinator_peer.member, "workstation");
+    assert_eq!(coordinator_peer.address, Some(at));
+}
+
+#[test]
+fn a_member_that_joins_again_is_told_what_is_placed_on_it_even_if_nothing_is() {
+    let pool = Pool::new("joins-again-told");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let on_server = pool.credentials("server");
+    let server_join = join_with("server", Trust::Owner, 16 << 30, None);
+    let server = join_on(on_server.clone(), &at, &server_join);
+    let mut laptop = join_on(
+        pool.credentials("laptop"),
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let graph = two_parts(&pool, "two");
+    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
+    // What the laptop is told: the job, and the server among its peers or not.
+    let mut told_laptop = |with_server: bool| match laptop.recv_word::<Control>().unwrap() {
+        Control::Placed { jobs, peers } => {
+            assert_eq!(jobs.len(), 1, "{jobs:?}");
+            let named: Vec<&str> = peers.iter().map(|p| p.member.as_str()).collect();
+            let want: &[&str] = if with_server { &["server"] } else { &[] };
+            assert_eq!(named, want);
+        }
+        other => panic!("{other:?}"),
+    };
+    told_laptop(true);
+
+    // Its channel cut while the job runs: the laptop no longer has it as a peer. Joining again,
+    // it is told the job again, though what is placed on it did not change.
+    drop(server);
+    coordinating.says("`server` went without leaving");
+    told_laptop(false);
+    let mut server = say_on(on_server.clone(), &at, &server_join);
+    assert_eq!(server.recv_word::<Control>().unwrap(), Control::Joined);
+    assert!(matches!(
+        server.recv_word::<Control>().unwrap(),
+        Control::Placed { jobs, .. } if jobs.len() == 1
+    ));
+    told_laptop(true);
+
+    // Cut again, and the job ended while it is away: joining again, it is told nothing is
+    // placed on it, and keeps nothing of the job.
+    drop(server);
+    coordinating.says_times("`server` went without leaving", 2);
+    told_laptop(false);
+    assert_eq!(door(&start, &["end", "two"]).code, Some(0));
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), NOTHING_PLACED);
+    let _server = join_on(on_server, &at, &server_join);
 }
 
 #[test]

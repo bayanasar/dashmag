@@ -9,7 +9,8 @@
 //!    it only dials, as a member behind address translation does.
 //! 3. Unless it is the coordinator, it dials the coordinator and opens a control channel, for no
 //!    job (`mag_by::CONTROL`), and joins: `mag_by::Control::Join`, with itself as its start file
-//!    describes it and what each of its devices offers. The coordinator says
+//!    describes it, what each of its devices offers, and the port it answers at, if it answers;
+//!    the coordinator announces it at the address the channel came from. The coordinator says
 //!    `mag_by::Control::Joined` once the join is in its ledger. While the coordinator cannot be
 //!    reached it dials again, after [`REDIAL_FIRST`] and then twice as long each time, up to
 //!    [`REDIAL`]; the host tells the coordinator nothing, so the join is this member's to make.
@@ -24,12 +25,13 @@
 //!    once, since no part runs on it yet, and says it has (`mag_by::Control::GaveBack`). It keeps
 //!    its other devices and its lease: a member whose last device is taken stays a member with
 //!    none until the host ends its lease, which is the host's to do by name.
-//! 6. The coordinator tells it what is placed on it whenever that changes
-//!    (`mag_by::Control::Placed`): each job with a part on its devices, and the members that hold
-//!    that job's other parts, where they answer and the certificate each joined on. A channel
-//!    another member opens to it for a job is taken only as that says ([`crate::placed`]); no
-//!    part runs yet, so one taken is closed at once. What it was told stands while the
-//!    coordinator cannot be reached.
+//! 6. The coordinator tells it what is placed on it after each join, even if nothing is, and
+//!    whenever that changes (`mag_by::Control::Placed`): each job with a part on its devices, and
+//!    the members that hold that job's other parts, where they answer and the certificate each
+//!    joined on. So a member that joins again keeps nothing of a job ended while it was away. A
+//!    channel another member opens to it for a job is taken only as that says
+//!    ([`crate::placed`]); no part runs yet, so one taken is closed at once. What it was told
+//!    stands while the coordinator cannot be reached.
 //! 7. On notice, SIGTERM from the host ([`Notice`]), it says `mag_by::Control::Leave`, closes its
 //!    way of the control channel, and waits for the coordinator to close the other way, the sign
 //!    that the leaving is recorded. Then it returns, and the program exits 0. It dials no more.
@@ -488,7 +490,8 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         });
     }
     let next = || events.recv().expect("this thread holds a sender");
-    let answers_at = link.local_addr().map(|a| a.to_string());
+    // The port it answers at: the coordinator announces it at the address its channel comes from.
+    let answers_at = link.local_addr().map(|a| a.port());
     let link = Arc::new(link);
     // What the coordinator last said is placed here; with it, the channels other members open to
     // this one are taken or refused.
@@ -522,7 +525,7 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                 let join = Control::Join {
                     member: me.clone(),
                     offers: offers.clone(),
-                    address: answers_at.clone(),
+                    port: answers_at,
                 };
                 match sending.send_word(&join) {
                     Ok(()) => {
