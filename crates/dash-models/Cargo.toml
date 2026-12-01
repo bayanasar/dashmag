@@ -1,8 +1,8 @@
 [package]
 name = "dash-models"
-description = "Model architectures for Dashmag as Burn modules, named so that published PyTorch weights load unchanged."
+description = "Model architectures for Dashmag over dash-mag's tensor, one source on every device it builds for, named so that published PyTorch weights load unchanged."
 readme = "README.md"
-keywords = ["burn", "mobilenet", "edge", "machine-learning", "inference"]
+keywords = ["mobilenet", "edge", "machine-learning", "inference", "training"]
 categories = ["science", "computer-vision"]
 version.workspace = true
 edition.workspace = true
@@ -11,44 +11,24 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-# Read published PyTorch checkpoints (`.pth`) directly, in Rust: into the Burn module, and as
-# safetensors with no model built (`pytorch`).
-pytorch = ["burn/pytorch", "dep:pytorch-reader", "dep:regex", "dep:safetensors"]
-# The architectures over dash-mag's tensor (`mag`), beside the Burn modules. Which device dash-mag
-# runs on is its own features', chosen by the crate that builds the binary, as the Burn modules'
-# device is.
-mag = ["dep:dash-mag", "dep:safetensors"]
+# Read published PyTorch checkpoints (`.pth`) directly, in Rust, with no model built.
+pytorch = ["dep:pytorch-reader", "dep:regex"]
 
 [dependencies]
-burn = { workspace = true, features = ["safetensors"] }
 dash-core = { workspace = true }
 # Without its default device, Flex: the workspace's entry keeps it, which a member cannot drop.
+# Which device dash-mag runs on is its own features', chosen by the crate that builds the binary.
 # dash-mag is not published yet, so a published dash-models will need it published first.
-dash-mag = { path = "../dash-mag", version = "0.0.1", default-features = false, optional = true }
-safetensors = { version = "0.8", optional = true }
+dash-mag = { path = "../dash-mag", version = "0.0.1", default-features = false }
+safetensors = "0.8"
 # burn-store's PyTorch reader, alone: it depends on no part of Burn.
 pytorch-reader = { version = "=0.22.1", optional = true }
 regex = { version = "1", optional = true }
 
 [dev-dependencies]
-burn = { workspace = true, features = ["flex", "pytorch"] }
 dash-image = { workspace = true }
 dash-mag = { workspace = true }
 dash-tract = { workspace = true }
-safetensors = "0.8"
-
-[[test]]
-name = "torchvision"
-required-features = ["pytorch"]
-
-[[test]]
-name = "mag"
-required-features = ["mag"]
-
-[[test]]
-name = "mag_train"
-required-features = ["mag"]
 
 [[example]]
 name = "frame_bench"
-required-features = ["mag"]

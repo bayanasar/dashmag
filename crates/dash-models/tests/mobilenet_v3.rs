@@ -1,22 +1,32 @@
-//! MobileNetV3-Small over dash-mag's tensor against the Burn module, from the same safetensors:
-//! on Flex the same logits bit for bit, for weights from a seeded generator and for torchvision's
-//! checkpoint, which gives torch's class and the logits tract gives.
+//! MobileNetV3-Small over dash-mag's tensor: from seeded weights on Flex the logits of the Burn
+//! module it replaced, held to a fingerprint of their bits recorded while that module was there to
+//! compare with; loading is strict; and torchvision's checkpoint, read with no model built, gives
+//! torch's class and the logits tract gives.
 //!
-//! The torchvision tests are ignored by default; they need what `tests/torchvision.rs` needs, and
-//! the `pytorch` feature:
-//!   cargo test -p dash-models --features mag,pytorch --test mag -- --include-ignored
+//! The torchvision tests are ignored by default; they need torchvision's published checkpoint,
+//! which no Python is needed to fetch —
+//!   curl -LO https://download.pytorch.org/models/mobilenet_v3_small-047dcff4.pth
+//! — at `DASH_TORCHVISION_MNV3` (default: torch hub's cache, `~/.cache/torch/hub/checkpoints/`),
+//! the fixtures from `tools/export_mobilenet.py` (overridable via `DASH_FIXTURES`), and the
+//! `pytorch` feature:
+//!   cargo test -p dash-models --features pytorch --test mobilenet_v3 -- --include-ignored
 //!
-//! Both models run on the device the build has: Flex, or with `--features dash-mag/cuda` (or
-//! `dash-mag/rocm`) that card, which is also Burn's default device then. On macOS the gateway's
-//! model runs on MLX and the Burn module on Flex. Off Flex, the logits are not held to the Burn
-//! module's bits: the difference is printed, and held to a bound.
+//! The model runs on the device the build has: Flex, or with `--features dash-mag/cuda` (or
+//! `dash-mag/rocm`) that card, or MLX on macOS. Off Flex the logits are not held to the recorded
+//! bits: their fingerprint is printed, and torchvision's logits are held to tract's within 1e-4.
+//! For an architecture this machine is not, build the test for it and run it under qemu's user
+//! mode, which can pin the CPU model — a Cortex-A53 here (needs a musl cross linker):
+//!   cargo test -p dash-models --features pytorch --release \
+//!     --target aarch64-unknown-linux-musl --test mobilenet_v3 --no-run
+//!   qemu-aarch64 -cpu cortex-a53 target/aarch64-unknown-linux-musl/release/deps/mobilenet_v3-* \
+//!     --include-ignored
 
 use std::collections::BTreeMap;
 
-use burn::tensor::{Device, Tensor as Burn, TensorData};
 use dash_mag::Tensor;
+use dash_mag::random::Rng;
+use dash_models::MobileNetV3Small;
 use dash_models::mobilenet_v3::{FEATURES, NECK};
-use dash_models::{MobileNetV3Small as BurnModel, mag, weights};
 use safetensors::tensor::{Dtype, TensorView};
 
 fn splitmix64(z: u64) -> u64 {
@@ -36,15 +46,18 @@ fn uniform(seed: u64, n: usize) -> Vec<f32> {
 
 /// Every tensor the model names, with values a trained model's could have: weights scaled to
 /// their fan-in, batch norm's scales near 1, its variances from 0.5 to 1.5. The names and shapes
-/// are the Burn module's own, as written to safetensors.
+/// are those the model writes, in name order.
 fn seeded_weights(heads: &[usize]) -> BTreeMap<String, (Vec<usize>, Vec<f32>)> {
-    let template = BurnModel::new(heads, 0.2, &device());
-    let names = safetensors::SafeTensors::deserialize(&weights::to_safetensors(&template).unwrap())
+    let template = MobileNetV3Small::init(heads, &mut Rng::new(0))
+        .unwrap()
+        .to_safetensors()
+        .unwrap();
+    let names = safetensors::SafeTensors::deserialize(&template)
         .unwrap()
         .tensors()
         .into_iter()
         .map(|(name, view)| (name, view.shape().to_vec()))
-        .collect::<Vec<_>>();
+        .collect::<BTreeMap<_, _>>();
     names
         .into_iter()
         .enumerate()
@@ -79,26 +92,12 @@ fn serialize(tensors: &BTreeMap<String, (Vec<usize>, Vec<f32>)>) -> Vec<u8> {
     safetensors::serialize(views, None).unwrap()
 }
 
-/// Burn's default device: CUDA, ROCm or Flex, the first the build has, as dash-mag chooses.
-fn device() -> Device {
-    Device::default()
-}
-
-/// Whether both models run on Flex: on macOS the gateway runs on MLX, the Burn module on Flex.
+/// Whether the model runs on Flex: dash-mag's side is Burn's and its device Flex's.
 fn on_flex() -> bool {
-    !cfg!(target_os = "macos") && device() == Device::flex()
+    !cfg!(target_os = "macos") && dash_mag::describe().contains("Flex")
 }
 
-fn burn_logits(model: &BurnModel, input: &[f32], shape: [usize; 4]) -> Vec<Vec<f32>> {
-    let x = Burn::<4>::from_data(TensorData::new(input.to_vec(), shape), &device());
-    model
-        .forward(x)
-        .into_iter()
-        .map(|t| t.into_data().try_to_vec::<f32>().unwrap())
-        .collect()
-}
-
-fn mag_logits(model: &mag::MobileNetV3Small, input: &[f32], shape: [usize; 4]) -> Vec<Vec<f32>> {
+fn logits(model: &MobileNetV3Small, input: &[f32], shape: [usize; 4]) -> Vec<Vec<f32>> {
     let x = Tensor::from_f32(input, &shape).unwrap();
     model
         .forward(&x)
@@ -108,48 +107,41 @@ fn mag_logits(model: &mag::MobileNetV3Small, input: &[f32], shape: [usize; 4]) -
         .collect()
 }
 
-fn max_diff(a: &[f32], b: &[f32]) -> f32 {
-    assert_eq!(a.len(), b.len());
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f32::max)
+/// FNV-1a over every logit's bits, head after head.
+fn fingerprint(logits: &[Vec<f32>]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in logits.iter().flatten() {
+        for b in v.to_bits().to_le_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
-}
+/// The bits the Burn module gave on Flex for the case below, which this model gave too
+/// (2026-11-30, the last commit with the module): recorded so that they still hold once it is
+/// gone.
+const BURN_MODULE_BITS: u64 = 0x8a0b_2fa2_b14a_09a2;
 
-/// Three heads of different widths, a batch of two at a size that is not 224: the logits of
-/// every head are the Burn module's bits.
+/// Three heads of different widths, a batch of two at a size that is not 224: on Flex the logits
+/// of every head are the Burn module's bits, by their fingerprint.
 #[test]
 fn seeded_weights_give_the_burn_modules_bits() {
     let heads = [3, 1, 7];
-    let bytes = serialize(&seeded_weights(&heads));
-    let mut burn = BurnModel::new(&heads, 0.2, &device());
-    weights::load_safetensors(&mut burn, bytes.clone()).unwrap();
-    let gateway = mag::MobileNetV3Small::from_safetensors(&heads, &bytes).unwrap();
-    assert_eq!(gateway.heads.len(), 3);
+    let model =
+        MobileNetV3Small::from_safetensors(&heads, &serialize(&seeded_weights(&heads))).unwrap();
+    assert_eq!(model.heads.len(), 3);
 
     let shape = [2, 3, 96, 80];
-    let input = uniform(99, shape.iter().product());
-    let (want, got) = (
-        burn_logits(&burn, &input, shape),
-        mag_logits(&gateway, &input, shape),
-    );
-    for (k, (g, w)) in got.iter().zip(&want).enumerate() {
+    let got = logits(&model, &uniform(99, shape.iter().product()), shape);
+    for (k, g) in got.iter().enumerate() {
         assert_eq!(g.len(), 2 * heads[k], "head {k}");
         assert!(g.iter().all(|v| v.is_finite()));
-        let d = max_diff(g, w);
-        eprintln!(
-            "head {k}: max |gateway - Burn module| {d:.2e} on {}",
-            dash_mag::describe()
-        );
-        if on_flex() {
-            assert_eq!(bits(g), bits(w), "head {k}: {d:.2e} from the Burn module");
-        } else {
-            assert!(d <= 1e-4, "head {k}: {d:.2e} from the Burn module");
-        }
+    }
+    let f = fingerprint(&got);
+    eprintln!("logits' fingerprint {f:#018x} on {}", dash_mag::describe());
+    if on_flex() {
+        assert_eq!(f, BURN_MODULE_BITS, "not the Burn module's bits");
     }
     // A model whose logits all came out the same would match for nothing.
     let spread = got[2].iter().fold(0f32, |m, v| m.max(v.abs()));
@@ -160,7 +152,7 @@ fn seeded_weights_give_the_burn_modules_bits() {
 #[test]
 fn the_pooled_feature_has_the_necks_width() {
     let bytes = serialize(&seeded_weights(&[2]));
-    let model = mag::MobileNetV3Small::from_safetensors(&[2], &bytes).unwrap();
+    let model = MobileNetV3Small::from_safetensors(&[2], &bytes).unwrap();
     let x = Tensor::from_f32(&uniform(5, 3 * 64 * 64), &[1, 3, 64, 64]).unwrap();
     assert_eq!(model.features(&x).unwrap().shape(), [1, FEATURES]);
     assert_eq!(model.neck.weight_t.shape(), [FEATURES, NECK]);
@@ -178,7 +170,7 @@ fn loading_is_strict() {
     let heads = [4];
     let all = seeded_weights(&heads);
     let load = |t: &BTreeMap<String, (Vec<usize>, Vec<f32>)>| {
-        mag::MobileNetV3Small::from_safetensors(&heads, &serialize(t))
+        MobileNetV3Small::from_safetensors(&heads, &serialize(t))
     };
     assert!(load(&all).is_ok());
 
@@ -208,11 +200,11 @@ fn loading_is_strict() {
     assert!(load(&counters).is_ok());
 
     // More heads asked for than the file has.
-    let e = mag::MobileNetV3Small::from_safetensors(&[4, 4], &serialize(&all))
+    let e = MobileNetV3Small::from_safetensors(&[4, 4], &serialize(&all))
         .unwrap_err()
         .0;
     assert!(e.contains("heads.1.weight"), "{e}");
-    assert!(mag::MobileNetV3Small::from_safetensors(&heads, b"not a file").is_err());
+    assert!(MobileNetV3Small::from_safetensors(&heads, b"not a file").is_err());
 }
 
 #[cfg(feature = "pytorch")]
@@ -226,13 +218,16 @@ mod torchvision {
     use std::{env, fs, path::PathBuf};
 
     const REF_CLASS: usize = 258;
-    /// The Sealed figure: the Burn module's logit for class 258, to six places.
+    /// The Sealed figure: the logit for class 258, to six places, on Flex.
     const REF_LOGIT: f32 = 11.728306;
-    /// The Sealed figure: every logit of the Burn module within 2.62e-5 of tract's on the
-    /// recorded input (2.6226e-5 here, measured 2026-11-25).
+    /// The Sealed figure: every logit within 2.62e-5 of tract's on the recorded input (2.6226e-5
+    /// here, measured 2026-11-25), on Flex.
     const TRACT_RECORDED: f32 = 2.63e-5;
     /// Through dash-image, 2.24e-5 recorded.
     const TRACT_IMAGE: f32 = 2.25e-5;
+    /// Off Flex, per logit against tract. tract runs torch's ONNX export, in which batch norm is
+    /// folded into the convolutions; here they run unfolded.
+    const TOLERANCE: f32 = 1e-4;
 
     fn fixtures_dir() -> PathBuf {
         env::var("DASH_FIXTURES")
@@ -250,12 +245,11 @@ mod torchvision {
             })
     }
 
-    /// The Burn module from torchvision's checkpoint, and the gateway's model from the
-    /// safetensors the Burn module writes of it.
-    fn models() -> (BurnModel, mag::MobileNetV3Small) {
-        let mut burn = BurnModel::new(&[1000], 0.2, &device());
-        weights::load_pytorch(
-            &mut burn,
+    /// The model from torchvision's checkpoint, read with no model built. torchvision's
+    /// classifier is `Sequential(Linear, Hardswish, Dropout, Linear)`: its linear layers are
+    /// indices 0 and 3, the neck and the one head here.
+    fn model() -> MobileNetV3Small {
+        let bytes = dash_models::pytorch::to_safetensors(
             checkpoint(),
             None,
             &[
@@ -263,10 +257,16 @@ mod torchvision {
                 (r"^classifier\.3\.", "heads.0."),
             ],
         )
-        .expect("checkpoint did not load whole");
-        let bytes = weights::to_safetensors(&burn).unwrap();
-        let gateway = mag::MobileNetV3Small::from_safetensors(&[1000], &bytes).unwrap();
-        (burn, gateway)
+        .expect("checkpoint did not read");
+        MobileNetV3Small::from_safetensors(&[1000], &bytes).expect("checkpoint did not load whole")
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0, f32::max)
     }
 
     fn tract_logits(input: &[f32]) -> Vec<f32> {
@@ -290,64 +290,20 @@ mod torchvision {
     }
 
     fn check(input: &[f32], bound: f32, what: &str) -> f32 {
-        let (burn, gateway) = models();
-        let shape = [1, 3, 224, 224];
-        let got = mag_logits(&gateway, input, shape).remove(0);
-        let want = burn_logits(&burn, input, shape).remove(0);
+        let got = logits(&model(), input, [1, 3, 224, 224]).remove(0);
         let (class, logit) = argmax(&got).unwrap();
         assert_eq!(class, REF_CLASS, "top-1 must be class 258 (Samoyed)");
         let tract = max_diff(&got, &tract_logits(input));
         eprintln!(
-            "{what}: 258 @ {logit:.6}; max |gateway - tract| over 1000 logits {tract:.4e}; \
-             max |gateway - Burn module| {:.2e}",
-            max_diff(&got, &want)
+            "{what}: 258 @ {logit:.6}; max |model - tract| over 1000 logits {tract:.4e} on {}",
+            dash_mag::describe()
         );
         if on_flex() {
-            assert_eq!(bits(&got), bits(&want), "{what}: the Burn module's bits");
             assert!(tract <= bound, "{what}: {tract:.4e} from tract");
         } else {
-            // tests/torchvision.rs's bound, which the Burn module holds on every device.
-            assert!(tract < 1e-4, "{what}: {tract:.4e} from tract");
+            assert!(tract < TOLERANCE, "{what}: {tract:.4e} from tract");
         }
         logit
-    }
-
-    /// Every tensor of a safetensors file by name: its dtype, shape and bytes.
-    fn tensors(bytes: &[u8]) -> BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> {
-        let file = safetensors::SafeTensors::deserialize(bytes).unwrap();
-        file.tensors()
-            .into_iter()
-            .map(|(n, v)| (n, (v.dtype(), v.shape().to_vec(), v.data().to_vec())))
-            .collect()
-    }
-
-    /// `dash_models::pytorch` reads torchvision's checkpoint with no model built, and gives the
-    /// tensors the Burn module reads from it and writes back, byte for byte: the same names,
-    /// shapes and dtype, the batch-norm counters left out.
-    #[test]
-    #[ignore = "needs torchvision's checkpoint"]
-    fn the_checkpoint_reads_the_same_without_the_burn_module() {
-        let (burn, _) = models();
-        let direct = tensors(
-            &dash_models::pytorch::to_safetensors(
-                checkpoint(),
-                None,
-                &[
-                    (r"^classifier\.0\.", "neck.0."),
-                    (r"^classifier\.3\.", "heads.0."),
-                ],
-            )
-            .unwrap(),
-        );
-        let through = tensors(&weights::to_safetensors(&burn).unwrap());
-        assert_eq!(
-            direct.keys().collect::<Vec<_>>(),
-            through.keys().collect::<Vec<_>>()
-        );
-        for (name, want) in &through {
-            assert!(direct[name] == *want, "{name} differs");
-        }
-        eprintln!("{} tensors, the same bytes", direct.len());
     }
 
     #[test]

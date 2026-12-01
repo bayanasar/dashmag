@@ -34,7 +34,7 @@ operations, such as attention against a key-value cache and the gated delta rule
 
 | Crate | What it is | Status |
 |---|---|---|
-| [`dash-models`](crates/dash-models) | model architectures as Burn modules, named so that published PyTorch weights load unchanged; MobileNetV3-Small with any number of heads, and with the `mag` feature the same over `dash-mag`'s tensor, for inference and training | torchvision's weights give torch's answer on Burn's CPU backend and on CUDA; over `dash-mag`, the Burn module's logits bit for bit on Flex and on CUDA, within 2.15e-5 of them on MLX, and one training step's gradients within 87.9 roundings of the Burn module's on Flex, the widest of three CPUs measured |
+| [`dash-models`](crates/dash-models) | model architectures over `dash-mag`'s tensor, one source for every device it builds for, named so that published PyTorch weights load unchanged, with PyTorch checkpoints read directly; MobileNetV3-Small with any number of heads, for inference and training | torchvision's weights give torch's answer on Flex, on CUDA and on MLX; on Flex the logits of the Burn module it replaced, bit for bit, and one training step's gradients within 87.9 roundings of that module's, the widest of three CPUs measured, held when it was removed |
 | [`dash-ops`](crates/dash-ops) | operations Burn lacks, for training and decoding, each with a reference, a written-out backward pass and CubeCL kernels for any runtime whose device offers what they ask: attention with the masks models train with, keeping no T x T scores; the gated delta rule and causal depthwise conv1d, over packed sequences and from given states; chosen-token log-probabilities and cross-entropy fused with the output layer over a large vocabulary; the low-rank product LoRA's layers use; activation checkpointing; and 2-D convolution, Burn's own under the contract's checks | agrees with PyTorch, transformers and fla on the CPU, on CUDA, on ROCm, through wgpu and on CubeCL's CPU runtime; 2-D convolution with torch on Flex, CUDA and ROCm |
 | [`dash-contract`](crates/dash-contract) | the contract of `dash-ops`' operations, written once for every implementation of them: what each computes and matches, its shapes, layouts, dtypes, masks and states, and its options as plain data, with no framework beneath it | — |
 | [`dash-conformance`](crates/dash-conformance) | the operation-level tests of `dash-contract`'s operations, written once for every implementation of them and run through a thin adapter: the recorded fixtures, the error measures and the bounds; conv1d, 2-D convolution, the gated delta rule, the chosen-token log-probability and attention so far (not published) | dash-ops passes them on Flex, on CUDA, through wgpu and on CubeCL's CPU runtime; 2-D convolution's on Flex, CUDA and ROCm |
@@ -45,7 +45,7 @@ operations, such as attention against a key-value cache and the gated delta rule
 | [`mag-mar`](crates/mag-mar) | the program every member of a pool is to run; so far its link to the other members: one channel per job, over TCP with TLS 1.3, both ends holding certificates from the pool's own authority and refused unless signed by it and naming the member expected; `mag-by`'s words in each message's header, and a tensor's bytes streamed in its body; a channel split into halves so both ends send at once; dialling and opening bounded by one deadline, TCP keepalive on open channels, and a limit on silence when set; the rate measured on each link; `certs`, the command that makes the authority and the members' certificates | its tests run two members over loopback, each refusal, two jobs' channels, a 64 MiB tensor byte for byte, and both ends sending 64 MiB at once; a 4 GiB tensor measured over loopback; no member program, coordinator or door yet |
 | [`dash-image`](crates/dash-image) | image preprocessing: JPEG decode, Pillow-exact bilinear resize, normalisation | byte-exact with Pillow's resize |
 | [`dash-core`](https://crates.io/crates/dash-core) | the inference trait: tensors, capability negotiation, dispatch across runtimes; with the `model-json` feature, `model.json`, a model's description as its trainer writes it and `dash --meta` reads it | — |
-| [`dash-burn`](crates/dash-burn) | Burn behind that trait: the model built from code, weights loaded, run on Flex (pure-Rust CPU), CUDA, ROCm or Metal | runs on x86-64 (Flex) and on CUDA |
+| [`dash-burn`](crates/dash-burn) | the models that are code behind that trait: a `dash-models` architecture built from its weights and run on `dash-mag`'s device, one a build: Flex (pure-Rust CPU), CUDA or ROCm, or MLX on macOS | runs on x86-64 (Flex) and on CUDA |
 | [`dash-tract`](https://crates.io/crates/dash-tract) | pure-Rust CPU runtime ([tract](https://github.com/sonos/tract)) | runs on x86 and aarch64 |
 | [`dash-iree`](https://crates.io/crates/dash-iree) | compiled artifacts via [IREE](https://iree.dev) (CPU, CUDA) | runs on CPU and CUDA GPUs |
 | [`dash-tensorrt`](https://crates.io/crates/dash-tensorrt) | NVIDIA TensorRT (Jetson GPUs) | runs on Jetson |
@@ -56,15 +56,15 @@ operations, such as attention against a key-value cache and the gated delta rule
 
 ## How a model gets here
 
-- **As code.** A model is a Burn module (`dash-models`), trained by the application that uses it,
-  with Dashmag's operations and training modules, and run by `dash-burn`, or by
-  `dash --backend burn`, on any Burn device. Published PyTorch weights for a
-  `dash-models` architecture load directly, and `dash-import` converts a PyTorch checkpoint into
-  the safetensors file `dash-burn` reads.
+- **As code.** A model is a Rust type over `dash-mag`'s tensor (`dash-models`), trained by the
+  application that uses it, with Dashmag's operations and training modules, and run by
+  `dash-burn`, or by `dash --backend burn`, on the device `dash-mag` is built for. Published
+  PyTorch weights for a `dash-models` architecture load directly, and `dash-import` converts a
+  PyTorch checkpoint into the safetensors file `dash-burn` reads.
 - **As an artifact.** tract and TensorRT run an ONNX file, IREE a module compiled from one
   (`tools/compile_iree.sh`), the Edge TPU an int8 TFLite file. Today the ONNX files are exported
-  from PyTorch (`tools/export_*.py`); writing them from a Burn module in Rust is planned, so that
-  both ways start from the same model.
+  from PyTorch (`tools/export_*.py`); writing them in Rust, a writer per architecture from the
+  model's type and its weights, is planned, so that both ways start from the same model.
 
 ## Inference across runtimes
 

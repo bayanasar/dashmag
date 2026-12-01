@@ -1,4 +1,5 @@
-//! A Burn model against logits another implementation recorded on the same inputs.
+//! A model that is code (`--backend burn`) against logits another implementation recorded on the
+//! same inputs.
 //!
 //! The usual way to show a model moved between frameworks intact: the old framework ran
 //! it on a set of frames and wrote down the decoded pixels and its logits; the new one
@@ -13,11 +14,11 @@
 //!   logits.json                       {frame: {output: [logits]}}, as recorded
 //!
 //! and, for the image check, the JPEGs in `DASH_RECORDED_IMAGES`. Then:
-//!   cargo test -p dash-cli --features burn --test recorded -- --ignored --nocapture
+//!   cargo test -p dash-cli --features burn,image --test recorded -- --ignored --nocapture
 //!
-//! The model runs on Flex; with `DASH_BURN_DEVICE=cuda`, on the first CUDA device, in a
-//! build with `burn-cuda` and with TF32 off (`dash-burn`'s documentation says why):
-//!   CUBECL_CUDA_TF32=0 DASH_BURN_DEVICE=cuda cargo test -p dash-cli --features burn-cuda \
+//! The model runs on the build's device: Flex, or with `burn-cuda` the first CUDA device, with
+//! TF32 off (`dash-burn`'s documentation says why):
+//!   CUBECL_CUDA_TF32=0 cargo test -p dash-cli --features burn-cuda,image \
 //!     --test recorded -- --ignored --nocapture
 
 use dash_burn::BurnRuntime;
@@ -32,21 +33,16 @@ use std::{env, fs};
 const TOLERANCE: f32 = 1e-4;
 const BATCH: usize = 32;
 
-/// The Burn device under test: Flex, or the first CUDA device with `DASH_BURN_DEVICE=cuda`.
+/// The build's device; with `burn-cuda`, TF32 off.
 fn burn_runtime() -> BurnRuntime {
-    match env::var("DASH_BURN_DEVICE").as_deref() {
-        Err(_) | Ok("flex") => BurnRuntime::flex(),
-        #[cfg(feature = "burn-cuda")]
-        Ok("cuda") => {
-            assert_eq!(
-                env::var("CUBECL_CUDA_TF32").as_deref(),
-                Ok("0"),
-                "set CUBECL_CUDA_TF32=0: TF32 would round every matmul input to 10 mantissa bits"
-            );
-            BurnRuntime::cuda(0)
-        }
-        Ok(other) => panic!("DASH_BURN_DEVICE={other} is not a device this build has"),
+    if cfg!(feature = "burn-cuda") {
+        assert_eq!(
+            env::var("CUBECL_CUDA_TF32").as_deref(),
+            Ok("0"),
+            "set CUBECL_CUDA_TF32=0: TF32 would round every matmul input to 10 mantissa bits"
+        );
     }
+    BurnRuntime::new()
 }
 
 fn session(dir: &Path) -> (Box<dyn Session>, model_json::Description) {

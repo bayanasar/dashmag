@@ -5,14 +5,14 @@
 //!               [--key <entry>] [--remap <regex>=<replacement>]...
 //!
 //! The architecture and its outputs come from `model.json` (its `arch`, `heads` and
-//! `classes`). The checkpoint is read in Rust; `--key` picks the entry holding the weights
-//! when the file is a training checkpoint (`state_dict`), `--remap` renames tensors whose
-//! names differ from the module's. Loading is strict — every parameter filled, every
-//! tensor placed — so a checkpoint for a different model is refused, not half-imported.
-//! The output is safetensors in PyTorch's convention: `dash --backend burn` runs it, and
-//! PyTorch can still read it.
+//! `classes`). The checkpoint is read in Rust, with no model built; `--key` picks the entry
+//! holding the weights when the file is a training checkpoint (`state_dict`), `--remap` renames
+//! tensors whose names differ from the model's. The model is then built from what was read, on
+//! Flex, and loading is strict — every parameter filled, every tensor placed — so a checkpoint
+//! for a different model is refused, not half-imported. The output is what that model writes:
+//! safetensors in PyTorch's convention, f32, which `dash --backend burn` runs and PyTorch can
+//! still read.
 
-use burn::tensor::Device;
 use dash_core::model_json;
 use dash_models::Model;
 use std::fs;
@@ -57,13 +57,13 @@ fn run() -> Result<(), String> {
             "meta {meta}: no \"arch\"; dash-import needs to know what to build"
         ));
     }
-    let mut model = Model::build(&desc.spec, &Device::flex())?;
     let pairs: Vec<(&str, &str)> = remap
         .iter()
         .map(|(f, t)| (f.as_str(), t.as_str()))
         .collect();
-    model.load_pytorch(&pth, key.as_deref(), &pairs)?;
-    let bytes = model.to_safetensors()?;
+    let read = dash_models::pytorch::to_safetensors(&pth, key.as_deref(), &pairs)?;
+    let model = Model::from_safetensors(&desc.spec, &read).map_err(|e| format!("{pth}: {e}"))?;
+    let bytes = model.to_safetensors().map_err(|e| e.to_string())?;
     fs::write(&out, &bytes).map_err(|e| format!("write {out}: {e}"))?;
     let outputs: Vec<String> = desc
         .spec

@@ -1,8 +1,8 @@
 [package]
 name = "dash-burn"
-description = "Burn backend for Dashmag: models built from code, weights loaded, run on any Burn device."
+description = "The runtime for Dashmag's models that are code: weights loaded into a dash-models architecture over dash-mag, run on the device dash-mag is built for."
 readme = "README.md"
-keywords = ["burn", "inference", "edge", "cuda", "machine-learning"]
+keywords = ["burn", "mlx", "inference", "edge", "machine-learning"]
 categories = ["science"]
 version.workspace = true
 edition.workspace = true
@@ -12,21 +12,20 @@ rust-version.workspace = true
 
 [features]
 default = ["flex"]
-# One feature per Burn device. Flex is pure Rust and the only one a static musl binary can
-# hold; the GPU devices load their vendor's shared libraries at run time. Flex names `simd`
-# and `rayon` itself: without them it runs scalar on one core, and a crate that depends on
-# them elsewhere in the build would otherwise decide which kernels this one runs.
-flex = ["burn/flex", "burn/simd", "burn/rayon"]
-cuda = ["burn/cuda"]
-rocm = ["burn/rocm"]
-metal = ["burn/metal"]
+# The device is dash-mag's, one a build, chosen at compile time: Flex, pure Rust and the only one a
+# static musl binary can hold; `cuda` over `rocm` over Flex, each loading its vendor's shared
+# libraries at run time; MLX on macOS, with no feature.
+flex = ["dash-mag/flex"]
+cuda = ["dash-mag/cuda"]
+rocm = ["dash-mag/rocm"]
 
 [dependencies]
-burn = { workspace = true }
 dash-core = { workspace = true }
 dash-models = { workspace = true }
+# Without its default device: this crate's features choose it. dash-mag is not published yet, so a
+# published dash-burn will need it published first.
+dash-mag = { path = "../dash-mag", version = "0.0.1", default-features = false }
 
 [dev-dependencies]
 dash-models = { workspace = true, features = ["pytorch"] }
-burn = { workspace = true, features = ["flex"] }
 dash-tract = { workspace = true }

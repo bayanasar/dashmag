@@ -1113,7 +1113,6 @@ dependencies = [
  "half",
  "hashbrown 0.16.1",
  "memmap2",
- "pytorch-reader",
  "regex",
  "safetensors 0.8.0",
  "textdistance",
@@ -2390,8 +2389,8 @@ dependencies = [
 name = "dash-burn"
 version = "0.0.1"
 dependencies = [
- "burn",
  "dash-core",
+ "dash-mag",
  "dash-models",
  "dash-tract",
 ]
@@ -2400,12 +2399,12 @@ dependencies = [
 name = "dash-cli"
 version = "0.0.1"
 dependencies = [
- "burn",
  "dash-burn",
  "dash-core",
  "dash-edgetpu",
  "dash-image",
  "dash-iree",
+ "dash-mag",
  "dash-models",
  "dash-tensorrt",
  "dash-tract",
@@ -2487,7 +2486,6 @@ dependencies = [
 name = "dash-models"
 version = "0.0.1"
 dependencies = [
- "burn",
  "dash-core",
  "dash-image",
  "dash-mag",

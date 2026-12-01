@@ -1,6 +1,6 @@
 //! MobileNetV3-Small over dash-mag's tensor, for training: drawn from a seed, its parameters
 //! listed and replaced, batch norm on the batch's statistics, dropout from a given mask, written
-//! back to safetensors that the Burn module reads.
+//! back to safetensors that it reads again.
 //!
 //! `a_seed_gives_the_same_initial_weights_and_masks_on_every_side` holds the bits a seed gives to
 //! a fingerprint recorded on Flex; run on another side (`--features dash-mag/cuda`, or on macOS
@@ -8,13 +8,12 @@
 
 use std::collections::BTreeMap;
 
-use burn::tensor::Device;
 use dash_mag::dropout::dropout;
 use dash_mag::norm::Running;
 use dash_mag::random::Rng;
 use dash_mag::{DType, Tensor};
-use dash_models::mobilenet_v3::NECK;
-use dash_models::{MobileNetV3Small as BurnModel, mag, weights};
+use dash_models::MobileNetV3Small;
+use dash_models::mobilenet_v3::{Feature, NECK};
 
 /// Every tensor of a safetensors file by name: its shape and values.
 fn tensors(bytes: &[u8]) -> BTreeMap<String, (Vec<usize>, Vec<f32>)> {
@@ -50,53 +49,49 @@ fn fingerprint<'a>(named: impl IntoIterator<Item = (&'a str, &'a [f32])>) -> u64
     h
 }
 
-/// The file the gateway's model writes is the Burn module's: the same names and shapes, read by
-/// its strict loader, and written back by it with the same values.
+/// The file a drawn model writes holds every tensor torch's MobileNetV3-Small has, by its name
+/// and shape (torchvision's, with `neck.0` and `heads.N` for `classifier.0` and `classifier.3`,
+/// less the counters), and reads back as the same model.
 #[test]
-fn a_drawn_model_writes_what_the_burn_module_reads() {
+fn a_drawn_model_writes_what_it_reads() {
     let heads = [3, 2];
-    let model = mag::MobileNetV3Small::init(&heads, &mut Rng::new(5)).unwrap();
+    let model = MobileNetV3Small::init(&heads, &mut Rng::new(5)).unwrap();
     let bytes = model.to_safetensors().unwrap();
-    let mut burn = BurnModel::new(&heads, 0.2, &Device::flex());
-    weights::load_safetensors(&mut burn, bytes.clone()).unwrap();
     let ours = tensors(&bytes);
-    let theirs = tensors(&weights::to_safetensors(&burn).unwrap());
-    assert_eq!(
-        ours.keys().collect::<Vec<_>>(),
-        theirs.keys().collect::<Vec<_>>()
-    );
-    for (name, (shape, values)) in &ours {
-        let (s, v) = &theirs[name];
-        assert_eq!(shape, s, "{name}");
-        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
-        assert!(bits(values) == bits(v), "{name}");
-    }
-    // Read back by the gateway's own reader, every parameter the same.
-    let again = mag::MobileNetV3Small::from_safetensors(&heads, &bytes).unwrap();
+    // The 210 tensors torchvision's checkpoint gives with one head (`pytorch`'s test), and the
+    // second head's two.
+    assert_eq!(ours.len(), 210 + 2, "{:?}", ours.keys());
+    assert_eq!(ours["features.0.0.weight"].0, [16, 3, 3, 3]);
+    assert_eq!(ours["features.1.block.1.fc1.weight"].0, [8, 16, 1, 1]);
+    assert_eq!(ours["features.12.1.running_var"].0, [576]);
+    assert_eq!(ours["neck.0.weight"].0, [NECK, 576]);
+    assert_eq!(ours["heads.1.weight"].0, [2, NECK]);
+    let again = MobileNetV3Small::from_safetensors(&heads, &bytes).unwrap();
     for ((n, a), (m, b)) in model.parameters().iter().zip(again.parameters()) {
         assert_eq!(n, &m);
         assert_eq!(a.shape(), b.shape(), "{n}");
         assert!(a.to_f32().unwrap() == b.to_f32().unwrap(), "{n}");
     }
+    for (a, b) in model.running().iter().zip(again.running()) {
+        assert!(a.mean.to_f32().unwrap() == b.mean.to_f32().unwrap());
+        assert!(a.var.to_f32().unwrap() == b.var.to_f32().unwrap());
+    }
 }
 
-/// Each tensor is drawn as the Burn module's initialisers draw it: batch norm's scales and
-/// variances 1, its shifts and means 0, the rest uniform within `1/sqrt(fan_in)`, which a few
-/// thousand draws come near.
+/// Each tensor is drawn as the layers' initialisers draw it: batch norm's scales and variances 1,
+/// its shifts and means 0, the rest uniform within `1/sqrt(fan_in)`, which a few thousand draws
+/// come near.
 #[test]
-fn a_drawn_model_has_the_burn_modules_distributions() {
+fn a_drawn_model_has_the_initialisers_distributions() {
     let heads = [3, 2];
     let ours = tensors(
-        &mag::MobileNetV3Small::init(&heads, &mut Rng::new(6))
+        &MobileNetV3Small::init(&heads, &mut Rng::new(6))
             .unwrap()
             .to_safetensors()
             .unwrap(),
     );
-    let theirs =
-        tensors(&weights::to_safetensors(&BurnModel::new(&heads, 0.2, &Device::flex())).unwrap());
     let mut uniform = 0;
-    for (name, (shape, values)) in &ours {
-        let burn = &theirs[name].1;
+    for (name, (_, values)) in &ours {
         // Batch norm's tensors are those beside a running mean.
         let (layer, last) = name.rsplit_once('.').unwrap();
         let constant = match last {
@@ -106,7 +101,6 @@ fn a_drawn_model_has_the_burn_modules_distributions() {
         };
         if let Some(c) = constant {
             assert!(values.iter().all(|&v| v == c), "{name}");
-            assert!(burn.iter().all(|&v| v == c), "{name} in the Burn module");
             continue;
         }
         // A weight's fan-in is all but its first axis in torch's layout; a bias has its layer's,
@@ -117,10 +111,6 @@ fn a_drawn_model_has_the_burn_modules_distributions() {
         let bound = 1.0 / (fan_in as f32).sqrt();
         let top = |v: &[f32]| v.iter().fold(0f32, |m, x| m.max(x.abs()));
         assert!(top(values) <= bound, "{name}: {} past {bound}", top(values));
-        assert!(
-            top(burn) <= bound * (1.0 + 1e-6),
-            "{name} in the Burn module"
-        );
         if values.len() >= 1000 {
             uniform += 1;
             assert!(top(values) > 0.99 * bound, "{name}");
@@ -129,7 +119,6 @@ fn a_drawn_model_has_the_burn_modules_distributions() {
             let sd = f64::from(bound) / (3.0 * values.len() as f64).sqrt();
             assert!(mean.abs() < 5.0 * sd, "{name}: mean {mean}");
         }
-        assert_eq!(shape, &theirs[name].0);
     }
     assert!(uniform > 20, "{uniform}");
 }
@@ -140,7 +129,7 @@ fn a_drawn_model_has_the_burn_modules_distributions() {
 #[test]
 fn a_seed_gives_the_same_initial_weights_and_masks_on_every_side() {
     let mut rng = Rng::new(42);
-    let model = mag::MobileNetV3Small::init(&[3, 2], &mut rng).unwrap();
+    let model = MobileNetV3Small::init(&[3, 2], &mut rng).unwrap();
     let mut named: Vec<(String, Vec<f32>)> = model
         .parameters()
         .into_iter()
@@ -178,7 +167,7 @@ fn a_seed_gives_the_same_initial_weights_and_masks_on_every_side() {
 #[test]
 fn training_moves_the_running_statistics_and_leaves_the_model_as_it_was() {
     let heads = [3, 2];
-    let mut model = mag::MobileNetV3Small::init(&heads, &mut Rng::new(8)).unwrap();
+    let mut model = MobileNetV3Small::init(&heads, &mut Rng::new(8)).unwrap();
     let x = Rng::new(9)
         .uniform_tensor(&[2, 3, 64, 48], -1.0, 1.0)
         .unwrap();
@@ -189,7 +178,7 @@ fn training_moves_the_running_statistics_and_leaves_the_model_as_it_was() {
     assert_eq!(running.len(), 34);
     // The stem's batch norm: its input is the stem's convolution, whose batch statistics are
     // recomputed here, to hold the new running ones to `0.99 old + 0.01 batch`.
-    let mag::mobilenet_v3::Feature::Conv(stem) = &model.features[0] else {
+    let Feature::Conv(stem) = &model.features[0] else {
         panic!("the stem is a convolution")
     };
     let y = dash_mag::ops::conv2d(&x, &stem.weight, None, stem.options).unwrap();
@@ -232,7 +221,7 @@ fn training_moves_the_running_statistics_and_leaves_the_model_as_it_was() {
 #[test]
 fn dropout_acts_after_the_neck_only_in_training() {
     let heads = [3, 2];
-    let model = mag::MobileNetV3Small::init(&heads, &mut Rng::new(10)).unwrap();
+    let model = MobileNetV3Small::init(&heads, &mut Rng::new(10)).unwrap();
     let x = Rng::new(11)
         .uniform_tensor(&[2, 3, 32, 32], -1.0, 1.0)
         .unwrap();
@@ -270,7 +259,7 @@ fn dropout_acts_after_the_neck_only_in_training() {
 /// their shapes; so do the running statistics.
 #[test]
 fn parameters_are_replaced_in_order_and_checked() {
-    let model = mag::MobileNetV3Small::init(&[3], &mut Rng::new(12)).unwrap();
+    let model = MobileNetV3Small::init(&[3], &mut Rng::new(12)).unwrap();
     let params = model.parameters();
     let names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(

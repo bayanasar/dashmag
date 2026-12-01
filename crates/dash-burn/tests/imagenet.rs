@@ -1,24 +1,21 @@
-//! torchvision's MobileNetV3-Small through the whole Burn path — checkpoint read in Rust,
-//! weights written to safetensors, an artifact chosen by the registry, the module built
-//! and run on Flex — against tract running torch's ONNX export, both behind the same
-//! trait.
+//! torchvision's MobileNetV3-Small through the whole path — checkpoint read in Rust with no model
+//! built, an artifact chosen by the registry, the model built from it and run on the build's
+//! device — against tract running torch's ONNX export, both behind the same trait.
 //!
 //! Ignored by default: it needs torchvision's checkpoint (see `dash-models`'
-//! `tests/torchvision.rs` for where and how to fetch it) and the MobileNetV3-Small
-//! fixtures. Then:
+//! `tests/mobilenet_v3.rs` for where and how to fetch it) and the MobileNetV3-Small fixtures.
+//! Then:
 //!   cargo test -p dash-burn -- --ignored
 //!
-//! `DASH_BURN_DEVICE=cuda` runs the Burn side on the first CUDA device instead, in a build
-//! with the `cuda` feature and with TF32 off (the crate's documentation says why):
-//!   CUBECL_CUDA_TF32=0 DASH_BURN_DEVICE=cuda cargo test -p dash-burn --features cuda -- --ignored
+//! With `--features cuda` it runs on the first CUDA device, with TF32 off (the crate's
+//! documentation says why):
+//!   CUBECL_CUDA_TF32=0 cargo test -p dash-burn --features cuda -- --ignored
 
-use burn::tensor::Device;
 use dash_burn::BurnRuntime;
 use dash_core::{
     AccelClass, Artifact, ArtifactMeta, BackendKind, DType, HostTensor, ModelSpec, OutputSpec,
-    Registry, TargetProfile, Tensor, TensorSpec, argmax,
+    Registry, Runtime, TargetProfile, Tensor, TensorSpec, argmax,
 };
-use dash_models::{MobileNetV3Small, weights};
 use dash_tract::TractRuntime;
 use std::{env, fs, path::PathBuf};
 
@@ -37,23 +34,6 @@ fn checkpoint() -> PathBuf {
         })
 }
 
-/// The Burn device under test: Flex, or the first CUDA device with `DASH_BURN_DEVICE=cuda`.
-fn burn_device() -> (BurnRuntime, AccelClass) {
-    match env::var("DASH_BURN_DEVICE").as_deref() {
-        Err(_) | Ok("flex") => (BurnRuntime::flex(), AccelClass::Cpu),
-        #[cfg(feature = "cuda")]
-        Ok("cuda") => {
-            assert_eq!(
-                env::var("CUBECL_CUDA_TF32").as_deref(),
-                Ok("0"),
-                "set CUBECL_CUDA_TF32=0: TF32 would round every matmul input to 10 mantissa bits"
-            );
-            (BurnRuntime::cuda(0), AccelClass::Cuda)
-        }
-        Ok(other) => panic!("DASH_BURN_DEVICE={other} is not a device this build has"),
-    }
-}
-
 fn meta(model: Option<ModelSpec>) -> ArtifactMeta {
     ArtifactMeta {
         inputs: vec![TensorSpec::new(DType::F32, &[1, 3, 224, 224])],
@@ -65,11 +45,9 @@ fn meta(model: Option<ModelSpec>) -> ArtifactMeta {
 
 #[test]
 #[ignore = "needs torchvision's checkpoint and the MobileNetV3-Small fixtures; run with --ignored"]
-fn burn_artifact_answers_as_tract_does_through_the_registry() {
+fn a_burn_artifact_answers_as_tract_does_through_the_registry() {
     let dir = fixtures_dir();
-    let mut module = MobileNetV3Small::new(&[1000], 0.2, &Device::flex());
-    weights::load_pytorch(
-        &mut module,
+    let weights = dash_models::pytorch::to_safetensors(
         checkpoint(),
         None,
         &[
@@ -89,7 +67,7 @@ fn burn_artifact_answers_as_tract_does_through_the_registry() {
     };
     let burn = Artifact {
         backend: BackendKind::Burn,
-        bytes: weights::to_safetensors(&module).unwrap(),
+        bytes: weights,
         meta: meta(Some(spec)),
     };
     let tract = Artifact {
@@ -98,7 +76,15 @@ fn burn_artifact_answers_as_tract_does_through_the_registry() {
         meta: meta(None),
     };
 
-    let (burn_rt, accel) = burn_device();
+    if cfg!(feature = "cuda") {
+        assert_eq!(
+            env::var("CUBECL_CUDA_TF32").as_deref(),
+            Ok("0"),
+            "set CUBECL_CUDA_TF32=0: TF32 would round every matmul input to 10 mantissa bits"
+        );
+    }
+    let burn_rt = BurnRuntime::new();
+    let accel = burn_rt.capability().accel;
     let mut reg = Registry::new();
     reg.register(Box::new(TractRuntime::new()));
     reg.register(Box::new(burn_rt));
@@ -144,7 +130,8 @@ fn burn_artifact_answers_as_tract_does_through_the_registry() {
         .map(|(a, b)| (a - b).abs())
         .fold(0.0, f32::max);
     eprintln!(
-        "Burn artifact on {accel:?}: 258 @ {logit:.6}; max |Burn - tract| over 1000 logits {d:.2e}"
+        "Burn artifact on {}: 258 @ {logit:.6}; max |Burn - tract| over 1000 logits {d:.2e}",
+        dash_mag::describe()
     );
     assert!(d < 1e-4, "Burn and tract differ by {d:.2e} on some logit");
 }

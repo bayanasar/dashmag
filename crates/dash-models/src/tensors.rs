@@ -1,27 +1,5 @@
-//! Model architectures over [`dash_mag::Tensor`], with the `mag` feature: one source on every
-//! side dash-mag builds for (Burn's devices through dash-ops, MLX on macOS), beside the Burn
-//! modules this crate also holds.
-//!
-//! A model is a Rust type holding plain tensors, and its forward pass is the gateway's operations.
-//! It reads the same safetensors as the Burn module of the same architecture: torch's names and
-//! layouts (NCHW activations, OIHW convolution weights, linear weights `[out, in]`), as
-//! [`crate::weights::to_safetensors`] writes them and as a torch `state_dict` saved to safetensors
-//! holds them. Loading is as strict as the Burn modules': every tensor the architecture names must
-//! be in the file with its shape, and every tensor in the file must be one it names, but for
-//! torch's `num_batches_tracked` counters.
-//!
-//! A model is read from its weights, or drawn from a seed: [`dash_mag::random::Rng`] draws every
-//! initial value on the host, in the distributions the Burn module's initialisers use, so a seed
-//! gives the same initial weights on every side. In eval mode batch norm runs on the running
-//! statistics and dropout is not run; in training batch norm runs on the batch's statistics and
-//! gives the new running ones back, and dropout takes a mask the caller draws from its generator.
-//! Training is an argument of the forward pass, not a state the model keeps. The model's
-//! parameters are named and replaced as a list, for [`dash_mag::vjp`] and an optimiser keyed by
-//! name, and written back to safetensors in torch's names and layouts.
-
-pub mod mobilenet_v3;
-
-pub use mobilenet_v3::MobileNetV3Small;
+//! The tensors a model is built from: read from safetensors by name and shape, each once, or drawn
+//! from a generator in the distributions of the layers' initialisers.
 
 use std::collections::BTreeSet;
 
@@ -96,8 +74,8 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// What a parameter starts as when a model is drawn rather than read: Burn's initialisers for the
-/// layers the Burn modules are built from.
+/// What a parameter starts as when a model is drawn rather than read: Burn's initialisers for its
+/// layers, which are torch's defaults for `nn.Linear`, `nn.Conv2d` and `nn.BatchNorm2d`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Init {
     /// Uniform in `[-1/sqrt(fan_in), 1/sqrt(fan_in))`: Burn's default for linear and convolution

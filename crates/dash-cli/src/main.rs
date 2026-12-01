@@ -41,15 +41,9 @@ fn build_registry(device: &str, accel: AccelClass, function: Option<&str>) -> Re
     reg.register(Box::new(dash_tensorrt::TensorRtRuntime::new()));
     #[cfg(feature = "edgetpu")]
     reg.register(Box::new(dash_edgetpu::EdgeTpuRuntime::new()));
-    // One Burn runtime per compiled-in device; --device picks among them by accelerator.
+    // Models that are code run on the one device dash-mag is built for.
     #[cfg(feature = "burn")]
-    reg.register(Box::new(dash_burn::BurnRuntime::flex()));
-    #[cfg(feature = "burn-cuda")]
-    reg.register(Box::new(dash_burn::BurnRuntime::cuda(0)));
-    #[cfg(feature = "burn-rocm")]
-    reg.register(Box::new(dash_burn::BurnRuntime::rocm(0)));
-    #[cfg(feature = "burn-metal")]
-    reg.register(Box::new(dash_burn::BurnRuntime::metal()));
+    reg.register(Box::new(dash_burn::BurnRuntime::new()));
     reg
 }
 

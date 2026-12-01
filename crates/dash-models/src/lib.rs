@@ -1,81 +1,88 @@
-//! Model architectures as Burn modules, and with the `mag` feature as types over dash-mag's
-//! tensor ([`mag`]), which read the same weights.
+//! Model architectures over dash-mag's tensor: one source on every side dash-mag builds for
+//! (Burn's devices through dash-ops, MLX on macOS), for inference and for training.
 //!
-//! A model is a Rust type here, not a file: the graph is the code, and only weights move
-//! between machines (as safetensors, or a published PyTorch checkpoint read directly).
-//! The same module is trained and run, so there is no exported format to prove equal to
-//! the model it came from.
+//! A model is a Rust type here, not a file: the graph is the code, and only weights move between
+//! machines, as safetensors in torch's names and layouts (NCHW activations, OIHW convolution
+//! weights, linear weights `[out, in]`), the file a torch `state_dict` saved to safetensors is.
+//! The same type is trained and run, so there is no exported format to prove equal to the model it
+//! came from. A published PyTorch checkpoint is read directly, with no model built ([`pytorch`],
+//! with the `pytorch` feature).
 //!
-//! Parameter paths follow the published PyTorch definitions — `features.3.block.1.0.weight`
-//! is the same tensor in both — so published weights load through burn-store's PyTorch
-//! reader without a conversion table. Getting the names right is not enough to get the
-//! numbers right; each architecture's module docs list the constants that differ from
-//! Burn's defaults and fail silently when missed.
+//! Loading is strict: every tensor the architecture names must be in the file with its shape, and
+//! every tensor in the file must be one it names, but for torch's `num_batches_tracked` counters.
+//! A partial load runs and answers, with whatever filled the gaps: the failure that looks like a
+//! bad model rather than a bad file.
+//!
+//! A model is read from its weights, or drawn from a seed: [`dash_mag::random::Rng`] draws every
+//! initial value on the host, in the distributions of the layers' initialisers, so a seed gives the
+//! same initial weights on every side. In eval mode batch norm runs on the running statistics and
+//! dropout is not run; in training batch norm runs on the batch's statistics and gives the new
+//! running ones back, and dropout takes a mask the caller draws from its generator. Training is an
+//! argument of the forward pass, not a state the model keeps. The model's parameters are named and
+//! replaced as a list, for [`dash_mag::vjp`] and an optimiser keyed by name.
+//!
+//! Which device the model runs on is dash-mag's choice, made at compile time by the crate that
+//! builds the binary: this crate names no device.
 
-#[cfg(feature = "mag")]
-pub mod mag;
 pub mod mobilenet_v3;
 #[cfg(feature = "pytorch")]
 pub mod pytorch;
-pub mod weights;
+mod tensors;
 
-use burn::tensor::{Device, Tensor};
 use dash_core::ModelSpec;
+use dash_mag::random::Rng;
+use dash_mag::{Result, Tensor};
 
 pub use mobilenet_v3::MobileNetV3Small;
 
 /// The architectures this crate builds, by the name a [`ModelSpec`] gives them.
 pub const ARCHITECTURES: &[&str] = &["mobilenet_v3_small"];
 
-/// Any architecture this crate builds, chosen at run time from a [`ModelSpec`].
-#[derive(Debug)]
+/// Any architecture this crate builds, chosen at run time from a [`ModelSpec`]: one output per
+/// entry of `spec.outputs`, as wide as its class list.
+#[derive(Clone, Debug)]
 pub enum Model {
     MobileNetV3Small(MobileNetV3Small),
 }
 
+fn unknown<T>(spec: &ModelSpec) -> Result<T> {
+    Err(dash_mag::Error(format!(
+        "architecture {:?} is not built by this crate (it builds {ARCHITECTURES:?})",
+        spec.arch
+    )))
+}
+
 impl Model {
-    /// The architecture `spec` names, with one output per entry of `spec.outputs`, as wide
-    /// as its class list. Weights are the initialiser's until loaded.
-    pub fn build(spec: &ModelSpec, device: &Device) -> Result<Self, String> {
+    /// The architecture `spec` names, from safetensors bytes, as strictly as the architecture
+    /// reads them.
+    pub fn from_safetensors(spec: &ModelSpec, bytes: &[u8]) -> Result<Self> {
         match spec.arch.as_str() {
-            "mobilenet_v3_small" => Ok(Model::MobileNetV3Small(MobileNetV3Small::new(
-                &spec.widths(),
-                0.2,
-                device,
-            ))),
-            other => Err(format!(
-                "architecture {other:?} is not built by this crate (it builds {ARCHITECTURES:?})"
+            "mobilenet_v3_small" => Ok(Model::MobileNetV3Small(
+                MobileNetV3Small::from_safetensors(&spec.widths(), bytes)?,
             )),
+            _ => unknown(spec),
         }
     }
 
-    pub fn load_safetensors(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+    /// The architecture `spec` names, every tensor drawn from `rng`.
+    pub fn init(spec: &ModelSpec, rng: &mut Rng) -> Result<Self> {
+        match spec.arch.as_str() {
+            "mobilenet_v3_small" => Ok(Model::MobileNetV3Small(MobileNetV3Small::init(
+                &spec.widths(),
+                rng,
+            )?)),
+            _ => unknown(spec),
+        }
+    }
+
+    pub fn to_safetensors(&self) -> Result<Vec<u8>> {
         match self {
-            Model::MobileNetV3Small(m) => weights::load_safetensors(m, bytes),
+            Model::MobileNetV3Small(m) => m.to_safetensors(),
         }
     }
 
-    /// See [`weights::load_pytorch`].
-    #[cfg(feature = "pytorch")]
-    pub fn load_pytorch(
-        &mut self,
-        path: impl Into<std::path::PathBuf>,
-        key: Option<&str>,
-        remap: &[(&str, &str)],
-    ) -> Result<(), String> {
-        match self {
-            Model::MobileNetV3Small(m) => weights::load_pytorch(m, path, key, remap),
-        }
-    }
-
-    pub fn to_safetensors(&self) -> Result<Vec<u8>, String> {
-        match self {
-            Model::MobileNetV3Small(m) => weights::to_safetensors(m),
-        }
-    }
-
-    /// One `[N, width]` tensor of logits per output, in output order.
-    pub fn forward(&self, x: Tensor<4>) -> Vec<Tensor<2>> {
+    /// One `[N, width]` tensor of logits per output, in output order, in inference.
+    pub fn forward(&self, x: &Tensor) -> Result<Vec<Tensor>> {
         match self {
             Model::MobileNetV3Small(m) => m.forward(x),
         }

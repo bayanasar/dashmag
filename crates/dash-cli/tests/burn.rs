@@ -1,11 +1,11 @@
-//! `dash --backend burn`: weights and a description in, the module's own answer out.
+//! `dash --backend burn`: weights and a description in, the model's own answer out.
 //!
-//! A two-head MobileNetV3-Small with random weights is written as `model.safetensors`
-//! and `model.json`, as a trainer would leave them; `dash` must build the model the
-//! description names, load the weights, and return the module's logits bit for bit.
+//! A two-head MobileNetV3-Small drawn from a seed is written as `model.safetensors` and
+//! `model.json`, as a trainer would leave them; `dash` must build the model the description
+//! names, load the weights, and return the model's logits bit for bit.
 
-use burn::tensor::{Device, Distribution, Tensor};
 use dash_core::{ModelSpec, OutputSpec};
+use dash_mag::random::Rng;
 use dash_models::Model;
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,7 +17,6 @@ fn tmp(name: &str) -> PathBuf {
 
 #[test]
 fn dash_runs_a_burn_model_from_weights_and_its_description() {
-    let device = Device::flex();
     let spec = ModelSpec {
         arch: "mobilenet_v3_small".to_string(),
         outputs: vec![
@@ -32,13 +31,16 @@ fn dash_runs_a_burn_model_from_weights_and_its_description() {
         ],
         undefined_when: Vec::new(),
     };
-    let model = Model::build(&spec, &device).unwrap();
-    let x = Tensor::<4>::random([1, 3, 64, 64], Distribution::Normal(0.0, 1.0), &device);
-    let input: Vec<f32> = x.to_data().try_to_vec().unwrap();
+    let model = Model::init(&spec, &mut Rng::new(1)).unwrap();
+    let x = Rng::new(2)
+        .uniform_tensor(&[1, 3, 64, 64], -2.0, 2.0)
+        .unwrap();
+    let input: Vec<f32> = x.to_f32().unwrap();
     let want: Vec<u8> = model
-        .forward(x)
-        .into_iter()
-        .flat_map(|y| y.into_data().try_to_vec::<f32>().unwrap())
+        .forward(&x)
+        .unwrap()
+        .iter()
+        .flat_map(|y| y.to_f32().unwrap())
         .flat_map(f32::to_le_bytes)
         .collect();
 
@@ -89,7 +91,7 @@ fn dash_runs_a_burn_model_from_weights_and_its_description() {
     assert_eq!(
         got.unwrap(),
         want,
-        "dash must return the module's logits bit for bit"
+        "dash must return the model's logits bit for bit"
     );
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.starts_with("a: a"), "{text}");

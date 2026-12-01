@@ -1,14 +1,13 @@
-//! The Burn runtime through the `dash-core` trait, with no fixtures: a module with random
-//! weights, written to safetensors and handed over as an artifact, must answer exactly as
-//! the module itself does — and an artifact naming a model this binary does not have must
-//! be refused with a reason.
+//! The runtime through the `dash-core` trait, with no fixtures: a model drawn from a seed, written
+//! to safetensors and handed over as an artifact, must answer exactly as the model itself does —
+//! and an artifact naming a model this binary does not have must be refused with a reason.
 
-use burn::tensor::{Device, Distribution, Tensor};
 use dash_burn::BurnRuntime;
 use dash_core::{
-    AccelClass, Artifact, ArtifactMeta, BackendKind, DType, HostTensor, ModelSpec, OutputSpec,
-    Registry, Runtime, TargetProfile, Tensor as DashTensor, TensorSpec,
+    Artifact, ArtifactMeta, BackendKind, DType, HostTensor, ModelSpec, OutputSpec, Registry,
+    Runtime, TargetProfile, Tensor as DashTensor, TensorSpec,
 };
+use dash_mag::random::Rng;
 use dash_models::Model;
 
 fn spec(arch: &str) -> ModelSpec {
@@ -40,20 +39,22 @@ fn artifact(bytes: Vec<u8>, model: Option<ModelSpec>) -> Artifact {
 }
 
 #[test]
-fn weights_through_an_artifact_answer_as_the_module_does() {
-    let device = Device::flex();
-    let model = Model::build(&spec("mobilenet_v3_small"), &device).unwrap();
+fn weights_through_an_artifact_answer_as_the_model_does() {
+    let model = Model::init(&spec("mobilenet_v3_small"), &mut Rng::new(1)).unwrap();
     let bytes = model.to_safetensors().unwrap();
 
-    let x = Tensor::<4>::random([2, 3, 64, 64], Distribution::Normal(0.0, 1.0), &device);
-    let input: Vec<f32> = x.to_data().try_to_vec().unwrap();
+    let x = Rng::new(2)
+        .uniform_tensor(&[2, 3, 64, 64], -2.0, 2.0)
+        .unwrap();
+    let input: Vec<f32> = x.to_f32().unwrap();
     let want: Vec<Vec<f32>> = model
-        .forward(x)
-        .into_iter()
-        .map(|y| y.into_data().try_to_vec().unwrap())
+        .forward(&x)
+        .unwrap()
+        .iter()
+        .map(|y| y.to_f32().unwrap())
         .collect();
 
-    let session = BurnRuntime::flex()
+    let session = BurnRuntime::new()
         .load(&artifact(bytes, Some(spec("mobilenet_v3_small"))))
         .unwrap();
     let out = session
@@ -67,7 +68,7 @@ fn weights_through_an_artifact_answer_as_the_module_does() {
     assert_eq!(out[0].shape(), &[2, 3]);
     assert_eq!(out[1].shape(), &[2, 2]);
     for (got, want) in out.iter().zip(&want) {
-        // Same module, same weights, same device: the same bits, not merely close ones.
+        // Same model, same weights, same device: the same bits, not merely close ones.
         assert_eq!(&got.to_host().unwrap().as_f32().unwrap(), want);
     }
 }
@@ -75,9 +76,11 @@ fn weights_through_an_artifact_answer_as_the_module_does() {
 #[test]
 fn a_model_this_binary_does_not_have_is_refused_with_a_reason() {
     let mut reg = Registry::new();
-    reg.register(Box::new(BurnRuntime::flex()));
+    let runtime = BurnRuntime::new();
+    let accel = runtime.capability().accel;
+    reg.register(Box::new(runtime));
     let cpu = TargetProfile {
-        accel: AccelClass::Cpu,
+        accel,
         no_std: false,
     };
 
@@ -94,18 +97,17 @@ fn a_model_this_binary_does_not_have_is_refused_with_a_reason() {
 
 #[test]
 fn weights_for_a_different_model_are_refused_not_half_loaded() {
-    let device = Device::flex();
     // Three heads written, two expected: a tensor with nowhere to go.
     let mut three = spec("mobilenet_v3_small");
     three.outputs.push(OutputSpec {
         name: "c".to_string(),
         classes: vec!["c0".to_string(), "c1".to_string()],
     });
-    let bytes = Model::build(&three, &device)
+    let bytes = Model::init(&three, &mut Rng::new(3))
         .unwrap()
         .to_safetensors()
         .unwrap();
-    let err = BurnRuntime::flex()
+    let err = BurnRuntime::new()
         .load(&artifact(bytes, Some(spec("mobilenet_v3_small"))))
         .err()
         .expect("a mismatched file must not load");
