@@ -2528,20 +2528,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dash-train"
-version = "0.0.1"
-dependencies = [
- "burn",
- "dash-core",
- "dash-image",
- "dash-mag",
- "dash-models",
- "rayon",
- "safetensors 0.8.0",
- "serde_json",
-]
-
-[[package]]
 name = "data-encoding"
 version = "2.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

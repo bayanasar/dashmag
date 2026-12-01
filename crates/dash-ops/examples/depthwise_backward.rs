@@ -1,6 +1,9 @@
-//! Where a training step's backward time goes: each depthwise convolution of
-//! MobileNetV3-Small at batch 128 and 224 x 224, timed forward, with the gradient of its
-//! input only, and with the gradient of its weight only.
+//! Where a training step's backward time goes on Flex: each depthwise convolution of
+//! MobileNetV3-Small at batch 128 and 224 x 224, Burn's own `conv2d` with as many groups as
+//! channels (the one dash-ops' and dash-mag's `conv2d` run on Burn), timed forward, with the
+//! gradient of its input only, and with the gradient of its weight only.
+//!
+//!   cargo run --release -p dash-ops --example depthwise_backward -- [BATCH=128]
 use std::time::Instant;
 
 use burn::module::{Module, Param};
