@@ -51,7 +51,10 @@ slower best rate the pool would have without it. The coordinator's own devices c
 equal losses, the device with the least memory, then by id. Nothing meeting the need is `Unmet`,
 with the devices of the kind whose members are too slow. It too is a pure function of the pool's
 state and the time of asking, so a replayed pool chooses the same; the leave itself is a change
-the pool is then told.
+the pool is then told, `Change::GiveUp` (ledger version 3): the device's leave, with the kind, the
+deadline and the coordinator, its record weighing the devices again as they were when the host
+asked (`Event::GivenUp`). A replay compares that weighing too; a pool that follows the ledger holds
+no device given up.
 
 When a coordinator stops, the one that takes up its ledger begins the pool again from it. Of
 the same version, it replays it. A ledger replays only on the version that wrote it, since

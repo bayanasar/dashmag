@@ -244,6 +244,41 @@
         },
         {
           "additionalProperties": false,
+          "description": "The host takes back one device of `kind` within `deadline_seconds`, and `device` is the\none given up: of the devices of the kind whose members give one back within the deadline,\nthe one the pool loses least by, `coordinator`'s own last. Then it is as [`Change::Leave`];\nthe record weighs the devices again, as [`Event::GivenUp`] (version 3).",
+          "properties": {
+            "give_up": {
+              "additionalProperties": false,
+              "properties": {
+                "coordinator": {
+                  "type": "string"
+                },
+                "deadline_seconds": {
+                  "format": "double",
+                  "type": "number"
+                },
+                "device": {
+                  "$ref": "#/$defs/DeviceId"
+                },
+                "kind": {
+                  "$ref": "#/$defs/DeviceKind"
+                }
+              },
+              "required": [
+                "device",
+                "kind",
+                "deadline_seconds",
+                "coordinator"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "give_up"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said\nwhen it left: a join on that certificate is refused for the pool's life, by any coordinator\nthat takes up the ledger (version 3). Its devices' leaves are entries of their own.",
           "properties": {
             "ended": {
@@ -316,6 +351,40 @@
         "member",
         "index"
       ],
+      "type": "object"
+    },
+    "DeviceKind": {
+      "additionalProperties": false,
+      "description": "A kind of device: what a device must be to be of it. Each field left out, or empty, asks\nnothing of it, so a kind with none is any device.\n\nIt names what the loop's constraints ask of a device: its backend, for a part pinned to one;\nits memory; its member's trust, for the guard; the tolerance classes its measured bounds meet;\nand the dtypes it computes in. [`DeviceKind::admits`] says whether a device is of it.",
+      "properties": {
+        "backend": {
+          "$ref": "#/$defs/Backend"
+        },
+        "dtypes": {
+          "description": "The dtypes it computes in, each of them.",
+          "items": {
+            "$ref": "#/$defs/Dtype"
+          },
+          "type": "array"
+        },
+        "memory_bytes": {
+          "description": "The least memory it offers.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tolerances": {
+          "description": "The tolerance classes its measured bounds meet, each of them.",
+          "items": {
+            "$ref": "#/$defs/Tolerance"
+          },
+          "type": "array"
+        },
+        "trust": {
+          "$ref": "#/$defs/Trust",
+          "description": "The least trust of its member."
+        }
+      },
       "type": "object"
     },
     "Dtype": {
@@ -575,6 +644,35 @@
           },
           "required": [
             "lease_ended"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The host took a device back by need, and the pool gave up `device`: then it is as\n[`Event::Leave`]. `weighed` is every device that met the need, with the score the pool\nloses by it, in the order the pool ranked them; empty when no device met it (version 3).",
+          "properties": {
+            "given_up": {
+              "additionalProperties": false,
+              "properties": {
+                "device": {
+                  "$ref": "#/$defs/DeviceId"
+                },
+                "weighed": {
+                  "items": {
+                    "$ref": "#/$defs/Weighed"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "device",
+                "weighed"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "given_up"
           ],
           "type": "object"
         }
@@ -1366,6 +1464,24 @@
       "required": [
         "name",
         "version"
+      ],
+      "type": "object"
+    },
+    "Weighed": {
+      "additionalProperties": false,
+      "description": "A device the pool weighed giving up for a need, and the score it loses by it: see\n[`Event::GivenUp`].",
+      "properties": {
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "loss": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "device",
+        "loss"
       ],
       "type": "object"
     }

@@ -4,9 +4,9 @@
 use std::path::Path;
 
 use mag_by::{
-    Arrangement, Backend, Candidate, Change, Cost, DeviceId, Dtype, Entry, Event, Graph,
-    InputItems, Ledger, LedgerError, Member, Move, Offer, Place, Record, Removal, Stamp, Tolerance,
-    Trust, Unit, ledger_schema,
+    Arrangement, Backend, Candidate, Change, Cost, DeviceId, DeviceKind, Dtype, Entry, Event,
+    Graph, InputItems, Ledger, LedgerError, Member, Move, Offer, Place, Record, Removal, Stamp,
+    Tolerance, Trust, Unit, Weighed, ledger_schema,
 };
 use serde_json::Value;
 
@@ -296,6 +296,83 @@ fn the_end_of_a_lease_is_written_and_read_back() {
         matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + two.entries.len()),
         "{err:?}"
     );
+}
+
+#[test]
+fn a_device_given_up_for_a_need_is_written_and_read_back() {
+    let mut ledger = sample();
+    let weighed = vec![
+        Weighed {
+            device: device("b", 0),
+            loss: 0.0,
+        },
+        Weighed {
+            device: device("a", 0),
+            loss: 0.75,
+        },
+    ];
+    ledger.entries.push(Entry {
+        at: 3.0,
+        change: Change::GiveUp {
+            device: device("b", 0),
+            kind: DeviceKind {
+                memory_bytes: Some(16 << 30),
+                ..DeviceKind::default()
+            },
+            deadline_seconds: 10.0,
+            coordinator: "a".into(),
+        },
+        record: record(
+            Event::GivenUp {
+                device: device("b", 0),
+                weighed,
+            },
+            vec![],
+            None,
+        ),
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.contains(
+            r#""change":{"give_up":{"device":{"member":"b","index":0},"kind":{"memory_bytes":17179869184},"deadline_seconds":10.0,"coordinator":"a"}}"#
+        ),
+        "{last}"
+    );
+    assert!(
+        last.contains(r#""event":{"given_up":{"device":{"member":"b","index":0},"weighed":[{"device":{"member":"b","index":0},"loss":0.0},{"device":{"member":"a","index":0},"loss":0.75}]}}"#),
+        "{last}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let line: Value = serde_json::from_str(last).unwrap();
+    assert!(validator().is_valid(&line), "{last}");
+    // Under a header of version 2, the change is refused at its line, and so is its record under
+    // a leave's change.
+    let mut two = sample();
+    if let Change::Submit { items, .. } = &mut two.entries[0].change {
+        items.clear();
+    }
+    let given_up = ledger.entries.last().unwrap().clone();
+    let mut as_leave = given_up.clone();
+    as_leave.change = Change::Leave {
+        device: device("b", 0),
+    };
+    for (entry, what) in [
+        (given_up, "a device given up for a need (`give_up`)"),
+        (as_leave, "a record of a device given up (`given_up`)"),
+    ] {
+        let mut two = two.clone();
+        two.entries.push(entry);
+        let lines = two
+            .to_lines()
+            .replacen(r#""version":3"#, r#""version":2"#, 1);
+        let err = Ledger::from_lines(&lines).unwrap_err();
+        let line = 1 + two.entries.len();
+        assert!(
+            matches!(err, LedgerError::Later { line: l, what: w, version: 3 } if l == line && w == what),
+            "{err:?}"
+        );
+    }
 }
 
 #[test]

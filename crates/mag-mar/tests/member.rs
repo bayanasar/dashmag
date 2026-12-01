@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use mag_by::{
     Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
-    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Fetch, Holding, InputItems, Ledger, Member, Offer,
-    Peer, Place, Record, Start, Tolerance, Trust,
+    DeviceKind, DoorAnswer, DoorRefusal, Dtype, Event, Fetch, Holding, InputItems, Ledger, Member,
+    Offer, Peer, Place, Record, Start, Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
 use mag_mar::{ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
@@ -1779,6 +1779,17 @@ fn refused_at(start: &Path, args: &[&str]) -> DoorRefusal {
     }
 }
 
+/// The devices a record of a device given up for a need weighed, with their losses, once it says
+/// `given` was given up.
+fn weighed(record: &Record, given: &DeviceId) -> Vec<(DeviceId, f64)> {
+    match &record.event {
+        Event::GivenUp { device, weighed } if device == given => {
+            weighed.iter().map(|w| (w.device.clone(), w.loss)).collect()
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The devices a pool's status offers.
 fn offered(d: &Description) -> Vec<DeviceId> {
     d.offers.iter().map(|o| o.device.clone()).collect()
@@ -1810,15 +1821,29 @@ fn a_device_taken_back_by_need_is_written_its_member_told_and_the_door_answered(
     assert!(given_back, "{said}");
     assert!(said.contains("laptop/0 is given back"), "{said}");
     assert!(took < Duration::from_secs(5), "{took:?}");
+    // The ledger has the need, the deadline and the coordinator, and the record every device
+    // that met it with its loss, in the order ranked: the coordinator's own member takes 30 s, so
+    // none of its; the rest lose nothing, and the least memory comes first.
     let (ledger, _) = read_ledger(&pool);
     assert_eq!(ledger.entries.len(), 5);
     assert_eq!(
         ledger.entries[4].change,
-        Change::Leave {
-            device: device("laptop", 0)
+        Change::GiveUp {
+            device: device("laptop", 0),
+            kind: DeviceKind::default(),
+            deadline_seconds: 10.0,
+            coordinator: "workstation".into(),
         }
     );
     assert_eq!(ledger.entries[4].record, record);
+    assert_eq!(
+        weighed(&record, &device("laptop", 0)),
+        [
+            (device("laptop", 0), 0.0),
+            (device("server", 0), 0.0),
+            (device("server", 1), 0.0)
+        ]
+    );
     coordinating.says("tells `laptop` to give laptop/0 back within 10 s");
     coordinating.says("`laptop` gave laptop/0 back");
     laptop.says("gives laptop/0 back at the coordinator's word, within 2 s");
@@ -1835,6 +1860,10 @@ fn a_device_taken_back_by_need_is_written_its_member_told_and_the_door_answered(
     assert_eq!(taken, device("server", 0));
     assert!(given_back, "{said}");
     assert!(record.chosen.is_some());
+    assert_eq!(
+        weighed(&record, &device("server", 0)),
+        [(device("server", 0), 0.0), (device("server", 1), 0.0)]
+    );
     let now = status_at(&start);
     assert_eq!(
         now.jobs[0].arrangement.places,
@@ -1978,8 +2007,11 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
     let (ledger, _) = read_ledger(&pool);
     assert_eq!(
         ledger.entries[1].change,
-        Change::Leave {
-            device: device("server", 0)
+        Change::GiveUp {
+            device: device("server", 0),
+            kind: DeviceKind::default(),
+            deadline_seconds: 2.0,
+            coordinator: "workstation".into(),
         }
     );
     // It says nothing: the door is answered at the deadline, the device taken back but not
@@ -2042,8 +2074,11 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
             .skip(4)
             .collect::<Vec<_>>(),
         [
-            Change::Leave {
-                device: device("laptop", 0)
+            Change::GiveUp {
+                device: device("laptop", 0),
+                kind: DeviceKind::default(),
+                deadline_seconds: 30.0,
+                coordinator: "workstation".into(),
             },
             Change::Leave {
                 device: device("laptop", 1)

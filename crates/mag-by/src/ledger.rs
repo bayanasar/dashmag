@@ -314,7 +314,11 @@ fn version_3(entry: &Entry) -> Option<&'static str> {
     match &entry.change {
         crate::Change::Submit { items, .. } if !items.is_empty() => Some("a submission's `items`"),
         crate::Change::Ended { .. } => Some("the end of a lease (`ended`)"),
-        _ => None,
+        crate::Change::GiveUp { .. } => Some("a device given up for a need (`give_up`)"),
+        _ => match &entry.record.event {
+            crate::Event::GivenUp { .. } => Some("a record of a device given up (`given_up`)"),
+            _ => None,
+        },
     }
 }
 

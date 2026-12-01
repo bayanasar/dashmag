@@ -5,8 +5,10 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, DeviceId, DeviceKind, Ledger, Mark, Place, Tolerance};
-use mag_mortar::{GiveUp, Pool, Unmet};
+use mag_by::{
+    Backend, Change, DeviceId, DeviceKind, Event, Ledger, Mark, Place, Record, Tolerance, Weighed,
+};
+use mag_mortar::{GiveUp, Pool, ReplayError, Unmet};
 
 const GIB: u64 = 1 << 30;
 
@@ -465,6 +467,136 @@ fn the_choice_is_the_same_after_a_replay_in_memory_and_through_the_ledgers_lines
             chosen(&Pool::replay(&upto).unwrap()),
             chosen(&again),
             "entry {n}"
+        );
+    }
+}
+
+/// The host's take-back by need, told as `Change::GiveUp`: the pool takes it as the device's
+/// leave, and its record weighs the devices again, as the pool as it was weighed them.
+#[test]
+fn a_device_given_up_is_written_with_the_need_and_every_device_weighed_and_replays() {
+    let mut pool = two_jobs(8);
+    let chosen = pool.give_up("none", &at_least(16), 10.0, 1.0).unwrap();
+    let given_up = Change::GiveUp {
+        device: chosen.device.clone(),
+        kind: at_least(16),
+        deadline_seconds: 10.0,
+        coordinator: "none".into(),
+    };
+    let record = pool.apply(given_up.clone(), 1.0).unwrap().clone();
+    let weighed: Vec<Weighed> = chosen
+        .ranked
+        .iter()
+        .map(|(device, loss)| Weighed {
+            device: device.clone(),
+            loss: *loss,
+        })
+        .collect();
+    assert_eq!(weighed.len(), 2);
+    assert_eq!(
+        record.event,
+        Event::GivenUp {
+            device: device("a", 0),
+            weighed
+        }
+    );
+    // But for its event, the record is the leave's, and the pool is as the leave leaves it.
+    let mut left = two_jobs(8);
+    let leave = left.leave(&chosen.device, 1.0).unwrap().clone();
+    assert_eq!(
+        Record {
+            event: leave.event.clone(),
+            ..record.clone()
+        },
+        leave
+    );
+    assert_eq!(
+        pool.arrangement("low").unwrap().places,
+        [Place::On(device("c", 0))]
+    );
+    assert_eq!(pool.describe().offers, left.describe().offers);
+
+    // Through the ledger's lines it replays to the same lines.
+    let text = pool.ledger().to_lines();
+    let back = Ledger::from_lines(&text).unwrap().ledger;
+    assert_eq!(back.entries.last().unwrap().change, given_up);
+    assert_eq!(Pool::replay(&back).unwrap().ledger().to_lines(), text);
+    // A weighing other than the pool's is not this pool's ledger.
+    let last = back.entries.len() - 1;
+    for forge in [
+        (|w: &mut Vec<Weighed>| w.reverse()) as fn(&mut Vec<Weighed>),
+        |w| w[1].loss += 0.5,
+        |w| {
+            w.pop();
+        },
+    ] {
+        let mut forged = back.clone();
+        let Event::GivenUp { weighed, .. } = &mut forged.entries[last].record.event else {
+            unreachable!()
+        };
+        forge(weighed);
+        assert_eq!(
+            Pool::replay(&forged).err(),
+            Some(ReplayError::Differs { entry: last })
+        );
+    }
+    // A pool that follows it holds no device given up.
+    let (followed, refused) = Pool::follow(&back, "0.0.1", 2.0);
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(followed.describe().offers, left.describe().offers);
+
+    // Weighed for the coordinator it names: when `a` coordinates, its own device comes last.
+    let mut pool = two_jobs(8);
+    let record = pool
+        .apply(
+            Change::GiveUp {
+                device: device("b", 0),
+                kind: at_least(16),
+                deadline_seconds: 10.0,
+                coordinator: "a".into(),
+            },
+            1.0,
+        )
+        .unwrap();
+    let Event::GivenUp { weighed, .. } = &record.event else {
+        panic!("{record:?}")
+    };
+    let order: Vec<_> = weighed.iter().map(|w| w.device.clone()).collect();
+    assert_eq!(order, [device("b", 0), device("a", 0)]);
+}
+
+/// A device the host gives up for a need the pool finds unmet, as a follower of another version
+/// might be told: no device of the kind, or none whose member gives it back within the deadline
+/// (each member here takes 5 s). It leaves, and the record weighs nothing.
+#[test]
+fn a_device_given_up_for_a_need_the_pool_finds_unmet_still_leaves_and_weighs_nothing() {
+    for (kind, deadline_seconds) in [(at_least(64), 10.0), (at_least(16), 4.0)] {
+        let mut pool = two_jobs(8);
+        let record = pool
+            .apply(
+                Change::GiveUp {
+                    device: device("a", 0),
+                    kind,
+                    deadline_seconds,
+                    coordinator: "none".into(),
+                },
+                1.0,
+            )
+            .unwrap()
+            .clone();
+        assert_eq!(
+            record.event,
+            Event::GivenUp {
+                device: device("a", 0),
+                weighed: vec![]
+            }
+        );
+        assert!(
+            !pool
+                .describe()
+                .offers
+                .iter()
+                .any(|o| o.device == device("a", 0))
         );
     }
 }

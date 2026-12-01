@@ -80,5 +80,5 @@ pub use link::{Announced, CONTROL, Control, Fetch, Holding, Open, Tensor, WIRE_V
 pub use pool::{
     Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Format, Held,
     InputItems, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Member, Move, Offer, POOL_FORMAT,
-    POOL_VERSION, Place, Record, Removal, is_member_name,
+    POOL_VERSION, Place, Record, Removal, Weighed, is_member_name,
 };

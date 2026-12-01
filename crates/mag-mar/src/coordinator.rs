@@ -67,9 +67,11 @@
 //! 8. **It takes a device back by need**, for a take-back at the door: a kind of device within a
 //!    deadline. The pool chooses the device ([`mag_mortar::Pool::give_up`]): of those of the kind
 //!    whose members give a device back within the deadline, the one whose loss costs it least,
-//!    the coordinator's own last. Its `mag_by::Change::Leave` is applied and written to the
-//!    ledger and synced first, so nothing is placed on it from then on; then its member is told
-//!    on its control channel (`mag_by::Control::GiveBack`), and the door is answered with the
+//!    the coordinator's own last. Its `mag_by::Change::GiveUp` is applied, the device's leave
+//!    with the need, the deadline and the coordinator, its record weighing every device that met
+//!    the need (ledger version 3), and written to the ledger and synced first, so nothing is
+//!    placed on it from then on; then its member is told on its control channel
+//!    (`mag_by::Control::GiveBack`), and the door is answered with the
 //!    device once the member says it gave it back (`mag_by::Control::GaveBack`), or once the
 //!    deadline passes, the device being the host's then whatever the member says. A device of
 //!    the coordinator's own it stops offering itself. A need nothing meets is refused with the
@@ -1210,8 +1212,11 @@ impl Keeper {
                         }));
                     }
                 };
-                match self.take(Change::Leave {
+                match self.take(Change::GiveUp {
                     device: device.clone(),
+                    kind,
+                    deadline_seconds,
+                    coordinator: self.name.clone(),
                 })? {
                     Ok(record) => {
                         return Ok(Answering::GiveBack {
@@ -1266,6 +1271,7 @@ fn describe(change: &Change) -> String {
     match change {
         Change::Join { offer, .. } => format!("the join of {}", offer.device),
         Change::Leave { device } => format!("the leave of {device}"),
+        Change::GiveUp { device, .. } => format!("{device} given up for a need"),
         Change::Submit { graph, .. } => format!("the job `{}`", graph.job.name),
         Change::End { job } => format!("the end of `{job}`"),
         Change::Ended { member, serial } => {

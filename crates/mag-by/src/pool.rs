@@ -14,7 +14,7 @@ use core::fmt;
 
 #[cfg(feature = "graph")]
 use crate::graph::present;
-use crate::{Backend, Dtype, Graph, Stamp, Tolerance, Trust, Unit};
+use crate::{Backend, DeviceKind, Dtype, Graph, Stamp, Tolerance, Trust, Unit};
 
 /// The ledger's `format`.
 pub const LEDGER_FORMAT: &str = "mag-ledger";
@@ -205,6 +205,26 @@ pub enum Event {
     DeadlineAtRisk { job: String },
     /// A member's lease ended on a certificate: the loop does not run on it.
     LeaseEnded { member: String },
+    /// The host took a device back by need, and the pool gave up `device`: then it is as
+    /// [`Event::Leave`]. `weighed` is every device that met the need, with the score the pool
+    /// loses by it, in the order the pool ranked them; empty when no device met it (version 3).
+    GivenUp {
+        device: DeviceId,
+        weighed: Vec<Weighed>,
+    },
+}
+
+/// A device the pool weighed giving up for a need, and the score it loses by it: see
+/// [`Event::GivenUp`].
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Weighed {
+    pub device: DeviceId,
+    pub loss: f64,
 }
 
 /// How a candidate changes the current arrangement.
@@ -469,6 +489,16 @@ pub enum Change {
     },
     /// A device leaves, or the host takes it back.
     Leave { device: DeviceId },
+    /// The host takes back one device of `kind` within `deadline_seconds`, and `device` is the
+    /// one given up: of the devices of the kind whose members give one back within the deadline,
+    /// the one the pool loses least by, `coordinator`'s own last. Then it is as [`Change::Leave`];
+    /// the record weighs the devices again, as [`Event::GivenUp`] (version 3).
+    GiveUp {
+        device: DeviceId,
+        kind: DeviceKind,
+        deadline_seconds: f64,
+        coordinator: String,
+    },
     /// A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said
     /// when it left: a join on that certificate is refused for the pool's life, by any coordinator
     /// that takes up the ledger (version 3). Its devices' leaves are entries of their own.

@@ -54,7 +54,8 @@
 //! give a device back within the deadline, the one whose leave, the loop placing its jobs again
 //! or leaving them waiting, costs the pool's score least, the coordinator's own devices last. It
 //! too is a pure function of the pool's state and the time of asking; the leave itself is a
-//! change the pool is then told.
+//! change the pool is then told, [`Change::GiveUp`], which it takes as the device's leave and
+//! records with the devices weighed again, as they were when the host asked.
 //!
 //! The pool does no I/O. Every change reaches it through [`Pool::apply`], which adds the change
 //! and the record of the loop's run to its [`Ledger`]. The pool is deterministic, so the ledger
@@ -87,7 +88,7 @@ use mag_by::{
     Arrangement, Asks, Backend, Candidate, Change, Cost, Description, DeviceId, DeviceKind, Dtype,
     Entry, Event, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held, InputItems, Keeps,
     LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark, Member, Move, Offer, POOL_FORMAT, POOL_VERSION,
-    Pin, Place, Record, Refusal, Removal, Stamp, Trust, Unit,
+    Pin, Place, Record, Refusal, Removal, Stamp, Trust, Unit, Weighed,
 };
 
 /// This crate's version, which a ledger it begins records as `written_by`.
@@ -422,7 +423,7 @@ impl Pool {
                     }
                     offers.insert(offer.device.clone(), offer.clone());
                 }
-                Change::Leave { device } => {
+                Change::Leave { device } | Change::GiveUp { device, .. } => {
                     offers.remove(device);
                 }
                 Change::Submit {
@@ -725,6 +726,27 @@ impl Pool {
             Change::End { job } => self.finish(job, at),
             Change::Join { member, offer } => self.add_device(member.clone(), offer.clone(), at),
             Change::Leave { device } => self.remove_device(device, at),
+            Change::GiveUp {
+                device,
+                kind,
+                deadline_seconds,
+                coordinator,
+            } => {
+                // Weighed on the pool as it is, before the device leaves: as the host weighed it.
+                let weighed = self
+                    .give_up(coordinator, kind, *deadline_seconds, at)
+                    .map(|g| g.ranked)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(device, loss)| Weighed { device, loss })
+                    .collect();
+                let mut record = self.remove_device(device, at);
+                record.event = Event::GivenUp {
+                    device: device.clone(),
+                    weighed,
+                };
+                record
+            }
             Change::Ended { member, .. } => {
                 self.advance(at);
                 Record {

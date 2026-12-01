@@ -266,10 +266,12 @@ machine, with the coordinator's start file, asks the pool there:
     SECONDS. The pool chooses it (`Pool::give_up`): of the devices of the kind whose members
     give a device back within the deadline, the one whose leave costs it least, its jobs placed
     again or left waiting, and the coordinator's own last. The coordinator applies its
-    `Change::Leave`, writes and syncs its line, so that nothing is placed on it from then on,
+    `Change::GiveUp`, with the kind, the deadline and its own name (ledger version 3): the
+    device's leave, its record weighing every device that met the need with its loss. It writes
+    and syncs the line, so that nothing is placed on it from then on,
     and tells its member on the control channel (`Control::GiveBack`). The member offers it no
     longer, at once, since no part runs on it, and says so (`Control::GaveBack`); the door then
-    answers with the device, the record of its leave, and `given_back`. If the deadline passes
+    answers with the device, the record of its giving up, and `given_back`. If the deadline passes
     first, the door answers then, with `given_back` false: the device is the host's at the
     deadline whatever the member says. A device of the coordinator's own it stops offering
     itself. A member whose last device is taken stays a member with none, until the host ends
@@ -434,15 +436,17 @@ coordinator; a job pinned to CUDA, which no member offers, asking for a CUDA dev
 of a member trusted at `owner` as its input is kept, meeting its tolerance class and computing its
 edges' dtype; a job placed taking its member out of those offered back; and the ledger replayed to
 the same asks. And taking a device back by need at the door: any device, with a job placed, the
-laptop's, holding nothing and offering least memory, its leave in the ledger as the record the door
-answers with, the laptop told and saying it gave it back before the deadline, and staying a member
-with no device until SIGTERM, when no second leave is written; a device of 16 GiB, the server's
-first, which holds the job, at no loss, the job placed again on its second; the ledger replayed to
-the devices the door shows; a need of a backend no device has, and one no member can meet in 1 s,
+laptop's, holding nothing and offering least memory, given up in the ledger with the need, the
+deadline and the coordinator, its record, which the door answers with, weighing the laptop's and the
+server's two devices at no loss and none of the coordinator's, whose member is too slow, the laptop
+told and saying it gave it back before the deadline, and staying a member with no device until
+SIGTERM, when no second leave is written; a device of 16 GiB, the server's first, which holds the
+job, at no loss, the server's two weighed, the job placed again on its second; the ledger replayed
+to the devices the door shows; a need of a backend no device has, and one no member can meet in 1 s,
 refused with exit 4 and the devices too slow, and nothing written; a take-back by name, of a device
 or a member, refused; a kind or a time the command cannot read refused with exit 2; with no other
 member, the coordinator's own device given up, and not recorded again on its notice; a member told
-that says nothing, the leave in the ledger as it is told and the door answered at the 2 s deadline,
+that says nothing, given up in the ledger as it is told and the door answered at the 2 s deadline,
 not given back, its late word only noted; a member told that leaves instead, answered as given back
 at once, with its other device's leave and not the first again; of two devices holding nothing, a
 member's larger one given up before the coordinator's smaller one; and, against a stand-in
