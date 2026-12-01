@@ -15,6 +15,8 @@
 #[cfg(feature = "mag")]
 pub mod mag;
 pub mod mobilenet_v3;
+#[cfg(feature = "pytorch")]
+pub mod pytorch;
 pub mod weights;
 
 use burn::tensor::{Device, Tensor};

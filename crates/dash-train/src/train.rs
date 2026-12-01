@@ -121,14 +121,10 @@ fn build(run: &Run, draws: &mut Rng) -> Result<MobileNetV3Small, String> {
     Ok(model)
 }
 
-/// torchvision's checkpoint as safetensors in the model's names: read by burn-store's PyTorch
-/// reader into the Burn module, on Flex, and written out by it. torchvision's classifier is
-/// `Sequential(Linear, Hardswish, Dropout, Linear)`.
+/// torchvision's checkpoint as safetensors in the model's names, read with no model built.
+/// torchvision's classifier is `Sequential(Linear, Hardswish, Dropout, Linear)`.
 fn torchvision_safetensors(path: &Path) -> Result<Vec<u8>, String> {
-    let mut imagenet =
-        dash_models::MobileNetV3Small::new(&[1000], 0.0, &burn::tensor::Device::flex());
-    dash_models::weights::load_pytorch(
-        &mut imagenet,
+    dash_models::pytorch::to_safetensors(
         path,
         None,
         &[
@@ -136,8 +132,6 @@ fn torchvision_safetensors(path: &Path) -> Result<Vec<u8>, String> {
             (r"^classifier\.3\.", "heads.0."),
         ],
     )
-    .map_err(|e| format!("{}: {e}", path.display()))?;
-    dash_models::weights::to_safetensors(&imagenet)
 }
 
 /// A model as `train` or `calibrate` wrote it: weights, description, preprocessing.

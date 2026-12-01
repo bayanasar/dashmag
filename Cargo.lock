@@ -2492,6 +2492,8 @@ dependencies = [
  "dash-image",
  "dash-mag",
  "dash-tract",
+ "pytorch-reader",
+ "regex",
  "safetensors 0.8.0",
 ]
 

@@ -312,6 +312,44 @@ mod torchvision {
         logit
     }
 
+    /// Every tensor of a safetensors file by name: its dtype, shape and bytes.
+    fn tensors(bytes: &[u8]) -> BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> {
+        let file = safetensors::SafeTensors::deserialize(bytes).unwrap();
+        file.tensors()
+            .into_iter()
+            .map(|(n, v)| (n, (v.dtype(), v.shape().to_vec(), v.data().to_vec())))
+            .collect()
+    }
+
+    /// `dash_models::pytorch` reads torchvision's checkpoint with no model built, and gives the
+    /// tensors the Burn module reads from it and writes back, byte for byte: the same names,
+    /// shapes and dtype, the batch-norm counters left out.
+    #[test]
+    #[ignore = "needs torchvision's checkpoint"]
+    fn the_checkpoint_reads_the_same_without_the_burn_module() {
+        let (burn, _) = models();
+        let direct = tensors(
+            &dash_models::pytorch::to_safetensors(
+                checkpoint(),
+                None,
+                &[
+                    (r"^classifier\.0\.", "neck.0."),
+                    (r"^classifier\.3\.", "heads.0."),
+                ],
+            )
+            .unwrap(),
+        );
+        let through = tensors(&weights::to_safetensors(&burn).unwrap());
+        assert_eq!(
+            direct.keys().collect::<Vec<_>>(),
+            through.keys().collect::<Vec<_>>()
+        );
+        for (name, want) in &through {
+            assert!(direct[name] == *want, "{name} differs");
+        }
+        eprintln!("{} tensors, the same bytes", direct.len());
+    }
+
     #[test]
     #[ignore = "needs torchvision's checkpoint and the MobileNetV3-Small fixtures"]
     fn imagenet_weights_give_torchs_answer() {
