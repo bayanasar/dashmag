@@ -426,6 +426,7 @@ impl Pool {
                 Change::Leave { device } | Change::GiveUp { device, .. } => {
                     offers.remove(device);
                 }
+                Change::Report { member } => report(member),
                 Change::Submit {
                     graph,
                     stamp,
@@ -746,6 +747,17 @@ impl Pool {
                     weighed,
                 };
                 record
+            }
+            Change::Report { member } => {
+                self.advance(at);
+                let lowered = self.add_member(member.clone());
+                self.rebase();
+                self.run(
+                    Event::Reported {
+                        member: member.name.clone(),
+                    },
+                    lowered,
+                )
             }
             Change::Ended { member, .. } => {
                 self.advance(at);

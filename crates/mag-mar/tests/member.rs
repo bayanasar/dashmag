@@ -1059,13 +1059,27 @@ fn an_unlisted_member_is_recorded_at_outside_and_a_listed_one_at_the_lower_trust
 }
 
 #[test]
-fn a_member_with_no_offers_is_recorded_nowhere_and_its_leave_is_answered() {
+fn a_member_with_no_offers_is_recorded_by_its_report_and_its_leave_is_answered() {
     let pool = Pool::new("no-offers");
-    let (mut coordinating, at) = coordinator(&pool);
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
     let mut bare = patient();
     bare.offers.retain(|o| o.device.member != "server");
     let mut server = joined(&pool, "server", &at, bare);
     coordinating.says("`server` joined with 0 devices");
+    coordinating.says("its report written");
+    // The pool holds it, with no device, as its report says.
+    let (ledger, _) = read_ledger(&pool);
+    let reported: Vec<_> = ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Report { member } => Some(member.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported, ["server"]);
+    assert!(status_at(&start).members.iter().any(|m| m.name == "server"));
     let (status, took) = server.terminate(patiently());
     assert_eq!(status.code(), Some(0));
     // Within its time; the line below, not the time, says it ended on the coordinator's close.
@@ -1076,9 +1090,10 @@ fn a_member_with_no_offers_is_recorded_nowhere_and_its_leave_is_answered() {
         server.said
     );
     coordinating.says("`server` left, its 0 devices recorded");
-    // No device in the ledger: only the end of its lease, so that its certificate stays refused.
+    // No device in the ledger: its report, and the end of its lease, so that its certificate
+    // stays refused.
     let (ledger, _) = read_ledger(&pool);
-    assert_eq!(counted(&ledger), 0);
+    assert_eq!(counted(&ledger), 1);
     assert_eq!(ended(&ledger), ["server"]);
 }
 

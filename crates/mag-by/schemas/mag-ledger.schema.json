@@ -279,6 +279,28 @@
         },
         {
           "additionalProperties": false,
+          "description": "A member's report, with no device: it joined offering none. The pool holds the member at\nthe stricter of its reports, as it holds a join's (version 3).",
+          "properties": {
+            "report": {
+              "additionalProperties": false,
+              "properties": {
+                "member": {
+                  "$ref": "#/$defs/Member"
+                }
+              },
+              "required": [
+                "member"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "report"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said\nwhen it left: a join on that certificate is refused for the pool's life, by any coordinator\nthat takes up the ledger (version 3). Its devices' leaves are entries of their own.",
           "properties": {
             "ended": {
@@ -644,6 +666,28 @@
           },
           "required": [
             "lease_ended"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A member reported itself offering no device (version 3).",
+          "properties": {
+            "reported": {
+              "additionalProperties": false,
+              "properties": {
+                "member": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "member"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "reported"
           ],
           "type": "object"
         },

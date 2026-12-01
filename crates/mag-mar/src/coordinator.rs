@@ -41,9 +41,9 @@
 //!    offer; and nothing for a device the pool holds as offered. So a member that comes back is
 //!    taken back in without its devices joining twice. The changes are applied to the pool, the
 //!    new lines written to the ledger and synced, and only then the coordinator says
-//!    `mag_by::Control::Joined`. A member with no offers is recorded nowhere, since the pool is
-//!    told of devices, not of members: it holds its channel, is told it joined, and leaves as any
-//!    other.
+//!    `mag_by::Control::Joined`. A member with no offers is recorded by its report
+//!    (`mag_by::Change::Report`, ledger version 3), unless the pool holds it as it reports: it
+//!    holds its channel, is told it joined, and leaves as any other.
 //! 5. **It records a leave**: on `mag_by::Control::Leave`, one `mag_by::Change::Leave` per device
 //!    the member joined with, the lines written and synced, and only then the coordinator closes
 //!    its way of the channel. That close is the acknowledgement the member waits for, within its
@@ -263,8 +263,9 @@ pub fn check_join(certificate: &str, member: &Member, offers: &[Offer]) -> Resul
 /// `offers`. A `Change::Leave` for each device of the member the pool holds that the join does not
 /// offer, then a `Change::Join` for each device offered that the pool does not hold as offered;
 /// for every device offered, if the member is recorded at a lower trust or a shorter time to give
-/// a device back than the pool holds it at, so that the pool lowers it. A member coming back as
-/// it was changes nothing, and its devices do not join twice.
+/// a device back than the pool holds it at, so that the pool lowers it. Offering none, a
+/// `Change::Report` of the member, if the pool does not know it or knows it laxer (ledger version
+/// 3). A member coming back as it was changes nothing, and its devices do not join twice.
 pub fn join_changes(pool: &Description, member: &Member, offers: &[Offer]) -> Vec<Change> {
     let known = pool.members.iter().find(|m| m.name == member.name);
     let stricter = known
@@ -285,7 +286,11 @@ pub fn join_changes(pool: &Description, member: &Member, offers: &[Offer]) -> Ve
             member: Some(member.clone()),
             offer: offer.clone(),
         });
-    gone.chain(new).collect()
+    // Offering none, the member itself, so that the pool holds it as reported.
+    let report = (offers.is_empty() && stricter).then(|| Change::Report {
+        member: member.clone(),
+    });
+    gone.chain(new).chain(report).collect()
 }
 
 /// The devices of `member` the pool holds.
@@ -1272,6 +1277,7 @@ fn describe(change: &Change) -> String {
         Change::Join { offer, .. } => format!("the join of {}", offer.device),
         Change::Leave { device } => format!("the leave of {device}"),
         Change::GiveUp { device, .. } => format!("{device} given up for a need"),
+        Change::Report { member } => format!("the report of `{}`, with no device", member.name),
         Change::Submit { graph, .. } => format!("the job `{}`", graph.job.name),
         Change::End { job } => format!("the end of `{job}`"),
         Change::Ended { member, serial } => {
@@ -1666,7 +1672,11 @@ pub(crate) fn run(
                     .iter()
                     .filter(|c| matches!(c, Change::Join { .. }))
                     .count();
-                let left = changes.len() - joins;
+                let left = changes
+                    .iter()
+                    .filter(|c| matches!(c, Change::Leave { .. }))
+                    .count();
+                let reported = changes.iter().any(|c| matches!(c, Change::Report { .. }));
                 keeper.record(changes)?;
                 if back {
                     say(
@@ -1686,11 +1696,7 @@ pub(crate) fn run(
                             "`{who}` joined with {} devices, at trust {}{}",
                             devices.len(),
                             recorded.trust,
-                            if devices.is_empty() {
-                                ": nothing to record"
-                            } else {
-                                ""
-                            }
+                            if reported { ": its report written" } else { "" }
                         ),
                     );
                 }
@@ -2385,6 +2391,17 @@ mod tests {
         assert_eq!(
             join_changes(&pool, &server, &[offer("server", 0)]),
             [join(&server, &offer("server", 0))]
+        );
+        // Offering none: its devices leave, and its report is written if the pool does not know
+        // it or knows it laxer; as it was, nothing more.
+        let report = |m: &Member| Change::Report { member: m.clone() };
+        assert_eq!(join_changes(&pool, &server, &[]), [report(&server)]);
+        assert_eq!(join_changes(&pool, &laptop, &[]), [leave(0), leave(1)]);
+        assert_eq!(join_changes(&pool, &laxer, &[]), [leave(0), leave(1)]);
+        let stricter = member("laptop", Trust::Outside, 2.0);
+        assert_eq!(
+            join_changes(&pool, &stricter, &[]),
+            [leave(0), leave(1), report(&stricter)]
         );
     }
 

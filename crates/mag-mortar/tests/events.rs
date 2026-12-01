@@ -6,7 +6,7 @@ mod common;
 use std::time::Instant;
 
 use common::*;
-use mag_by::{Backend, Event, Mark, Place, Removal};
+use mag_by::{Backend, Change, Event, Mark, Place, Removal};
 use mag_mortar::{ChangeError, Pool};
 
 #[test]
@@ -153,4 +153,36 @@ fn past_the_bound_the_loop_places_greedily_and_quickly() {
     // Every part placed, four to a card at most, as memory allows.
     let a = pool.arrangement("wide").unwrap();
     assert!(a.places.iter().all(|p| matches!(p, Place::On(_))));
+}
+
+/// A member's report with no device (`Change::Report`): the pool holds the member, at the
+/// stricter of its reports; a lower one is lowered as a join's report lowers it. A pool that
+/// follows the ledger holds the member too.
+#[test]
+fn a_member_that_reports_with_no_device_is_held_at_the_stricter_of_its_reports() {
+    let mut pool = Pool::new(
+        vec![member("m", Owner)],
+        vec![offer(device("m", 0), Backend::Cuda, 16, &[("u", 0.01)])],
+    );
+    let report = |m| Change::Report { member: m };
+    // A member the pool did not know: held, with no device, and nothing lowered.
+    let r = pool.apply(report(member("n", Site)), 1.0).unwrap();
+    assert_eq!(r.event, Event::Reported { member: "n".into() });
+    assert!(r.lowered.is_empty());
+    assert_eq!(
+        pool.describe().members,
+        [member("m", Owner), member("n", Site)]
+    );
+    assert_eq!(pool.describe().offers.len(), 1);
+    // A higher report does not raise it; a lower one lowers it.
+    let r = pool.apply(report(member("n", Owner)), 2.0).unwrap();
+    assert!(r.lowered.is_empty());
+    assert_eq!(pool.describe().members[1], member("n", Site));
+    let r = pool.apply(report(member("n", Outside)), 3.0).unwrap();
+    assert_eq!(r.lowered, ["n"]);
+    assert_eq!(pool.describe().members[1], member("n", Outside));
+    assert_eq!(Pool::replay(pool.ledger()).unwrap().ledger(), pool.ledger());
+    let (followed, refused) = Pool::follow(pool.ledger(), "old", 4.0);
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_eq!(followed.describe().members, pool.describe().members);
 }

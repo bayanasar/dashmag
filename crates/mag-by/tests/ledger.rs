@@ -376,6 +376,58 @@ fn a_device_given_up_for_a_need_is_written_and_read_back() {
 }
 
 #[test]
+fn a_members_report_with_no_device_is_written_and_read_back() {
+    let mut ledger = sample();
+    let reported = member("c", Trust::Site);
+    ledger.entries.push(Entry {
+        at: 3.0,
+        change: Change::Report {
+            member: reported.clone(),
+        },
+        record: record(Event::Reported { member: "c".into() }, vec![], None),
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.contains(r#""change":{"report":{"member":{"name":"c","trust":"site","#),
+        "{last}"
+    );
+    assert!(
+        last.contains(r#""event":{"reported":{"member":"c"}}"#),
+        "{last}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let line: Value = serde_json::from_str(last).unwrap();
+    assert!(validator().is_valid(&line), "{last}");
+    // Under a header of version 2, refused at its line, the change and its record each.
+    let mut two = sample();
+    if let Change::Submit { items, .. } = &mut two.entries[0].change {
+        items.clear();
+    }
+    let report = ledger.entries.last().unwrap().clone();
+    let mut as_leave = report.clone();
+    as_leave.change = Change::Leave {
+        device: device("c", 0),
+    };
+    for (entry, what) in [
+        (report, "a member's report with no device (`report`)"),
+        (as_leave, "a record of a member's report (`reported`)"),
+    ] {
+        let mut two = two.clone();
+        two.entries.push(entry);
+        let lines = two
+            .to_lines()
+            .replacen(r#""version":3"#, r#""version":2"#, 1);
+        let err = Ledger::from_lines(&lines).unwrap_err();
+        let line = 1 + two.entries.len();
+        assert!(
+            matches!(err, LedgerError::Later { line: l, what: w, version: 3 } if l == line && w == what),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
 fn what_version_3_adds_is_refused_under_an_earlier_header() {
     let two = sample()
         .to_lines()

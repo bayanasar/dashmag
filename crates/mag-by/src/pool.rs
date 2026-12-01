@@ -205,6 +205,8 @@ pub enum Event {
     DeadlineAtRisk { job: String },
     /// A member's lease ended on a certificate: the loop does not run on it.
     LeaseEnded { member: String },
+    /// A member reported itself offering no device (version 3).
+    Reported { member: String },
     /// The host took a device back by need, and the pool gave up `device`: then it is as
     /// [`Event::Leave`]. `weighed` is every device that met the need, with the score the pool
     /// loses by it, in the order the pool ranked them; empty when no device met it (version 3).
@@ -499,6 +501,9 @@ pub enum Change {
         deadline_seconds: f64,
         coordinator: String,
     },
+    /// A member's report, with no device: it joined offering none. The pool holds the member at
+    /// the stricter of its reports, as it holds a join's (version 3).
+    Report { member: Member },
     /// A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said
     /// when it left: a join on that certificate is refused for the pool's life, by any coordinator
     /// that takes up the ledger (version 3). Its devices' leaves are entries of their own.

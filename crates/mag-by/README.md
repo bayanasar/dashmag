@@ -54,15 +54,15 @@ the files kept in [`tests/v1`](tests/v1) show:
   planned against elsewhere. [`pools/example.json`](pools/example.json) is four devices, one
   of them on a member trusted only at `outside`.
 - `Ledger::header_line`, `Ledger::line` and `Ledger::from_lines`: the ledger as JSON Lines
-  (`"mag-ledger"`, version 3), a header and then an entry a line, for the host of a pool to
-  append and read back. Where the lines are kept is the host's. A last line cut short was never
+  (`"mag-ledger"`, version 3), a header and then an entry a line, for the host of a pool to append
+  and read back. Where the lines are kept is the host's. A last line cut short was never
   acknowledged, and is dropped and reported; a line cut short before it is refused. Every float
-  reads back to its bits. Version 3 only adds to version 2: a submission's data, each input's
-  items by hash; the end of a member's lease on a certificate, by its serial; and a device given
-  up for a need (`Change::GiveUp`: the kind, the deadline and the coordinator), its record
-  weighing every device that met the need with its loss (`Event::GivenUp`); what it adds is
-  refused under an older header. A ledger of version 1 or 2 is written again whole before it is
-  appended to.
+  reads back to its bits. Version 3 only adds to version 2: a submission's data, each input's items
+  by hash; the end of a member's lease on a certificate, by its serial; and a device given up for a
+  need (`Change::GiveUp`: the kind, the deadline and the coordinator), its record weighing every
+  device that met the need with its loss (`Event::GivenUp`); and a member's report with no device
+  (`Change::Report`); what it adds is refused under an older header. A ledger of version 1 or 2 is
+  written again whole before it is appended to.
 - `Start::from_json` and `Start::to_json`: the start file (`"mag-start"`, version 1), which the
   environment variable `MAG_START` names: this member's name, where it answers other members
   (left out for a member that only dials), the pool's description, the pool's authority
