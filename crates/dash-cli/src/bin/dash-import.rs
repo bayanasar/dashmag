@@ -13,7 +13,7 @@
 //! PyTorch can still read it.
 
 use burn::tensor::Device;
-use dash_cli::model_json;
+use dash_core::model_json;
 use dash_models::Model;
 use std::fs;
 use std::process::ExitCode;

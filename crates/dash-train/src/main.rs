@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::{env, fs};
 
-use dash_cli::model_json;
+use dash_core::model_json;
 use dash_train::calibrate;
 use dash_train::data::Split;
 use dash_train::train::{self, Init, Recipe, Run};

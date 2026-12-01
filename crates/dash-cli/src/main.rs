@@ -4,7 +4,7 @@
 //! artifact with its `BackendKind` and declared IO, and lets the registry
 //! *dispatch*. Same path the acceptance tests drive.
 
-use dash_cli::model_json;
+use dash_core::model_json;
 use dash_core::{
     AccelClass, Artifact, ArtifactMeta, BackendKind, DType, HostTensor, Registry, TargetProfile,
     Tensor, TensorSpec, argmax,

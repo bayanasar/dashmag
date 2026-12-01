@@ -10,4 +10,10 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# `model.json`, a model's description as its trainer writes it and `dash --meta` reads it. Off by
+# default, so that dash-core alone has no dependency.
+model-json = ["dep:serde_json"]
+
 [dependencies]
+serde_json = { version = "1", optional = true }

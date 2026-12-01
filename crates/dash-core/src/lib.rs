@@ -11,6 +11,9 @@
 //! can negotiate rather than assume. [`Capability::admits`] is where that
 //! negotiation actually happens, and it reads every field it advertises.
 
+#[cfg(feature = "model-json")]
+pub mod model_json;
+
 use std::borrow::Cow;
 use std::fmt;
 

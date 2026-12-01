@@ -21,7 +21,7 @@
 //! `--mean` and `--std`. `calibration_applied` is a record of a shift already folded into
 //! the weights: it is printed, never applied. Other keys are ignored.
 
-use dash_core::{ModelSpec, OutputSpec, UndefinedWhen};
+use crate::{ModelSpec, OutputSpec, UndefinedWhen};
 use serde_json::Value;
 
 #[derive(Debug)]

@@ -31,7 +31,7 @@ autotune = ["burn/autotune", "dash-mag/autotune"]
 # Burn on Flex reads torchvision's checkpoint into the Burn module, whose safetensors the model over
 # dash-mag reads.
 burn = { workspace = true, features = ["autodiff", "optim", "flex"] }
-dash-core = { workspace = true }
+dash-core = { workspace = true, features = ["model-json"] }
 # The training modules written once: the schedule, the class weights and the targets' mask, the
 # metrics and the choice of a calibration shift.
 dash-mag = { workspace = true }
@@ -39,8 +39,6 @@ dash-image = { workspace = true }
 # The published PyTorch checkpoint a run starts from is read directly, and the model over
 # dash-mag's tensor beside the Burn module.
 dash-models = { workspace = true, features = ["pytorch", "mag"] }
-# Only the library: the model description, read and written in one format.
-dash-cli = { path = "../dash-cli", version = "0.0.1", default-features = false }
 serde_json = "1"
 
 [dev-dependencies]

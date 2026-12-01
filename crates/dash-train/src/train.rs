@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Instant;
 
-use dash_cli::model_json;
+use dash_core::model_json;
 use dash_core::ModelSpec;
 use dash_mag::loss::{ClassWeight, IGNORE, class_weights};
 use dash_mag::metrics::{argmax, macro_f1, round4};

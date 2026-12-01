@@ -39,7 +39,7 @@ burn-metal = ["burn", "dash-burn/metal"]
 import = ["dep:dash-models", "dash-models/pytorch", "dep:burn", "burn/flex"]
 
 [dependencies]
-dash-core = { workspace = true }
+dash-core = { workspace = true, features = ["model-json"] }
 dash-tract = { workspace = true, optional = true }
 dash-iree = { workspace = true, optional = true }
 dash-tensorrt = { workspace = true, optional = true }

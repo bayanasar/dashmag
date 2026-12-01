@@ -21,7 +21,7 @@
 //!     --test recorded -- --ignored --nocapture
 
 use dash_burn::BurnRuntime;
-use dash_cli::model_json;
+use dash_core::model_json;
 use dash_core::{
     Artifact, ArtifactMeta, BackendKind, HostTensor, Runtime, Session, Tensor, argmax,
 };

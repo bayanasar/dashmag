@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dash_cli::model_json;
+use dash_core::model_json;
 use dash_train::data::npy_header_bytes;
 use dash_train::rng::Rng;
 use dash_train::train::{self, Init, Recipe, Run, epoch_dir};

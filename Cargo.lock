@@ -2428,6 +2428,9 @@ version = "0.0.1"
 [[package]]
 name = "dash-core"
 version = "0.0.1"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "dash-edgetpu"
@@ -2527,7 +2530,6 @@ name = "dash-train"
 version = "0.0.1"
 dependencies = [
  "burn",
- "dash-cli",
  "dash-core",
  "dash-image",
  "dash-mag",
