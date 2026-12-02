@@ -816,8 +816,12 @@ fn tell(
             .unwrap_or_default()
     };
     let work = |job: &str| works.get(job).cloned();
-    *own.lock().unwrap_or_else(|e| e.into_inner()) =
-        Placed::of(&me.member, pool, announce, reads, &me.member, work);
+    {
+        let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = Placed::of(&me.member, pool, announce, reads, &me.member, work);
+        now.follow(&own);
+        *own = now;
+    }
     for m in members.values_mut().filter(|m| m.joined.is_some()) {
         let reached = m.reached.map(|a| a.to_string());
         let placed = Placed::of(
@@ -1501,6 +1505,7 @@ impl Keeper {
             peer,
             tensor,
             bytes,
+            ..
         } = arrived;
         let (from, item) = (tensor.from, tensor.step);
         let (Some(run), Some(store)) = (self.runs.get_mut(&job), self.store.as_ref()) else {
@@ -2048,10 +2053,17 @@ pub(crate) fn run(
     // part.
     let mailboxes: Mailboxes = Arc::default();
     let deliver: Deliver = {
-        let (events, mailboxes) = (events_tx.clone(), mailboxes.clone());
+        let (events, mailboxes, own) = (events_tx.clone(), mailboxes.clone(), own.clone());
         Arc::new(move |arrived: Arrived| {
             if arrived.tensor.to.is_none() {
-                let _ = events.send(Event::Result(arrived));
+                // A result sent for an earlier job of the name, late, is not the latest's.
+                let latest = own
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .generation(&arrived.job);
+                if arrived.generation == latest {
+                    let _ = events.send(Event::Result(arrived));
+                }
             } else {
                 crate::work::post(&mailboxes, arrived);
             }

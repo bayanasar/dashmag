@@ -118,6 +118,8 @@ pub(crate) fn element_bytes(dtype: Dtype) -> u64 {
 /// it comes from, the part it enters and its item.
 #[derive(Default)]
 pub(crate) struct Mailbox {
+    /// The count of the job's work it holds tensors for ([`Placed::follow`]).
+    generation: u64,
     values: Mutex<BTreeMap<(String, String, u64), HostTensor>>,
     ready: Condvar,
 }
@@ -150,28 +152,42 @@ impl Mailbox {
     }
 }
 
-/// Whether `a` and `b` are the work of one job, placed again with other items pending, rather than
-/// of two jobs of one name: one graph, on the same items.
-fn same_job(a: &Work, b: &Work) -> bool {
-    a.graph == b.graph && a.items == b.items
-}
-
-/// Each job's mailbox on this member, by job.
+/// Each job's mailbox on this member, by job: one for the latest count of its work.
 pub(crate) type Mailboxes = Arc<Mutex<BTreeMap<String, Arc<Mailbox>>>>;
+
+/// The mailbox of `job`'s work counted `generation`: the one held, or a new one in place of one
+/// for an earlier count, whose tensors were sent for another job of the name. None for an earlier
+/// count than the one held: what comes for it is taken by no runner.
+fn mailbox_for(mailboxes: &Mailboxes, job: &str, generation: u64) -> Option<Arc<Mailbox>> {
+    let mut mailboxes = mailboxes.lock().unwrap_or_else(|e| e.into_inner());
+    match mailboxes.get(job) {
+        Some(held) if held.generation == generation => Some(held.clone()),
+        Some(held) if held.generation > generation => None,
+        _ => {
+            let fresh = Arc::new(Mailbox {
+                generation,
+                ..Mailbox::default()
+            });
+            mailboxes.insert(job.into(), fresh.clone());
+            Some(fresh)
+        }
+    }
+}
 
 /// Puts a tensor sent to a part on this member in its job's mailbox. A result it is not: a member
 /// takes none ([`Placed::may_receive`]), and the coordinator takes them apart.
 pub(crate) fn post(mailboxes: &Mailboxes, arrived: Arrived) {
     let Arrived {
-        job, tensor, bytes, ..
+        job,
+        generation,
+        tensor,
+        bytes,
+        ..
     } = arrived;
     let Some(to) = tensor.to else { return };
-    let mailbox = mailboxes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .entry(job)
-        .or_default()
-        .clone();
+    let Some(mailbox) = mailbox_for(mailboxes, &job, generation) else {
+        return;
+    };
     let value = HostTensor {
         dtype: tensor.dtype,
         shape: tensor.shape,
@@ -272,19 +288,7 @@ impl Runners {
             .collect();
         for job in replaced {
             if let Some(running) = self.running.remove(&job) {
-                // Another job of the same name, not the same one placed again: what waits in
-                // the mailbox was sent for the other, by item, and is not this one's.
-                let other = now
-                    .get(&job)
-                    .is_none_or(|(work, _)| !same_job(work, &running.work));
                 running.stop();
-                if other {
-                    self.context
-                        .mailboxes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&job);
-                }
             }
         }
         self.context
@@ -297,14 +301,11 @@ impl Runners {
                 continue;
             }
             let stop = Arc::new(AtomicBool::new(false));
-            let mailbox = self
-                .context
-                .mailboxes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(job.clone())
-                .or_default()
-                .clone();
+            // The mailbox of this count of the job's work: another job's of the name is left.
+            let Some(mailbox) = mailbox_for(&self.context.mailboxes, &job, placed.generation(&job))
+            else {
+                continue;
+            };
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let thread = Some(thread::spawn(move || run(&context, &w, &mailbox, &s)));
             self.running.insert(
@@ -539,7 +540,16 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
                     shape: value.shape,
                     bytes: edge.bytes,
                 };
-                if !send(context, stop, &mut outgoing, job, k, tensor, value.bytes) {
+                let generation = mailbox.generation;
+                if !send(
+                    context,
+                    stop,
+                    &mut outgoing,
+                    (job, generation),
+                    k,
+                    tensor,
+                    value.bytes,
+                ) {
                     return;
                 }
             }
@@ -601,7 +611,7 @@ fn send(
     context: &Context,
     stop: &AtomicBool,
     outgoing: &mut BTreeMap<String, TlsChannel>,
-    job: &str,
+    (job, generation): (&str, u64),
     edge: usize,
     tensor: Tensor,
     bytes: Vec<u8>,
@@ -624,6 +634,7 @@ fn send(
             Ok((to, _)) if to == me => {
                 (context.deliver)(Arrived {
                     job: job.into(),
+                    generation,
                     peer: me.into(),
                     tensor,
                     bytes,
@@ -740,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn work_placed_again_is_one_job_and_work_on_other_items_another() {
+    fn work_placed_again_keeps_its_count_and_another_jobs_of_the_name_takes_the_next() {
         let work = Work {
             graph: graph(&[("numbers", Some("a")), ("a", None)]),
             items: vec![mag_by::InputItems {
@@ -749,17 +760,76 @@ mod tests {
             }],
             pending: vec![0, 1],
         };
-        let again = Work {
-            pending: vec![1],
-            ..work.clone()
+        let told = |work: Vec<Work>, before: &Placed| {
+            let mut now = Placed {
+                work,
+                ..Placed::default()
+            };
+            now.follow(before);
+            now
         };
-        assert!(same_job(&work, &again));
+        let first = told(vec![work.clone()], &Placed::default());
+        assert_eq!(first.generation("tally"), 1);
+        // Placed again, with fewer items pending: the same job.
+        let again = told(
+            vec![Work {
+                pending: vec![1],
+                ..work.clone()
+            }],
+            &first,
+        );
+        assert_eq!(again.generation("tally"), 1);
+        // Other items, or another graph, under the name: another job.
         let mut other = work.clone();
         other.items[0].items[1] = "h2".into();
-        assert!(!same_job(&work, &other));
-        let mut other = work.clone();
-        other.graph.job.priority += 1;
-        assert!(!same_job(&work, &other));
+        let other = told(vec![other], &again);
+        assert_eq!(other.generation("tally"), 2);
+        let mut graph = work.clone();
+        graph.graph.job.priority += 1;
+        assert_eq!(told(vec![graph], &other).generation("tally"), 3);
+        // Gone, then told again: counted anew, never an earlier count.
+        let gone = told(vec![], &other);
+        assert_eq!(told(vec![work], &gone).generation("tally"), 3);
+    }
+
+    #[test]
+    fn a_tensor_for_another_job_of_the_name_goes_to_its_own_mailbox() {
+        let mailboxes: Mailboxes = Arc::default();
+        let arrived = |generation, step: u64| Arrived {
+            job: "tally".into(),
+            generation,
+            peer: "laptop".into(),
+            tensor: Tensor {
+                from: "a".into(),
+                to: Some("b".into()),
+                step,
+                dtype: Dtype::F32,
+                shape: vec![1],
+                bytes: 4,
+            },
+            bytes: (step as f32).to_le_bytes().to_vec(),
+        };
+        post(&mailboxes, arrived(1, 0));
+        let first = mailbox_for(&mailboxes, "tally", 1).unwrap();
+        // The second job's tensor, then one of the first's late: the second's mailbox holds only
+        // its own, and the first's runner never sees the second's.
+        post(&mailboxes, arrived(2, 1));
+        post(&mailboxes, arrived(1, 2));
+        assert!(mailbox_for(&mailboxes, "tally", 1).is_none());
+        let second = mailbox_for(&mailboxes, "tally", 2).unwrap();
+        let stopped = AtomicBool::new(true);
+        let go = AtomicBool::new(false);
+        assert!(second.take("a", "b", 0, &stopped).is_none());
+        assert!(second.take("a", "b", 2, &stopped).is_none());
+        assert_eq!(
+            second.take("a", "b", 1, &go).unwrap().bytes,
+            1f32.to_le_bytes()
+        );
+        assert!(first.take("a", "b", 1, &stopped).is_none());
+        assert_eq!(
+            first.take("a", "b", 0, &go).unwrap().bytes,
+            0f32.to_le_bytes()
+        );
     }
 
     #[test]
@@ -778,6 +848,7 @@ mod tests {
                 &mailboxes,
                 Arrived {
                     job: "tally".into(),
+                    generation: 0,
                     peer: "laptop".into(),
                     tensor: tensor(step),
                     bytes: (step as f32).to_le_bytes().to_vec(),
@@ -803,6 +874,7 @@ mod tests {
             &mailboxes,
             Arrived {
                 job: "tally".into(),
+                generation: 0,
                 peer: "laptop".into(),
                 tensor: tensor(2),
                 bytes: 2f32.to_le_bytes().to_vec(),
