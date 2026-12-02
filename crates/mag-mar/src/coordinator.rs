@@ -2963,8 +2963,8 @@ mod tests {
 
     #[test]
     fn a_blob_a_part_reads_twice_is_read_once_at_the_higher_keep() {
-        let mut g = graph(Trust::Site, Some((b"aaaaaaaa", 8, Trust::Owner)), None);
-        g.inputs[0].keep = Trust::Site;
+        // The weight, read first, is kept lower than the item with the same bytes.
+        let g = graph(Trust::Owner, Some((b"aaaaaaaa", 8, Trust::Site)), None);
         let hash = crate::store::hash_of(b"aaaaaaaa");
         let reads = reads_of(
             &g,

@@ -3270,9 +3270,10 @@ fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goe
     std::fs::write(ledger_path(&pool), &two).unwrap();
 
     let (_again, _) = coordinator_from(Program::command(Some(&start)));
-    let (ledger, now) = read_ledger(&pool);
-    assert_eq!(now, text);
-    assert_eq!(ledger.entries.len(), 1);
+    // Written again whole, as version 3: what follows it, its own member joining again, may be
+    // there already or not yet.
+    let (_, now) = read_ledger(&pool);
+    assert!(now.starts_with(&text), "{now}");
     let moved = format!("{}.1", path(&ledger_path(&pool)));
     assert_eq!(std::fs::read_to_string(&moved).unwrap(), two);
     // And goes on in version 3: a second job, placed or waiting, in the ledger.
