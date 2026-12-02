@@ -404,6 +404,10 @@ impl Pool {
             Some(known) => {
                 known.trust = known.trust.min(m.trust);
                 known.give_back_seconds = known.give_back_seconds.min(m.give_back_seconds);
+                // The later report's units stand, as in the pool that wrote the ledger.
+                if m.units.is_some() {
+                    known.units = m.units.clone();
+                }
             }
             None => members.push(m.clone()),
         };

@@ -261,3 +261,27 @@ fn a_job_done_ends_and_its_steps_and_results_change_no_arrangement() {
     assert_eq!(refused, []);
     assert_eq!(followed.ledger().entries, []);
 }
+
+#[test]
+fn a_pool_following_a_ledger_holds_each_member_at_the_units_it_said_last() {
+    let unit = |name: &str| mag_by::Unit {
+        name: name.into(),
+        version: 1,
+    };
+    let carrying = |names: &[&str]| Member {
+        units: Some(names.iter().map(|n| unit(n)).collect()),
+        ..member("a", Owner)
+    };
+    // Begun with `a` saying nothing of its units; it joins saying `split`, then `sum`, then
+    // nothing again.
+    let mut pool = Pool::new(vec![member("a", Owner)], vec![]);
+    pool.join(Some(carrying(&["split"])), cuda("a", 0, 16), 1.0)
+        .unwrap();
+    pool.join(Some(carrying(&["sum"])), cuda("a", 1, 16), 2.0)
+        .unwrap();
+    pool.join(Some(member("a", Owner)), cuda("a", 2, 16), 3.0)
+        .unwrap();
+    assert_eq!(pool.describe().members, [carrying(&["sum"])]);
+    let (followed, _) = Pool::follow(pool.ledger(), "old", 7.0);
+    assert_eq!(followed.ledger().members, [carrying(&["sum"])]);
+}

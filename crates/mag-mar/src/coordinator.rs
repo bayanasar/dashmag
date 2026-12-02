@@ -954,8 +954,12 @@ struct Keeper {
     data: BTreeMap<String, Data>,
     /// What has run of each live job with data.
     runs: BTreeMap<String, Run>,
-    /// The jobs done, with their results, by job.
+    /// The jobs done, with their results, by job: the last done of each name, until a job of
+    /// that name is submitted again.
     done: BTreeMap<String, Run>,
+    /// How many jobs have been done since it began: a step or a result that does none changes
+    /// nothing placed.
+    finished: u64,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -1048,6 +1052,14 @@ pub fn hand_in(
         return Ok(Data::default());
     }
     let store = store.ok_or(DoorRefusal::NoStore)?;
+    // A job runs one item at a time, and its items are its inputs': with none, it has none to run.
+    if graph.inputs.is_empty() {
+        return Err(data(
+            "the graph has no input, so no item to run: a job handed data in reads its items \
+             from its inputs"
+                .into(),
+        ));
+    }
     for (i, items) in inputs.iter().enumerate() {
         let Some(input) = graph.inputs.iter().find(|g| g.name == items.input) else {
             return Err(data(format!("the graph has no input `{}`", items.input)));
@@ -1078,6 +1090,11 @@ pub fn hand_in(
         .collect();
     crate::work::order(graph, Some(&counts)).map_err(|why| data(format!("the job {why}")))?;
     let named: Vec<&Blob> = graph.parts.iter().flat_map(|p| &p.weights).collect();
+    // Every weight the graph names, handed in or kept already: one kept above the coordinator's
+    // trust could not be given to a member it trusts, nor kept by it.
+    if let Some(blob) = named.iter().find(|b| b.keep > trust) {
+        return Err(above(format!("the weight {}", blob.hash), blob.keep));
+    }
     let mut given: Vec<(&Blob, &str)> = Vec::new();
     for file in weights {
         let (hash, _) = hash_file(Path::new(file)).map_err(|e| data(e.to_string()))?;
@@ -1124,10 +1141,21 @@ pub fn hand_in(
         kept.weights.push(blob.hash.clone());
     }
     for blob in named {
-        if store.path(&blob.hash).is_none() {
+        let Some(path) = store.path(&blob.hash) else {
             return Err(DoorRefusal::NotHeld {
                 hash: blob.hash.clone(),
             });
+        };
+        // Kept by its hash, it is the blob; but the graph may give it another count of bytes,
+        // which no member could then fetch.
+        let bytes = std::fs::metadata(&path)
+            .map_err(|e| data(format!("{}: {e}", path.display())))?
+            .len();
+        if bytes != blob.bytes {
+            return Err(data(format!(
+                "the weight {} has {bytes} bytes, and the graph gives it {}",
+                blob.hash, blob.bytes
+            )));
         }
     }
     kept.reads = reads_of(graph, &kept.inputs);
@@ -1160,7 +1188,9 @@ fn reads_of(graph: &Graph, inputs: &[InputItems]) -> Vec<Vec<Blob>> {
                     keep: input.keep,
                 }));
             }
-            reads.sort_by(|a, b| a.hash.cmp(&b.hash));
+            // One blob read twice, kept at two levels, is kept at the higher: `dedup_by` keeps
+            // the first of a run, so the higher goes first.
+            reads.sort_by(|a, b| a.hash.cmp(&b.hash).then(b.keep.cmp(&a.keep)));
             reads.dedup_by(|a, b| a.hash == b.hash);
             reads
         })
@@ -1184,13 +1214,19 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
                     },
                 );
             }
-            Change::End { job } => {
+            Change::End { job } | Change::Done { job } => {
                 data.remove(job);
             }
             _ => {}
         }
     }
     data
+}
+
+/// Whether `name` is one plain file name, the same on every system: no separator, not `.` or
+/// `..`, and nothing a file name cannot hold.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0', ':'])
 }
 
 /// What has run of each job `ledger` holds live, and of each it holds done, as its results and
@@ -1201,6 +1237,8 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
     for entry in &ledger.entries {
         match &entry.change {
             Change::Submit { graph, .. } => {
+                // A job of a name done before begins again: the door gives the new one's results.
+                done.remove(&graph.job.name);
                 runs.insert(graph.job.name.clone(), Run::default());
             }
             Change::Step {
@@ -1251,9 +1289,6 @@ impl Keeper {
     /// Applies `changes` to the pool, then writes and syncs their lines. Only once this returns
     /// may they be acknowledged.
     fn record(&mut self, changes: Vec<Change>) -> Result<(), MemberError> {
-        if changes.is_empty() {
-            return Ok(());
-        }
         for change in changes {
             let what = describe(&change);
             if let Err(e) = self.pool.apply(change, now()) {
@@ -1354,17 +1389,26 @@ impl Keeper {
     /// Writes the results of `job`, which is done, as files in `directory`, made if it is not
     /// there: each `<part>-<item>`, its bytes from the store, never over a file there already.
     fn write_results(&self, job: &str, directory: &str) -> Result<Vec<ResultFile>, DoorRefusal> {
-        let Some(run) = self.done.get(job) else {
-            return Err(match self.runs.get(job) {
-                Some(run) => DoorRefusal::NotDone {
-                    job: job.into(),
-                    results: run.results.len() as u64,
-                    of: run.of,
-                },
-                None => DoorRefusal::NoJob { job: job.into() },
+        if let Some(run) = self.runs.get(job) {
+            return Err(DoorRefusal::NotDone {
+                job: job.into(),
+                results: run.results.len() as u64,
+                of: run.of,
             });
+        }
+        let Some(run) = self.done.get(job) else {
+            return Err(DoorRefusal::NoJob { job: job.into() });
         };
         let unwritten = |reason: String| DoorRefusal::Unwritten { reason };
+        // Each file is named by its part: a part whose name is not one plain file name, as one
+        // with a `/` or `..` would not be, is not written, so that nothing is written outside
+        // `directory`.
+        if let Some((part, _)) = run.results.keys().find(|(part, _)| !plain_name(part)) {
+            return Err(unwritten(format!(
+                "the part `{part}` names no plain file: its results would be written outside \
+                 {directory}"
+            )));
+        }
         let store = self.store.as_ref().ok_or(DoorRefusal::NoStore)?;
         std::fs::create_dir_all(directory).map_err(|e| unwritten(format!("{directory}: {e}")))?;
         let mut files = Vec::new();
@@ -1550,6 +1594,7 @@ impl Keeper {
         if let Some(run) = self.runs.remove(&job) {
             self.done.insert(job.clone(), run);
         }
+        self.finished += 1;
         self.data.remove(&job);
         Ok(())
     }
@@ -1590,6 +1635,8 @@ impl Keeper {
                     items,
                 })? {
                     Ok(record) => {
+                        // The results of a job of this name done before are not this one's.
+                        self.done.remove(&job);
                         if data != Data::default() {
                             say(
                                 &self.name,
@@ -1877,6 +1924,7 @@ pub(crate) fn run(
         data: BTreeMap::new(),
         runs: BTreeMap::new(),
         done: BTreeMap::new(),
+        finished: 0,
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
@@ -2139,13 +2187,43 @@ pub(crate) fn run(
                     ..
                 }
         );
-        let done = keeper.done.len();
+        let finished = keeper.finished;
         match event {
             Event::Notice => {
                 say(&name, "has its notice: records its own devices' leave");
                 if let Some(runners) = runners.as_mut() {
                     runners.stop_all();
                 }
+                // Its own parts stopped, the steps and results they and its members sent before
+                // are taken first, so that none is lost from the ledger.
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        Event::Result(arrived) => keeper.result(arrived)?,
+                        Event::Stepped(Control::Stepped {
+                            job,
+                            part,
+                            item,
+                            seconds,
+                        }) => keeper.stepped(&name, &job, &part, item, seconds)?,
+                        Event::Said {
+                            id,
+                            word:
+                                Control::Stepped {
+                                    job,
+                                    part,
+                                    item,
+                                    seconds,
+                                },
+                        } => {
+                            if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
+                                let who = m.peer.member.clone();
+                                keeper.stepped(&who, &job, &part, item, seconds)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Written and synced with the leave, or alone when it holds no device.
                 keeper.record(leaves(&mine))?;
                 return Ok(Ended::Coordinator);
             }
@@ -2434,11 +2512,17 @@ pub(crate) fn run(
                         seconds,
                     },
             } => {
-                let who = members
-                    .get(&id)
-                    .map(|m| m.peer.member.clone())
-                    .unwrap_or_default();
-                keeper.stepped(&who, &job, &part, item, seconds)?;
+                // Only a member that has joined says what it ran.
+                match members.get(&id).filter(|m| m.joined.is_some()) {
+                    Some(m) => {
+                        let who = m.peer.member.clone();
+                        keeper.stepped(&who, &job, &part, item, seconds)?;
+                    }
+                    None => say(
+                        &name,
+                        format_args!("a step of `{job}` said on a channel not joined: not taken"),
+                    ),
+                }
             }
             Event::Stepped(Control::Stepped {
                 job,
@@ -2493,7 +2577,7 @@ pub(crate) fn run(
                 away.insert(who, by);
             }
         }
-        quiet = routine && keeper.done.len() == done;
+        quiet = routine && keeper.finished == finished;
     }
 }
 
@@ -2817,6 +2901,154 @@ mod tests {
                 hash: crate::store::hash_of(b"absent")
             })
         );
+    }
+
+    #[test]
+    fn a_weight_kept_already_is_held_to_the_graphs_keep_and_bytes() {
+        let temp = Temp::new("kept-weight");
+        let store = temp.store();
+        let a = temp.file("a", b"aaaaaaaa");
+        store.put(&mut &b"w"[..]).unwrap();
+        let hand = |g: &Graph| {
+            hand_in(
+                g,
+                &[items("numbers", &[&a])],
+                &[],
+                Trust::Site,
+                Some(&store),
+            )
+        };
+        // Kept already, and not handed in: still refused above the coordinator's trust.
+        assert_eq!(
+            hand(&graph(
+                Trust::Site,
+                Some((b"w", 1, Trust::Owner)),
+                Some(Trust::Site)
+            )),
+            Err(DoorRefusal::AboveCoordinator {
+                what: format!("the weight {}", crate::store::hash_of(b"w")),
+                keep: Trust::Owner,
+                coordinator: Trust::Site,
+            })
+        );
+        // Kept already, and given another count of bytes by the graph.
+        assert_eq!(
+            reason(hand(&graph(
+                Trust::Site,
+                Some((b"w", 9, Trust::Site)),
+                None
+            ))),
+            format!(
+                "the weight {} has 1 bytes, and the graph gives it 9",
+                crate::store::hash_of(b"w")
+            )
+        );
+        assert!(hand(&graph(Trust::Site, Some((b"w", 1, Trust::Site)), None)).is_ok());
+    }
+
+    #[test]
+    fn a_graph_with_no_input_handed_data_is_refused() {
+        let temp = Temp::new("no-input");
+        let store = temp.store();
+        let w = temp.file("w", b"w");
+        let mut g = graph(Trust::Site, Some((b"w", 1, Trust::Site)), None);
+        g.inputs.clear();
+        g.edges.retain(|e| e.from != "numbers");
+        assert_eq!(
+            reason(hand_in(&g, &[], &[w], Trust::Site, Some(&store))),
+            "the graph has no input, so no item to run: a job handed data in reads its items \
+             from its inputs"
+        );
+    }
+
+    #[test]
+    fn a_blob_a_part_reads_twice_is_read_once_at_the_higher_keep() {
+        let mut g = graph(Trust::Site, Some((b"aaaaaaaa", 8, Trust::Owner)), None);
+        g.inputs[0].keep = Trust::Site;
+        let hash = crate::store::hash_of(b"aaaaaaaa");
+        let reads = reads_of(
+            &g,
+            &[InputItems {
+                input: "numbers".into(),
+                items: vec![hash.clone()],
+            }],
+        );
+        assert_eq!(
+            reads[0],
+            [Blob {
+                hash,
+                bytes: 8,
+                keep: Trust::Owner
+            }]
+        );
+    }
+
+    #[test]
+    fn a_part_name_that_is_not_one_plain_file_name_is_not_written() {
+        for plain in ["sum", "head.1", "..x", "a b"] {
+            assert!(plain_name(plain), "{plain}");
+        }
+        for not in ["", ".", "..", "a/b", "/tmp/x", "a\\b", "c:x", "a\0b"] {
+            assert!(!plain_name(not), "{not:?}");
+        }
+    }
+
+    #[test]
+    fn a_job_done_and_submitted_again_begins_again_from_the_ledger() {
+        let g = graph(Trust::Site, None, None);
+        let hash = crate::store::hash_of(b"aaaaaaaa");
+        let submit = Change::Submit {
+            graph: g.clone(),
+            stamp: Default::default(),
+            items: vec![InputItems {
+                input: "numbers".into(),
+                items: vec![hash.clone()],
+            }],
+        };
+        let result = Change::Result {
+            job: "tally".into(),
+            part: "sum".into(),
+            item: 0,
+            member: "server".into(),
+            hash: hash.clone(),
+            dtype: Dtype::F32,
+            shape: vec![],
+        };
+        let done = Change::Done {
+            job: "tally".into(),
+        };
+        let entry = |change: Change| mag_by::Entry {
+            at: 0.0,
+            change,
+            record: Record {
+                event: mag_by::Event::End {
+                    job: "tally".into(),
+                },
+                candidates: vec![],
+                chosen: None,
+                greedy: false,
+                lowered: vec![],
+            },
+        };
+        let mut ledger = Ledger {
+            entries: [submit, result, done].into_iter().map(entry).collect(),
+            ..Default::default()
+        };
+        // Done: its results kept for the door, its data no longer held.
+        let (runs, done_runs) = runs_of(&ledger);
+        assert!(runs.is_empty());
+        assert_eq!(done_runs["tally"].results.len(), 1);
+        assert!(data_of(&ledger).is_empty());
+        // Submitted again: a new run, and the old results no longer this job's.
+        ledger.entries.push(entry(Change::Submit {
+            graph: g,
+            stamp: Default::default(),
+            items: vec![],
+        }));
+        let (runs, done_runs) = runs_of(&ledger);
+        assert!(runs["tally"].results.is_empty());
+        assert!(done_runs.is_empty());
+        assert!(data_of(&ledger).is_empty());
     }
 
     #[test]
