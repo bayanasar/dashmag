@@ -3255,8 +3255,16 @@ fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goe
     let graph = two_parts_on(&pool, "two", ["workstation", "workstation"]);
     assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
     kill(&mut first);
-    // Its header made version 2's: its lines are version 2's too, since it holds no data.
+    // Its header made version 2's, without the units its members carry, which version 2 does
+    // not know: its lines are version 2's too, since it holds no data.
     let (_, text) = read_ledger(&pool);
+    let (header, rest) = text.split_once('\n').unwrap();
+    let mut without = header.to_string();
+    while let Some(at) = without.find(r#","units":["#) {
+        let end = at + without[at..].find(']').unwrap() + 1;
+        without.replace_range(at..end, "");
+    }
+    let text = format!("{without}\n{rest}");
     let two = text.replacen(r#""version":3"#, r#""version":2"#, 1);
     assert_ne!(two, text);
     std::fs::write(ledger_path(&pool), &two).unwrap();
@@ -3273,7 +3281,25 @@ fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goe
         door(&start, &["submit", path(&graph)]).code,
         Some(0 | 3)
     ));
-    assert_eq!(read_ledger(&pool).0.entries.len(), 2);
+    // Its own member, which version 2 knew without its units, joins again saying them.
+    let changes: Vec<String> = read_ledger(&pool)
+        .0
+        .entries
+        .iter()
+        .skip(1)
+        .map(|e| match &e.change {
+            Change::Submit { graph, .. } => format!("submit {}", graph.job.name),
+            Change::Join {
+                member: Some(member),
+                ..
+            } => format!("join {:?}", member.units.is_some()),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert!(
+        changes == ["join true", "submit three"] || changes == ["submit three", "join true"],
+        "{changes:?}"
+    );
     assert!(
         read_ledger(&pool)
             .1

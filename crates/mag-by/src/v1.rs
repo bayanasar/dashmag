@@ -94,6 +94,7 @@ pub(crate) fn graph(v: &mut Value) -> Result<(), Error> {
 }
 
 fn member(m: &mut Map<String, Value>) -> Result<(), Error> {
+    refuse(m, &["units"])?;
     rewrite(m, "remote", "trust", true, |on| {
         level(on, "outside", "owner")
     })

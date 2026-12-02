@@ -711,6 +711,63 @@ fn the_units_a_member_carries_and_a_removal_for_a_unit_are_version_3s() {
     }
 }
 
+#[test]
+fn a_header_member_carrying_units_and_a_version_3_record_are_refused_under_version_2() {
+    let mut ledger = sample();
+    if let Change::Submit { items, .. } = &mut ledger.entries[0].change {
+        items.clear();
+    }
+    let at_2 = |l: &Ledger| l.to_lines().replacen(r#""version":3"#, r#""version":2"#, 1);
+    assert!(Ledger::from_lines(&at_2(&ledger)).is_ok());
+
+    // A member the pool began with, saying its units.
+    let mut carrying = ledger.clone();
+    carrying.members[0].units = Some(vec![Unit {
+        name: "split".into(),
+        version: 1,
+    }]);
+    let err = Ledger::from_lines(&at_2(&carrying)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LedgerError::Later {
+                line: 1,
+                version: 3,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // A change of version 2 whose record is of an event version 3 added.
+    for event in [
+        Event::LeaseEnded { member: "a".into() },
+        Event::Done {
+            job: "label".into(),
+        },
+    ] {
+        let mut recorded = ledger.clone();
+        recorded.entries.push(Entry {
+            at: 4.0,
+            change: Change::End {
+                job: "label".into(),
+            },
+            record: Record {
+                event,
+                candidates: vec![],
+                chosen: None,
+                greedy: false,
+                lowered: vec![],
+            },
+        });
+        let err = Ledger::from_lines(&at_2(&recorded)).unwrap_err();
+        assert!(
+            matches!(err, LedgerError::Later { version: 3, .. }),
+            "{err:?}"
+        );
+    }
+}
+
 fn kept() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas/mag-ledger.schema.json")
 }

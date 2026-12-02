@@ -286,7 +286,15 @@ fn header(text: &str) -> Result<(Header, u64), LedgerError> {
     if version == 1 {
         v1::header(&mut value).map_err(json)?;
     }
-    Ok((serde_json::from_value(value).map_err(json)?, version))
+    let header: Header = serde_json::from_value(value).map_err(json)?;
+    if version < 3 && header.members.iter().any(|m| m.units.is_some()) {
+        return Err(LedgerError::Later {
+            line: 1,
+            what: "the units a member carries (`units`)",
+            version: 3,
+        });
+    }
+    Ok((header, version))
 }
 
 fn entry(text: &str, line: usize, version: u64) -> Result<Entry, LedgerError> {
@@ -339,6 +347,12 @@ fn version_3(entry: &Entry) -> Option<&'static str> {
         _ => match &entry.record.event {
             crate::Event::GivenUp { .. } => Some("a record of a device given up (`given_up`)"),
             crate::Event::Reported { .. } => Some("a record of a member's report (`reported`)"),
+            crate::Event::LeaseEnded { .. } => {
+                Some("a record of the end of a lease (`lease_ended`)")
+            }
+            crate::Event::Step { .. } => Some("a record of a step (`step`)"),
+            crate::Event::Result { .. } => Some("a record of a result (`result`)"),
+            crate::Event::Done { .. } => Some("a record of a job done (`done`)"),
             _ => None,
         },
     }

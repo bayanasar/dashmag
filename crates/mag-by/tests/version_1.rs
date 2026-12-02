@@ -143,6 +143,10 @@ fn a_pool_file_of_version_1_reads_as_the_same_pool() {
         }),
         edited(POOL_1, |v| v["members"][0]["trust"] = "owner".into()),
         edited(POOL_1, |v| v["members"][0]["remote"] = 1.into()),
+        // The units a member carries came after version 1.
+        edited(POOL_1, |v| {
+            v["members"][0]["units"] = serde_json::json!([{ "name": "split", "version": 1 }])
+        }),
     ] {
         let err = Description::from_json(&bad).unwrap_err();
         assert!(matches!(err, PoolFileError::Json(_)), "{err}");
