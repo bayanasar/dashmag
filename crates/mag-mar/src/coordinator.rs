@@ -82,9 +82,10 @@
 //!    hash, and the items pending, those with a result still missing when the job's arrangement
 //!    last changed. So a part placed again, its member taken back or gone past its grace, runs
 //!    those again. Each result, sent on the job's channel or made by a part on its own devices, it
-//!    keeps by hash in its store and counts once, by the part that made it and its item, its
-//!    `mag_by::Change::Result` written and synced before it is counted; each step a member says it
-//!    ran (`mag_by::Control::Stepped`) it writes as a `mag_by::Change::Step`. A job with every
+//!    keeps by hash in its store and counts once, by the part that made it and its item, as a
+//!    `mag_by::Change::Result`; each step a member says it ran (`mag_by::Control::Stepped`) it
+//!    writes as a `mag_by::Change::Step`. Those two are written and synced together once no event
+//!    waits, the results' blobs synced first, rather than each on its own. A job with every
 //!    result of every item is done, and ends by itself (`mag_by::Change::Done`). A coordinator
 //!    that takes up the ledger counts the results in it, and runs their items no more. The parts placed on
 //!    its own devices it runs as any member does (the `work` module).
@@ -96,8 +97,10 @@
 //! on a thread of their own, and each hands what it hears to the one thread that holds the pool
 //! and the ledger, as an event, and the door's waits for its answer. So the pool takes one change
 //! at a time, in the order the events come, and the ledger's lines are written in that order,
-//! each synced before the next change is taken: a submission while members join is one more
-//! event between theirs.
+//! each synced before the next change is taken, but steps and results, synced together once no
+//! event waits: a submission while members join is one more event between theirs. The door's
+//! requests are on a queue of their own, taken first, and a submission's files are read into the
+//! store on the door's thread, so that neither waits behind the other.
 //!
 //! A ledger line that cannot be written stops the coordinator at once, with nothing after the
 //! last line written acknowledged or answered.
@@ -672,6 +675,8 @@ fn now() -> f64 {
 /// What the coordinator's one waiting thread is told.
 enum Event {
     Notice,
+    /// A request waits at the door: it is on the door's own queue, taken before any other event.
+    Knock,
     /// A control channel opened: the member at its other end, and its sending half.
     Opened {
         id: u64,
@@ -691,6 +696,10 @@ enum Event {
     /// A request at the door, and where its answer goes.
     Door {
         request: DoorRequest,
+        /// For a submission, its data handed in, or why it is refused: read on the door's own
+        /// thread, so that the coordinator goes on taking steps and results, and answering, while
+        /// a submission's files are read and synced into the store.
+        handed: Option<Box<Result<Data, DoorRefusal>>>,
         reply: mpsc::Sender<DoorAnswer>,
     },
     /// A result, sent on a job's channel or made by a part on the coordinator's own devices.
@@ -1251,12 +1260,36 @@ impl Keeper {
                 say(&self.name, format_args!("the pool refused {what} ({e})"));
             }
         }
-        self.ledger
-            .write(self.pool.ledger())
-            .map_err(|error| MemberError::LedgerUnwritten {
-                path: self.ledger.path().into(),
-                error,
-            })
+        self.sync()
+    }
+
+    /// Applies `changes` to the pool, and leaves their lines to be written later: steps and
+    /// results, on which nothing is answered. The next line synced, or the coordinator's next
+    /// wait for an event, writes and syncs them, after the results' blobs are synced, so that no
+    /// line on the disk names a blob that is not. A crash before then loses them, and only them:
+    /// a result lost so is run again, and still counted once, and a job is done only once its
+    /// `done` is synced, with every result before it.
+    fn note(&mut self, changes: Vec<Change>) {
+        for change in changes {
+            let what = describe(&change);
+            if let Err(e) = self.pool.apply(change, now()) {
+                say(&self.name, format_args!("the pool refused {what} ({e})"));
+            }
+        }
+    }
+
+    /// Writes and syncs every line not yet written, the blobs they name synced first.
+    fn sync(&mut self) -> Result<(), MemberError> {
+        let path: String = self.ledger.path().into();
+        // A blob not synced leaves its line unwritten: the ledger is what fails.
+        let unwritten = |error| MemberError::LedgerUnwritten {
+            path: path.clone(),
+            error,
+        };
+        if let Some(store) = &self.store {
+            store.sync().map_err(unwritten)?;
+        }
+        self.ledger.write(self.pool.ledger()).map_err(unwritten)
     }
 
     /// Applies one change to the pool, and if the pool takes it, writes and syncs its line: the
@@ -1267,12 +1300,7 @@ impl Keeper {
             Ok(record) => record.clone(),
             Err(e) => return Ok(Err(e)),
         };
-        self.ledger
-            .write(self.pool.ledger())
-            .map_err(|error| MemberError::LedgerUnwritten {
-                path: self.ledger.path().into(),
-                error,
-            })?;
+        self.sync()?;
         Ok(Ok(record))
     }
 
@@ -1409,13 +1437,14 @@ impl Keeper {
         let (count, total) = run.steps.entry(part.into()).or_default();
         *count += 1;
         *total += seconds;
-        self.record(vec![Change::Step {
+        self.note(vec![Change::Step {
             job: job.into(),
             part: part.into(),
             item,
             member: who.into(),
             seconds,
-        }])
+        }]);
+        Ok(())
     }
 
     /// Takes a result a member sent, or that a part on the coordinator's own devices made: kept
@@ -1450,7 +1479,8 @@ impl Keeper {
             );
             return Ok(());
         }
-        let hash = match store.put(&mut &bytes[..]) {
+        // Synced with the ledger line that counts it, before that line is written.
+        let hash = match store.put_unsynced(&mut &bytes[..]) {
             Ok((_, hash, _)) => hash,
             Err(e) => {
                 say(
@@ -1462,9 +1492,9 @@ impl Keeper {
                 return Ok(());
             }
         };
-        // Written and synced before it is counted: a coordinator that takes up the ledger counts
-        // it, and runs the item no more.
-        self.record(vec![Change::Result {
+        // Written before it is counted: a coordinator that takes up the ledger counts it, and runs
+        // the item no more. Synced with what follows it, at the latest with the job's `done`.
+        self.note(vec![Change::Result {
             job: job.clone(),
             part: from.clone(),
             item,
@@ -1472,7 +1502,7 @@ impl Keeper {
             hash: hash.clone(),
             dtype: tensor.dtype,
             shape: tensor.shape.clone(),
-        }])?;
+        }]);
         let run = self.runs.get_mut(&job).expect("found above");
         run.results.insert(
             (from.clone(), item),
@@ -1527,7 +1557,12 @@ impl Keeper {
     /// The answer to a request at the door, once what it changes is in the ledger; for a
     /// take-back, the device chosen, whose leave is in the ledger, and which its member is to
     /// be told to give back before the door is answered.
-    fn door(&mut self, request: DoorRequest) -> Result<Answering, MemberError> {
+    /// `handed` is a submission's data as the door's thread read it; `None`, it is read here.
+    fn door(
+        &mut self,
+        request: DoorRequest,
+        handed: Option<Result<Data, DoorRefusal>>,
+    ) -> Result<Answering, MemberError> {
         let refused = |e: ChangeError| DoorAnswer::Refused {
             refusal: DoorRefusal::Pool {
                 reason: e.to_string(),
@@ -1541,11 +1576,13 @@ impl Keeper {
                 weights,
             } => {
                 let job = graph.job.name.clone();
-                let data =
-                    match hand_in(&graph, &inputs, &weights, self.trust, self.store.as_deref()) {
-                        Ok(data) => data,
-                        Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
-                    };
+                let handed = handed.unwrap_or_else(|| {
+                    hand_in(&graph, &inputs, &weights, self.trust, self.store.as_deref())
+                });
+                let data = match handed {
+                    Ok(data) => data,
+                    Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
+                };
                 let items = data.inputs.clone();
                 match self.take(Change::Submit {
                     graph,
@@ -1903,6 +1940,9 @@ pub(crate) fn run(
     }
 
     let (events_tx, events) = mpsc::channel();
+    // The door's requests, apart: taken before the events waiting, so that the door is answered
+    // within an event, however many steps and results wait before it.
+    let (doors_tx, doors) = mpsc::channel::<Event>();
     {
         let events = events_tx.clone();
         give_back_by(notice, give_back, name.clone(), move || {
@@ -1912,9 +1952,33 @@ pub(crate) fn run(
     #[cfg(unix)]
     {
         let events = events_tx.clone();
+        let doors = doors_tx.clone();
+        let (trust, store) = (keeper.trust, keeper.store.clone());
         crate::door::serve(&door, name.clone(), move |request| {
+            let handed = match &request {
+                DoorRequest::Submit {
+                    graph,
+                    inputs,
+                    weights,
+                    ..
+                } => Some(Box::new(hand_in(
+                    graph,
+                    inputs,
+                    weights,
+                    trust,
+                    store.as_deref(),
+                ))),
+                _ => None,
+            };
             let (reply, answer) = mpsc::channel();
-            events.send(Event::Door { request, reply }).ok()?;
+            doors
+                .send(Event::Door {
+                    request,
+                    handed,
+                    reply,
+                })
+                .ok()?;
+            events.send(Event::Knock).ok()?;
             answer.recv().ok()
         })
         .map_err(|error| MemberError::Door {
@@ -1977,21 +2041,29 @@ pub(crate) fn run(
     // The certificates members left on, each with its member: a join on one is refused. In the
     // ledger, so that one started again on it refuses them too.
     let mut ended = ended_of(keeper.pool.ledger());
+    // Whether the last event was a step or a result that ended no job: then nothing placed has
+    // changed, and no member is told anything new, so the pool is not worked through again. A
+    // job's parts send a step and a result for every item, and the coordinator keeps up with
+    // them, and answers the door between them, only so.
+    let mut quiet = false;
     loop {
-        keeper.refresh();
-        tell(
-            &name,
-            &mut members,
-            &keeper.pool.describe(),
-            &keeper.data,
-            &keeper.works(),
-            &me_announced,
-            &own,
-        );
-        if let Some(runners) = runners.as_mut() {
-            let now = own.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            runners.update(&now);
+        if !quiet {
+            keeper.refresh();
+            tell(
+                &name,
+                &mut members,
+                &keeper.pool.describe(),
+                &keeper.data,
+                &keeper.works(),
+                &me_announced,
+                &own,
+            );
+            if let Some(runners) = runners.as_mut() {
+                let now = own.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                runners.update(&now);
+            }
         }
+        quiet = false;
         // The next event, or the first deadline: of a device being given back, or of a member's
         // grace.
         let first = giving
@@ -1999,45 +2071,75 @@ pub(crate) fn run(
             .filter_map(|g| g.by)
             .chain(away.values().flatten().copied())
             .min();
-        let event = match first {
-            None => events.recv().expect("the taking thread holds a sender"),
-            Some(by) => match events.recv_timeout(by.saturating_duration_since(Instant::now())) {
-                Ok(event) => event,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let now = Instant::now();
-                    let (passed, waiting) = giving
-                        .into_iter()
-                        .partition(|g| g.by.is_some_and(|by| by <= now));
-                    giving = waiting;
-                    for g in passed {
-                        g.answer(&name, false);
-                    }
-                    let gone: Vec<String> = away
-                        .iter()
-                        .filter(|(_, by)| by.is_some_and(|by| by <= now))
-                        .map(|(m, _)| m.clone())
-                        .collect();
-                    for m in gone {
-                        away.remove(&m);
-                        // Those it still holds: one may have been taken back by need meanwhile.
-                        let devices = held_by(&keeper.pool, &m);
-                        keeper.record(leaves(&devices))?;
-                        say(
-                            &name,
-                            format_args!(
-                                "`{m}` did not join again within its grace: its {} devices \
-                                 recorded as left",
-                                devices.len()
-                            ),
-                        );
-                    }
-                    continue;
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    unreachable!("the taking thread holds a sender")
-                }
-            },
+        // Lines noted and not synced are synced once no event waits: many results that arrive
+        // together share one sync.
+        let event = match doors.try_recv() {
+            Ok(door) => Ok(door),
+            Err(_) => events.try_recv(),
         };
+        let event = match event {
+            Ok(event) => Some(event),
+            Err(mpsc::TryRecvError::Empty) => {
+                keeper.sync()?;
+                None
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                unreachable!("the taking thread holds a sender")
+            }
+        };
+        let event = match (event, first) {
+            (Some(event), _) => event,
+            (None, None) => events.recv().expect("the taking thread holds a sender"),
+            (None, Some(by)) => {
+                match events.recv_timeout(by.saturating_duration_since(Instant::now())) {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let now = Instant::now();
+                        let (passed, waiting) = giving
+                            .into_iter()
+                            .partition(|g| g.by.is_some_and(|by| by <= now));
+                        giving = waiting;
+                        for g in passed {
+                            g.answer(&name, false);
+                        }
+                        let gone: Vec<String> = away
+                            .iter()
+                            .filter(|(_, by)| by.is_some_and(|by| by <= now))
+                            .map(|(m, _)| m.clone())
+                            .collect();
+                        for m in gone {
+                            away.remove(&m);
+                            // Those it still holds: one may have been taken back by need meanwhile.
+                            let devices = held_by(&keeper.pool, &m);
+                            keeper.record(leaves(&devices))?;
+                            say(
+                                &name,
+                                format_args!(
+                                    "`{m}` did not join again within its grace: its {} devices \
+                                 recorded as left",
+                                    devices.len()
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        unreachable!("the taking thread holds a sender")
+                    }
+                }
+            }
+        };
+        let routine = matches!(
+            &event,
+            Event::Knock
+                | Event::Stepped(_)
+                | Event::Result(_)
+                | Event::Said {
+                    word: Control::Stepped { .. },
+                    ..
+                }
+        );
+        let done = keeper.done.len();
         match event {
             Event::Notice => {
                 say(&name, "has its notice: records its own devices' leave");
@@ -2211,21 +2313,26 @@ pub(crate) fn run(
                     None => {}
                 }
             }
-            Event::Door { request, reply } => {
+            Event::Door {
+                request,
+                handed,
+                reply,
+            } => {
                 // Written and synced first: the answer is sent, and a member told to give a
                 // device back, only once `door` returns.
-                let (device, deadline_seconds, record) = match keeper.door(request)? {
-                    Answering::Now(answer) => {
-                        say(&name, format_args!("the door: {}", told(&answer)));
-                        let _ = reply.send(answer);
-                        continue;
-                    }
-                    Answering::GiveBack {
-                        device,
-                        deadline_seconds,
-                        record,
-                    } => (device, deadline_seconds, record),
-                };
+                let (device, deadline_seconds, record) =
+                    match keeper.door(request, handed.map(|h| *h))? {
+                        Answering::Now(answer) => {
+                            say(&name, format_args!("the door: {}", told(&answer)));
+                            let _ = reply.send(answer);
+                            continue;
+                        }
+                        Answering::GiveBack {
+                            device,
+                            deadline_seconds,
+                            record,
+                        } => (device, deadline_seconds, record),
+                    };
                 let by = Duration::try_from_secs_f64(deadline_seconds)
                     .ok()
                     .and_then(|d| Instant::now().checked_add(d));
@@ -2341,6 +2448,8 @@ pub(crate) fn run(
             }) => keeper.stepped(&name, &job, &part, item, seconds)?,
             Event::Stepped(_) => {}
             Event::Result(arrived) => keeper.result(arrived)?,
+            // Its request is on the door's queue, taken at the next turn, if not already.
+            Event::Knock => {}
             Event::Said {
                 id,
                 word: word @ (Control::GiveBack { .. } | Control::Joined | Control::Placed { .. }),
@@ -2384,6 +2493,7 @@ pub(crate) fn run(
                 away.insert(who, by);
             }
         }
+        quiet = routine && keeper.done.len() == done;
     }
 }
 

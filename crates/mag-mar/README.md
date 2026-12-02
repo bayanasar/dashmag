@@ -74,9 +74,15 @@ What comes before its part needs it waits in the job's mailbox. Each step it say
 part took (`mag_by::Control::Stepped`).
 
 The coordinator keeps each result by hash in its store and counts it once, by the part that made
-it and its item, writing it to the ledger first (`Change::Result`, ledger version 3): one sent
-again is said, and not counted. Each step a member says it ran is written too (`Change::Step`),
-one entry for each step attempted, a step run again included. When every result of every item is
+it and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted.
+Each step a member says it ran is written too (`Change::Step`), one entry for each step
+attempted, a step run again included; a member that leaves says every step its parts ran before
+it says it leaves. Steps and results are the many lines of a running job, and nothing is answered
+on them, so they are not synced one by one: the coordinator writes and syncs them once no event
+waits, the results' blobs synced first (on Linux with one `syncfs`), so that no line on the disk
+names a blob that is not. A crash loses only the steps and results since the last sync; such a
+result's item runs again, and is counted once. A job is done only once its `Change::Done` is
+synced, with every result before it. When every result of every item is
 in, the job is done, and ends: `Change::Done`, its end with its reason, and the members are told
 it is no longer placed. A coordinator that takes up the ledger counts the results in it: a job
 running when its coordinator stopped runs only the items without a result, and a job done before
@@ -244,9 +250,13 @@ program (`mag_mar::coordinator`):
 - **One thread keeps the pool.** Each member's channel and each connection at the door is heard
   on a thread of its own, and hands what it hears to the one thread that holds the `Pool` and
   the ledger, as an event; the door's connection waits for its answer. So the pool takes one
-  change at a time, in the order the events come, and each line is written and synced before
-  the next change is taken: a submission while members join is one more event between their
-  joins. The coordinator already took its members' words this way, and a lock around the pool
+  change at a time, in the order the events come, and each line but a step's or a result's is
+  written and synced before the next change is taken: a submission while members join is one
+  more event between their joins. The door's requests come on a queue of their own, taken before
+  the events waiting, so the door is answered within an event however many results wait before
+  it; and a submission's files are read and synced into the store on the door's thread, before
+  its request reaches the pool, so that the pool takes results while they are. A step or a result
+  that ends no job changes nothing placed, and the pool is not worked through again for it. The coordinator already took its members' words this way, and a lock around the pool
   would add nothing but a lock held through every sync of the ledger.
 
 **Not settled: the trust of a member that joins later.** A member the coordinator's start file

@@ -3750,6 +3750,17 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
     let mut results = open_on(on_server.clone(), &at, "two");
     send(&mut results, 0);
     first.says("takes the result of `sum` for item 0 of `two` from `server`: 1 of 3");
+    // Written once the coordinator waits for its next event, after the result's blob is synced.
+    let limit = Instant::now() + Duration::from_secs(10);
+    while !read_ledger(&pool)
+        .0
+        .entries
+        .iter()
+        .any(|e| matches!(e.change, Change::Result { .. }))
+    {
+        assert!(Instant::now() < limit, "the result is not in the ledger");
+        thread::sleep(Duration::from_millis(20));
+    }
 
     // Killed mid-run, and started again on its ledger: it knows item 0's result, and tells the
     // server, joining again, that only items 1 and 2 are pending.

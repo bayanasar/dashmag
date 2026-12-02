@@ -13,6 +13,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mag_by::Blob;
@@ -31,6 +32,8 @@ pub struct Store {
     /// Counts the files blobs are written to before they are checked, so that two at once in one
     /// process never share one.
     writing: AtomicU64,
+    /// Blobs kept by [`Store::put_unsynced`] and not yet synced.
+    unsynced: Mutex<Vec<PathBuf>>,
 }
 
 impl Store {
@@ -45,6 +48,7 @@ impl Store {
         Ok(Store {
             dir,
             writing: AtomicU64::new(0),
+            unsynced: Mutex::new(Vec::new()),
         })
     }
 
@@ -58,7 +62,7 @@ impl Store {
     /// kept. A blob already kept is kept as it is, and `from` is read and checked all the same.
     pub fn keep(&self, blob: &Blob, from: &mut dyn Read) -> Result<PathBuf, StoreError> {
         digits(&blob.hash)?;
-        self.write(from, |bytes, hash| {
+        self.write(from, true, |bytes, hash| {
             if bytes != blob.bytes {
                 Err(StoreError::Bytes {
                     hash: blob.hash.clone(),
@@ -80,7 +84,43 @@ impl Store {
     /// Keeps what `from` holds to its end under its own hash, as the door does with a file the
     /// host hands in: where it is kept, its hash and its bytes.
     pub fn put(&self, from: &mut dyn Read) -> Result<(PathBuf, String, u64), StoreError> {
-        self.write(from, |_, _| Ok(()))
+        self.write(from, true, |_, _| Ok(()))
+    }
+
+    /// Keeps what `from` holds as [`Store::put`] does, without syncing it: a reader finds it
+    /// whole and checked at once, and it is on the disk once [`Store::sync`] returns. For many
+    /// small blobs at once, as the results of a job's items, which one sync then covers. Nothing
+    /// that names it may be made durable before that sync: a crash may lose it.
+    pub fn put_unsynced(&self, from: &mut dyn Read) -> Result<(PathBuf, String, u64), StoreError> {
+        let kept = self.write(from, false, |_, _| Ok(()))?;
+        self.unsynced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(kept.0.clone());
+        Ok(kept)
+    }
+
+    /// Syncs the blobs [`Store::put_unsynced`] kept, if any: on Linux with one `syncfs` of the
+    /// store's file system, elsewhere each file in turn.
+    pub fn sync(&self) -> io::Result<()> {
+        let pending = std::mem::take(&mut *self.unsynced.lock().unwrap_or_else(|e| e.into_inner()));
+        if pending.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let dir = File::open(&self.dir)?;
+            // SAFETY: `syncfs` reads only the descriptor, which `dir` holds open for the call.
+            if unsafe { libc::syncfs(dir.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        for path in &pending {
+            File::open(path)?.sync_all()?;
+        }
+        Ok(())
     }
 
     /// Writes `from` to a file of its own, hashing it, and moves it to its hash's name once
@@ -88,6 +128,7 @@ impl Store {
     fn write(
         &self,
         from: &mut dyn Read,
+        sync: bool,
         check: impl FnOnce(u64, &str) -> Result<(), StoreError>,
     ) -> Result<(PathBuf, String, u64), StoreError> {
         let writing = self.dir.join(format!(
@@ -101,7 +142,9 @@ impl Store {
             if let Err(e) = check(bytes, &hash) {
                 return Ok(Err(e));
             }
-            file.sync_all()?;
+            if sync {
+                file.sync_all()?;
+            }
             let kept = self.dir.join(&hash[SHA256.len()..]);
             fs::rename(&writing, &kept)?;
             Ok(Ok((kept, hash, bytes)))
