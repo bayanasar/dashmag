@@ -5,9 +5,9 @@ the program's skeleton: it reads `MAG_START`, joins the pool at the coordinator,
 devices back on SIGTERM within its time; when its coordinator stops, it runs on and joins again
 once one answers. On the member that coordinates, it takes the members' joins and leaves into the
 pool and writes the pool's ledger, takes up the ledger of a coordinator that stopped, and serves
-the door, where a command
-run on its machine submits a job, ends one, asks the pool's status, or takes a device back by
-need, which the member holding it is told to give back. It carries the units a part runs, by
+the door, where a command run on its machine submits a job, ends one, asks the pool's status,
+writes a job's results out, or takes a device back by need, which the member holding it is told
+to give back. It carries the units a part runs, by
 name and version: `split` and `sum`, built in. It runs the parts placed on each member, one item
 at a time, what an edge carries crossing between members on the job's channel, and the
 coordinator counts each result once; a job with every result in ends by itself.
@@ -258,6 +258,7 @@ machine, with the coordinator's start file, asks the pool there:
     MAG_START=workstation.json mag-mar door submit GRAPH.json [--stamp STAMP.json] \
         [--item INPUT FILE]... [--weight FILE]...
     MAG_START=workstation.json mag-mar door end JOB
+    MAG_START=workstation.json mag-mar door result JOB DIRECTORY
     MAG_START=workstation.json mag-mar door take-back KIND SECONDS
 
 - **Only the coordinator's user can reach it.** The socket has mode 0600. It is bound in a new
@@ -297,7 +298,14 @@ machine, with the coordinator's start file, asks the pool there:
     (`asks`, `Pool::asks`): `wants`, the kind of device it most wants while jobs wait, left out
     when it wants none, and `gives_back`, the members that have held no part for the start
     file's `idle_seconds`, never the coordinator's own. The host polls it and decides; the
-    coordinator calls no one. The command's line for a person ends with both.
+    coordinator calls no one. With them, how far each job with data has run (`progress`): how
+    many of its results are in, of how many, the jobs done among them. The command's line for a
+    person says which jobs are done, and ends with what the pool asks.
+  - **`result`** writes the results of a job that is done as files in DIRECTORY, which the
+    coordinator makes if it is not there: each `<part>-<item>`, its bytes as the part made them,
+    never over a file there already. The answer lists each file with its part, item, hash, dtype
+    and shape. A job not done yet is refused with how many of its results are in
+    (`not_done`), and one the coordinator holds no results of as any job it does not hold.
   - **`take-back`** takes a device back by need: a device of KIND, a `DeviceKind` as JSON such
     as `{"backend": "cuda", "memory_bytes": 17179869184}`, or `{}` for any device, within
     SECONDS. The pool chooses it (`Pool::give_up`): of the devices of the kind whose members
@@ -549,7 +557,6 @@ sending (2026-11-25, three runs).
 - Copies of a part sharing a job's items: one copy, the first, works through them all.
 - Which units a member carries, as part of its offer, so that a part is placed only where its unit
   is carried.
-- The results in the ledger, `door result` writing them out, and `status` saying a job is done:
-  the results are in the coordinator's memory, and a coordinator started again runs every item of
-  a job again.
+- The results in the ledger: they are in the coordinator's memory, and a coordinator started
+  again runs every item of a job again, and holds no results of a job done before.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.

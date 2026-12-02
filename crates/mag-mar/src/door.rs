@@ -417,11 +417,15 @@ pub const NO_ANSWER: u8 = 5;
 const USAGE: &str = "usage: mag-mar door submit GRAPH.json [--stamp STAMP.json] \
                      [--item INPUT FILE]... [--weight FILE]...\n       \
                      mag-mar door end JOB\n       mag-mar door status\n       \
+                     mag-mar door result JOB DIRECTORY\n       \
                      mag-mar door take-back KIND SECONDS";
 
 /// `mag-mar door`, with the arguments after `door`: asks the coordinator at the door of the start
 /// file `MAG_START` names, prints its answer as JSON on standard output and a line for a person
 /// on standard error, and returns the exit status.
+///
+/// `result JOB DIRECTORY` writes the results of a job that is done as files in DIRECTORY, which
+/// the coordinator makes if it is not there, each `<part>-<item>`.
 ///
 /// `take-back KIND SECONDS` takes a device back by need: KIND is a kind of device in JSON, as
 /// `mag_by::DeviceKind` writes it and as status prints the kind the pool wants, `{}` for any
@@ -464,15 +468,31 @@ pub fn command(args: &[String]) -> u8 {
             _ => (WAITS, format!("`{}` waits", arrangement.job)),
         },
         DoorAnswer::Ended { .. } => (ANSWERED, "the job has ended".into()),
-        DoorAnswer::Status { pool, asks } => (
+        DoorAnswer::Status {
+            pool,
+            asks,
+            progress,
+        } => (
             ANSWERED,
             format!(
-                "{} members, {} devices, {} jobs{}",
+                "{} members, {} devices, {} jobs{}{}",
                 pool.members.len(),
                 pool.offers.len(),
                 pool.jobs.len(),
+                progress
+                    .iter()
+                    .map(|p| if p.done() {
+                        format!("; `{}` done", p.job)
+                    } else {
+                        format!("; `{}` {} of {} results in", p.job, p.results, p.of)
+                    })
+                    .collect::<String>(),
                 asks.as_ref().map(asked).unwrap_or_default()
             ),
+        ),
+        DoorAnswer::Results { job, files } => (
+            ANSWERED,
+            format!("the {} results of `{job}` are written", files.len()),
         ),
         DoorAnswer::TakenBack {
             device,
@@ -516,6 +536,14 @@ fn request(args: &[String]) -> Result<DoorRequest, String> {
     match args {
         [status] if status == "status" => Ok(DoorRequest::Status),
         [end, job] if end == "end" => Ok(DoorRequest::End { job: job.clone() }),
+        [result, job, directory] if result == "result" => Ok(DoorRequest::Result {
+            job: job.clone(),
+            directory: std::path::absolute(directory)
+                .map_err(|e| format!("{directory}: {e}"))?
+                .into_os_string()
+                .into_string()
+                .map_err(|d| format!("{}: not a path in UTF-8", d.display()))?,
+        }),
         [take, kind, seconds] if take == "take-back" => {
             let kind: DeviceKind = serde_json::from_str(kind)
                 .map_err(|e| format!("{kind}: not a kind of device ({e})"))?;

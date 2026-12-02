@@ -1291,6 +1291,7 @@ fn asks_at(start: &Path) -> (Description, Asks, String) {
                 Some(DoorAnswer::Status {
                     pool,
                     asks: Some(asks),
+                    ..
                 }),
             said,
             ..
@@ -3545,6 +3546,37 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
         mag_by::Change::End { job } if job == "two"
     )));
     assert!(status_at(&start).jobs.is_empty());
+    // The status says it is done; its results are written out at the door, each to its file.
+    let status = door(&start, &["status"]);
+    assert!(status.said.contains("`two` done"), "{}", status.said);
+    let out = pool.dir.join("out");
+    let written = door(&start, &["result", "two", path(&pool.dir), "x"]);
+    assert_ne!(written.code, Some(0), "{}", written.said);
+    let written = door(&start, &["result", "two", &format!("{}/out", path(&pool.dir))]);
+    assert_eq!(written.code, Some(0), "{}", written.said);
+    match written.answer {
+        Some(DoorAnswer::Results { job, files }) => {
+            assert_eq!(job, "two");
+            assert_eq!(files.len(), 3);
+            for (item, file) in files.iter().enumerate() {
+                assert_eq!((file.part.as_str(), file.item), ("sum", item as u64));
+                assert_eq!(file.shape, Vec::<u64>::new());
+                assert_eq!(Path::new(&file.path), out.join(format!("sum-{item}")));
+                let sum = 1024.0 * (item + 1) as f32;
+                assert_eq!(std::fs::read(&file.path).unwrap(), sum.to_le_bytes());
+            }
+        }
+        other => panic!("{other:?}"),
+    }
+    // Not written over; and a job the pool never held has none.
+    assert!(matches!(
+        refused_at(&start, &["result", "two", path(&out)]),
+        DoorRefusal::Unwritten { reason } if reason.contains("sum-0")
+    ));
+    assert!(matches!(
+        refused_at(&start, &["result", "other", path(&out)]),
+        DoorRefusal::NoJob { .. }
+    ));
 }
 
 #[test]

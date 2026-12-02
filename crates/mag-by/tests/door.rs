@@ -2,7 +2,8 @@
 
 use mag_by::{
     Arrangement, Asks, Backend, Description, DeviceId, DeviceKind, DoorAnswer, DoorRefusal,
-    DoorRequest, Event, Graph, Items, Place, Record, Stamp, TakeBack, Trust,
+    DoorRequest, Dtype, Event, Graph, Items, Place, Progress, Record, ResultFile, Stamp, TakeBack,
+    Trust,
 };
 use serde_json::{Value, json};
 
@@ -91,6 +92,13 @@ fn a_request_submits_a_graph_with_its_stamp_ends_a_job_or_asks_the_status() {
         json!({ "end": { "job": "label-frames" } }),
     );
     round_trip(&DoorRequest::Status, json!("status"));
+    round_trip(
+        &DoorRequest::Result {
+            job: "tally".into(),
+            directory: "/out".into(),
+        },
+        json!({ "result": { "job": "tally", "directory": "/out" } }),
+    );
     for bad in [
         json!({ "submit": { "graph": serde_json::to_value(&graph).unwrap() } }),
         json!({ "end": { "job": "label-frames", "by": "ops" } }),
@@ -195,6 +203,7 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
     let status = DoorAnswer::Status {
         pool: pool.clone(),
         asks: None,
+        progress: vec![],
     };
     round_trip(
         &status,
@@ -207,11 +216,58 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
                 wants: None,
                 gives_back: vec!["laptop".into()],
             }),
+            progress: vec![],
         },
         json!({ "status": {
             "pool": serde_json::to_value(&pool).unwrap(),
             "asks": { "gives_back": ["laptop"] }
         } }),
+    );
+    // How far each job with data has run: one done, one not, left out when there is none.
+    let progress = vec![
+        Progress {
+            job: "tally".into(),
+            results: 3,
+            of: 3,
+        },
+        Progress {
+            job: "label".into(),
+            results: 1,
+            of: 4,
+        },
+    ];
+    assert!(progress[0].done() && !progress[1].done());
+    round_trip(
+        &DoorAnswer::Status {
+            pool: pool.clone(),
+            asks: None,
+            progress,
+        },
+        json!({ "status": {
+            "pool": serde_json::to_value(&pool).unwrap(),
+            "progress": [
+                { "job": "tally", "results": 3, "of": 3 },
+                { "job": "label", "results": 1, "of": 4 }
+            ]
+        } }),
+    );
+    // A job's results, written to files.
+    round_trip(
+        &DoorAnswer::Results {
+            job: "tally".into(),
+            files: vec![ResultFile {
+                part: "sum".into(),
+                item: 0,
+                hash: "sha256:00".into(),
+                dtype: Dtype::F32,
+                shape: vec![],
+                path: "/out/sum-0".into(),
+            }],
+        },
+        json!({ "results": { "job": "tally", "files": [
+            { "part": "sum", "item": 0, "hash": "sha256:00", "dtype": "f32", "shape": [],
+              "path": "/out/sum-0" }
+        ] } }),
     );
 
     for (refusal, expected) in [
@@ -232,6 +288,20 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
                 job: "tally".into(),
             },
             json!({ "no_job": { "job": "tally" } }),
+        ),
+        (
+            DoorRefusal::NotDone {
+                job: "tally".into(),
+                results: 1,
+                of: 3,
+            },
+            json!({ "not_done": { "job": "tally", "results": 1, "of": 3 } }),
+        ),
+        (
+            DoorRefusal::Unwritten {
+                reason: "/out/sum-0: File exists".into(),
+            },
+            json!({ "unwritten": { "reason": "/out/sum-0: File exists" } }),
         ),
         (
             DoorRefusal::Unmet { slow: vec![] },

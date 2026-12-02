@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 #[cfg(feature = "graph")]
 use crate::graph::present;
 use crate::{
-    Arrangement, Asks, Description, DeviceId, Graph, Place, Record, Stamp, TakeBack, Trust,
+    Arrangement, Asks, Description, DeviceId, Dtype, Graph, Place, Record, Stamp, TakeBack, Trust,
 };
 
 /// What a command asks at the door.
@@ -59,6 +59,12 @@ pub enum DoorRequest {
     End { job: String },
     /// The pool as one virtual device, with its jobs.
     Status,
+    /// The results of a job that is done, written as files in `directory` on the coordinator's
+    /// machine, which it makes if it is not there: one file for each result, named by the part
+    /// that made it and its item, `<part>-<item>`, holding its bytes. A file there already is not
+    /// written over. The door's caller is the host, on a socket only its owner reaches, so a
+    /// directory it names is one it may write in.
+    Result { job: String, directory: String },
     /// The host takes a device back: by need ([`TakeBack::Need`]), a device of a kind within a
     /// deadline, whichever the pool loses least by. Taking back by name is the host's SIGTERM to
     /// the member's program, not the door's: a coordinator answers a request by name
@@ -113,7 +119,16 @@ pub enum DoorAnswer {
             )
         )]
         asks: Option<Asks>,
+        /// How far each job with data has run, the jobs done among them, as long as the
+        /// coordinator holds their results.
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        progress: Vec<Progress>,
     },
+    /// The results of a job that is done, each written to its file.
+    Results { job: String, files: Vec<ResultFile> },
     /// A device is taken back for the host's need: the device the pool chose, the record of the
     /// loop's run on its leave, which is in the pool's ledger, and whether it is given back.
     TakenBack {
@@ -143,6 +158,44 @@ impl DoorAnswer {
             _ => None,
         }
     }
+}
+
+/// How far a job has run: how many of its results are in, of how many, one for each item and
+/// each part with a result. It is done when every one is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Progress {
+    pub job: String,
+    pub results: u64,
+    pub of: u64,
+}
+
+impl Progress {
+    /// Whether every result is in.
+    pub fn done(&self) -> bool {
+        self.results == self.of
+    }
+}
+
+/// One result of a job, written to a file: the part that made it, its item, its hash, the
+/// tensor it is, and the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct ResultFile {
+    pub part: String,
+    pub item: u64,
+    pub hash: String,
+    pub dtype: Dtype,
+    pub shape: Vec<u64>,
+    pub path: String,
 }
 
 /// Why the door refused a request. Nothing it refuses is in the ledger.
@@ -189,6 +242,10 @@ pub enum DoorRefusal {
         keep: Trust,
         coordinator: Trust,
     },
+    /// The job's results are not all in: `results` of `of`.
+    NotDone { job: String, results: u64, of: u64 },
+    /// A result's file could not be written. Why, in words; the files written before it stay.
+    Unwritten { reason: String },
 }
 
 impl core::fmt::Display for DoorRefusal {
@@ -238,6 +295,13 @@ impl core::fmt::Display for DoorRefusal {
                 f,
                 "{what} is kept at `{keep}`, above the coordinator's own trust, `{coordinator}`"
             ),
+            DoorRefusal::NotDone { job, results, of } => {
+                write!(
+                    f,
+                    "`{job}` is not done: {results} of its {of} results are in"
+                )
+            }
+            DoorRefusal::Unwritten { reason } => write!(f, "a result was not written: {reason}"),
         }
     }
 }

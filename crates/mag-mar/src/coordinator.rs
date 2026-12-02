@@ -117,8 +117,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mag_by::{
     Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
-    DoorRequest, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer, Place, Record,
-    TakeBack, Trust, Work,
+    DoorRequest, Dtype, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer, Place,
+    Progress, Record, ResultFile, TakeBack, Trust, Work,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
@@ -949,9 +949,19 @@ struct Run {
     /// The places its pending items were worked out at.
     places: Option<Vec<Place>>,
     pending: Vec<u64>,
-    results: BTreeMap<(String, u64), String>,
+    results: BTreeMap<(String, u64), Kept>,
+    /// How many results it has when done: one for each item and each part with a result.
+    of: u64,
     /// Each part's steps: how many, and their seconds in all. A step run again counts again.
     steps: BTreeMap<String, (u64, f64)>,
+}
+
+/// A result as the coordinator keeps it: its hash in the store, and the tensor it is.
+#[derive(Clone, Debug)]
+struct Kept {
+    hash: String,
+    dtype: Dtype,
+    shape: Vec<u64>,
 }
 
 /// The parts of `graph` with an edge to a result: one each, as `work::order` allows.
@@ -1226,6 +1236,7 @@ impl Keeper {
             }
             run.places = Some(held.arrangement.places.clone());
             let results = result_parts(graph);
+            run.of = results.len() as u64 * item_count(data);
             run.pending = (0..item_count(data))
                 .filter(|&i| {
                     results
@@ -1234,6 +1245,66 @@ impl Keeper {
                 })
                 .collect();
         }
+    }
+
+    /// How far each job with data has run, and each done, in order of name within each.
+    fn progress(&self) -> Vec<Progress> {
+        self.runs
+            .iter()
+            .chain(&self.done)
+            .map(|(job, run)| Progress {
+                job: job.clone(),
+                results: run.results.len() as u64,
+                of: run.of,
+            })
+            .collect()
+    }
+
+    /// Writes the results of `job`, which is done, as files in `directory`, made if it is not
+    /// there: each `<part>-<item>`, its bytes from the store, never over a file there already.
+    fn write_results(&self, job: &str, directory: &str) -> Result<Vec<ResultFile>, DoorRefusal> {
+        let Some(run) = self.done.get(job) else {
+            return Err(match self.runs.get(job) {
+                Some(run) => DoorRefusal::NotDone {
+                    job: job.into(),
+                    results: run.results.len() as u64,
+                    of: run.of,
+                },
+                None => DoorRefusal::NoJob { job: job.into() },
+            });
+        };
+        let unwritten = |reason: String| DoorRefusal::Unwritten { reason };
+        let store = self.store.as_ref().ok_or(DoorRefusal::NoStore)?;
+        std::fs::create_dir_all(directory).map_err(|e| unwritten(format!("{directory}: {e}")))?;
+        let mut files = Vec::new();
+        for ((part, item), kept) in &run.results {
+            let path = Path::new(directory).join(format!("{part}-{item}"));
+            store
+                .path(&kept.hash)
+                .ok_or_else(|| format!("{} is not in the store", kept.hash))
+                .and_then(|from| {
+                    let bytes =
+                        std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+                    let mut file = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    file.write_all(&bytes)
+                        .and_then(|()| file.sync_all())
+                        .map_err(|e| format!("{}: {e}", path.display()))
+                })
+                .map_err(unwritten)?;
+            files.push(ResultFile {
+                part: part.clone(),
+                item: *item,
+                hash: kept.hash.clone(),
+                dtype: kept.dtype,
+                shape: kept.shape.clone(),
+                path: path.display().to_string(),
+            });
+        }
+        Ok(files)
     }
 
     /// Each running job's work, as its members are told it.
@@ -1281,11 +1352,7 @@ impl Keeper {
             bytes,
         } = arrived;
         let (from, item) = (tensor.from, tensor.step);
-        let (Some(run), Some(data), Some(store)) = (
-            self.runs.get_mut(&job),
-            self.data.get(&job),
-            self.store.as_ref(),
-        ) else {
+        let (Some(run), Some(store)) = (self.runs.get_mut(&job), self.store.as_ref()) else {
             say(
                 &self.name,
                 format_args!(
@@ -1317,9 +1384,15 @@ impl Keeper {
                 return Ok(());
             }
         };
-        run.results.insert((from.clone(), item), hash);
-        let graph = data.graph.as_ref().expect("a job that runs has its graph");
-        let wanted = result_parts(graph).len() as u64 * item_count(data);
+        run.results.insert(
+            (from.clone(), item),
+            Kept {
+                hash,
+                dtype: tensor.dtype,
+                shape: tensor.shape,
+            },
+        );
+        let wanted = run.of;
         let have = run.results.len() as u64;
         say(
             &self.name,
@@ -1426,6 +1499,11 @@ impl Keeper {
             DoorRequest::Status => DoorAnswer::Status {
                 pool: self.pool.describe(),
                 asks: Some(self.pool.asks(&self.name, self.idle_seconds, now())),
+                progress: self.progress(),
+            },
+            DoorRequest::Result { job, directory } => match self.write_results(&job, &directory) {
+                Ok(files) => DoorAnswer::Results { job, files },
+                Err(refusal) => DoorAnswer::Refused { refusal },
             },
             DoorRequest::TakeBack(TakeBack::Need {
                 kind,
@@ -1484,6 +1562,9 @@ fn told(answer: &DoorAnswer) -> String {
             other => format!("{other:?} written"),
         },
         DoorAnswer::Status { .. } => "status given".into(),
+        DoorAnswer::Results { job, files } => {
+            format!("the {} results of `{job}` written", files.len())
+        }
         DoorAnswer::TakenBack {
             device,
             given_back: true,
