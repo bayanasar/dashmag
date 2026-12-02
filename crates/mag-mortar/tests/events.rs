@@ -362,3 +362,49 @@ fn a_job_an_offer_slows_below_its_need_on_another_members_device_is_placed_again
         [Place::On(_)]
     ));
 }
+
+#[test]
+fn a_job_a_leave_slows_below_its_need_on_another_members_device_is_placed_again() {
+    // As above, `b/0`'s cost estimated from `a/0`'s 0.1 s; `a/0` leaves, and with no cost
+    // measured anywhere `b/0`'s is taken as 1 s: 1 step a second, below the 5 needed.
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.1)]),
+            offer(device("b", 0), Backend::Rocm, 16, &[]),
+        ],
+    );
+    let mut steady = job(
+        "steady",
+        1,
+        vec![],
+        vec![pinned(
+            part("p", "u", Mark::Atomic, 4),
+            Pin::Member("b".into()),
+        )],
+        vec![],
+    );
+    steady.job.need = Need {
+        rate_per_second: Some(5.0),
+        deadline_seconds: None,
+    };
+    pool.submit(steady, Stamp::default(), 0.0).unwrap();
+    assert_eq!(
+        pool.arrangement("steady").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    pool.leave(&device("a", 0), 1.0).unwrap();
+    assert_eq!(pool.arrangement("steady").unwrap().places, [Place::Waiting]);
+    let other = job(
+        "other",
+        1,
+        vec![],
+        vec![part("p", "u", Mark::Atomic, 4)],
+        vec![],
+    );
+    pool.submit(other, Stamp::default(), 2.0).unwrap();
+    assert_eq!(
+        pool.arrangement("other").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+}

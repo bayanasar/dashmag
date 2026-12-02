@@ -759,7 +759,7 @@ impl Pool {
             Change::Report { member } => {
                 self.advance(at);
                 let lowered = self.add_member(member.clone());
-                self.unplace_ineligible(&member.name);
+                self.unplace_unsound();
                 self.rebase();
                 self.run(
                     Event::Reported {
@@ -921,7 +921,7 @@ impl Pool {
         self.offers.retain(|o| o.device != device);
         self.offers.push(offer);
         self.offers.sort_by(|a, b| a.device.cmp(&b.device));
-        self.unplace_ineligible(&device.member);
+        self.unplace_unsound();
         self.rebase();
         self.run(Event::Join { device }, lowered)
     }
@@ -942,6 +942,8 @@ impl Pool {
                     .for_each(|p| *p = Place::Waiting);
             }
         }
+        // Its costs gone, those estimated for devices that never measured a unit may rise.
+        self.unplace_unsound();
         self.rebase();
         self.run(
             Event::Leave {
@@ -951,34 +953,28 @@ impl Pool {
         )
     }
 
-    /// Takes every job with a part on a device of `member` that the part is no longer eligible
-    /// for off the devices, to wait and be placed again by the loop that follows, as a device's
-    /// leave does; and then, while a device of the member holds more than it offers or a job,
-    /// on its devices or another's, runs below the rate it needs, the jobs that do. A report that
-    /// lowers the member's trust below what a part reads, or drops a unit a part runs, or an
-    /// offer that no longer meets a part or no longer holds it, does not leave the part where it
-    /// may no longer be, where every candidate of every later run would be removed for it; a part
-    /// still eligible stays.
-    fn unplace_ineligible(&mut self, member: &str) {
-        let ineligible: Vec<usize> = (0..self.jobs.len())
-            .filter(|&k| {
+    /// Takes off their devices, to wait and be placed again by the loop that follows, as a
+    /// device's leave does, the jobs placed where the pool may no longer hold them: a job with a
+    /// part on a device it is no longer eligible for, then the jobs on a device that holds more
+    /// than it offers, then a job that runs below the rate it needs, until none is left. A
+    /// report that lowers a member's trust or drops a unit, an offer that no longer meets a part
+    /// or holds it, or that changes the costs estimated for devices that never measured a unit,
+    /// and a device that leaves, can each leave a job where every candidate of every later run
+    /// would be removed for it. A job the pool may still hold stays where it is.
+    fn unplace_unsound(&mut self) {
+        // Each turn takes one job or more off, so the turns end.
+        loop {
+            let ineligible = (0..self.jobs.len()).find(|&k| {
                 let j = &self.jobs[k];
                 j.arrangement.places.iter().enumerate().any(|(i, place)| {
                     devices_of(place)
                         .into_iter()
-                        .any(|d| d.member == member && self.eligibility(j, i, d).is_some())
+                        .any(|d| self.eligibility(j, i, d).is_some())
                 })
-            })
-            .collect();
-        for k in ineligible {
-            self.unplace(k);
-        }
-        // Then what no one part breaks, but the parts together: a device of the member holding
-        // more than it now offers, or a job running below the rate it needs.
-        // Each turn takes one job or more off, so the turns end.
-        loop {
-            let off: Vec<usize> = match self.removal(&self.jobs) {
-                Some(Removal::Memory { device }) if device.member == member => (0..self.jobs.len())
+            });
+            let off: Vec<usize> = match (ineligible, self.removal(&self.jobs)) {
+                (Some(k), _) => vec![k],
+                (None, Some(Removal::Memory { device })) => (0..self.jobs.len())
                     .filter(|&k| {
                         self.jobs[k]
                             .arrangement
@@ -987,9 +983,7 @@ impl Pool {
                             .any(|p| devices_of(p).contains(&&device))
                     })
                     .collect(),
-                // A job below its need, wherever it runs: an offer's costs change the estimates
-                // of devices of other members, and the load copies put on them.
-                Some(Removal::Need { job }) => (0..self.jobs.len())
+                (None, Some(Removal::Need { job })) => (0..self.jobs.len())
                     .filter(|&k| self.jobs[k].graph.job.name == job && !self.jobs[k].waiting())
                     .collect(),
                 _ => break,
