@@ -75,7 +75,7 @@ use mag_by::Tensor;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-pub use frame::MAX_HEADER;
+pub use frame::{MAX_HEADER, MAX_WORD};
 pub use tls::{
     ANSWERING, Credentials, KEEPALIVE, Keepalive, OPENING, TlsChannel, TlsLink, TlsReceiver,
     TlsSender,
@@ -146,13 +146,23 @@ pub trait Sender: ChannelEnd {
     where
         Self: Sized;
 
-    /// Sends one of `mag-by`'s words, with no body.
+    /// Sends one of `mag-by`'s words, with no body; or a word longer than [`MAX_HEADER`], up to
+    /// [`MAX_WORD`], as the body of a message with no header, as a coordinator tells a member of
+    /// jobs of many items.
     fn send_word<W: Serialize>(&mut self, word: &W) -> Result<(), LinkError>
     where
         Self: Sized,
     {
-        let header = serde_json::to_vec(word).map_err(LinkError::Word)?;
-        self.send(&header, &[])
+        let word = serde_json::to_vec(word).map_err(LinkError::Word)?;
+        if word.len() <= MAX_HEADER as usize {
+            return self.send(&word, &[]);
+        }
+        if word.len() as u64 > MAX_WORD {
+            return Err(LinkError::WordTooLong {
+                bytes: word.len() as u64,
+            });
+        }
+        self.send(&[], &word)
     }
 
     /// Sends a tensor: the word, and its bytes as the body, which must be `tensor.bytes` long.
@@ -180,12 +190,23 @@ pub trait Receiver: ChannelEnd {
     /// Reads the body of the message last received into `into`, which must be its length.
     fn read_body(&mut self, into: &mut [u8]) -> Result<(), LinkError>;
 
-    /// Receives one of `mag-by`'s words, sent with no body.
+    /// Receives one of `mag-by`'s words, sent with no body, or as the body of a message with no
+    /// header ([`Sender::send_word`]).
     fn recv_word<W: DeserializeOwned>(&mut self) -> Result<W, LinkError>
     where
         Self: Sized,
     {
         let incoming = self.recv()?;
+        if incoming.header.is_empty() && incoming.body != 0 {
+            if incoming.body > MAX_WORD {
+                return Err(LinkError::WordTooLong {
+                    bytes: incoming.body,
+                });
+            }
+            let mut word = vec![0; incoming.body as usize];
+            self.read_body(&mut word)?;
+            return serde_json::from_slice(&word).map_err(LinkError::Word);
+        }
         if incoming.body != 0 {
             return Err(LinkError::Body {
                 expected: 0,
@@ -362,6 +383,10 @@ pub enum LinkError {
     HeaderTooLong {
         bytes: u64,
     },
+    /// A word longer than [`MAX_WORD`], sent or received.
+    WordTooLong {
+        bytes: u64,
+    },
     /// A body of another length than expected: a buffer for it that is not its length, a word
     /// that came with a body, or a tensor whose body is not its `bytes`.
     Body {
@@ -432,6 +457,9 @@ impl fmt::Display for LinkError {
                 f,
                 "a header of {bytes} bytes; at most {MAX_HEADER} are taken"
             ),
+            LinkError::WordTooLong { bytes } => {
+                write!(f, "a word of {bytes} bytes; at most {MAX_WORD} are taken")
+            }
             LinkError::Body { expected, found } => {
                 write!(f, "a body of {found} bytes where {expected} were expected")
             }

@@ -2,9 +2,10 @@
 //!
 //! A message is a prefix of 12 bytes, the header's length (4 bytes) and the body's length (8
 //! bytes), each little-endian; then the header, one of `mag-by`'s words in JSON, of at most
-//! [`MAX_HEADER`] bytes; then the body, of any length. A body is written from the caller's
-//! buffer and read into the caller's buffer, a piece at a time as the stream takes it, so a
-//! tensor of several gigabytes is never held twice.
+//! [`MAX_HEADER`] bytes; then the body, of any length. A word too long for a header, up to
+//! [`MAX_WORD`] bytes, is the body of a message whose header is empty. A body is written from
+//! the caller's buffer and read into the caller's buffer, a piece at a time as the stream takes
+//! it, so a tensor of several gigabytes is never held twice.
 //!
 //! A channel opens with one message each way, a `mag_by::Open` with no body: the end that dials
 //! names the job and its wire version, and the other answers with the same job and its own.
@@ -18,6 +19,11 @@ use crate::{Incoming, LinkError, Measure};
 
 /// The longest header taken, in bytes: 1 MiB. A word is small; what is large goes in a body.
 pub const MAX_HEADER: u32 = 1 << 20;
+
+/// The longest word taken, in bytes: 64 MiB. A word longer than [`MAX_HEADER`] is sent as the
+/// body of a message with no header: a coordinator's word placing jobs of many items, about 250
+/// bytes an item, so some 250 000 items at once.
+pub const MAX_WORD: u64 = 64 << 20;
 
 const PREFIX: usize = 12;
 

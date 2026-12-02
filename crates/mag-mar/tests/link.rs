@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use mag_by::{Dtype, Stamp, Start, TakeBack, Tensor};
 use mag_mar::issue::Authority;
 use mag_mar::{
-    Channel, ChannelEnd, Credentials, Link, LinkError, Receiver, Refused, Sender, Side, TlsLink,
+    Channel, ChannelEnd, Credentials, Link, LinkError, MAX_HEADER, MAX_WORD, Receiver, Refused,
+    Sender, Side, TlsLink,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -164,6 +165,26 @@ fn two_members_authenticate_each_other_and_exchange_words() {
         })
     ));
     on_server.read_body(&mut [0; 3]).unwrap();
+
+    // A word longer than a header may be goes as a body, and is taken as the word; one longer
+    // than a word may be is refused before it is sent.
+    let long = Stamp {
+        by: Some("x".repeat(MAX_HEADER as usize)),
+        ..stamp.clone()
+    };
+    thread::scope(|s| {
+        let sent = s.spawn(|| on_laptop.send_word(&long));
+        assert_eq!(on_server.recv_word::<Stamp>().unwrap(), long);
+        sent.join().unwrap().unwrap();
+    });
+    let too_long = Stamp {
+        by: Some("x".repeat(MAX_WORD as usize)),
+        ..stamp
+    };
+    assert!(matches!(
+        on_laptop.send_word(&too_long),
+        Err(LinkError::WordTooLong { bytes }) if bytes > MAX_WORD
+    ));
 
     on_laptop.close().unwrap();
     assert!(matches!(on_server.recv(), Err(LinkError::Closed)));
