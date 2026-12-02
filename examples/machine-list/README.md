@@ -270,17 +270,17 @@ can be taken back. Then:
 What it printed on 2026-12-02, on one x86 machine under WSL2 with Docker 26, shortened:
 
     tally-a: split on laptop/0, sum on server/0
-    tally-a: 428 of 3000 results in
+    tally-a: 308 of 3000 results in
     == taking server back with SIGTERM
-    server exited 0 after 0.41 s
+    server exited 0 after 0.56 s
     mag-mar server: stopped its parts of 1 jobs at their step boundary
     mag-mar server: left: the coordinator recorded it
     tally-b: split on laptop/0, sum on workstation/0
     tally-a: 3000 results, each the sum worked out here, bit for bit
     tally-b: 3000 results, each the sum worked out here, bit for bit
     ledger: 6000 results, each once
-    ledger: tally-a split: 3291 steps (laptop 3291; 291 run again)
-    ledger: tally-a sum: 3001 steps (server 520, workstation 2481; 1 run again)
+    ledger: tally-a split: 3281 steps (laptop 3281; 281 run again)
+    ledger: tally-a sum: 3000 steps (server 465, workstation 2535)
     ledger: tally-b split: 3000 steps (laptop 3000)
     ledger: tally-b sum: 3000 steps (workstation 3000)
     ledger: both jobs done; server ran steps, then left, and ran none after
@@ -289,9 +289,10 @@ What it printed on 2026-12-02, on one x86 machine under WSL2 with Docker 26, sho
   `sum` on the server. `tally-b`, submitted once the server was gone, is placed on the two
   left.
 - The server gave its device back within its `give_back_seconds` (10), and exited 0. The pool
-  placed `tally-a`'s `sum` again on the workstation, which ran the 2481 items without a result.
-  Only the step in flight ran twice, and is counted once.
-- The laptop ran `split` again on 291 items: those whose split it had sent to the server and
+  placed `tally-a`'s `sum` again on the workstation, which ran the 2535 items without a result.
+  The step in flight when the server was told to stop finished, and sent its result, so no
+  `sum` ran twice; had one run twice, it would be counted once.
+- The laptop ran `split` again on 281 items: those whose split it had sent to the server and
   whose sum had not come back. A part holds no state between items, so an item without a result
   runs again from its first part.
 - Throughput is not measured here: the parts are too small to say anything of a real unit's,
