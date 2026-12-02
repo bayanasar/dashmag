@@ -3546,3 +3546,92 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
     )));
     assert!(status_at(&start).jobs.is_empty());
 }
+
+#[test]
+fn a_part_placed_again_runs_only_the_items_without_a_result_and_each_counts_once() {
+    let pool = Pool::new("runs-again");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    // A stand-in server, which the test speaks for: it answers the laptop's channel.
+    let on_server = pool.credentials("server");
+    let answering = TlsLink::bind(on_server.clone(), "127.0.0.1:0").unwrap();
+    let port = answering.local_addr().unwrap().port();
+    let mut control = join_on(
+        on_server.clone(),
+        &at,
+        &join_with("server", Trust::Owner, 16 << 30, Some(port)),
+    );
+
+    let items = numbered_items(&pool, 3);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    match control.recv_word::<Control>().unwrap() {
+        Control::Placed { work, .. } => assert_eq!(work[0].pending, [0, 1, 2]),
+        other => panic!("{other:?}"),
+    }
+    // What `split` made of each item, from the laptop: two rows of the item's numbers.
+    let mut from_laptop = answering.accept(&["laptop"]).unwrap();
+    for item in 0..3u64 {
+        let tensor = from_laptop.recv_tensor().unwrap();
+        assert_eq!(
+            (tensor.step, tensor.shape.as_slice()),
+            (item, &[2, 512][..])
+        );
+        let mut body = vec![0; 4096];
+        from_laptop.read_body(&mut body).unwrap();
+        assert_eq!(&body[..4], ((item + 1) as f32).to_le_bytes());
+    }
+    // It sends item 0's sum, twice: counted once.
+    let result = |step: u64| mag_by::Tensor {
+        from: "sum".into(),
+        to: None,
+        step,
+        dtype: Dtype::F32,
+        shape: vec![],
+        bytes: 4,
+    };
+    let mut to_coordinator = open_on(on_server, &at, "two");
+    for _ in 0..2 {
+        to_coordinator
+            .send_tensor(&result(0), &1024f32.to_le_bytes())
+            .unwrap();
+    }
+    coordinating.says("takes the result of `sum` for item 0 of `two` from `server`: 1 of 3");
+    coordinating.says(
+        "has the result of `sum` for item 0 of `two` already: the one `server` sent again is not \
+         counted again",
+    );
+    // Then it leaves: `sum`, pinned to the server, waits, and the laptop's `split` waits to send.
+    to_coordinator.close().unwrap();
+    control.send_word(&Control::Leave).unwrap();
+    coordinating.says("`server` left");
+    drop(from_laptop);
+
+    // The server's own program joins: `sum` is placed again, and only items 1 and 2 run again.
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    server.says("runs `sum` of the job `two` on 2 items");
+    laptop.says("runs `split` of the job `two` on 2 items");
+    for (item, have) in [(1, 2), (2, 3)] {
+        coordinating.says(&format!(
+            "takes the result of `sum` for item {item} of `two` from `server`: {have} of 3"
+        ));
+    }
+    coordinating.says("`two` is done, its 3 results in");
+    assert!(
+        !coordinating
+            .said
+            .iter()
+            .any(|l| l.contains("for item 0 of `two` from `server`: 2 of 3")),
+        "{:#?}",
+        coordinating.said
+    );
+}
