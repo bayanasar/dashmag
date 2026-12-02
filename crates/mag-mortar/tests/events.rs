@@ -85,6 +85,78 @@ fn a_later_report_of_a_lower_trust_stands_over_an_earlier_higher_one() {
 }
 
 #[test]
+fn a_job_placed_on_a_member_whose_trust_is_lowered_below_its_data_is_placed_again() {
+    // `a`, faster, and `b`, both at `owner`; the job reads `owner` data, and lands on `a`.
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+            offer(device("b", 0), Backend::Rocm, 16, &[("u", 0.02)]),
+        ],
+    );
+    let g = job(
+        "label",
+        1,
+        vec![input("frames", Owner)],
+        vec![part("detect", "u", Mark::Atomic, 4)],
+        vec![edge("frames", Some("detect"))],
+    );
+    pool.submit(g, Stamp::default(), 0.0).unwrap();
+    assert_eq!(
+        pool.arrangement("label").unwrap().places,
+        [Place::On(device("a", 0))]
+    );
+    // `a` reports `site`: the job may no longer be there, and moves to `b`.
+    let r = pool
+        .apply(
+            Change::Report {
+                member: member("a", Site),
+            },
+            1.0,
+        )
+        .unwrap();
+    assert_eq!(r.lowered, ["a"]);
+    assert_eq!(
+        pool.arrangement("label").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    // `b` lowered too, by a join's report: nowhere left, it waits.
+    let r = pool
+        .join(
+            Some(member("b", Outside)),
+            offer(device("b", 1), Backend::Rocm, 16, &[("u", 0.02)]),
+            2.0,
+        )
+        .unwrap();
+    assert_eq!(r.lowered, ["b"]);
+    assert_eq!(pool.arrangement("label").unwrap().places, [Place::Waiting]);
+    // A job its member's lowered trust still allows stays where it is.
+    let mut pool = Pool::new(
+        vec![member("a", Owner)],
+        vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)])],
+    );
+    let g = job(
+        "open",
+        1,
+        vec![input("frames", Site)],
+        vec![part("detect", "u", Mark::Atomic, 4)],
+        vec![edge("frames", Some("detect"))],
+    );
+    pool.submit(g, Stamp::default(), 0.0).unwrap();
+    pool.apply(
+        Change::Report {
+            member: member("a", Site),
+        },
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(
+        pool.arrangement("open").unwrap().places,
+        [Place::On(device("a", 0))]
+    );
+}
+
+#[test]
 fn a_device_that_leaves_takes_nothing_with_it() {
     let mut pool = Pool::new(
         vec![member("a", Owner), member("b", Owner)],

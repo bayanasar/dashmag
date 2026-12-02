@@ -755,6 +755,7 @@ impl Pool {
             Change::Report { member } => {
                 self.advance(at);
                 let lowered = self.add_member(member.clone());
+                self.unplace_below(&lowered);
                 self.rebase();
                 self.run(
                     Event::Reported {
@@ -850,7 +851,9 @@ impl Pool {
     }
 
     /// A device joins at `at` seconds, with its member's report. Of two reports for one member
-    /// the stricter stands: the lower trust, the shorter time to give a device back.
+    /// the stricter stands: the lower trust, the shorter time to give a device back. A report that
+    /// lowers the member's trust below what a job placed on it reads takes that job off its
+    /// devices, to be placed again in the same run.
     pub fn join(
         &mut self,
         member: Option<Member>,
@@ -914,6 +917,7 @@ impl Pool {
         self.offers.retain(|o| o.device != device);
         self.offers.push(offer);
         self.offers.sort_by(|a, b| a.device.cmp(&b.device));
+        self.unplace_below(&lowered);
         self.rebase();
         self.run(Event::Join { device }, lowered)
     }
@@ -941,6 +945,33 @@ impl Pool {
             },
             Vec::new(),
         )
+    }
+
+    /// Takes every job with a part on a member of `lowered` that its trust no longer allows off
+    /// the devices, to wait and be placed again by the loop that follows, as a device's leave
+    /// does: a part placed while its member was trusted higher does not stay where what it reads
+    /// may no longer be.
+    fn unplace_below(&mut self, lowered: &[String]) {
+        if lowered.is_empty() {
+            return;
+        }
+        let unsafe_jobs: Vec<usize> = (0..self.jobs.len())
+            .filter(|&k| {
+                let j = &self.jobs[k];
+                j.arrangement.places.iter().enumerate().any(|(i, place)| {
+                    devices_of(place)
+                        .into_iter()
+                        .any(|d| lowered.contains(&d.member) && self.eligibility(j, i, d).is_some())
+                })
+            })
+            .collect();
+        for k in unsafe_jobs {
+            self.jobs[k]
+                .arrangement
+                .places
+                .iter_mut()
+                .for_each(|p| *p = Place::Waiting);
+        }
     }
 
     /// Records a member's report; returns its name if it lowers the trust the member was known
