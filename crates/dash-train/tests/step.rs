@@ -230,13 +230,21 @@ fn top(v: &[f32]) -> f64 {
     v.iter().fold(0f64, |m, x| m.max(f64::from(x.abs())))
 }
 
-/// What one case gives: whether the loss is the Burn module's bits, how many gradients are, and
-/// the widest difference of the others in roundings, with its tensor.
+/// What one case gives: whether the loss is the Burn module's bits, how many gradients are, the
+/// widest difference among the heads' and the neck's, and the widest of all in roundings, with its
+/// tensor.
 struct Compared {
     /// The loss's difference in roundings of the Burn module's loss.
     loss: f64,
     same: Vec<String>,
+    /// The widest difference among the gradients the backward pass reaches before any batch norm.
+    before_norm: f64,
     worst: (f64, String),
+}
+
+/// The heads' and the neck's parameters, which the backward pass reaches before any batch norm.
+fn before_norm(name: &str) -> bool {
+    name.starts_with("heads.") || name.starts_with("neck.")
 }
 
 /// One step both ways from weights `seed`, on a batch of `shape` from `seed + 1`.
@@ -271,11 +279,15 @@ fn compare(seed: u64, shape: [usize; 4]) -> Compared {
         }
     };
     let mut same = Vec::new();
+    let mut before = 0f64;
     let mut worst = (0f64, String::new());
     for (name, g) in &ours {
         let r = roundings(g, &burn[name], scale(name));
         if r == 0.0 {
             same.push(name.clone());
+        }
+        if before_norm(name) {
+            before = before.max(r);
         }
         if r > worst.0 {
             worst = (r, name.clone());
@@ -283,7 +295,8 @@ fn compare(seed: u64, shape: [usize; 4]) -> Compared {
     }
     println!(
         "{shape:?}, seed {seed}: loss {loss:e}, Burn module's {burn_loss:e} ({:e} apart); {} of {} \
-         gradients bit for bit; the widest {:.1} roundings, {}",
+         gradients bit for bit; the heads' and the neck's within {before:.3} roundings; the widest \
+         {:.1} roundings, {}",
         loss - burn_loss,
         same.len(),
         ours.len(),
@@ -293,16 +306,26 @@ fn compare(seed: u64, shape: [usize; 4]) -> Compared {
     Compared {
         loss: roundings(&[loss], &[burn_loss], f64::from(burn_loss.abs())),
         same,
+        before_norm: before,
         worst,
     }
 }
 
-/// The widest differences measured on Flex over [`CASES`], in roundings at each value's scale, the
-/// same at 1 and at 20 threads (2026-11-26, an AMD Ryzen 9 9900X): the loss 2.194, in the second
-/// case, and the gradients 77.659, `features.1.block.1.fc1.bias` in the second case; each bound is
-/// that figure rounded up at its last printed digit.
+/// The widest differences measured on Flex over [`CASES`], in roundings at each value's scale. They
+/// depend on the CPU, not on the thread count or on Rust 1.97.0 against 1.97.1:
+///
+/// | CPU | loss | heads and neck | every gradient |
+/// |---|---|---|---|
+/// | AMD Ryzen 9 9900X, AVX-512 (2026-11-26; 1, 2 and 20 threads) | 2.194 | 0 | 77.659 |
+/// | Intel Xeon at 2.30 GHz, AVX-512 (2026-12-02, a review; 1 and 2 threads) | 2.194 | 0 | 87.878 |
+/// | Intel Core i3-10105F, AVX2 (2026-12-02; 2 and 8 threads) | 1.057 | 1.886 | 57.522 |
+///
+/// The widest gradient is `features.1.block.1.fc1.bias` in the second case on the first two and
+/// `features.0.1.weight` in the first on the third. Each bound is the widest figure rounded up at
+/// its last printed digit. Which of the CPUs' differences moves the sums is not isolated.
 const FLEX_LOSS: f64 = 2.2;
-const FLEX_GRADIENTS: f64 = 77.7;
+const FLEX_BEFORE_NORM: f64 = 1.9;
+const FLEX_GRADIENTS: f64 = 87.9;
 
 /// Weights from `seed`, a batch from `seed + 1`, of these shapes.
 const CASES: [(u64, [usize; 4]); 3] = [
@@ -314,9 +337,12 @@ const CASES: [(u64, [usize; 4]); 3] = [
 /// The step is the Burn module's, or within the bounds measured on Flex, each with its mechanism.
 ///
 /// - The gradients of the heads and the neck, which the backward pass reaches before any batch
-///   norm, are its bits on Flex, in every case. The rest differ from the first batch norm the
-///   backward pass meets on: batch norm's backward here is the composition of its forward
-///   operations' backward passes, and Burn's is its closed form; within [`FLEX_GRADIENTS`].
+///   norm, are its bits on Flex in every case on the two AVX-512 CPUs measured, and within
+///   [`FLEX_BEFORE_NORM`] on the AVX2 one, where in the first case three of the six are not, for a
+///   reason not isolated. No gradient after the first batch norm is its bits: they differ from
+///   the first batch norm the backward pass meets on, whose backward here is the composition of
+///   its forward operations' backward passes, and Burn's is its closed form; within
+///   [`FLEX_GRADIENTS`].
 /// - The loss differs in some cases by a rounding or two, [`FLEX_LOSS`] at most, where the logits
 ///   and so the gradients are the same: `dash_mag::loss` takes the log-softmax as
 ///   `x - logsumexp(x)` and Burn's `log_softmax` as `(x - max) - log(sum(exp(x - max)))`, which
@@ -329,19 +355,15 @@ fn one_step_gives_the_burn_modules_loss_and_gradients() {
     for (seed, shape) in CASES {
         let c = compare(seed, shape);
         if on_flex() {
-            let mut same = c.same.clone();
-            same.sort();
-            assert_eq!(
-                same,
-                [
-                    "heads.0.bias",
-                    "heads.0.weight",
-                    "heads.1.bias",
-                    "heads.1.weight",
-                    "neck.0.bias",
-                    "neck.0.weight"
-                ],
-                "{shape:?}: the gradients before the first batch norm, and only they, are bits"
+            assert!(
+                c.same.iter().all(|name| before_norm(name)),
+                "{shape:?}: a gradient after the first batch norm is bits: {:?}",
+                c.same
+            );
+            assert!(
+                c.before_norm <= FLEX_BEFORE_NORM,
+                "{shape:?}: the heads' and the neck's gradients {} roundings apart, past {FLEX_BEFORE_NORM}",
+                c.before_norm
             );
         }
         loss = loss.max(c.loss);
