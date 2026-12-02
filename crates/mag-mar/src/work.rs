@@ -134,11 +134,12 @@ impl Mailbox {
         let key = (from.to_string(), to.to_string(), item);
         let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(value) = values.remove(&key) {
-                return Some(value);
-            }
+            // Stopped, it takes nothing: what waits here is for the runner that follows it.
             if stop.load(Ordering::Relaxed) {
                 return None;
+            }
+            if let Some(value) = values.remove(&key) {
+                return Some(value);
             }
             values = self
                 .ready
@@ -232,7 +233,8 @@ impl Runners {
 
     /// Starts, stops and starts again the runners as `placed`, just said, says: a job whose work
     /// or arrangement changed gets a new runner on its pending items, and a job no longer placed
-    /// here loses its runner and its mailbox.
+    /// here loses its runner and its mailbox. A runner replaced is stopped at its step boundary
+    /// and waited for before the next starts, so that two never take from one mailbox.
     pub(crate) fn update(&mut self, placed: &Placed) {
         let name = self.context.name.clone();
         let mut now: BTreeMap<String, (Work, Vec<Place>)> = BTreeMap::new();
@@ -250,10 +252,23 @@ impl Runners {
                 now.insert(job.clone(), (work.clone(), arrangement.places.clone()));
             }
         }
-        self.running.retain(|job, running| {
-            now.get(job)
-                .is_some_and(|(work, places)| *work == running.work && *places == running.places)
-        });
+        // A runner whose job is placed otherwise stops at its step boundary, and is waited for,
+        // before the one that follows it starts on the same mailbox: never two at once.
+        let replaced: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(job, running)| {
+                !now.get(*job).is_some_and(|(work, places)| {
+                    *work == running.work && *places == running.places
+                })
+            })
+            .map(|(job, _)| job.clone())
+            .collect();
+        for job in replaced {
+            if let Some(running) = self.running.remove(&job) {
+                running.stop();
+            }
+        }
         self.context
             .mailboxes
             .lock()
@@ -327,11 +342,11 @@ impl Runners {
 /// Waits until `f` gives something, or `stop`.
 fn wait_for<T>(stop: &AtomicBool, mut f: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
-        if let Some(t) = f() {
-            return Some(t);
-        }
         if stop.load(Ordering::Relaxed) {
             return None;
+        }
+        if let Some(t) = f() {
+            return Some(t);
         }
         thread::sleep(LOOK);
     }
@@ -402,6 +417,10 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
         // What this member's parts made for this item, by edge.
         let mut made: BTreeMap<usize, HostTensor> = BTreeMap::new();
         for &p in &mine {
+            // A step boundary: stopped, it begins no step.
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
             let part = &graph.parts[p];
             let mut inputs = Vec::new();
             for (k, edge) in graph.edges.iter().enumerate() {
@@ -734,5 +753,20 @@ mod tests {
         let stopped = AtomicBool::new(true);
         assert!(mailbox.take("a", "b", 1, &stopped).is_none());
         assert!(mailbox.take("c", "b", 0, &stopped).is_none());
+        // A runner stopped takes nothing, though it waits there: it is the next runner's.
+        post(
+            &mailboxes,
+            Arrived {
+                job: "tally".into(),
+                peer: "laptop".into(),
+                tensor: tensor(2),
+                bytes: 2f32.to_le_bytes().to_vec(),
+            },
+        );
+        assert!(mailbox.take("a", "b", 2, &stopped).is_none());
+        assert_eq!(
+            mailbox.take("a", "b", 2, &go).unwrap().bytes,
+            2f32.to_le_bytes()
+        );
     }
 }
