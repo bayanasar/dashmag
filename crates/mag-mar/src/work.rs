@@ -621,6 +621,11 @@ fn send(
     loop {
         let to = {
             let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+            // The job's work now another job's of the name: what this runner made is not for it,
+            // nor may it be sent as that job's edges allow.
+            if placed.generation(job) != generation {
+                return false;
+            }
             placed
                 .may_send(me, &context.coordinator, job, edge)
                 .map(|to| {

@@ -1227,6 +1227,16 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
     data
 }
 
+/// Whether `arrived`, a result, was taken for the work of its job the coordinator holds now
+/// ([`Placed::follow`]): one sent for an earlier job of the name, and taken before the later was
+/// placed, is not the later's. Checked as it is counted, the job's work maybe changed since.
+fn latest(own: &Mutex<Placed>, arrived: &Arrived) -> bool {
+    own.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .generation(&arrived.job)
+        == arrived.generation
+}
+
 /// Whether `name` is one plain file name, the same on every system: no separator, not `.` or
 /// `..`, and nothing a file name cannot hold.
 fn plain_name(name: &str) -> bool {
@@ -2053,17 +2063,10 @@ pub(crate) fn run(
     // part.
     let mailboxes: Mailboxes = Arc::default();
     let deliver: Deliver = {
-        let (events, mailboxes, own) = (events_tx.clone(), mailboxes.clone(), own.clone());
+        let (events, mailboxes) = (events_tx.clone(), mailboxes.clone());
         Arc::new(move |arrived: Arrived| {
             if arrived.tensor.to.is_none() {
-                // A result sent for an earlier job of the name, late, is not the latest's.
-                let latest = own
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .generation(&arrived.job);
-                if arrived.generation == latest {
-                    let _ = events.send(Event::Result(arrived));
-                }
+                let _ = events.send(Event::Result(arrived));
             } else {
                 crate::work::post(&mailboxes, arrived);
             }
@@ -2210,7 +2213,11 @@ pub(crate) fn run(
                 // are taken first, so that none is lost from the ledger.
                 while let Ok(event) = events.try_recv() {
                     match event {
-                        Event::Result(arrived) => keeper.result(arrived)?,
+                        Event::Result(arrived) => {
+                            if latest(&own, &arrived) {
+                                keeper.result(arrived)?;
+                            }
+                        }
                         Event::Stepped(Control::Stepped {
                             job,
                             part,
@@ -2543,7 +2550,20 @@ pub(crate) fn run(
                 seconds,
             }) => keeper.stepped(&name, &job, &part, item, seconds)?,
             Event::Stepped(_) => {}
-            Event::Result(arrived) => keeper.result(arrived)?,
+            Event::Result(arrived) => {
+                if latest(&own, &arrived) {
+                    keeper.result(arrived)?;
+                } else {
+                    say(
+                        &name,
+                        format_args!(
+                            "takes no result of `{}` for item {} sent for an earlier job named \
+                             `{}`",
+                            arrived.tensor.from, arrived.tensor.step, arrived.job
+                        ),
+                    );
+                }
+            }
             // Its request is on the door's queue, taken at the next turn, if not already.
             Event::Knock => {}
             Event::Said {
@@ -3042,6 +3062,49 @@ mod tests {
         // As on a notice, with no device of its own to leave: no change, and still written.
         keeper.record(vec![]).unwrap();
         assert_eq!(lines(), 3);
+    }
+
+    #[test]
+    fn a_result_sent_for_an_earlier_job_of_the_name_is_not_the_latests() {
+        let work = |priority| mag_by::Work {
+            graph: {
+                let mut g = graph(Trust::Site, None, None);
+                g.job.priority = priority;
+                g
+            },
+            items: vec![],
+            pending: vec![],
+        };
+        let told = |w, before: &Placed| {
+            let mut now = Placed {
+                work: vec![w],
+                ..Placed::default()
+            };
+            now.follow(before);
+            now
+        };
+        let first = told(work(1), &Placed::default());
+        let own = Mutex::new(first.clone());
+        let arrived = |generation| Arrived {
+            job: "tally".into(),
+            generation,
+            peer: "laptop".into(),
+            tensor: mag_by::Tensor {
+                from: "sum".into(),
+                to: None,
+                step: 0,
+                dtype: Dtype::F32,
+                shape: vec![],
+                bytes: 4,
+            },
+            bytes: vec![0; 4],
+        };
+        let taken = arrived(first.generation("tally"));
+        assert!(latest(&own, &taken));
+        // A second job of the name placed before the first's result is counted.
+        *own.lock().unwrap() = told(work(2), &first);
+        assert!(!latest(&own, &taken));
+        assert!(latest(&own, &arrived(2)));
     }
 
     #[test]
