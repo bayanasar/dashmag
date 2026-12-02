@@ -52,7 +52,8 @@ impl std::error::Error for Error {}
 /// Which backend produced and can consume an artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BackendKind {
-    /// The model is code (a Burn module); the artifact carries only its weights.
+    /// The model is code (a `dash-models` type over `dash-mag`'s tensor, run by `dash-burn`); the
+    /// artifact carries only its weights.
     Burn,
     Iree,
     Tract,
