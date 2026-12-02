@@ -890,6 +890,7 @@ const NOTHING_PLACED: Control = Control::Placed {
     jobs: vec![],
     peers: vec![],
     blobs: vec![],
+    work: vec![],
 };
 
 /// What a join the coordinator takes hears next: `Joined`, then `placed`, which it is told after
@@ -2766,6 +2767,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
                 trust: Trust::Site,
             }],
             blobs: vec![],
+            work: vec![],
         }
     );
     assert_eq!(
@@ -2779,6 +2781,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
                 trust: Trust::Owner,
             }],
             blobs: vec![],
+            work: vec![],
         }
     );
     coordinating.says("tells `server` what is placed on it: 1 jobs, shared with `laptop`");
@@ -2910,9 +2913,19 @@ fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
     let mut expected = vec![holding(&[1; 4096]), holding(&[2; 4096])];
     expected.sort();
     match laptop.recv_word::<Control>().unwrap() {
-        Control::Placed { jobs, peers, blobs } => {
+        Control::Placed {
+            jobs,
+            peers,
+            blobs,
+            work,
+        } => {
             assert_eq!(jobs.len(), 1);
             assert_eq!(blobs, expected);
+            // Its work: the graph, the two items by hash, and both pending.
+            assert_eq!(work.len(), 1);
+            assert_eq!(work[0].graph.job.name, "two");
+            assert_eq!(work[0].items[0].items.len(), 2);
+            assert_eq!(work[0].pending, [0, 1]);
             assert_eq!(peers.len(), 1, "{peers:?}");
             assert_eq!(peers[0].member, "workstation");
             assert_eq!(peers[0].trust, Trust::Owner);
@@ -3046,8 +3059,11 @@ fn the_holder_gives_a_blob_only_to_a_reader_named_for_it() {
     channel.close().unwrap();
 
     // The server, which holds a part but reads none of the coordinator's blobs: its channel is
-    // taken and closed at once, as before.
-    closed(&mut open_on(on_server, &at, "two"));
+    // taken, for the results it sends; a word that is neither an ask nor a tensor closes it.
+    let mut channel = open_on(on_server, &at, "two");
+    channel.send_word(&Control::Leave).unwrap();
+    closed(&mut channel);
+    coordinating.says("`server` said what is neither an ask for a blob nor a tensor");
     // The laptop on another certificate: cut short as it opens.
     cut_short(&mut open_on(pool.credentials("laptop"), &at, "two"));
 }
@@ -3089,6 +3105,7 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
             trust: Trust::Owner,
         }],
         blobs,
+        work: vec![],
     };
     // Asked on the job's channel: the hash, and the channel.
     let asked = |link: &TlsLink| {
@@ -3410,10 +3427,22 @@ fn a_member_takes_a_jobs_channel_only_from_a_member_placed_with_it_on_the_certif
             .open("server", &server_at, job)
             .unwrap()
     };
-    // The laptop, on the certificate it joined on, for the job they share: taken, and closed,
-    // since no part runs yet.
-    closed(&mut dial(on_laptop.clone(), "two"));
+    // The laptop, on the certificate it joined on, for the job they share: taken. The job was
+    // submitted with no data, so it has no work: what the laptop sends for it is refused, once the
+    // server has waited to be told otherwise, and the channel closed.
+    let mut channel = dial(on_laptop.clone(), "two");
     server.says("takes the channel for the job `two` from `laptop`");
+    let tensor = mag_by::Tensor {
+        from: "split".into(),
+        to: Some("sum".into()),
+        step: 0,
+        dtype: mag_by::Dtype::F32,
+        shape: vec![1024],
+        bytes: 4096,
+    };
+    channel.send_tensor(&tensor, &[0; 4096]).unwrap();
+    closed(&mut channel);
+    server.says("the job `two` has no work here, on the job `two`'s channel: closed");
     // Each of the others cut short as it opens, and said why.
     cut_short(&mut dial(on_laptop, "other"));
     server.says("for the job `other`: the job has no part here");
@@ -3443,4 +3472,77 @@ fn a_member_that_left_does_not_join_again_on_the_certificate_it_left_on() {
     // On a new one, as the host issues with a new lease: taken in.
     let _again = join_on(pool.credentials("laptop"), &at, &join);
     coordinating.says_times("`laptop` joined with 1 devices", 2);
+}
+
+/// Items of 1024 `f32` each, item `i` all `i + 1`, in the pool's directory: their paths.
+fn numbered_items(pool: &Pool, n: usize) -> Vec<PathBuf> {
+    (0..n)
+        .map(|i| {
+            let path = pool.dir.join(format!("item-{i}"));
+            let bytes: Vec<u8> = std::iter::repeat_n((i + 1) as f32, 1024)
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// `door submit` of `graph` with `items` of the input `numbers`.
+fn submit_with(start: &Path, graph: &Path, items: &[PathBuf]) -> Asked {
+    let mut args = vec!["submit", path(graph)];
+    for item in items {
+        args.extend(["--item", "numbers", path(item)]);
+    }
+    door(start, &args)
+}
+
+#[test]
+fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_once() {
+    let pool = Pool::new("runs");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let coordinator_state = with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    // The server answers, so that the laptop sends it what `split` makes; the laptop only dials.
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+
+    let items = numbered_items(&pool, 3);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    laptop.says("runs `split` of the job `two` on 3 items");
+    server.says("runs `sum` of the job `two` on 3 items");
+    // Each item's sum, from the server, counted once, in order.
+    for item in 0..3 {
+        coordinating.says(&format!(
+            "takes the result of `sum` for item {item} of `two` from `server`: {} of 3",
+            item + 1
+        ));
+    }
+    coordinating.says("`two` is done, its 3 results in");
+    // Kept by hash in the coordinator's store: item `i`'s sum is 1024 (i + 1).
+    for item in 0..3u8 {
+        let sum = 1024.0 * f32::from(item + 1);
+        let hash = mag_mar::store::hash_of(&sum.to_le_bytes());
+        let kept = coordinator_state
+            .join("blobs")
+            .join(&hash["sha256:".len()..]);
+        assert_eq!(std::fs::read(&kept).unwrap(), sum.to_le_bytes(), "{item}");
+    }
+    laptop.says("ran its parts of the job `two` through its 3 pending items");
+    server.says("ran its parts of the job `two` through its 3 pending items");
+    // Done, it ends: written, and no longer placed.
+    let ledger = read_ledger(&pool).0;
+    assert!(ledger.entries.iter().any(|e| matches!(
+        &e.change,
+        mag_by::Change::End { job } if job == "two"
+    )));
+    assert!(status_at(&start).jobs.is_empty());
 }

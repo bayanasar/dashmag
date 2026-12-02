@@ -8,8 +8,9 @@ pool and writes the pool's ledger, takes up the ledger of a coordinator that sto
 the door, where a command
 run on its machine submits a job, ends one, asks the pool's status, or takes a device back by
 need, which the member holding it is told to give back. It carries the units a part runs, by
-name and version: `split` and `sum`, built in. Running the parts placed on a member is not built
-yet.
+name and version: `split` and `sum`, built in. It runs the parts placed on each member, one item
+at a time, what an edge carries crossing between members on the job's channel, and the
+coordinator counts each result once; a job with every result in ends by itself.
 
 ## The units it carries
 
@@ -51,6 +52,39 @@ a blob only to the member the coordinator named its reader for that job, announc
 `keep` or above, and says why it does not. A member with no state directory keeps no blobs, and
 says so when its parts read some.
 
+## Running parts
+
+The coordinator tells each member running a part of a job the job's work (`mag_by::Work`): its
+graph, each input's items by hash, and the items pending, those with a result still missing when
+the job's arrangement last changed. Each part runs on the member of its device, or of its first
+copy's: copies sharing the items are not built.
+
+A member runs its parts of a job one item at a time, in the order of the job's edges: each part
+after every part with an edge into it. A part's inputs, in the order of its edges in, are the item
+of each input it reads, from the member's store once fetched, and what the parts before it made
+for the same item; its outputs, in the order of its edges out, go to the part each enters, within
+the member or on the job's channel to the member running it (`mag_by::Tensor`, its `step` the
+item), and a result to the coordinator. An input's item is a tensor of the edge's dtype with one
+dimension. A member sends what an edge carries only to a member announced at the edge's level or
+above, by the same check as a holder giving a blob; it waits while it may not, and tries again.
+It takes what is sent to it only from the member running the part it comes from, for a part it
+runs, at an item of the job, of the edge's dtype and size; anything else closes the channel, once
+it has waited 2 s to be told what would allow it, since the coordinator tells the members in turn.
+What comes before its part needs it waits in the job's mailbox. Each step it says how long the
+part took (`mag_by::Control::Stepped`).
+
+The coordinator keeps each result by hash in its store and counts it once, by the part that made
+it and its item: one sent again is said, and not counted. When every result of every item is in,
+the job is done, and ends: its end is written to the ledger, and the members are told it is no
+longer placed. When a job's arrangement changes, its pending items are worked out again, and each
+member's parts of it stop at their step boundary and run again on those. So a part placed again,
+after its member was taken back, runs the items without a result again, and only the step in
+flight is run twice, and counted once.
+
+The door refuses a submission whose job cannot run one item at a time: edges between parts that
+make a cycle, two edges between the same two parts, a part with two results, no result, or inputs
+with different numbers of items.
+
 ## The member program
 
 The host starts `mag-mar` on each member, with the environment variable `MAG_START` naming its
@@ -88,9 +122,11 @@ start file (`mag-by`'s `Start`):
   it was away. A channel another member opens for a job is taken only if the job is placed here,
   that member holds a part of it, and it opened the channel on the certificate it joined on; any
   other is refused, cut short as it opens, and so is a control channel to a member that does not
-  coordinate. No part runs yet, so a channel taken is closed at once. What it was told stands while
-  the coordinator cannot be reached.
-- **On SIGTERM it gives back.** It says `mag_by::Control::Leave`, closes its way of the control
+  coordinate. On a channel taken the other member fetches blobs, or sends what an edge carries,
+  each only as what this member was told allows; anything else closes it. What it was told stands
+  while the coordinator cannot be reached.
+- **On SIGTERM it gives back.** It stops its parts at their next step boundary, then says
+  `mag_by::Control::Leave`, closes its way of the control
   channel, and waits for the coordinator to close the other way, the sign that the leaving is
   recorded. A close of its own way that fails, as when the coordinator has closed both ways
   already, does not change that. Then it exits 0. With no control channel open, before it joined
@@ -270,8 +306,9 @@ machine, with the coordinator's start file, asks the pool there:
     `Change::GiveUp`, with the kind, the deadline and its own name (ledger version 3): the
     device's leave, its record weighing every device that met the need with its loss. It writes
     and syncs the line, so that nothing is placed on it from then on,
-    and tells its member on the control channel (`Control::GiveBack`). The member offers it no
-    longer, at once, since no part runs on it, and says so (`Control::GaveBack`); the door then
+    and tells its member on the control channel (`Control::GiveBack`). The member stops its parts
+    on it at their next step boundary, offers it no longer, and says so (`Control::GaveBack`); the
+    door then
     answers with the device, the record of its giving up, and `given_back`. If the deadline passes
     first, the door answers then, with `given_back` false: the device is the host's at the
     deadline whatever the member says. A device of the coordinator's own it stops offering
@@ -494,11 +531,11 @@ sending (2026-11-25, three runs).
 
 ## Not built yet
 
-- Taking back by need with parts running: the member stopping them at a step, within the
-  deadline, and writing their state, before it says it gave the device back.
+- Giving a device back with its parts' state at a step: parts hold no state between items yet,
+  so a part stopped runs again from the first item without a result.
 - The door's own take-back by name of a single device, which SIGTERM cannot say, since it ends
   the whole lease.
-- Once parts run, a member cut off from the coordinator for its grace stopping them at a step
+- A member cut off from the coordinator for its grace stopping its parts at a step
   and writing their state, so that the pool, placing them again at the grace's end, never has a
   part live on two devices; and the member reporting, when it joins again, what it measured
   while the coordinator was gone.
@@ -509,7 +546,10 @@ sending (2026-11-25, three runs).
   it is given and while it is fetched, so a weight larger than a member's memory cannot be.
 - A member other than the coordinator holding blobs for others: the coordinator holds all the
   data handed in, and is the only holder.
-- Running the parts placed on a member with the units above, opening channels to other members
-  for their jobs and carrying tensors on them, and giving back with the parts' state at a step. A
-  channel taken is closed at once. Which units a member carries is not yet part of its offer.
+- Copies of a part sharing a job's items: one copy, the first, works through them all.
+- Which units a member carries, as part of its offer, so that a part is placed only where its unit
+  is carried.
+- The results in the ledger, `door result` writing them out, and `status` saying a job is done:
+  the results are in the coordinator's memory, and a coordinator started again runs every item of
+  a job again.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.

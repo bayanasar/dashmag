@@ -46,17 +46,7 @@ pub(crate) fn fetch(
         }
     }
     for ((job, holder), wanted) in by_holder {
-        let address = peers
-            .iter()
-            .find(|p| p.member == holder)
-            .and_then(|p| p.address.clone())
-            .or_else(|| {
-                placed
-                    .peers
-                    .iter()
-                    .find(|p| p.member == holder)
-                    .and_then(|p| p.address.clone())
-            });
+        let address = address(peers, placed, &holder);
         let (name, link, store, fetching) = (
             name.to_string(),
             link.clone(),
@@ -91,6 +81,22 @@ pub(crate) fn fetch(
             }
         });
     }
+}
+
+/// Where `member` answers: at the address the start file's `peers` give it, as the host wrote it,
+/// if they give one, and otherwise where the coordinator announced it.
+pub(crate) fn address(peers: &[Peer], placed: &Placed, member: &str) -> Option<String> {
+    peers
+        .iter()
+        .find(|p| p.member == member)
+        .and_then(|p| p.address.clone())
+        .or_else(|| {
+            placed
+                .peers
+                .iter()
+                .find(|p| p.member == member)
+                .and_then(|p| p.address.clone())
+        })
 }
 
 /// Asks `holder` for each blob `wanted` on `channel`, keeping each it is given; then closes it.

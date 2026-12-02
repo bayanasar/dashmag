@@ -26,8 +26,9 @@
 //!    a device of is awaited for its grace (6).
 //! 2. **It takes a control channel from any member of the pool** (`Link::accept_any`): whoever
 //!    holds a certificate the pool's authority signed naming one member, since a member that joins
-//!    later is named by nothing the coordinator was told. A channel for a job is refused: no job
-//!    is placed yet.
+//!    later is named by nothing the coordinator was told. A channel for a job is taken as what is
+//!    placed on its own member says ([`crate::placed`]): a reader fetching the blobs it holds, or
+//!    a member sending a job's results.
 //! 3. **It checks a join** ([`check_join`]): the member it names and every offer's member must be
 //!    the member the certificate names, and that member may hold no other live control channel,
 //!    nor be the coordinator itself. A join refused for good, as another member's or the
@@ -77,9 +78,17 @@
 //!    the coordinator's own it stops offering itself. A need nothing meets is refused with the
 //!    devices of the kind too slow to give one back, and nothing is written; a take-back by
 //!    name is refused, since it is the host's SIGTERM.
-//! 9. **On its own notice** it records its own devices' leave the same way, and returns. Its
-//!    members' channels end without a close: their leave is not recorded by this coordinator,
-//!    and a coordinator that takes up its ledger awaits them.
+//! 9. **It runs jobs.** Each member told a job's work (`mag_by::Work`): its graph, its items by
+//!    hash, and the items pending, those with a result still missing when the job's arrangement
+//!    last changed. So a part placed again, its member taken back or gone past its grace, runs
+//!    those again. Each result, sent on the job's channel or made by a part on its own devices, it
+//!    keeps by hash in its store and counts once, by the part that made it and its item; a
+//!    member's step times (`mag_by::Control::Stepped`) it adds up by part. A job with every result
+//!    of every item is done, and ends by itself, its end written to the ledger. The parts placed on
+//!    its own devices it runs as any member does (the `work` module).
+//! 10. **On its own notice** it records its own devices' leave the same way, and returns. Its
+//!     members' channels end without a close: their leave is not recorded by this coordinator,
+//!     and a coordinator that takes up its ledger awaits them.
 //!
 //! **One thread keeps the pool.** The members' channels and the door's connections are each heard
 //! on a thread of their own, and each hands what it hears to the one thread that holds the pool
@@ -91,10 +100,10 @@
 //! A ledger line that cannot be written stops the coordinator at once, with nothing after the
 //! last line written acknowledged or answered.
 //!
-//! Not built yet: taking a job's channel; announcing a member to its peers; sending placements;
-//! refusing a member's old certificate by its serial; and, once parts run, a member cut off from
-//! the coordinator for its grace stopping them, so that the pool placing them again at the
-//! grace's end never has a part live in two places.
+//! Not built yet: a member cut off from the coordinator for its grace stopping its parts, so that
+//! the pool placing them again at the grace's end never has a part live in two places; and the
+//! results and steps in the ledger, with the reason a job ended: they are in the coordinator's
+//! memory, and one started again runs every item of a job again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -108,14 +117,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mag_by::{
     Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
-    DoorRequest, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer, Record, TakeBack,
-    Trust,
+    DoorRequest, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer, Place, Record,
+    TakeBack, Trust, Work,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
 use crate::member::{Ended, MemberError, Notice, give_back_by, say};
-use crate::placed::Placed;
+use crate::placed::{Arrived, Deliver, Placed};
 use crate::store::{Store, hash_file};
+use crate::unit::Registry;
+use crate::work::{Context, Mailboxes, Runners};
 use crate::{Channel, TlsSender};
 use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsLink, TlsReceiver};
 
@@ -674,6 +685,10 @@ enum Event {
         request: DoorRequest,
         reply: mpsc::Sender<DoorAnswer>,
     },
+    /// A result, sent on a job's channel or made by a part on the coordinator's own devices.
+    Result(Arrived),
+    /// A step a part on the coordinator's own devices ran.
+    Stepped(Control),
 }
 
 /// A device the coordinator told its member to give back, for a take-back at the door, and the
@@ -744,13 +759,15 @@ fn answers_at(came_from: Option<SocketAddr>, port: Option<u16>) -> Option<String
 /// Says to each joined member what is placed on it ([`Placed::of`]) when it was not told yet on
 /// its channel, even if nothing is, or when that differs from what it was last told; and keeps
 /// what is placed on the coordinator's own member, `me`, for the channels other members open to
-/// it. The coordinator is announced to each member at the address that member reached it at.
-/// The blobs each part reads are `data`'s, which the coordinator holds.
+/// it and its own parts. The coordinator is announced to each member at the address that member
+/// reached it at. The blobs each part reads are `data`'s, which the coordinator holds, and each
+/// job's work is `works`'.
 fn tell(
     name: &str,
     members: &mut BTreeMap<u64, Attached>,
     pool: &Description,
     data: &BTreeMap<String, Data>,
+    works: &BTreeMap<String, Work>,
     me: &Announced,
     own: &Mutex<Placed>,
 ) {
@@ -781,8 +798,9 @@ fn tell(
             .cloned()
             .unwrap_or_default()
     };
+    let work = |job: &str| works.get(job).cloned();
     *own.lock().unwrap_or_else(|e| e.into_inner()) =
-        Placed::of(&me.member, pool, announce, reads, &me.member);
+        Placed::of(&me.member, pool, announce, reads, &me.member, work);
     for m in members.values_mut().filter(|m| m.joined.is_some()) {
         let reached = m.reached.map(|a| a.to_string());
         let placed = Placed::of(
@@ -797,6 +815,7 @@ fn tell(
             },
             reads,
             &me.member,
+            work,
         );
         if m.told.as_ref() == Some(&placed) {
             continue;
@@ -805,6 +824,7 @@ fn tell(
             jobs: placed.jobs.clone(),
             peers: placed.peers.clone(),
             blobs: placed.blobs.clone(),
+            work: placed.work.clone(),
         };
         match m.sending.as_mut().map(|s| s.send_word(&word)) {
             Some(Ok(())) => {
@@ -846,13 +866,14 @@ pub(crate) fn sharing(placed: &Placed) -> String {
 
 /// Takes channels on a thread of its own, and hands each control channel on. A channel for a job
 /// is taken or refused as what is placed on the coordinator's own member says
-/// ([`crate::placed::answer`]).
+/// ([`crate::placed::answer`]), and a result taken on it goes to `deliver`.
 fn take(
-    link: TlsLink,
+    link: Arc<TlsLink>,
     name: String,
     events: mpsc::Sender<Event>,
     own: Arc<Mutex<Placed>>,
     store: Option<Arc<Store>>,
+    deliver: Deliver,
 ) {
     thread::spawn(move || {
         let mut id = 0;
@@ -867,7 +888,9 @@ fn take(
                     }
                     hear(id, receiving, events.clone());
                 }
-                Ok(channel) => crate::placed::answer(&name, &own, store.as_ref(), channel),
+                Ok(channel) => {
+                    crate::placed::answer(&name, &own, store.as_ref(), &deliver, true, channel)
+                }
                 Err(LinkError::Io(e)) => {
                     say(&name, format_args!("takes no channel ({e})"));
                     thread::sleep(Duration::from_millis(100));
@@ -912,18 +935,52 @@ struct Keeper {
     /// The data each live job reads, as handed in at the door, its items in the ledger with the
     /// job's arrival: a coordinator that takes up the ledger reads them back.
     data: BTreeMap<String, Data>,
+    /// What has run of each live job with data.
+    runs: BTreeMap<String, Run>,
+    /// The jobs done, with their results, by job.
+    done: BTreeMap<String, Run>,
+}
+
+/// What has run of a job: its results, by the part that made each and its item, each kept by
+/// hash in the store and counted once; its parts' steps; and its pending items, the items with a
+/// result still missing, worked out when its arrangement last changed.
+#[derive(Clone, Debug, Default)]
+struct Run {
+    /// The places its pending items were worked out at.
+    places: Option<Vec<Place>>,
+    pending: Vec<u64>,
+    results: BTreeMap<(String, u64), String>,
+    /// Each part's steps: how many, and their seconds in all. A step run again counts again.
+    steps: BTreeMap<String, (u64, f64)>,
+}
+
+/// The parts of `graph` with an edge to a result: one each, as `work::order` allows.
+fn result_parts(graph: &Graph) -> Vec<String> {
+    graph
+        .edges
+        .iter()
+        .filter(|e| e.to.is_none())
+        .map(|e| e.from.clone())
+        .collect()
+}
+
+/// How many items a job's data gives each input.
+fn item_count(data: &Data) -> u64 {
+    data.inputs.first().map_or(0, |i| i.items.len() as u64)
 }
 
 /// The data a job reads, as the coordinator keeps it: each input's items, in order, and the
-/// weights handed in, each by hash; and the blobs each part reads, by the part's index in the
-/// graph: its weights, and the items of each input with an edge into it. The items are in the
-/// ledger with the job's arrival; the weights handed in are not, and a coordinator that takes up a
-/// ledger knows only that each weight the graph names was kept.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// weights handed in, each by hash; the blobs each part reads, by the part's index in the
+/// graph: its weights, and the items of each input with an edge into it; and the graph, which
+/// the members that run the job's parts are told. The items are in the ledger with the job's
+/// arrival; the weights handed in are not, and a coordinator that takes up a ledger knows only
+/// that each weight the graph names was kept.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Data {
     pub inputs: Vec<InputItems>,
     pub weights: Vec<String>,
     pub reads: Vec<Vec<Blob>>,
+    pub graph: Option<Graph>,
 }
 
 /// Takes in the data a submission hands in, as the door does before the job reaches the pool:
@@ -932,8 +989,9 @@ pub struct Data {
 ///
 /// A result kept above `trust` is refused, whatever is handed in: the coordinator could not hand
 /// it back. A submission that hands in nothing is taken as before, with no data. One that hands in
-/// anything must hand in all: items for every input, each of the input's `bytes`, and every weight
-/// the graph names either kept already or handed in. An input or a weight handed in is refused if
+/// anything must hand in all: items for every input, as many for each, each of the input's
+/// `bytes`, and every weight the graph names either kept already or handed in; and its graph must
+/// run one item at a time (`work::order`). An input or a weight handed in is refused if
 /// kept above `trust`, before it is read into the store. Files are read into the store only once
 /// every check that needs no reading has passed; a refusal after that leaves what was read there,
 /// kept by hash, which no job names.
@@ -984,6 +1042,13 @@ pub fn hand_in(
             return Err(data(format!("the input `{}` has no items", input.name)));
         }
     }
+    let counts: Vec<usize> = graph
+        .inputs
+        .iter()
+        .filter_map(|g| inputs.iter().find(|i| i.input == g.name))
+        .map(|i| i.files.len())
+        .collect();
+    crate::work::order(graph, Some(&counts)).map_err(|why| data(format!("the job {why}")))?;
     let named: Vec<&Blob> = graph.parts.iter().flat_map(|p| &p.weights).collect();
     let mut given: Vec<(&Blob, &str)> = Vec::new();
     for file in weights {
@@ -1038,6 +1103,7 @@ pub fn hand_in(
         }
     }
     kept.reads = reads_of(graph, &kept.inputs);
+    kept.graph = Some(graph.clone());
     Ok(kept)
 }
 
@@ -1086,6 +1152,7 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
                         inputs: items.clone(),
                         weights: vec![],
                         reads: reads_of(graph, items),
+                        graph: Some(graph.clone()),
                     },
                 );
             }
@@ -1134,6 +1201,164 @@ impl Keeper {
                 error,
             })?;
         Ok(Ok(record))
+    }
+
+    /// Works out again the pending items of each job whose arrangement changed since they were
+    /// last worked out: the items with a result still missing. So a part placed again after its
+    /// member was taken back or stayed gone runs those again, and nothing else.
+    fn refresh(&mut self) {
+        let described = self.pool.describe();
+        self.runs.retain(|job, _| {
+            described
+                .jobs
+                .iter()
+                .any(|held| held.arrangement.job == *job)
+        });
+        for held in &described.jobs {
+            let job = &held.arrangement.job;
+            let Some(data) = self.data.get(job) else {
+                continue;
+            };
+            let Some(graph) = &data.graph else { continue };
+            let run = self.runs.entry(job.clone()).or_default();
+            if run.places.as_ref() == Some(&held.arrangement.places) {
+                continue;
+            }
+            run.places = Some(held.arrangement.places.clone());
+            let results = result_parts(graph);
+            run.pending = (0..item_count(data))
+                .filter(|&i| {
+                    results
+                        .iter()
+                        .any(|r| !run.results.contains_key(&(r.clone(), i)))
+                })
+                .collect();
+        }
+    }
+
+    /// Each running job's work, as its members are told it.
+    fn works(&self) -> BTreeMap<String, Work> {
+        self.runs
+            .iter()
+            .filter_map(|(job, run)| {
+                let data = self.data.get(job)?;
+                Some((
+                    job.clone(),
+                    Work {
+                        graph: data.graph.clone()?,
+                        items: data.inputs.clone(),
+                        pending: run.pending.clone(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// A step `who` ran.
+    fn stepped(&mut self, who: &str, job: &str, part: &str, seconds: f64) {
+        match self.runs.get_mut(job) {
+            Some(run) => {
+                let (count, total) = run.steps.entry(part.into()).or_default();
+                *count += 1;
+                *total += seconds;
+            }
+            None => say(
+                &self.name,
+                format_args!("`{who}` says it ran a step of `{job}`, which does not run here"),
+            ),
+        }
+    }
+
+    /// Takes a result a member sent, or that a part on the coordinator's own devices made: kept
+    /// by hash in the store, and counted once, by the part that made it and its item. When the
+    /// job has every result of every item, it is done: it ends, its end written to the ledger,
+    /// and its results are kept.
+    fn result(&mut self, arrived: Arrived) -> Result<(), MemberError> {
+        let Arrived {
+            job,
+            peer,
+            tensor,
+            bytes,
+        } = arrived;
+        let (from, item) = (tensor.from, tensor.step);
+        let (Some(run), Some(data), Some(store)) = (
+            self.runs.get_mut(&job),
+            self.data.get(&job),
+            self.store.as_ref(),
+        ) else {
+            say(
+                &self.name,
+                format_args!(
+                    "takes no result of `{from}` for item {item} of `{job}` from `{peer}`: the \
+                     job does not run here"
+                ),
+            );
+            return Ok(());
+        };
+        if run.results.contains_key(&(from.clone(), item)) {
+            say(
+                &self.name,
+                format_args!(
+                    "has the result of `{from}` for item {item} of `{job}` already: the one \
+                     `{peer}` sent again is not counted again"
+                ),
+            );
+            return Ok(());
+        }
+        let hash = match store.put(&mut &bytes[..]) {
+            Ok((_, hash, _)) => hash,
+            Err(e) => {
+                say(
+                    &self.name,
+                    format_args!(
+                        "did not keep the result of `{from}` for item {item} of `{job}` ({e})"
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        run.results.insert((from.clone(), item), hash);
+        let graph = data.graph.as_ref().expect("a job that runs has its graph");
+        let wanted = result_parts(graph).len() as u64 * item_count(data);
+        let have = run.results.len() as u64;
+        say(
+            &self.name,
+            format_args!(
+                "takes the result of `{from}` for item {item} of `{job}` from `{peer}`: {have} \
+                 of {wanted}"
+            ),
+        );
+        if have < wanted {
+            return Ok(());
+        }
+        let steps = run
+            .steps
+            .iter()
+            .map(|(part, (count, total))| {
+                format!(
+                    "`{part}` {count} steps, {:.3} ms each",
+                    1e3 * total / (*count).max(1) as f64
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        match self.take(Change::End { job: job.clone() })? {
+            Ok(_) => say(
+                &self.name,
+                format_args!(
+                    "`{job}` is done, its {wanted} results in ({steps}): it ends, written"
+                ),
+            ),
+            Err(e) => say(
+                &self.name,
+                format_args!("`{job}` is done, and the pool refused its end ({e})"),
+            ),
+        }
+        if let Some(run) = self.runs.remove(&job) {
+            self.done.insert(job.clone(), run);
+        }
+        self.data.remove(&job);
+        Ok(())
     }
 
     /// The answer to a request at the door, once what it changes is in the ledger; for a
@@ -1435,6 +1660,8 @@ pub(crate) fn run(
         trust: me.trust,
         store,
         data: BTreeMap::new(),
+        runs: BTreeMap::new(),
+        done: BTreeMap::new(),
     };
     // The data of each job it holds, as the ledger it took up recorded it.
     keeper.data = data_of(keeper.pool.ledger());
@@ -1512,12 +1739,45 @@ pub(crate) fn run(
         trust: me.trust,
     };
     let own = Arc::new(Mutex::new(Placed::default()));
+    let link = Arc::new(link);
+    // A result goes to this thread; what an edge carries to a part on its own devices, to the
+    // part.
+    let mailboxes: Mailboxes = Arc::default();
+    let deliver: Deliver = {
+        let (events, mailboxes) = (events_tx.clone(), mailboxes.clone());
+        Arc::new(move |arrived: Arrived| {
+            if arrived.tensor.to.is_none() {
+                let _ = events.send(Event::Result(arrived));
+            } else {
+                crate::work::post(&mailboxes, arrived);
+            }
+        })
+    };
+    // The parts placed on its own devices, run as any member runs them, if it keeps blobs.
+    let mut runners = keeper.store.clone().map(|store| {
+        let events = events_tx.clone();
+        Runners::new(Context {
+            name: name.clone(),
+            coordinator: name.clone(),
+            link: link.clone(),
+            peers: start.peers.clone(),
+            store,
+            registry: Arc::new(Registry::builtin()),
+            placed: own.clone(),
+            mailboxes,
+            deliver: deliver.clone(),
+            stepped: Arc::new(move |word| {
+                let _ = events.send(Event::Stepped(word));
+            }),
+        })
+    });
     take(
         link,
         name.clone(),
         events_tx,
         own.clone(),
         keeper.store.clone(),
+        deliver,
     );
 
     let mut members: BTreeMap<u64, Attached> = BTreeMap::new();
@@ -1526,14 +1786,20 @@ pub(crate) fn run(
     // ledger, so that one started again on it refuses them too.
     let mut ended = ended_of(keeper.pool.ledger());
     loop {
+        keeper.refresh();
         tell(
             &name,
             &mut members,
             &keeper.pool.describe(),
             &keeper.data,
+            &keeper.works(),
             &me_announced,
             &own,
         );
+        if let Some(runners) = runners.as_mut() {
+            let now = own.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            runners.update(&now);
+        }
         // The next event, or the first deadline: of a device being given back, or of a member's
         // grace.
         let first = giving
@@ -1583,6 +1849,9 @@ pub(crate) fn run(
         match event {
             Event::Notice => {
                 say(&name, "has its notice: records its own devices' leave");
+                if let Some(runners) = runners.as_mut() {
+                    runners.stop_all();
+                }
                 keeper.record(leaves(&mine))?;
                 return Ok(Ended::Coordinator);
             }
@@ -1779,9 +2048,12 @@ pub(crate) fn run(
                     reply,
                 };
                 let Some((&id, m)) = holder else {
-                    // Its own: nothing runs on it, so it stops offering it at once, and does not
-                    // record its leave again on its notice.
+                    // Its own: its parts there stop at their step boundary, and it stops offering
+                    // it, and does not record its leave again on its notice.
                     let own = mine.contains(&device);
+                    if let Some(runners) = runners.as_mut().filter(|_| own) {
+                        runners.stop_on(&device);
+                    }
                     mine.retain(|d| d != &device);
                     if own {
                         say(&name, format_args!("gives its own {device} back"));
@@ -1853,6 +2125,24 @@ pub(crate) fn run(
                     ),
                 }
             }
+            Event::Said {
+                id,
+                word:
+                    Control::Stepped {
+                        job, part, seconds, ..
+                    },
+            } => {
+                let who = members
+                    .get(&id)
+                    .map(|m| m.peer.member.clone())
+                    .unwrap_or_default();
+                keeper.stepped(&who, &job, &part, seconds);
+            }
+            Event::Stepped(Control::Stepped {
+                job, part, seconds, ..
+            }) => keeper.stepped(&name, &job, &part, seconds),
+            Event::Stepped(_) => {}
+            Event::Result(arrived) => keeper.result(arrived)?,
             Event::Said {
                 id,
                 word: word @ (Control::GiveBack { .. } | Control::Joined | Control::Placed { .. }),
@@ -2108,6 +2398,7 @@ mod tests {
                     },
                     vec![],
                 ],
+                graph: Some(g.clone()),
             }
         );
         for h in [hash(b"aaaaaaaa"), hash(b"bbbbbbbb"), hash(b"weights")] {

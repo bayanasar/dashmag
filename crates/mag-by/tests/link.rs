@@ -2,7 +2,7 @@
 
 use mag_by::{
     Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Fetch, Graph, Holding,
-    Member, Offer, Open, Place, Refusal, Tensor, Tolerance, Trust, WIRE_VERSION,
+    InputItems, Member, Offer, Open, Place, Refusal, Tensor, Tolerance, Trust, WIRE_VERSION, Work,
 };
 use serde_json::{Value, json};
 
@@ -259,6 +259,7 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
             holder: "server".into(),
             reader: "laptop".into(),
         }],
+        work: vec![],
     };
     let written = json!({ "placed": {
         "jobs": [{ "job": "label", "places": [
@@ -271,7 +272,8 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
             { "member": "phone", "serial": "77", "trust": "outside" }
         ],
         "blobs": [{ "job": "label", "hash": "sha256:00", "bytes": 4096, "keep": "site",
-                    "holder": "server", "reader": "laptop" }]
+                    "holder": "server", "reader": "laptop" }],
+        "work": []
     } });
     round_trip(&placed, written.clone());
     // Nothing placed, and no one to share it with: said too, when the last job leaves.
@@ -280,29 +282,85 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
             jobs: vec![],
             peers: vec![],
             blobs: vec![],
+            work: vec![],
         },
-        json!({ "placed": { "jobs": [], "peers": [], "blobs": [] } }),
+        json!({ "placed": { "jobs": [], "peers": [], "blobs": [], "work": [] } }),
     );
     for bad in [
-        json!({ "placed": { "jobs": [], "peers": [] } }),
-        json!({ "placed": { "jobs": [], "blobs": [] } }),
-        json!({ "placed": { "jobs": [], "peers": [{ "member": "server" }], "blobs": [] } }),
+        json!({ "placed": { "jobs": [], "peers": [], "work": [] } }),
+        json!({ "placed": { "jobs": [], "blobs": [], "work": [] } }),
+        json!({ "placed": { "jobs": [], "peers": [], "blobs": [] } }),
+        json!({ "placed": { "jobs": [], "peers": [{ "member": "server" }], "blobs": [], "work": [] } }),
         json!({ "placed": { "jobs": [], "blobs": [], "peers": [
             { "member": "server", "address": null, "serial": "4f0a", "trust": "owner" }
-        ] } }),
+        ], "work": [] } }),
         json!({ "placed": { "jobs": [], "blobs": [], "peers": [
             { "member": "server", "serial": "4f0a" }
-        ] } }),
+        ], "work": [] } }),
         json!({ "placed": { "jobs": [], "blobs": [], "peers": [
             { "member": "server", "serial": "4f0a", "trust": "owner", "keep": "owner" }
-        ] } }),
+        ], "work": [] } }),
         json!({ "placed": { "jobs": [], "peers": [], "blobs": [
             { "job": "label", "hash": "sha256:00", "bytes": 1, "keep": "site", "holder": "server" }
-        ] } }),
+        ], "work": [] } }),
     ] {
         assert!(
             serde_json::from_value::<Control>(bad.clone()).is_err(),
             "{bad}"
         );
     }
+}
+
+#[test]
+fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
+    let graph = json!({
+        "job": { "name": "tally", "priority": 1, "need": {} },
+        "inputs": [{ "name": "numbers", "bytes": 16, "keep": "site" }],
+        "parts": [
+            { "name": "halves", "unit": { "name": "split", "version": 1 }, "mark": "atomic",
+              "step": "item", "memory_bytes": 1024, "weights": [], "tolerance": "exact" },
+            { "name": "total", "unit": { "name": "sum", "version": 1 }, "mark": "atomic",
+              "step": "item", "memory_bytes": 1024, "weights": [], "tolerance": "exact" }
+        ],
+        "chains": [],
+        "edges": [
+            { "from": "numbers", "to": "halves", "dtype": "f32", "bytes": 16 },
+            { "from": "halves", "to": "total", "dtype": "f32", "bytes": 16 },
+            { "from": "total", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let work = Work {
+        graph: serde_json::from_value::<Graph>(graph.clone()).unwrap(),
+        items: vec![InputItems {
+            input: "numbers".into(),
+            items: vec!["sha256:01".into(), "sha256:02".into(), "sha256:03".into()],
+        }],
+        pending: vec![1, 2],
+    };
+    let written = json!({
+        "graph": graph,
+        "items": [{ "input": "numbers", "items": ["sha256:01", "sha256:02", "sha256:03"] }],
+        "pending": [1, 2]
+    });
+    round_trip(&work, written.clone());
+    for missing in ["graph", "items", "pending"] {
+        let mut bad = written.clone();
+        bad.as_object_mut().unwrap().remove(missing);
+        assert!(serde_json::from_value::<Work>(bad).is_err(), "{missing}");
+    }
+    round_trip(
+        &Control::Stepped {
+            job: "tally".into(),
+            part: "total".into(),
+            item: 2,
+            seconds: 0.25,
+        },
+        json!({ "stepped": { "job": "tally", "part": "total", "item": 2, "seconds": 0.25 } }),
+    );
+    assert!(
+        serde_json::from_value::<Control>(
+            json!({ "stepped": { "job": "tally", "part": "total", "seconds": 0.25 } })
+        )
+        .is_err()
+    );
 }

@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "graph")]
 use crate::graph::present;
-use crate::{Arrangement, DeviceId, Dtype, Member, Offer, Trust};
+use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trust};
 
 /// The version of the words members send each other on a link. Its own, apart from each file's
 /// version and from the crate's.
@@ -67,9 +67,9 @@ pub struct Tensor {
 }
 
 /// The words on a member's control channel to the coordinator ([`CONTROL`]): the member's,
-/// [`Control::Join`], [`Control::Leave`] and [`Control::GaveBack`], and the coordinator's,
-/// [`Control::Joined`], [`Control::Placed`] and [`Control::GiveBack`]. Each end takes only the
-/// other's.
+/// [`Control::Join`], [`Control::Leave`], [`Control::GaveBack`] and [`Control::Stepped`], and the
+/// coordinator's, [`Control::Joined`], [`Control::Placed`] and [`Control::GiveBack`]. Each end
+/// takes only the other's.
 ///
 /// When its lease begins, a member dials the coordinator and joins; the host tells the
 /// coordinator nothing. The coordinator says [`Control::Joined`] once the join is in its ledger;
@@ -138,11 +138,49 @@ pub enum Control {
     /// holder, and the blobs this member holds that another member's parts read, each with its
     /// reader: the reader fetches each from the holder on the job's channel, and the holder gives
     /// it only to a reader that `blobs` names, announced at the blob's `keep` or above.
+    ///
+    /// `work` is each of these jobs' work, for a job whose data the coordinator holds: what a
+    /// member needs to run the parts placed on it, and, for the coordinator's own member, to take
+    /// the job's results.
     Placed {
         jobs: Vec<Arrangement>,
         peers: Vec<Announced>,
         blobs: Vec<Holding>,
+        work: Vec<Work>,
     },
+    /// The member's word: a part placed on it ran one step, on the item `item` (counted from 0),
+    /// in `seconds`, from its inputs being there to its outputs being made. What the pool measures
+    /// a part's rate by.
+    Stepped {
+        job: String,
+        part: String,
+        item: u64,
+        seconds: f64,
+    },
+}
+
+/// A job's work, as the members holding its parts run it: its graph, each input's items in order,
+/// and the items still to run.
+///
+/// A step is one item: item `i` of each input, through each part in the order of its edges, to
+/// the job's results for item `i`. Each part runs on the member holding it, on its first device
+/// if it has copies, and works through `pending` in order; what an edge carries goes to the
+/// member holding the part it enters, on the job's channel ([`Tensor`], its `step` the item),
+/// or within the member if that is itself, and a result to the coordinator. `pending` is the
+/// items with a result still missing, when the job's arrangement last changed: a part placed
+/// again runs those again, and a result is counted once, by job, part and item.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Work {
+    pub graph: Graph,
+    /// Each input's items, by hash, in order: every input has as many.
+    pub items: Vec<InputItems>,
+    /// The items still to run, in order, each counted from 0.
+    pub pending: Vec<u64>,
 }
 
 /// The words on a job's channel by which a member whose part reads a blob fetches it from the

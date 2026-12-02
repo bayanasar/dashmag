@@ -51,7 +51,9 @@
 //! version the graph gives, each made with its part's weights and run one item at a time. The
 //! built-in ones are `split` and `sum`. And the blobs a member keeps by hash ([`store`]), each
 //! checked against its SHA-256 before it is kept, which a member fetches from the member holding
-//! each on the job's channel. Running the parts placed on a member is not built yet.
+//! each on the job's channel. And running the parts placed on a member (the `work` module): one item at a
+//! time, what an edge carries sent on the job's channel to the member running the part it
+//! enters, and each result to the coordinator, which counts it once.
 
 pub mod coordinator;
 pub mod door;
@@ -64,6 +66,7 @@ pub mod placed;
 pub mod store;
 mod tls;
 pub mod unit;
+mod work;
 
 use std::fmt;
 use std::io;

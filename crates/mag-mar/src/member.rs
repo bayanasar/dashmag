@@ -21,8 +21,9 @@
 //!    them. A join the coordinator refuses for good, closing the channel without `Joined`, it
 //!    does not make again: it stays out of the pool until its lease ends.
 //! 5. When the coordinator tells it to give a device back (`mag_by::Control::GiveBack`), the
-//!    host having taken a device back by need at the door, it stops offering that device at
-//!    once, since no part runs on it yet, and says it has (`mag_by::Control::GaveBack`). It keeps
+//!    host having taken a device back by need at the door, it stops its parts on that device at
+//!    their next step boundary, stops offering it, and says it has (`mag_by::Control::GaveBack`).
+//!    It keeps
 //!    its other devices and its lease: a member whose last device is taken stays a member with
 //!    none until the host ends its lease, which is the host's to do by name.
 //! 6. The coordinator tells it what is placed on it after each join, even if nothing is, and
@@ -30,9 +31,15 @@
 //!    the members that hold that job's other parts, where they answer and the certificate each
 //!    joined on. So a member that joins again keeps nothing of a job ended while it was away. A
 //!    channel another member opens to it for a job is taken only as that says
-//!    ([`crate::placed`]); no part runs yet, so one taken is closed at once. What it was told
-//!    stands while the coordinator cannot be reached.
-//! 7. On notice, SIGTERM from the host ([`Notice`]), it says `mag_by::Control::Leave`, closes its
+//!    ([`crate::placed`]), and on it the other member fetches blobs or sends what an edge
+//!    carries, each only as that allows. What it was told stands while the coordinator cannot be
+//!    reached.
+//! 7. It runs the parts placed on it (the `work` module), one item at a time, through the items
+//!    the coordinator says are pending, and says each step's time (`mag_by::Control::Stepped`).
+//!    When what it is told of a job changes, its parts there stop at their step boundary and run
+//!    again on the items pending then.
+//! 8. On notice, SIGTERM from the host ([`Notice`]), it stops its parts at their step boundary,
+//!    says `mag_by::Control::Leave`, closes its
 //!    way of the control channel, and waits for the coordinator to close the other way, the sign
 //!    that the leaving is recorded. Then it returns, and the program exits 0. It dials no more.
 //!
@@ -40,16 +47,15 @@
 //! ([`crate::coordinator`]), which takes the other members' joins and leaves into the pool and its
 //! ledger, until its own notice.
 //!
-//! The member's `give_back_seconds` bound step 7 whatever any peer does. The notice sets a
+//! The member's `give_back_seconds` bound step 8 whatever any peer does. The notice sets a
 //! deadline on a thread of its own, at a tenth of them before their end and never more than 1 s
 //! before it ([`deadline`]), and at that deadline the process exits 0, wherever [`run`] is
 //! waiting: on a coordinator that stopped answering, on a dial, on anything. A link's keepalive
 //! cannot promise this, since TCP does not probe while data is unacknowledged.
 //!
-//! Not built yet: running the parts placed on it, opening channels to other members for their
-//! jobs and carrying tensors on them, giving back with the parts' state, reporting what it
-//! measured while the coordinator was gone, and stopping its parts once it has been cut off from
-//! the coordinator for as long as the coordinator keeps its devices for it.
+//! Not built yet: giving back with the parts' state, reporting what it measured while the
+//! coordinator was gone, and stopping its parts once it has been cut off from the coordinator for
+//! as long as the coordinator keeps its devices for it.
 
 use std::fmt;
 use std::io;
@@ -345,6 +351,8 @@ enum Event {
     Heard(Control),
     /// The control channel ended, as its receiving half found it.
     Ended(LinkError),
+    /// A step a part here ran, to be said to the coordinator.
+    Stepped(Control),
 }
 
 pub(crate) fn say(member: &str, what: impl fmt::Display) {
@@ -516,8 +524,38 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         None => None,
     };
     let fetching = crate::fetch::Fetching::default();
+    // What other members send this member's parts waits in each job's mailbox until they take it.
+    let mailboxes: crate::work::Mailboxes = Arc::default();
+    let deliver: crate::placed::Deliver = {
+        let mailboxes = mailboxes.clone();
+        Arc::new(move |arrived| crate::work::post(&mailboxes, arrived))
+    };
+    // The parts placed here: run if it keeps blobs, which their inputs and weights are.
+    let mut runners = store.clone().map(|store| {
+        let events = events_tx.clone();
+        crate::work::Runners::new(crate::work::Context {
+            name: name.clone(),
+            coordinator: start.coordinator.clone(),
+            link: link.clone(),
+            peers: start.peers.clone(),
+            store,
+            registry: Arc::new(crate::unit::Registry::builtin()),
+            placed: placed.clone(),
+            mailboxes,
+            deliver: deliver.clone(),
+            stepped: Arc::new(move |word| {
+                let _ = events.send(Event::Stepped(word));
+            }),
+        })
+    });
     if answers_at.is_some() {
-        crate::placed::serve(link.clone(), name.clone(), placed.clone(), store.clone());
+        crate::placed::serve(
+            link.clone(),
+            name.clone(),
+            placed.clone(),
+            store.clone(),
+            deliver,
+        );
     }
     let redial = |wait| {
         dial(
@@ -538,6 +576,14 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         match next() {
             Event::Notice => {
                 say(&name, "has its notice: giving its devices back");
+                if let Some(n) = runners.as_mut().map(crate::work::Runners::stop_all)
+                    && n > 0
+                {
+                    say(
+                        &name,
+                        format_args!("stopped its parts of {n} jobs at their step boundary"),
+                    );
+                }
                 break;
             }
             Event::Dialled(channel) => {
@@ -590,8 +636,25 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     );
                     continue;
                 }
-                // No part runs on it yet: it is given back by offering it no longer, at once,
-                // well within the deadline and this member's own time to give back.
+                // Its parts there stop at their step boundary; then it is given back by offering it
+                // no longer. The step in flight finishes, and is counted once.
+                let stopped = runners
+                    .as_mut()
+                    .map(|r| r.stop_on(&device))
+                    .unwrap_or_default();
+                if !stopped.is_empty() {
+                    say(
+                        &name,
+                        format_args!(
+                            "stopped its parts on {device} at their step boundary: {}",
+                            stopped
+                                .iter()
+                                .map(|j| format!("`{j}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
+                }
                 offers.retain(|o| o.device != device);
                 let within = deadline_seconds.min(me.give_back_seconds);
                 let said = match control.as_mut() {
@@ -617,8 +680,18 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     );
                 }
             }
-            Event::Heard(Control::Placed { jobs, peers, blobs }) => {
-                let now = crate::placed::Placed { jobs, peers, blobs };
+            Event::Heard(Control::Placed {
+                jobs,
+                peers,
+                blobs,
+                work,
+            }) => {
+                let now = crate::placed::Placed {
+                    jobs,
+                    peers,
+                    blobs,
+                    work,
+                };
                 say(
                     &name,
                     format_args!(
@@ -638,7 +711,21 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     ),
                     None => {}
                 }
-                *placed.lock().unwrap_or_else(|e| e.into_inner()) = now;
+                *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
+                match runners.as_mut() {
+                    Some(runners) => runners.update(&now),
+                    None if !now.work.is_empty() => say(
+                        &name,
+                        "keeps no blobs, its start file naming no state directory: it runs no \
+                         part",
+                    ),
+                    None => {}
+                }
+            }
+            Event::Stepped(word) => {
+                if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(&word)) {
+                    say(&name, format_args!("a step's time was not said ({e})"));
+                }
             }
             Event::Heard(word) => say(
                 &name,
@@ -707,7 +794,7 @@ fn leave<S: Sender>(name: &str, mut sending: S, mut next: impl FnMut() -> Event)
                 );
                 return Ended::Unheard(e);
             }
-            Event::Dialled(_) | Event::Heard(_) | Event::Notice => {}
+            Event::Dialled(_) | Event::Heard(_) | Event::Notice | Event::Stepped(_) => {}
         }
     }
 }
