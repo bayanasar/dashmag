@@ -6,7 +6,7 @@ mod common;
 use std::time::Instant;
 
 use common::*;
-use mag_by::{Backend, Change, Event, Mark, Place, Removal};
+use mag_by::{Backend, Change, Event, Mark, Need, Pin, Place, Removal};
 use mag_mortar::{ChangeError, Pool};
 
 #[test]
@@ -307,4 +307,58 @@ fn a_job_placed_on_a_device_whose_offer_no_longer_holds_it_is_placed_again() {
         pool.arrangement("second").unwrap().places,
         [Place::On(device("a", 0))]
     );
+}
+
+#[test]
+fn a_job_an_offer_slows_below_its_need_on_another_members_device_is_placed_again() {
+    // `b/0` has never run `u`: its cost is estimated as the slowest measured, `a/0`'s 0.1 s, so
+    // the job pinned to `b` runs 10 steps a second, above the 5 it needs.
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.1)]),
+            offer(device("b", 0), Backend::Rocm, 16, &[]),
+        ],
+    );
+    let mut steady = job(
+        "steady",
+        1,
+        vec![],
+        vec![pinned(
+            part("p", "u", Mark::Atomic, 4),
+            Pin::Member("b".into()),
+        )],
+        vec![],
+    );
+    steady.job.need = Need {
+        rate_per_second: Some(5.0),
+        deadline_seconds: None,
+    };
+    pool.submit(steady, Stamp::default(), 0.0).unwrap();
+    assert_eq!(
+        pool.arrangement("steady").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    // `c` joins having measured `u` at 0.5 s: `b/0`'s estimate is now 2 steps a second. The job
+    // is on no device of `c`'s, and is taken off its own to wait.
+    pool.join(
+        Some(member("c", Owner)),
+        offer(device("c", 0), Backend::Cuda, 16, &[("u", 0.5)]),
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(pool.arrangement("steady").unwrap().places, [Place::Waiting]);
+    // So it holds no later job back.
+    let other = job(
+        "other",
+        1,
+        vec![],
+        vec![part("p", "u", Mark::Atomic, 4)],
+        vec![],
+    );
+    pool.submit(other, Stamp::default(), 2.0).unwrap();
+    assert!(matches!(
+        pool.arrangement("other").unwrap().places[..],
+        [Place::On(_)]
+    ));
 }
