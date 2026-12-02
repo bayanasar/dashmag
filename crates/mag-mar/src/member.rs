@@ -702,12 +702,11 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                 blobs,
                 work,
             }) => {
-                let mut now = crate::placed::Placed {
+                let now = crate::placed::Placed {
                     jobs,
                     peers,
                     blobs,
                     work,
-                    ..Default::default()
                 };
                 say(
                     &name,
@@ -728,13 +727,7 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     ),
                     None => {}
                 }
-                {
-                    // Counted against what it was told before, and in its place at once, under
-                    // one lock: a tensor taken from now on is the new work's.
-                    let mut placed = placed.lock().unwrap_or_else(|e| e.into_inner());
-                    now.follow(&placed);
-                    *placed = now.clone();
-                }
+                *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
                 match runners.as_mut() {
                     Some(runners) => runners.update(&now),
                     None if !now.work.is_empty() => say(

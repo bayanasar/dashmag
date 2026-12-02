@@ -176,6 +176,10 @@ pub enum Control {
 )]
 #[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
 pub struct Work {
+    /// Which submission of the job this is: the place of its `submit` among the coordinator's
+    /// ledger's entries. A job submitted again under a name is another submission, and what was
+    /// sent for the one is not taken for the other.
+    pub submission: u64,
     pub graph: Graph,
     /// Each input's items, by hash, in order: every input has as many.
     pub items: Vec<InputItems>,

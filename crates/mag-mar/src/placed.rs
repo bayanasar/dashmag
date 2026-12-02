@@ -20,7 +20,6 @@
 //! ([`Placed::may_send`]), as a holder gives a blob only to a reader announced at the blob's: both
 //! are [`Placed::trusted`].
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -47,12 +46,6 @@ pub struct Placed {
     /// The blobs its parts read that `holder` holds, and those it holds that others' parts read.
     pub blobs: Vec<Holding>,
     pub work: Vec<Work>,
-    /// This member's own count of each job's work, by job ([`Placed::follow`]): a job of a name
-    /// submitted again is counted anew, so that what was sent for the one is not taken for the
-    /// other. Not on the wire.
-    pub(crate) generations: BTreeMap<String, u64>,
-    /// The last count given.
-    pub(crate) last_generation: u64,
 }
 
 impl Placed {
@@ -131,36 +124,12 @@ impl Placed {
             peers,
             blobs,
             work,
-            ..Placed::default()
         }
     }
 
-    /// Counts each job's work as it follows `before`, what this member was told last: the work of
-    /// a job placed again, on the same graph and items, keeps its count; another job's, of a new
-    /// name or of one already held, takes the next.
-    pub(crate) fn follow(&mut self, before: &Placed) {
-        self.last_generation = before.last_generation;
-        self.generations.clear();
-        for work in &self.work {
-            let job = &work.graph.job.name;
-            let kept = before
-                .work(job)
-                .filter(|old| same_job(old, work))
-                .and_then(|_| before.generations.get(job));
-            let generation = match kept {
-                Some(&generation) => generation,
-                None => {
-                    self.last_generation += 1;
-                    self.last_generation
-                }
-            };
-            self.generations.insert(job.clone(), generation);
-        }
-    }
-
-    /// The count of `job`'s work here ([`Placed::follow`]); 0 if it has none.
-    pub(crate) fn generation(&self, job: &str) -> u64 {
-        self.generations.get(job).copied().unwrap_or(0)
+    /// Which submission of `job` its work here is for ([`Work::submission`]), if it has work here.
+    pub(crate) fn submission(&self, job: &str) -> Option<u64> {
+        self.work(job).map(|w| w.submission)
     }
 
     /// Whether `peer` may open a channel for `job` to this member: the job is placed here, the
@@ -417,17 +386,11 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// read.
 pub(crate) struct Arrived {
     pub job: String,
-    /// The count of the job's work it was taken for ([`Placed::follow`]).
-    pub generation: u64,
+    /// Which submission of the job it was taken for ([`Work::submission`]).
+    pub submission: u64,
     pub peer: String,
     pub tensor: Tensor,
     pub bytes: Vec<u8>,
-}
-
-/// Whether `a` and `b` are the work of one job, placed again with other items pending, rather than
-/// of two jobs of one name: one graph, on the same items.
-pub(crate) fn same_job(a: &Work, b: &Work) -> bool {
-    a.graph == b.graph && a.items == b.items
 }
 
 /// What a member does with a tensor it takes: hands it to the part it enters, or, on the
@@ -524,13 +487,13 @@ fn serve_channel(
             Ok(other) => format!("said {other:?}, where it may only ask for blobs"),
             Err(_) => match serde_json::from_slice::<Tensor>(&incoming.header) {
                 Ok(tensor) => {
-                    // Taken for the work it was allowed by: if the job's work changes while its
-                    // bytes are read, it goes to the old work's mailbox, not the new one's.
+                    // Taken for the submission it was allowed by: if the job's work changes while
+                    // its bytes are read, it goes to the old submission's mailbox.
                     let may = || {
                         let placed = placed.lock().unwrap_or_else(|e| e.into_inner());
                         placed
                             .may_receive(name, &peer.member, &job, &tensor, results)
-                            .map(|_| placed.generation(&job))
+                            .map(|_| placed.submission(&job).unwrap_or_default())
                     };
                     // The coordinator tells the members of a change one after another: the
                     // sender may have been told before this member was.
@@ -540,11 +503,11 @@ fn serve_channel(
                         thread::sleep(Duration::from_millis(50));
                         allowed = may();
                     }
-                    let allowed = allowed.and_then(|generation| {
+                    let allowed = allowed.and_then(|submission| {
                         usize::try_from(incoming.body)
                             .ok()
                             .filter(|_| incoming.body == tensor.bytes)
-                            .map(|length| (length, generation))
+                            .map(|length| (length, submission))
                             .ok_or_else(|| {
                                 format!(
                                     "its body has {} bytes, and it says {}",
@@ -553,14 +516,14 @@ fn serve_channel(
                             })
                     });
                     match allowed {
-                        Ok((length, generation)) => {
+                        Ok((length, submission)) => {
                             let mut bytes = vec![0; length];
                             if let Err(e) = channel.read_body(&mut bytes) {
                                 return ended(e);
                             }
                             deliver(Arrived {
                                 job: job.clone(),
-                                generation,
+                                submission,
                                 peer: peer.member.clone(),
                                 tensor,
                                 bytes,
@@ -920,6 +883,7 @@ mod tests {
             ]
         });
         Work {
+            submission: 0,
             graph: serde_json::from_value(graph).unwrap(),
             items: vec![mag_by::InputItems {
                 input: "numbers".into(),

@@ -118,8 +118,8 @@ pub(crate) fn element_bytes(dtype: Dtype) -> u64 {
 /// it comes from, the part it enters and its item.
 #[derive(Default)]
 pub(crate) struct Mailbox {
-    /// The count of the job's work it holds tensors for ([`Placed::follow`]).
-    generation: u64,
+    /// Which submission of the job it holds tensors for ([`Work::submission`]).
+    submission: u64,
     values: Mutex<BTreeMap<(String, String, u64), HostTensor>>,
     ready: Condvar,
 }
@@ -152,26 +152,23 @@ impl Mailbox {
     }
 }
 
-/// Each job's mailbox on this member, by job: one for the latest count of its work.
-pub(crate) type Mailboxes = Arc<Mutex<BTreeMap<String, Arc<Mailbox>>>>;
+/// Each job's mailbox on this member, by job and submission ([`Work::submission`]): what was sent
+/// for one submission of a name is never taken for another.
+pub(crate) type Mailboxes = Arc<Mutex<BTreeMap<(String, u64), Arc<Mailbox>>>>;
 
-/// The mailbox of `job`'s work counted `generation`: the one held, or a new one in place of one
-/// for an earlier count, whose tensors were sent for another job of the name. None for an earlier
-/// count than the one held: what comes for it is taken by no runner.
-fn mailbox_for(mailboxes: &Mailboxes, job: &str, generation: u64) -> Option<Arc<Mailbox>> {
-    let mut mailboxes = mailboxes.lock().unwrap_or_else(|e| e.into_inner());
-    match mailboxes.get(job) {
-        Some(held) if held.generation == generation => Some(held.clone()),
-        Some(held) if held.generation > generation => None,
-        _ => {
-            let fresh = Arc::new(Mailbox {
-                generation,
+/// The mailbox of `job`'s submission `submission`, made if there is none.
+fn mailbox_for(mailboxes: &Mailboxes, job: &str, submission: u64) -> Arc<Mailbox> {
+    mailboxes
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((job.into(), submission))
+        .or_insert_with(|| {
+            Arc::new(Mailbox {
+                submission,
                 ..Mailbox::default()
-            });
-            mailboxes.insert(job.into(), fresh.clone());
-            Some(fresh)
-        }
-    }
+            })
+        })
+        .clone()
 }
 
 /// Puts a tensor sent to a part on this member in its job's mailbox. A result it is not: a member
@@ -179,15 +176,13 @@ fn mailbox_for(mailboxes: &Mailboxes, job: &str, generation: u64) -> Option<Arc<
 pub(crate) fn post(mailboxes: &Mailboxes, arrived: Arrived) {
     let Arrived {
         job,
-        generation,
+        submission,
         tensor,
         bytes,
         ..
     } = arrived;
     let Some(to) = tensor.to else { return };
-    let Some(mailbox) = mailbox_for(mailboxes, &job, generation) else {
-        return;
-    };
+    let mailbox = mailbox_for(mailboxes, &job, submission);
     let value = HostTensor {
         dtype: tensor.dtype,
         shape: tensor.shape,
@@ -295,17 +290,13 @@ impl Runners {
             .mailboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|job, _| placed.arrangement(job).is_some());
+            .retain(|(job, submission), _| placed.submission(job) == Some(*submission));
         for (job, (work, places)) in now {
             if self.running.contains_key(&job) {
                 continue;
             }
             let stop = Arc::new(AtomicBool::new(false));
-            // The mailbox of this count of the job's work: another job's of the name is left.
-            let Some(mailbox) = mailbox_for(&self.context.mailboxes, &job, placed.generation(&job))
-            else {
-                continue;
-            };
+            let mailbox = mailbox_for(&self.context.mailboxes, &job, work.submission);
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let thread = Some(thread::spawn(move || run(&context, &w, &mailbox, &s)));
             self.running.insert(
@@ -540,12 +531,12 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
                     shape: value.shape,
                     bytes: edge.bytes,
                 };
-                let generation = mailbox.generation;
+                let submission = mailbox.submission;
                 if !send(
                     context,
                     stop,
                     &mut outgoing,
-                    (job, generation),
+                    (job, submission),
                     k,
                     tensor,
                     value.bytes,
@@ -611,7 +602,7 @@ fn send(
     context: &Context,
     stop: &AtomicBool,
     outgoing: &mut BTreeMap<String, TlsChannel>,
-    (job, generation): (&str, u64),
+    (job, submission): (&str, u64),
     edge: usize,
     tensor: Tensor,
     bytes: Vec<u8>,
@@ -621,9 +612,9 @@ fn send(
     loop {
         let to = {
             let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
-            // The job's work now another job's of the name: what this runner made is not for it,
-            // nor may it be sent as that job's edges allow.
-            if placed.generation(job) != generation {
+            // The job's work now another submission's: what this runner made is not for it, nor
+            // may it be sent as that submission's edges allow.
+            if placed.submission(job) != Some(submission) {
                 return false;
             }
             placed
@@ -639,7 +630,7 @@ fn send(
             Ok((to, _)) if to == me => {
                 (context.deliver)(Arrived {
                     job: job.into(),
-                    generation,
+                    submission,
                     peer: me.into(),
                     tensor,
                     bytes,
@@ -756,53 +747,11 @@ mod tests {
     }
 
     #[test]
-    fn work_placed_again_keeps_its_count_and_another_jobs_of_the_name_takes_the_next() {
-        let work = Work {
-            graph: graph(&[("numbers", Some("a")), ("a", None)]),
-            items: vec![mag_by::InputItems {
-                input: "numbers".into(),
-                items: vec!["h0".into(), "h1".into()],
-            }],
-            pending: vec![0, 1],
-        };
-        let told = |work: Vec<Work>, before: &Placed| {
-            let mut now = Placed {
-                work,
-                ..Placed::default()
-            };
-            now.follow(before);
-            now
-        };
-        let first = told(vec![work.clone()], &Placed::default());
-        assert_eq!(first.generation("tally"), 1);
-        // Placed again, with fewer items pending: the same job.
-        let again = told(
-            vec![Work {
-                pending: vec![1],
-                ..work.clone()
-            }],
-            &first,
-        );
-        assert_eq!(again.generation("tally"), 1);
-        // Other items, or another graph, under the name: another job.
-        let mut other = work.clone();
-        other.items[0].items[1] = "h2".into();
-        let other = told(vec![other], &again);
-        assert_eq!(other.generation("tally"), 2);
-        let mut graph = work.clone();
-        graph.graph.job.priority += 1;
-        assert_eq!(told(vec![graph], &other).generation("tally"), 3);
-        // Gone, then told again: counted anew, never an earlier count.
-        let gone = told(vec![], &other);
-        assert_eq!(told(vec![work], &gone).generation("tally"), 3);
-    }
-
-    #[test]
-    fn a_tensor_for_another_job_of_the_name_goes_to_its_own_mailbox() {
+    fn a_tensor_for_another_submission_of_the_name_goes_to_its_own_mailbox() {
         let mailboxes: Mailboxes = Arc::default();
-        let arrived = |generation, step: u64| Arrived {
+        let arrived = |submission, step: u64| Arrived {
             job: "tally".into(),
-            generation,
+            submission,
             peer: "laptop".into(),
             tensor: Tensor {
                 from: "a".into(),
@@ -814,14 +763,14 @@ mod tests {
             },
             bytes: (step as f32).to_le_bytes().to_vec(),
         };
+        // The first submission's, then the second's, then the first's late.
         post(&mailboxes, arrived(1, 0));
-        let first = mailbox_for(&mailboxes, "tally", 1).unwrap();
-        // The second job's tensor, then one of the first's late: the second's mailbox holds only
-        // its own, and the first's runner never sees the second's.
-        post(&mailboxes, arrived(2, 1));
+        post(&mailboxes, arrived(4, 1));
         post(&mailboxes, arrived(1, 2));
-        assert!(mailbox_for(&mailboxes, "tally", 1).is_none());
-        let second = mailbox_for(&mailboxes, "tally", 2).unwrap();
+        let (first, second) = (
+            mailbox_for(&mailboxes, "tally", 1),
+            mailbox_for(&mailboxes, "tally", 4),
+        );
         let stopped = AtomicBool::new(true);
         let go = AtomicBool::new(false);
         assert!(second.take("a", "b", 0, &stopped).is_none());
@@ -831,10 +780,12 @@ mod tests {
             1f32.to_le_bytes()
         );
         assert!(first.take("a", "b", 1, &stopped).is_none());
-        assert_eq!(
-            first.take("a", "b", 0, &go).unwrap().bytes,
-            0f32.to_le_bytes()
-        );
+        for step in [0, 2] {
+            assert_eq!(
+                first.take("a", "b", step, &go).unwrap().bytes,
+                (step as f32).to_le_bytes()
+            );
+        }
     }
 
     #[test]
@@ -853,14 +804,14 @@ mod tests {
                 &mailboxes,
                 Arrived {
                     job: "tally".into(),
-                    generation: 0,
+                    submission: 0,
                     peer: "laptop".into(),
                     tensor: tensor(step),
                     bytes: (step as f32).to_le_bytes().to_vec(),
                 },
             );
         }
-        let mailbox = mailboxes.lock().unwrap()["tally"].clone();
+        let mailbox = mailboxes.lock().unwrap()[&("tally".to_string(), 0)].clone();
         let go = AtomicBool::new(false);
         assert_eq!(
             mailbox.take("a", "b", 0, &go).unwrap().bytes,
@@ -879,7 +830,7 @@ mod tests {
             &mailboxes,
             Arrived {
                 job: "tally".into(),
-                generation: 0,
+                submission: 0,
                 peer: "laptop".into(),
                 tensor: tensor(2),
                 bytes: 2f32.to_le_bytes().to_vec(),

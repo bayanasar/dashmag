@@ -816,12 +816,8 @@ fn tell(
             .unwrap_or_default()
     };
     let work = |job: &str| works.get(job).cloned();
-    {
-        let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
-        let mut now = Placed::of(&me.member, pool, announce, reads, &me.member, work);
-        now.follow(&own);
-        *own = now;
-    }
+    *own.lock().unwrap_or_else(|e| e.into_inner()) =
+        Placed::of(&me.member, pool, announce, reads, &me.member, work);
     for m in members.values_mut().filter(|m| m.joined.is_some()) {
         let reached = m.reached.map(|a| a.to_string());
         let placed = Placed::of(
@@ -964,6 +960,9 @@ struct Keeper {
     /// How many jobs have been done since it began: a step or a result that does none changes
     /// nothing placed.
     finished: u64,
+    /// Which submission of each job is the latest: the place of its `submit` among the ledger's
+    /// entries ([`Work::submission`]).
+    submissions: BTreeMap<String, u64>,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -1227,20 +1226,22 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
     data
 }
 
-/// Whether `arrived`, a result, was taken for the work of its job the coordinator holds now
-/// ([`Placed::follow`]): one sent for an earlier job of the name, and taken before the later was
-/// placed, is not the later's. Checked as it is counted, the job's work maybe changed since.
-fn latest(own: &Mutex<Placed>, arrived: &Arrived) -> bool {
-    own.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .generation(&arrived.job)
-        == arrived.generation
-}
-
 /// Whether `name` is one plain file name, the same on every system: no separator, not `.` or
 /// `..`, and nothing a file name cannot hold.
 fn plain_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0', ':'])
+}
+
+/// Which submission of each job `ledger` holds is the latest: the place of its last `submit`
+/// among the entries.
+fn submissions_of(ledger: &Ledger) -> BTreeMap<String, u64> {
+    let mut submissions = BTreeMap::new();
+    for (at, entry) in ledger.entries.iter().enumerate() {
+        if let Change::Submit { graph, .. } = &entry.change {
+            submissions.insert(graph.job.name.clone(), at as u64);
+        }
+    }
+    submissions
 }
 
 /// What has run of each job `ledger` holds live, and of each it holds done, as its results and
@@ -1465,6 +1466,7 @@ impl Keeper {
                 Some((
                     job.clone(),
                     Work {
+                        submission: self.submissions.get(job).copied().unwrap_or_default(),
                         graph: data.graph.clone()?,
                         items: data.inputs.clone(),
                         pending: run.pending.clone(),
@@ -1512,12 +1514,23 @@ impl Keeper {
     fn result(&mut self, arrived: Arrived) -> Result<(), MemberError> {
         let Arrived {
             job,
+            submission,
             peer,
             tensor,
             bytes,
-            ..
         } = arrived;
         let (from, item) = (tensor.from, tensor.step);
+        // Sent for an earlier submission of the name, and taken before this one was placed.
+        if self.submissions.get(&job) != Some(&submission) {
+            say(
+                &self.name,
+                format_args!(
+                    "takes no result of `{from}` for item {item} sent for an earlier job named \
+                     `{job}`"
+                ),
+            );
+            return Ok(());
+        }
         let (Some(run), Some(store)) = (self.runs.get_mut(&job), self.store.as_ref()) else {
             say(
                 &self.name,
@@ -1652,6 +1665,8 @@ impl Keeper {
                     Ok(record) => {
                         // The results of a job of this name done before are not this one's.
                         self.done.remove(&job);
+                        let at = self.pool.ledger().entries.len() as u64 - 1;
+                        self.submissions.insert(job.clone(), at);
                         if data != Data::default() {
                             say(
                                 &self.name,
@@ -1940,11 +1955,13 @@ pub(crate) fn run(
         runs: BTreeMap::new(),
         done: BTreeMap::new(),
         finished: 0,
+        submissions: BTreeMap::new(),
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
     keeper.data = data_of(keeper.pool.ledger());
     (keeper.runs, keeper.done) = runs_of(keeper.pool.ledger());
+    keeper.submissions = submissions_of(keeper.pool.ledger());
     keeper.runs.retain(|job, _| keeper.data.contains_key(job));
     for (job, run) in &keeper.runs {
         if !run.results.is_empty() {
@@ -2213,11 +2230,7 @@ pub(crate) fn run(
                 // are taken first, so that none is lost from the ledger.
                 while let Ok(event) = events.try_recv() {
                     match event {
-                        Event::Result(arrived) => {
-                            if latest(&own, &arrived) {
-                                keeper.result(arrived)?;
-                            }
-                        }
+                        Event::Result(arrived) => keeper.result(arrived)?,
                         Event::Stepped(Control::Stepped {
                             job,
                             part,
@@ -2550,20 +2563,7 @@ pub(crate) fn run(
                 seconds,
             }) => keeper.stepped(&name, &job, &part, item, seconds)?,
             Event::Stepped(_) => {}
-            Event::Result(arrived) => {
-                if latest(&own, &arrived) {
-                    keeper.result(arrived)?;
-                } else {
-                    say(
-                        &name,
-                        format_args!(
-                            "takes no result of `{}` for item {} sent for an earlier job named \
-                             `{}`",
-                            arrived.tensor.from, arrived.tensor.step, arrived.job
-                        ),
-                    );
-                }
-            }
+            Event::Result(arrived) => keeper.result(arrived)?,
             // Its request is on the door's queue, taken at the next turn, if not already.
             Event::Knock => {}
             Event::Said {
@@ -3043,6 +3043,7 @@ mod tests {
             runs: BTreeMap::new(),
             done: BTreeMap::new(),
             finished: 0,
+            submissions: BTreeMap::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3065,29 +3066,42 @@ mod tests {
     }
 
     #[test]
-    fn a_result_sent_for_an_earlier_job_of_the_name_is_not_the_latests() {
-        let work = |priority| mag_by::Work {
-            graph: {
-                let mut g = graph(Trust::Site, None, None);
-                g.job.priority = priority;
-                g
-            },
+    fn a_result_sent_for_an_earlier_submission_of_the_name_is_not_counted() {
+        let temp = Temp::new("submission");
+        let path = temp.0.join("ledger.jsonl");
+        let pool = Pool::new(vec![], vec![]);
+        let ledger = LedgerFile::create(path.to_str().unwrap(), pool.ledger()).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            ledger,
+            idle_seconds: 900.0,
+            trust: Trust::Site,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            submissions: BTreeMap::new(),
+        };
+        let submit = Change::Submit {
+            graph: graph(Trust::Site, None, None),
+            stamp: Default::default(),
             items: vec![],
-            pending: vec![],
         };
-        let told = |w, before: &Placed| {
-            let mut now = Placed {
-                work: vec![w],
-                ..Placed::default()
-            };
-            now.follow(before);
-            now
-        };
-        let first = told(work(1), &Placed::default());
-        let own = Mutex::new(first.clone());
-        let arrived = |generation| Arrived {
+        assert!(keeper.take(submit).unwrap().is_ok());
+        // The ledger's first entry: this job is submission 0.
+        keeper.submissions.insert("tally".into(), 0);
+        keeper.runs.insert(
+            "tally".into(),
+            Run {
+                of: 2,
+                ..Run::default()
+            },
+        );
+        let arrived = |submission| Arrived {
             job: "tally".into(),
-            generation,
+            submission,
             peer: "laptop".into(),
             tensor: mag_by::Tensor {
                 from: "sum".into(),
@@ -3099,12 +3113,40 @@ mod tests {
             },
             bytes: vec![0; 4],
         };
-        let taken = arrived(first.generation("tally"));
-        assert!(latest(&own, &taken));
-        // A second job of the name placed before the first's result is counted.
-        *own.lock().unwrap() = told(work(2), &first);
-        assert!(!latest(&own, &taken));
-        assert!(latest(&own, &arrived(2)));
+        keeper.result(arrived(7)).unwrap();
+        assert!(keeper.runs["tally"].results.is_empty());
+        keeper.result(arrived(0)).unwrap();
+        assert_eq!(keeper.runs["tally"].results.len(), 1);
+    }
+
+    #[test]
+    fn each_jobs_latest_submission_is_where_its_last_submit_is_in_the_ledger() {
+        let entry = |name: &str| {
+            let mut g = graph(Trust::Site, None, None);
+            g.job.name = name.into();
+            mag_by::Entry {
+                at: 0.0,
+                change: Change::Submit {
+                    graph: g,
+                    stamp: Default::default(),
+                    items: vec![],
+                },
+                record: Record {
+                    event: mag_by::Event::Arrival { job: name.into() },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                },
+            }
+        };
+        let ledger = Ledger {
+            entries: vec![entry("tally"), entry("other"), entry("tally")],
+            ..Default::default()
+        };
+        let submissions = submissions_of(&ledger);
+        assert_eq!(submissions["tally"], 2);
+        assert_eq!(submissions["other"], 1);
     }
 
     #[test]

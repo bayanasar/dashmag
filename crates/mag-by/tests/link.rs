@@ -331,6 +331,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         ]
     });
     let work = Work {
+        submission: 4,
         graph: serde_json::from_value::<Graph>(graph.clone()).unwrap(),
         items: vec![InputItems {
             input: "numbers".into(),
@@ -339,12 +340,13 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         pending: vec![1, 2],
     };
     let written = json!({
+        "submission": 4,
         "graph": graph,
         "items": [{ "input": "numbers", "items": ["sha256:01", "sha256:02", "sha256:03"] }],
         "pending": [1, 2]
     });
     round_trip(&work, written.clone());
-    for missing in ["graph", "items", "pending"] {
+    for missing in ["submission", "graph", "items", "pending"] {
         let mut bad = written.clone();
         bad.as_object_mut().unwrap().remove(missing);
         assert!(serde_json::from_value::<Work>(bad).is_err(), "{missing}");
