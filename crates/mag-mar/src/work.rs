@@ -575,7 +575,9 @@ fn read_item(
 /// Sends `tensor`, what the edge `edge` carries, as [`Placed::may_send`] allows when it is sent:
 /// to this member itself through its `deliver`, or on the job's channel to the member it goes to,
 /// opened once and kept in `outgoing`. While it may not, or the send fails, it tries again, until
-/// `stop`; false then.
+/// `stop`; false then. It tries once even when stopped, on a channel already open: a step that
+/// ran, and was said to have run, sends what it made if it can, rather than leave it to run
+/// again.
 #[allow(clippy::too_many_arguments)]
 fn send(
     context: &Context,
@@ -589,9 +591,6 @@ fn send(
     let me = context.name.as_str();
     let mut said = String::new();
     loop {
-        if stop.load(Ordering::Relaxed) {
-            return false;
-        }
         let to = {
             let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
             placed
@@ -616,6 +615,8 @@ fn send(
             Ok((to, Some(address))) => {
                 let channel = match outgoing.remove(&to) {
                     Some(channel) => Ok(channel),
+                    // Stopped, it opens no channel, which could take longer than it may wait.
+                    None if stop.load(Ordering::Relaxed) => return false,
                     None => context.link.open(&to, &address, job),
                 };
                 match channel.and_then(|mut c| c.send_tensor(&tensor, &bytes).map(|()| c)) {
@@ -640,6 +641,9 @@ fn send(
                 ),
             );
             said = why;
+        }
+        if stop.load(Ordering::Relaxed) {
+            return false;
         }
         thread::sleep(RESEND);
     }
