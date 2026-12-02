@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Change, Graph, Ledger, Mark, Member, Place};
+use mag_by::{Backend, Change, Event, Graph, Ledger, Mark, Member, Place};
 use mag_mortar::{ChangeError, Pool, VERSION};
 
 fn one_part(name: &str, gib: u64) -> Graph {
@@ -193,4 +193,71 @@ fn the_leases_an_old_ledger_ended_are_ended_in_the_one_that_follows_it() {
         Pool::replay(followed.ledger()).unwrap().ledger(),
         followed.ledger()
     );
+}
+
+#[test]
+fn a_job_done_ends_and_its_steps_and_results_change_no_arrangement() {
+    let mut pool = Pool::new(vec![member("a", Owner)], vec![cuda("a", 0, 16)]);
+    pool.apply(submit(one_part("tally", 1)), 1.0).unwrap();
+    let placed = pool.arrangement("tally").unwrap().clone();
+    pool.apply(
+        Change::Step {
+            job: "tally".into(),
+            part: "p".into(),
+            item: 0,
+            member: "a".into(),
+            seconds: 0.5,
+        },
+        2.0,
+    )
+    .unwrap();
+    pool.apply(
+        Change::Result {
+            job: "tally".into(),
+            part: "p".into(),
+            item: 0,
+            member: "a".into(),
+            hash: "sha256:00".into(),
+            dtype: mag_by::Dtype::F32,
+            shape: vec![],
+        },
+        3.0,
+    )
+    .unwrap();
+    // Taken without the loop running: the job is where it was.
+    for entry in &pool.ledger().entries[1..] {
+        assert_eq!(entry.record.candidates, []);
+        assert_eq!(entry.record.chosen, None);
+    }
+    assert_eq!(pool.arrangement("tally"), Some(&placed));
+    // Done, it ends, as an end does, its record saying why.
+    let record = pool
+        .apply(
+            Change::Done {
+                job: "tally".into(),
+            },
+            4.0,
+        )
+        .unwrap();
+    assert_eq!(
+        record.event,
+        Event::Done {
+            job: "tally".into()
+        }
+    );
+    assert_eq!(pool.arrangement("tally"), None);
+    assert!(matches!(
+        pool.apply(
+            Change::Done {
+                job: "tally".into()
+            },
+            5.0
+        ),
+        Err(ChangeError::NoJob { .. })
+    ));
+    assert_eq!(Pool::replay(pool.ledger()).unwrap().ledger(), pool.ledger());
+    // Another version following the ledger holds no job done, and none of its steps or results.
+    let (followed, refused) = Pool::follow(pool.ledger(), "old", 7.0);
+    assert_eq!(refused, []);
+    assert_eq!(followed.ledger().entries, []);
 }

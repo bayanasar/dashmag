@@ -432,7 +432,11 @@ impl Pool {
                     stamp,
                     items,
                 } => jobs.push((graph.clone(), stamp.clone(), items.clone())),
-                Change::End { job } => jobs.retain(|(g, _, _)| &g.job.name != job),
+                Change::End { job } | Change::Done { job } => {
+                    jobs.retain(|(g, _, _)| &g.job.name != job)
+                }
+                // What ran of a job is this coordinator's to know, not the pool's.
+                Change::Step { .. } | Change::Result { .. } => {}
                 Change::Ended { .. } => ended.push(e.change.clone()),
             }
         }
@@ -707,7 +711,7 @@ impl Pool {
     /// order they happened, and a change reported a little late is still a change; refusing it
     /// would lose a job's end or a device's leaving. A replay takes the same path.
     pub fn apply(&mut self, change: Change, at: f64) -> Result<&Record, ChangeError> {
-        if let Change::End { job } = &change
+        if let Change::End { job } | Change::Done { job } = &change
             && !self.jobs.iter().any(|j| &j.graph.job.name == job)
         {
             return Err(ChangeError::NoJob { job: job.clone() });
@@ -764,6 +768,43 @@ impl Pool {
                 Record {
                     event: Event::LeaseEnded {
                         member: member.clone(),
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                }
+            }
+            Change::Done { job } => {
+                let mut record = self.finish(job, at);
+                record.event = Event::Done { job: job.clone() };
+                record
+            }
+            Change::Step {
+                job, part, item, ..
+            } => {
+                self.advance(at);
+                Record {
+                    event: Event::Step {
+                        job: job.clone(),
+                        part: part.clone(),
+                        item: *item,
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                }
+            }
+            Change::Result {
+                job, part, item, ..
+            } => {
+                self.advance(at);
+                Record {
+                    event: Event::Result {
+                        job: job.clone(),
+                        part: part.clone(),
+                        item: *item,
                     },
                     candidates: vec![],
                     chosen: None,

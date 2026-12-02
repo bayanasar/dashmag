@@ -324,6 +324,122 @@
             "ended"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`member` ran the part `part` of `job` on the item `item`, in `seconds`, as it said: one\nentry for each step attempted, a step run again after its part was placed again included\n(version 3). The pool's arrangement is unchanged.",
+          "properties": {
+            "step": {
+              "additionalProperties": false,
+              "properties": {
+                "item": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "member": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                },
+                "seconds": {
+                  "format": "double",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "item",
+                "member",
+                "seconds"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "step"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The result of `part` for the item `item` of `job`, from `member`, kept by `hash`: written\nonce for each part and item, before it is counted, so that a coordinator that takes up the\nledger counts it and runs the item no more (version 3). The pool's arrangement is\nunchanged.",
+          "properties": {
+            "result": {
+              "additionalProperties": false,
+              "properties": {
+                "dtype": {
+                  "$ref": "#/$defs/Dtype"
+                },
+                "hash": {
+                  "type": "string"
+                },
+                "item": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "member": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                },
+                "shape": {
+                  "items": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "item",
+                "member",
+                "hash",
+                "dtype",
+                "shape"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A job is done, every result of every item in, and ends by itself: as [`Change::End`],\nwith its reason (version 3).",
+          "properties": {
+            "done": {
+              "additionalProperties": false,
+              "properties": {
+                "job": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "done"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -717,6 +833,92 @@
           },
           "required": [
             "given_up"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A part ran a step on an item: the loop does not run on it (version 3).",
+          "properties": {
+            "step": {
+              "additionalProperties": false,
+              "properties": {
+                "item": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "item"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "step"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A result of a job was counted: the loop does not run on it (version 3).",
+          "properties": {
+            "result": {
+              "additionalProperties": false,
+              "properties": {
+                "item": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "item"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A job is done, every result in, and ends: then it is as [`Event::End`] (version 3).",
+          "properties": {
+            "done": {
+              "additionalProperties": false,
+              "properties": {
+                "job": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "done"
           ],
           "type": "object"
         }

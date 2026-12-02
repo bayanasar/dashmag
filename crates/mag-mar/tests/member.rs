@@ -3543,8 +3543,36 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
     let ledger = read_ledger(&pool).0;
     assert!(ledger.entries.iter().any(|e| matches!(
         &e.change,
-        mag_by::Change::End { job } if job == "two"
+        mag_by::Change::Done { job } if job == "two"
     )));
+    // Each step in the ledger, from the member that ran it, though some are said after the job
+    // is done: three of `split` from the laptop, three of `sum` from the server.
+    let limit = Instant::now() + Duration::from_secs(10);
+    let steps = loop {
+        let mut steps: Vec<(String, String, u64)> = read_ledger(&pool)
+            .0
+            .entries
+            .iter()
+            .filter_map(|e| match &e.change {
+                Change::Step {
+                    part, member, item, ..
+                } => Some((part.clone(), member.clone(), *item)),
+                _ => None,
+            })
+            .collect();
+        steps.sort();
+        if steps.len() >= 6 || Instant::now() > limit {
+            break steps;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let ran = |part: &str, member: &str| -> Vec<(String, String, u64)> {
+        (0..3).map(|i| (part.into(), member.into(), i)).collect()
+    };
+    assert_eq!(
+        steps,
+        [ran("split", "laptop"), ran("sum", "server")].concat()
+    );
     assert!(status_at(&start).jobs.is_empty());
     // The status says it is done; its results are written out at the door, each to its file.
     let status = door(&start, &["status"]);
@@ -3552,7 +3580,10 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
     let out = pool.dir.join("out");
     let written = door(&start, &["result", "two", path(&pool.dir), "x"]);
     assert_ne!(written.code, Some(0), "{}", written.said);
-    let written = door(&start, &["result", "two", &format!("{}/out", path(&pool.dir))]);
+    let written = door(
+        &start,
+        &["result", "two", &format!("{}/out", path(&pool.dir))],
+    );
     assert_eq!(written.code, Some(0), "{}", written.said);
     match written.answer {
         Some(DoorAnswer::Results { job, files }) => {
@@ -3665,5 +3696,84 @@ fn a_part_placed_again_runs_only_the_items_without_a_result_and_each_counts_once
             .any(|l| l.contains("for item 0 of `two` from `server`: 2 of 3")),
         "{:#?}",
         coordinating.said
+    );
+}
+
+#[test]
+fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_the_rest() {
+    let pool = Pool::new("restart-results");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    with_state(&pool, &start);
+    let (mut first, at) = coordinator_from(Program::command(Some(&start)));
+    // Stand-ins for both members, which the test speaks for.
+    let (on_laptop, on_server) = (pool.credentials("laptop"), pool.credentials("server"));
+    let laptop_join = join_with("laptop", Trust::Site, 4 << 30, None);
+    let server_join = join_with("server", Trust::Owner, 16 << 30, None);
+    let laptop = join_on(on_laptop.clone(), &at, &laptop_join);
+    let mut server = join_on(on_server.clone(), &at, &server_join);
+    let items = numbered_items(&pool, 3);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    assert!(matches!(
+        server.recv_word::<Control>().unwrap(),
+        Control::Placed { work, .. } if work[0].pending == [0, 1, 2]
+    ));
+    let result = |step: u64| mag_by::Tensor {
+        from: "sum".into(),
+        to: None,
+        step,
+        dtype: Dtype::F32,
+        shape: vec![],
+        bytes: 4,
+    };
+    let send = |channel: &mut mag_mar::TlsChannel, step: u64| {
+        channel
+            .send_tensor(&result(step), &(step as f32).to_le_bytes())
+            .unwrap()
+    };
+    let mut results = open_on(on_server.clone(), &at, "two");
+    send(&mut results, 0);
+    first.says("takes the result of `sum` for item 0 of `two` from `server`: 1 of 3");
+
+    // Killed mid-run, and started again on its ledger: it knows item 0's result, and tells the
+    // server, joining again, that only items 1 and 2 are pending.
+    kill(&mut first);
+    drop((laptop, server, results));
+    let mut again = Program::spawn(Program::command(Some(&start)));
+    again.says("knows 1 results of `two` from the ledger: their items run no more");
+    again.says("coordinates");
+    let _laptop = say_on(on_laptop, &at, &laptop_join);
+    let mut server = say_on(on_server.clone(), &at, &server_join);
+    assert_eq!(server.recv_word::<Control>().unwrap(), Control::Joined);
+    match server.recv_word::<Control>().unwrap() {
+        Control::Placed { work, .. } => assert_eq!(work[0].pending, [1, 2]),
+        other => panic!("{other:?}"),
+    }
+    // Item 0 sent again is not counted again; items 1 and 2 finish the job.
+    let mut results = open_on(on_server, &at, "two");
+    for step in [0, 1, 2] {
+        send(&mut results, step);
+    }
+    again.says("has the result of `sum` for item 0 of `two` already");
+    again.says("takes the result of `sum` for item 2 of `two` from `server`: 3 of 3");
+    again.says("`two` is done, its 3 results in");
+    // One result in the ledger for each item, across both coordinators, and the job done.
+    let (ledger, _) = read_ledger(&pool);
+    let mut counted: Vec<u64> = ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Result { item, .. } => Some(*item),
+            _ => None,
+        })
+        .collect();
+    counted.sort_unstable();
+    assert_eq!(counted, [0, 1, 2]);
+    assert!(
+        ledger
+            .entries
+            .iter()
+            .any(|e| e.change == Change::Done { job: "two".into() })
     );
 }

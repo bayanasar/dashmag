@@ -27,9 +27,11 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// in its header the version of `mag-mortar` that wrote it and the ledger it follows.
 ///
 /// Version 3 only adds to version 2, so that every line of version 2 is a line of version 3: a
-/// submission's data, by hash ([`InputItems`]), and the end of a member's lease on a certificate
-/// ([`Change::Ended`]). It is open until the milestone that writes it
-/// ships, and takes what else that milestone records with it.
+/// submission's data, by hash ([`InputItems`]); the end of a member's lease on a certificate
+/// ([`Change::Ended`]); a take-back by need ([`Change::GiveUp`]); a member's report with no device
+/// ([`Change::Report`]); each step a part ran ([`Change::Step`]), each result counted
+/// ([`Change::Result`]), and a job that ended because it was done ([`Change::Done`]). It is open
+/// until the milestone that writes it ships, and takes what else that milestone records with it.
 pub const LEDGER_VERSION: u64 = 3;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -214,6 +216,20 @@ pub enum Event {
         device: DeviceId,
         weighed: Vec<Weighed>,
     },
+    /// A part ran a step on an item: the loop does not run on it (version 3).
+    Step {
+        job: String,
+        part: String,
+        item: u64,
+    },
+    /// A result of a job was counted: the loop does not run on it (version 3).
+    Result {
+        job: String,
+        part: String,
+        item: u64,
+    },
+    /// A job is done, every result in, and ends: then it is as [`Event::End`] (version 3).
+    Done { job: String },
 }
 
 /// A device the pool weighed giving up for a need, and the score it loses by it: see
@@ -508,6 +524,32 @@ pub enum Change {
     /// when it left: a join on that certificate is refused for the pool's life, by any coordinator
     /// that takes up the ledger (version 3). Its devices' leaves are entries of their own.
     Ended { member: String, serial: String },
+    /// `member` ran the part `part` of `job` on the item `item`, in `seconds`, as it said: one
+    /// entry for each step attempted, a step run again after its part was placed again included
+    /// (version 3). The pool's arrangement is unchanged.
+    Step {
+        job: String,
+        part: String,
+        item: u64,
+        member: String,
+        seconds: f64,
+    },
+    /// The result of `part` for the item `item` of `job`, from `member`, kept by `hash`: written
+    /// once for each part and item, before it is counted, so that a coordinator that takes up the
+    /// ledger counts it and runs the item no more (version 3). The pool's arrangement is
+    /// unchanged.
+    Result {
+        job: String,
+        part: String,
+        item: u64,
+        member: String,
+        hash: String,
+        dtype: Dtype,
+        shape: Vec<u64>,
+    },
+    /// A job is done, every result of every item in, and ends by itself: as [`Change::End`],
+    /// with its reason (version 3).
+    Done { job: String },
 }
 
 /// One input's items as a submission handed them in: the input, by its name in the graph, and the

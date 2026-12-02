@@ -82,9 +82,11 @@
 //!    hash, and the items pending, those with a result still missing when the job's arrangement
 //!    last changed. So a part placed again, its member taken back or gone past its grace, runs
 //!    those again. Each result, sent on the job's channel or made by a part on its own devices, it
-//!    keeps by hash in its store and counts once, by the part that made it and its item; a
-//!    member's step times (`mag_by::Control::Stepped`) it adds up by part. A job with every result
-//!    of every item is done, and ends by itself, its end written to the ledger. The parts placed on
+//!    keeps by hash in its store and counts once, by the part that made it and its item, its
+//!    `mag_by::Change::Result` written and synced before it is counted; each step a member says it
+//!    ran (`mag_by::Control::Stepped`) it writes as a `mag_by::Change::Step`. A job with every
+//!    result of every item is done, and ends by itself (`mag_by::Change::Done`). A coordinator
+//!    that takes up the ledger counts the results in it, and runs their items no more. The parts placed on
 //!    its own devices it runs as any member does (the `work` module).
 //! 10. **On its own notice** it records its own devices' leave the same way, and returns. Its
 //!     members' channels end without a close: their leave is not recorded by this coordinator,
@@ -101,9 +103,7 @@
 //! last line written acknowledged or answered.
 //!
 //! Not built yet: a member cut off from the coordinator for its grace stopping its parts, so that
-//! the pool placing them again at the grace's end never has a part live in two places; and the
-//! results and steps in the ledger, with the reason a job ended: they are in the coordinator's
-//! memory, and one started again runs every item of a job again.
+//! the pool placing them again at the grace's end never has a part live in two places.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1175,6 +1175,60 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
     data
 }
 
+/// What has run of each job `ledger` holds live, and of each it holds done, as its results and
+/// steps recorded it: what a coordinator that takes up the ledger knows of them, as the one that
+/// wrote it did. A job submitted again after it ended begins again.
+fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
+    let (mut runs, mut done): (BTreeMap<String, Run>, BTreeMap<String, Run>) = Default::default();
+    for entry in &ledger.entries {
+        match &entry.change {
+            Change::Submit { graph, .. } => {
+                runs.insert(graph.job.name.clone(), Run::default());
+            }
+            Change::Step {
+                job, part, seconds, ..
+            } => {
+                if let Some(run) = runs.get_mut(job) {
+                    let (count, total) = run.steps.entry(part.clone()).or_default();
+                    *count += 1;
+                    *total += seconds;
+                }
+            }
+            Change::Result {
+                job,
+                part,
+                item,
+                hash,
+                dtype,
+                shape,
+                ..
+            } => {
+                if let Some(run) = runs.get_mut(job) {
+                    run.results.insert(
+                        (part.clone(), *item),
+                        Kept {
+                            hash: hash.clone(),
+                            dtype: *dtype,
+                            shape: shape.clone(),
+                        },
+                    );
+                }
+            }
+            Change::End { job } => {
+                runs.remove(job);
+            }
+            Change::Done { job } => {
+                if let Some(mut run) = runs.remove(job) {
+                    run.of = run.results.len() as u64;
+                    done.insert(job.clone(), run);
+                }
+            }
+            _ => {}
+        }
+    }
+    (runs, done)
+}
+
 impl Keeper {
     /// Applies `changes` to the pool, then writes and syncs their lines. Only once this returns
     /// may they be acknowledged.
@@ -1325,19 +1379,34 @@ impl Keeper {
             .collect()
     }
 
-    /// A step `who` ran.
-    fn stepped(&mut self, who: &str, job: &str, part: &str, seconds: f64) {
-        match self.runs.get_mut(job) {
-            Some(run) => {
-                let (count, total) = run.steps.entry(part.into()).or_default();
-                *count += 1;
-                *total += seconds;
-            }
-            None => say(
+    /// A step `who` ran, of a job running or done, written to the ledger: one entry for each step
+    /// attempted.
+    fn stepped(
+        &mut self,
+        who: &str,
+        job: &str,
+        part: &str,
+        item: u64,
+        seconds: f64,
+    ) -> Result<(), MemberError> {
+        // A step said after its job was done, on another channel than its result, is recorded too.
+        let Some(run) = self.runs.get_mut(job).or_else(|| self.done.get_mut(job)) else {
+            say(
                 &self.name,
                 format_args!("`{who}` says it ran a step of `{job}`, which does not run here"),
-            ),
-        }
+            );
+            return Ok(());
+        };
+        let (count, total) = run.steps.entry(part.into()).or_default();
+        *count += 1;
+        *total += seconds;
+        self.record(vec![Change::Step {
+            job: job.into(),
+            part: part.into(),
+            item,
+            member: who.into(),
+            seconds,
+        }])
     }
 
     /// Takes a result a member sent, or that a part on the coordinator's own devices made: kept
@@ -1384,6 +1453,18 @@ impl Keeper {
                 return Ok(());
             }
         };
+        // Written and synced before it is counted: a coordinator that takes up the ledger counts
+        // it, and runs the item no more.
+        self.record(vec![Change::Result {
+            job: job.clone(),
+            part: from.clone(),
+            item,
+            member: peer.clone(),
+            hash: hash.clone(),
+            dtype: tensor.dtype,
+            shape: tensor.shape.clone(),
+        }])?;
+        let run = self.runs.get_mut(&job).expect("found above");
         run.results.insert(
             (from.clone(), item),
             Kept {
@@ -1415,7 +1496,7 @@ impl Keeper {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        match self.take(Change::End { job: job.clone() })? {
+        match self.take(Change::Done { job: job.clone() })? {
             Ok(_) => say(
                 &self.name,
                 format_args!(
@@ -1589,6 +1670,13 @@ fn describe(change: &Change) -> String {
         Change::Ended { member, serial } => {
             format!("the end of `{member}`'s lease on the certificate {serial}")
         }
+        Change::Step {
+            job, part, item, ..
+        } => format!("a step of `{part}` on item {item} of `{job}`"),
+        Change::Result {
+            job, part, item, ..
+        } => format!("the result of `{part}` for item {item} of `{job}`"),
+        Change::Done { job } => format!("`{job}` done"),
     }
 }
 
@@ -1744,8 +1832,22 @@ pub(crate) fn run(
         runs: BTreeMap::new(),
         done: BTreeMap::new(),
     };
-    // The data of each job it holds, as the ledger it took up recorded it.
+    // The data of each job it holds, and what has run of it, as the ledger it took up recorded
+    // them.
     keeper.data = data_of(keeper.pool.ledger());
+    (keeper.runs, keeper.done) = runs_of(keeper.pool.ledger());
+    keeper.runs.retain(|job, _| keeper.data.contains_key(job));
+    for (job, run) in &keeper.runs {
+        if !run.results.is_empty() {
+            say(
+                &name,
+                format_args!(
+                    "knows {} results of `{job}` from the ledger: their items run no more",
+                    run.results.len()
+                ),
+            );
+        }
+    }
     if !keeper.data.is_empty() {
         say(
             &name,
@@ -2210,18 +2312,24 @@ pub(crate) fn run(
                 id,
                 word:
                     Control::Stepped {
-                        job, part, seconds, ..
+                        job,
+                        part,
+                        item,
+                        seconds,
                     },
             } => {
                 let who = members
                     .get(&id)
                     .map(|m| m.peer.member.clone())
                     .unwrap_or_default();
-                keeper.stepped(&who, &job, &part, seconds);
+                keeper.stepped(&who, &job, &part, item, seconds)?;
             }
             Event::Stepped(Control::Stepped {
-                job, part, seconds, ..
-            }) => keeper.stepped(&name, &job, &part, seconds),
+                job,
+                part,
+                item,
+                seconds,
+            }) => keeper.stepped(&name, &job, &part, item, seconds)?,
             Event::Stepped(_) => {}
             Event::Result(arrived) => keeper.result(arrived)?,
             Event::Said {

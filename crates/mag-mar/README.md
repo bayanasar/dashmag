@@ -74,9 +74,13 @@ What comes before its part needs it waits in the job's mailbox. Each step it say
 part took (`mag_by::Control::Stepped`).
 
 The coordinator keeps each result by hash in its store and counts it once, by the part that made
-it and its item: one sent again is said, and not counted. When every result of every item is in,
-the job is done, and ends: its end is written to the ledger, and the members are told it is no
-longer placed. When a job's arrangement changes, its pending items are worked out again, and each
+it and its item, writing it to the ledger first (`Change::Result`, ledger version 3): one sent
+again is said, and not counted. Each step a member says it ran is written too (`Change::Step`),
+one entry for each step attempted, a step run again included. When every result of every item is
+in, the job is done, and ends: `Change::Done`, its end with its reason, and the members are told
+it is no longer placed. A coordinator that takes up the ledger counts the results in it: a job
+running when its coordinator stopped runs only the items without a result, and a job done before
+keeps its results for the door. When a job's arrangement changes, its pending items are worked out again, and each
 member's parts of it stop at their step boundary and run again on those. So a part placed again,
 after its member was taken back, runs the items without a result again, and only the step in
 flight is run twice, and counted once.
@@ -557,6 +561,4 @@ sending (2026-11-25, three runs).
 - Copies of a part sharing a job's items: one copy, the first, works through them all.
 - Which units a member carries, as part of its offer, so that a part is placed only where its unit
   is carried.
-- The results in the ledger: they are in the coordinator's memory, and a coordinator started
-  again runs every item of a job again, and holds no results of a job done before.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.

@@ -560,6 +560,86 @@ fn a_line_that_is_not_json_is_refused_and_one_that_ends_early_is_torn() {
     ));
 }
 
+#[test]
+fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
+    let mut ledger = sample();
+    let quiet = |event: Event| Record {
+        event,
+        candidates: vec![],
+        chosen: None,
+        greedy: false,
+        lowered: vec![],
+    };
+    let added = [
+        (
+            Change::Step {
+                job: "label".into(),
+                part: "b0".into(),
+                item: 2,
+                member: "laptop".into(),
+                seconds: 0.25,
+            },
+            quiet(Event::Step {
+                job: "label".into(),
+                part: "b0".into(),
+                item: 2,
+            }),
+            r#""change":{"step":{"job":"label","part":"b0","item":2,"member":"laptop","seconds":0.25}}"#,
+        ),
+        (
+            Change::Result {
+                job: "label".into(),
+                part: "head".into(),
+                item: 2,
+                member: "server".into(),
+                hash: "sha256:00".into(),
+                dtype: mag_by::Dtype::F32,
+                shape: vec![10],
+            },
+            quiet(Event::Result {
+                job: "label".into(),
+                part: "head".into(),
+                item: 2,
+            }),
+            r#""change":{"result":{"job":"label","part":"head","item":2,"member":"server","hash":"sha256:00","dtype":"f32","shape":[10]}}"#,
+        ),
+        (
+            Change::Done {
+                job: "label".into(),
+            },
+            quiet(Event::Done {
+                job: "label".into(),
+            }),
+            r#""change":{"done":{"job":"label"}}"#,
+        ),
+    ];
+    for (i, (change, record, written)) in added.into_iter().enumerate() {
+        ledger.entries.push(Entry {
+            at: 4.0 + i as f64,
+            change,
+            record,
+        });
+        let text = ledger.to_lines();
+        let last = text.lines().last().unwrap();
+        assert!(last.contains(written), "{last}");
+        assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+        // Each is version 3's: refused under a header of version 2, at its line.
+        let mut two = sample();
+        if let Change::Submit { items, .. } = &mut two.entries[0].change {
+            items.clear();
+        }
+        two.entries.push(ledger.entries.last().unwrap().clone());
+        let lines = two
+            .to_lines()
+            .replacen(r#""version":3"#, r#""version":2"#, 1);
+        let err = Ledger::from_lines(&lines).unwrap_err();
+        assert!(
+            matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + two.entries.len()),
+            "{err:?}"
+        );
+    }
+}
+
 fn kept() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas/mag-ledger.schema.json")
 }
