@@ -150,6 +150,12 @@ impl Mailbox {
     }
 }
 
+/// Whether `a` and `b` are the work of one job, placed again with other items pending, rather than
+/// of two jobs of one name: one graph, on the same items.
+fn same_job(a: &Work, b: &Work) -> bool {
+    a.graph == b.graph && a.items == b.items
+}
+
 /// Each job's mailbox on this member, by job.
 pub(crate) type Mailboxes = Arc<Mutex<BTreeMap<String, Arc<Mailbox>>>>;
 
@@ -266,7 +272,19 @@ impl Runners {
             .collect();
         for job in replaced {
             if let Some(running) = self.running.remove(&job) {
+                // Another job of the same name, not the same one placed again: what waits in
+                // the mailbox was sent for the other, by item, and is not this one's.
+                let other = now
+                    .get(&job)
+                    .is_none_or(|(work, _)| !same_job(work, &running.work));
                 running.stop();
+                if other {
+                    self.context
+                        .mailboxes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&job);
+                }
             }
         }
         self.context
@@ -719,6 +737,29 @@ mod tests {
                 .contains("numbers of items")
         );
         assert!(order(&ok, Some(&[3, 3])).is_ok());
+    }
+
+    #[test]
+    fn work_placed_again_is_one_job_and_work_on_other_items_another() {
+        let work = Work {
+            graph: graph(&[("numbers", Some("a")), ("a", None)]),
+            items: vec![mag_by::InputItems {
+                input: "numbers".into(),
+                items: vec!["h0".into(), "h1".into()],
+            }],
+            pending: vec![0, 1],
+        };
+        let again = Work {
+            pending: vec![1],
+            ..work.clone()
+        };
+        assert!(same_job(&work, &again));
+        let mut other = work.clone();
+        other.items[0].items[1] = "h2".into();
+        assert!(!same_job(&work, &other));
+        let mut other = work.clone();
+        other.graph.job.priority += 1;
+        assert!(!same_job(&work, &other));
     }
 
     #[test]
