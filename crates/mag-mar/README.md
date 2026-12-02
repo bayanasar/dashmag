@@ -292,7 +292,9 @@ machine, with the coordinator's start file, asks the pool there:
     handed in above it, before it is read. Each input's items, by hash, are in the ledger with the
     job's arrival (ledger version 3), so a coordinator started again on its ledger and its state
     directory knows them, and tells the members whose parts read them where they are. A
-    submission that hands in nothing is placed as before; running its parts will need its data.
+    submission that hands in nothing is placed as before, and runs nothing: its parts hold their
+    devices with no item to read, until it is ended. It is kept so that placement can be tried
+    without data; `status` names each such job.
   - **`end`** ends a job by its name: `Change::End`, written and synced before it is answered,
     with the loop's record. A job the pool does not hold is refused, rather than written as the
     end of nothing.

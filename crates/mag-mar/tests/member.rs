@@ -1558,6 +1558,12 @@ fn the_status_asks_for_the_kind_of_device_a_waiting_job_wants_and_gives_back_idl
     // Kept at `owner`, so not on the laptop, trusted at `site`.
     assert_eq!(holder, &Place::On(device("server", 0)));
     assert_eq!(asks.gives_back, ["laptop"]);
+    // Handed in with no data, both are held and run nothing, and the status says so.
+    assert!(
+        said.contains("`on-cuda` has no data and runs nothing")
+            && said.contains("`tally` has no data and runs nothing"),
+        "{said}"
+    );
     assert_eq!(asks.wants.as_ref(), Some(&wanted));
     assert!(said.ends_with("would give back laptop\n"), "{said}");
 

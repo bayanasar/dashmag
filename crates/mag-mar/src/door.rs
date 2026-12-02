@@ -475,7 +475,7 @@ pub fn command(args: &[String]) -> u8 {
         } => (
             ANSWERED,
             format!(
-                "{} members, {} devices, {} jobs{}{}",
+                "{} members, {} devices, {} jobs{}{}{}",
                 pool.members.len(),
                 pool.offers.len(),
                 pool.jobs.len(),
@@ -486,6 +486,15 @@ pub fn command(args: &[String]) -> u8 {
                     } else {
                         format!("; `{}` {} of {} results in", p.job, p.results, p.of)
                     })
+                    .collect::<String>(),
+                // A job handed in with no data is placed, and runs nothing.
+                pool.jobs
+                    .iter()
+                    .filter(|held| !progress.iter().any(|p| p.job == held.arrangement.job))
+                    .map(|held| format!(
+                        "; `{}` has no data and runs nothing",
+                        held.arrangement.job
+                    ))
                     .collect::<String>(),
                 asks.as_ref().map(asked).unwrap_or_default()
             ),

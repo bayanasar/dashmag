@@ -998,7 +998,8 @@ pub struct Data {
 /// and `store` its store.
 ///
 /// A result kept above `trust` is refused, whatever is handed in: the coordinator could not hand
-/// it back. A submission that hands in nothing is taken as before, with no data. One that hands in
+/// it back. A submission that hands in nothing is taken as before, with no data, and is placed and
+/// runs nothing. One that hands in
 /// anything must hand in all: items for every input, as many for each, each of the input's
 /// `bytes`, and every weight the graph names either kept already or handed in; and its graph must
 /// run one item at a time (`work::order`). An input or a weight handed in is refused if
