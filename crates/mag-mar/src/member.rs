@@ -587,6 +587,19 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         format_args!("stopped its parts of {n} jobs at their step boundary"),
                     );
                 }
+                // Its parts stopped, every step they ran is waiting here: each is said before the
+                // leaving, so that the coordinator records every step as it does every result.
+                while let Ok(event) = events.try_recv() {
+                    match event {
+                        Event::Stepped(word) => {
+                            if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(&word)) {
+                                say(&name, format_args!("a step's time was not said ({e})"));
+                            }
+                        }
+                        Event::Ended(_) => control = None,
+                        Event::Notice | Event::Dialled(_) | Event::Heard(_) => {}
+                    }
+                }
                 break;
             }
             Event::Dialled(channel) => {
