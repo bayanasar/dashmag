@@ -167,6 +167,13 @@
         "trust": {
           "$ref": "#/$defs/Trust",
           "description": "How far the host trusts it. Nothing kept at a higher level is placed on its devices."
+        },
+        "units": {
+          "description": "The units its program carries, by name and version, as it said when it joined: a part\nwhose unit is not among them is not placed on its devices. Left out, as a pool file\nwritten by hand and every ledger before version 3 leave it, the member is taken to carry\nevery unit. Of two reports for one member, the later stands: the program that joined last\nis the one that runs.",
+          "items": {
+            "$ref": "#/$defs/Unit"
+          },
+          "type": "array"
         }
       },
       "required": [

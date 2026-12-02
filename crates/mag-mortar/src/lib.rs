@@ -755,7 +755,7 @@ impl Pool {
             Change::Report { member } => {
                 self.advance(at);
                 let lowered = self.add_member(member.clone());
-                self.unplace_below(&lowered);
+                self.unplace_ineligible(&member.name);
                 self.rebase();
                 self.run(
                     Event::Reported {
@@ -917,7 +917,7 @@ impl Pool {
         self.offers.retain(|o| o.device != device);
         self.offers.push(offer);
         self.offers.sort_by(|a, b| a.device.cmp(&b.device));
-        self.unplace_below(&lowered);
+        self.unplace_ineligible(&device.member);
         self.rebase();
         self.run(Event::Join { device }, lowered)
     }
@@ -947,25 +947,23 @@ impl Pool {
         )
     }
 
-    /// Takes every job with a part on a member of `lowered` that its trust no longer allows off
-    /// the devices, to wait and be placed again by the loop that follows, as a device's leave
-    /// does: a part placed while its member was trusted higher does not stay where what it reads
-    /// may no longer be.
-    fn unplace_below(&mut self, lowered: &[String]) {
-        if lowered.is_empty() {
-            return;
-        }
-        let unsafe_jobs: Vec<usize> = (0..self.jobs.len())
+    /// Takes every job with a part on a device of `member` that the part is no longer eligible
+    /// for off the devices, to wait and be placed again by the loop that follows, as a device's
+    /// leave does. A report that lowers the member's trust below what a part reads, or drops a
+    /// unit a part runs, or an offer that no longer meets a part, does not leave the part where
+    /// it may no longer be; a part still eligible stays.
+    fn unplace_ineligible(&mut self, member: &str) {
+        let ineligible: Vec<usize> = (0..self.jobs.len())
             .filter(|&k| {
                 let j = &self.jobs[k];
                 j.arrangement.places.iter().enumerate().any(|(i, place)| {
                     devices_of(place)
                         .into_iter()
-                        .any(|d| lowered.contains(&d.member) && self.eligibility(j, i, d).is_some())
+                        .any(|d| d.member == member && self.eligibility(j, i, d).is_some())
                 })
             })
             .collect();
-        for k in unsafe_jobs {
+        for k in ineligible {
             self.jobs[k]
                 .arrangement
                 .places
@@ -982,6 +980,9 @@ impl Pool {
                 let lowered = m.trust < known.trust;
                 known.trust = known.trust.min(m.trust);
                 known.give_back_seconds = known.give_back_seconds.min(m.give_back_seconds);
+                if m.units.is_some() {
+                    known.units = m.units;
+                }
                 if lowered { vec![m.name] } else { Vec::new() }
             }
             None => {
@@ -1029,6 +1030,7 @@ impl Pool {
             name: WANTED.into(),
             trust: kind.trust.unwrap_or(Trust::Outside),
             give_back_seconds: 0.0,
+            units: None,
         });
         trial.offers.push(Offer {
             device: device.clone(),
@@ -1322,6 +1324,14 @@ impl Pool {
         self.member(d).map_or(Trust::Outside, |m| m.trust)
     }
 
+    /// Whether the member of `d` carries `unit`: every unit, for a member that has not said, or
+    /// that the pool does not know.
+    fn carries(&self, d: &DeviceId, unit: &Unit) -> bool {
+        self.member(d)
+            .and_then(|m| m.units.as_ref())
+            .is_none_or(|units| units.contains(unit))
+    }
+
     /// The pool as it is, with an empty ledger: for a trial that is not kept.
     fn without_ledger(&self) -> Pool {
         Pool {
@@ -1375,6 +1385,9 @@ impl Pool {
                 keep,
                 trust,
             });
+        }
+        if !self.carries(d, &part.unit) {
+            return Some(Removal::Unit { part: name, device });
         }
         if let Some(allowed) = &j.stamp.devices
             && !allowed.contains(d)
@@ -1709,6 +1722,7 @@ mod tests {
             name: name.into(),
             trust: Trust::Owner,
             give_back_seconds: 1.0,
+            units: None,
         };
         let offer = Offer {
             device: DeviceId {

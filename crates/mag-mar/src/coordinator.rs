@@ -133,7 +133,9 @@ use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsLink, Tl
 /// The member a join is recorded as: the member the coordinator's start file lists under that
 /// name, at the lower of the two trusts and the shorter of the two times to give a device back,
 /// or, for a member the coordinator's start file does not list, the member as it says it is, but
-/// trusted at [`Trust::Outside`], whatever it says.
+/// trusted at [`Trust::Outside`], whatever it says. The units are the member's own word either
+/// way: its program is what carries them, and a member that says less than it carries only has
+/// less placed on it.
 ///
 /// Not settled: how far a member that joins after the coordinator began is to be trusted. A
 /// member the coordinator does not list is known only by its own join, and a machine holding a
@@ -149,11 +151,13 @@ pub fn recorded_member(listed: &[Member], said: &Member) -> Member {
             name: said.name.clone(),
             trust: known.trust.min(said.trust),
             give_back_seconds: known.give_back_seconds.min(said.give_back_seconds),
+            units: said.units.clone(),
         },
         None => Member {
             name: said.name.clone(),
             trust: Trust::Outside,
             give_back_seconds: said.give_back_seconds,
+            units: said.units.clone(),
         },
     }
 }
@@ -279,8 +283,12 @@ pub fn check_join(certificate: &str, member: &Member, offers: &[Offer]) -> Resul
 /// 3). A member coming back as it was changes nothing, and its devices do not join twice.
 pub fn join_changes(pool: &Description, member: &Member, offers: &[Offer]) -> Vec<Change> {
     let known = pool.members.iter().find(|m| m.name == member.name);
-    let stricter = known
-        .is_none_or(|k| member.trust < k.trust || member.give_back_seconds < k.give_back_seconds);
+    // Stricter than the pool holds it, or carrying other units, which a later report changes.
+    let stricter = known.is_none_or(|k| {
+        member.trust < k.trust
+            || member.give_back_seconds < k.give_back_seconds
+            || (member.units.is_some() && member.units != k.units)
+    });
     let held = pool
         .offers
         .iter()
@@ -2771,6 +2779,7 @@ mod tests {
             name: name.into(),
             trust,
             give_back_seconds,
+            units: None,
         }
     }
 

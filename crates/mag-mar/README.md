@@ -103,8 +103,10 @@ start file (`mag-by`'s `Start`):
 - **It joins.** Unless it is the coordinator, it dials the coordinator at the address its peer
   entry gives, and opens a control channel: a channel for no job, `mag_by::CONTROL`, the empty
   name, which no job may have. On it, it says `mag_by::Control::Join`, with itself as its start
-  file describes it (its trust and its `give_back_seconds`, as the host wrote them), what its
-  devices offer, and the port it answers at, if it answers; the coordinator announces it at the
+  file describes it (its trust and its `give_back_seconds`, as the host wrote them) with the
+  units this program carries (`Member::units`, ledger version 3), what its devices offer, and
+  the port it answers at, if it answers; the pool places on its devices only parts whose unit it
+  carries; the coordinator announces it at the
   address the channel came from, with that port. The offers are those the start file's pool
   gives for its devices, until the member measures its own. The coordinator answers
   `mag_by::Control::Joined` once the join is in its ledger. While the coordinator cannot be
@@ -210,8 +212,9 @@ program (`mag_mar::coordinator`):
   changes are applied to the pool, the new lines written to the ledger and synced, and only then
   does the coordinator say `Control::Joined`. The member is recorded as the coordinator's start
   file lists it, at the lower of the two trusts and the shorter of the two times to give a device
-  back; a member recorded lower than the pool holds it joins each device again, so that the pool
-  lowers it. A member the coordinator's start file does not list is recorded at `outside`,
+  back, and with the units it says it carries; a member recorded lower than the pool holds it,
+  or carrying other units, joins each device again, so that the pool lowers it, or takes its
+  units as said, and places again any job a part of which it may no longer run. A member the coordinator's start file does not list is recorded at `outside`,
   whatever its join says (below).
 - **A member with no offers is recorded by its report.** `Change::Join` carries one offer, so a
   member that offers none is written as `Change::Report` (ledger version 3), unless the pool

@@ -7,10 +7,14 @@ the pool against the others. mag keeps no server of its own, and this crate does
 
 On every change the pool is told (a job arrives or ends, a device joins or leaves) the loop lists
 the ways to place the jobs waiting, removes those that break a constraint (memory, a part's
-tolerance and dtypes, a pin, a job's need, the devices its host's stamp allows, and the guard,
-which keeps data kept at a level of trust off every member trusted below it), scores the rest
+tolerance and dtypes, a pin, a job's need, the devices its host's stamp allows, a unit the
+member's program does not carry, and the guard, which keeps data kept at a level of trust off
+every member trusted below it), scores the rest
 from the costs the devices offer, commits the best, and records every candidate and why any was
 removed. A job arrives with the host's stamp, and its priority is held to the stamp's ceiling.
+A member's report that lowers its trust or changes its units, or an offer that changes, takes
+every job a part of which is no longer eligible where it is off its devices, to be placed again
+in the same run: a part never stays where it may no longer be.
 
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps

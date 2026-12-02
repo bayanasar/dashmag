@@ -24,6 +24,7 @@ fn member(name: &str, trust: Trust) -> Member {
         name: name.into(),
         trust,
         give_back_seconds: 5.0,
+        units: None,
     }
 }
 
@@ -635,6 +636,76 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
         let err = Ledger::from_lines(&lines).unwrap_err();
         assert!(
             matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + two.entries.len()),
+            "{err:?}"
+        );
+    }
+}
+
+#[test]
+fn the_units_a_member_carries_and_a_removal_for_a_unit_are_version_3s() {
+    let offer = sample().offers[0].clone();
+    let carrying = Member {
+        units: Some(vec![Unit {
+            name: "split".into(),
+            version: 1,
+        }]),
+        ..member(&offer.device.member, Trust::Owner)
+    };
+    let quiet = |event: Event| Record {
+        event,
+        candidates: vec![],
+        chosen: None,
+        greedy: false,
+        lowered: vec![],
+    };
+    // A join whose member says its units: only they are version 3's here.
+    let join = Entry {
+        at: 4.0,
+        change: Change::Join {
+            member: Some(carrying),
+            offer: offer.clone(),
+        },
+        record: quiet(Event::Join {
+            device: offer.device.clone(),
+        }),
+    };
+    // An end whose record removed a candidate for a unit: only that is.
+    let mut end = Entry {
+        at: 4.0,
+        change: Change::End {
+            job: "label".into(),
+        },
+        record: quiet(Event::End {
+            job: "label".into(),
+        }),
+    };
+    end.record.candidates = vec![Candidate {
+        arrangements: vec![],
+        moves: vec![],
+        removed: Some(Removal::Unit {
+            part: "b0".into(),
+            device: offer.device.clone(),
+        }),
+        left_out: vec![],
+        score: None,
+        band: None,
+    }];
+    for (entry, written) in [
+        (join, r#""units":[{"name":"split","version":1}]"#),
+        (end, r#""removed":{"unit":{"part":"b0","device":"#),
+    ] {
+        let mut ledger = sample();
+        if let Change::Submit { items, .. } = &mut ledger.entries[0].change {
+            items.clear();
+        }
+        ledger.entries.push(entry);
+        let text = ledger.to_lines();
+        assert!(text.lines().last().unwrap().contains(written), "{text}");
+        assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+        let two = text.replacen(r#""version":3"#, r#""version":2"#, 1);
+        let err = Ledger::from_lines(&two).unwrap_err();
+        assert!(
+            matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + ledger.entries.len()),
             "{err:?}"
         );
     }

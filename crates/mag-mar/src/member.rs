@@ -458,13 +458,16 @@ fn hear(mut receiving: TlsReceiver, events: mpsc::Sender<Event>) {
 /// or a start file that does not hold together.
 pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ended, MemberError> {
     let name = start.member.clone();
-    let me = start
+    let mut me = start
         .pool
         .members
         .iter()
         .find(|m| m.name == name)
         .ok_or_else(|| MemberError::NotInPool(name.clone()))?
         .clone();
+    // The units this program carries, which it says as it joins, whatever its start file says:
+    // the pool places on its devices only parts it can run.
+    me.units = Some(crate::unit::Registry::builtin().carried());
     let give_back = Duration::try_from_secs_f64(me.give_back_seconds)
         .map_err(|_| MemberError::GiveBack(me.give_back_seconds))?;
     let coordinator = (start.coordinator != name)

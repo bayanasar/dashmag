@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Dtype, Mark, Need, Pin, Place, Removal, Tolerance};
+use mag_by::{Backend, Change, Dtype, Mark, Need, Pin, Place, Removal, Tolerance};
 use mag_mortar::Pool;
 
 fn two_cards() -> Pool {
@@ -235,5 +235,96 @@ fn a_cost_never_measured_is_estimated_as_the_slowest_measured_and_flagged() {
     assert_eq!(
         pool.arrangement("j").unwrap().places,
         [Place::On(device("a", 0))]
+    );
+}
+
+#[test]
+fn a_part_is_not_placed_on_a_member_whose_program_does_not_carry_its_unit() {
+    // `a`, faster, carries only `v`; `b` has said nothing, and is taken to carry every unit.
+    let mut a = member("a", Owner);
+    a.units = Some(vec![unit("v")]);
+    let mut pool = Pool::new(
+        vec![a, member("b", Owner)],
+        vec![
+            offer(
+                device("a", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 0.01), ("v", 0.01)],
+            ),
+            offer(
+                device("b", 0),
+                Backend::Rocm,
+                16,
+                &[("u", 0.02), ("v", 0.02)],
+            ),
+        ],
+    );
+    let r = pool
+        .submit(
+            job(
+                "u",
+                1,
+                vec![],
+                vec![part("p", "u", Mark::Atomic, 1)],
+                vec![],
+            ),
+            Stamp::default(),
+            0.0,
+        )
+        .unwrap()
+        .clone();
+    assert!(r.candidates.iter().any(|c| c.removed
+        == Some(Removal::Unit {
+            part: "p".into(),
+            device: device("a", 0)
+        })));
+    assert_eq!(
+        pool.arrangement("u").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    // A part of `v` goes to `a`, the faster.
+    pool.submit(
+        job(
+            "v",
+            1,
+            vec![],
+            vec![part("q", "v", Mark::Atomic, 1)],
+            vec![],
+        ),
+        Stamp::default(),
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(
+        pool.arrangement("v").unwrap().places,
+        [Place::On(device("a", 0))]
+    );
+
+    // `a` joins again with a program that carries `u` and not `v`: `v` moves to `b`, and `u`,
+    // where it is, stays.
+    let mut again = member("a", Owner);
+    again.units = Some(vec![unit("u")]);
+    pool.apply(Change::Report { member: again }, 2.0).unwrap();
+    assert_eq!(
+        pool.arrangement("v").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    assert_eq!(
+        pool.arrangement("u").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    // A report that says nothing of its units leaves them as the last that did.
+    pool.apply(
+        Change::Report {
+            member: member("a", Owner),
+        },
+        3.0,
+    )
+    .unwrap();
+    assert_eq!(pool.describe().members[0].units, Some(vec![unit("u")]));
+    assert_eq!(
+        mag_mortar::Pool::replay(pool.ledger()).unwrap().ledger(),
+        pool.ledger()
     );
 }

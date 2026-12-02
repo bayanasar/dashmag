@@ -18,6 +18,7 @@ fn a_member_and_its_offer() {
         name: "member-a".into(),
         trust: Trust::Site,
         give_back_seconds: 5.0,
+        units: None,
     };
     let offer = Offer {
         device: device(&m.name, 0),

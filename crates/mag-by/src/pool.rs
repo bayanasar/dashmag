@@ -30,7 +30,9 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// submission's data, by hash ([`InputItems`]); the end of a member's lease on a certificate
 /// ([`Change::Ended`]); a take-back by need ([`Change::GiveUp`]); a member's report with no device
 /// ([`Change::Report`]); each step a part ran ([`Change::Step`]), each result counted
-/// ([`Change::Result`]), and a job that ended because it was done ([`Change::Done`]). It is open
+/// ([`Change::Result`]), and a job that ended because it was done ([`Change::Done`]); the units a
+/// member carries ([`Member::units`]) and a candidate removed for a unit ([`Removal::Unit`]). It is
+/// open
 /// until the milestone that writes it ships, and takes what else that milestone records with it.
 pub const LEDGER_VERSION: u64 = 3;
 
@@ -69,6 +71,20 @@ pub struct Member {
     /// leaves, as a host that takes them back without warning allows.
     #[cfg_attr(feature = "graph", schemars(range(min = 0.0)))]
     pub give_back_seconds: f64,
+    /// The units its program carries, by name and version, as it said when it joined: a part
+    /// whose unit is not among them is not placed on its devices. Left out, as a pool file
+    /// written by hand and every ledger before version 3 leave it, the member is taken to carry
+    /// every unit. Of two reports for one member, the later stands: the program that joined last
+    /// is the one that runs.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub units: Option<Vec<Unit>>,
 }
 
 /// Whether `name` may name a member: a DNS name in lower case, since the member's certificate
@@ -288,6 +304,8 @@ pub enum Removal {
     Dtype { part: String, device: DeviceId },
     /// The part is pinned elsewhere.
     Pin { part: String, device: DeviceId },
+    /// The device's member does not carry the part's unit.
+    Unit { part: String, device: DeviceId },
     /// The part carries data kept at a level above the trust of the device's member: `keep` is
     /// the part's level, `trust` the member's (`outside` for a member the pool does not know).
     Guard {
@@ -324,6 +342,9 @@ impl fmt::Display for Removal {
                     f,
                     "{part} is pinned to a member or backend that {device} is not"
                 )
+            }
+            Removal::Unit { part, device } => {
+                write!(f, "{device}'s member does not carry {part}'s unit")
             }
             Removal::Guard {
                 part,

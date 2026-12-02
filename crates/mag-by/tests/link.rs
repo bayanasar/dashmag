@@ -95,6 +95,7 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
             name: "laptop".into(),
             trust: Trust::Site,
             give_back_seconds: 2.0,
+            units: None,
         },
         offers: vec![Offer {
             device: DeviceId {

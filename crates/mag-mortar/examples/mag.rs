@@ -168,6 +168,7 @@ fn kept_off(graph: &Graph, record: &Record) -> Vec<Removal> {
             Removal::Tolerance { part, device }
             | Removal::Dtype { part, device }
             | Removal::Pin { part, device }
+            | Removal::Unit { part, device }
             | Removal::Guard { part, device, .. } => (Some(part), Some(device)),
             Removal::NoDevice { device }
             | Removal::Memory { device }

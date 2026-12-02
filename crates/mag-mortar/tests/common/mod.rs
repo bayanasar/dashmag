@@ -17,6 +17,7 @@ pub fn member(name: &str, trust: Trust) -> Member {
         name: name.into(),
         trust,
         give_back_seconds: 5.0,
+        units: None,
     }
 }
 

@@ -311,6 +311,23 @@ fn entry(text: &str, line: usize, version: u64) -> Result<Entry, LedgerError> {
 
 /// What in `entry` version 3 added, if anything: refused under an earlier header.
 fn version_3(entry: &Entry) -> Option<&'static str> {
+    let reported = match &entry.change {
+        crate::Change::Join { member, .. } => member.as_ref(),
+        crate::Change::Report { member } => Some(member),
+        _ => None,
+    };
+    if reported.is_some_and(|m| m.units.is_some()) {
+        return Some("the units a member carries (`units`)");
+    }
+    let unit = |r: &crate::Removal| matches!(r, crate::Removal::Unit { .. });
+    if entry
+        .record
+        .candidates
+        .iter()
+        .any(|c| c.removed.as_ref().is_some_and(unit) || c.left_out.iter().any(|(_, r)| unit(r)))
+    {
+        return Some("a candidate removed for a unit its member does not carry (`unit`)");
+    }
     match &entry.change {
         crate::Change::Submit { items, .. } if !items.is_empty() => Some("a submission's `items`"),
         crate::Change::Ended { .. } => Some("the end of a lease (`ended`)"),

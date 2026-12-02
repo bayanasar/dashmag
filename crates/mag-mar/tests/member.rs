@@ -156,6 +156,15 @@ fn member(name: &str, trust: Trust, give_back_seconds: f64) -> Member {
         name: name.into(),
         trust,
         give_back_seconds,
+        units: None,
+    }
+}
+
+/// The member as its program says it is when it joins: with the units it carries.
+fn reported(name: &str, trust: Trust, give_back_seconds: f64) -> Member {
+    Member {
+        units: Some(mag_mar::unit::Registry::builtin().carried()),
+        ..member(name, trust, give_back_seconds)
     }
 }
 
@@ -485,7 +494,7 @@ fn a_member_binds_joins_with_its_offers_and_leaves_on_sigterm_once_recorded() {
         Seen::Word(Control::Join {
             member: m, offers, ..
         }) => {
-            assert_eq!(m, member("server", Trust::Owner, PATIENT));
+            assert_eq!(m, reported("server", Trust::Owner, PATIENT));
             assert_eq!(
                 offers,
                 vec![offer("server", 0, 16 << 30), offer("server", 1, 24 << 30)]
@@ -567,7 +576,7 @@ fn a_start_file_without_a_listen_address_dials_only() {
         Seen::Word(Control::Join {
             member: m, offers, ..
         }) => {
-            assert_eq!(m, member("laptop", Trust::Site, GIVE_BACK));
+            assert_eq!(m, reported("laptop", Trust::Site, GIVE_BACK));
             assert_eq!(offers, vec![offer("laptop", 0, 4 << 30)]);
         }
         other => panic!("{other:?}"),
@@ -752,7 +761,7 @@ fn the_coordinator_records_its_members_joins_in_its_ledger_one_entry_per_device(
     // Begun with the coordinator's own member and devices, by this version of mag-mortar.
     assert_eq!(
         ledger.members,
-        [member("workstation", Trust::Owner, 30.0)],
+        [reported("workstation", Trust::Owner, 30.0)],
         "{ledger:?}"
     );
     assert_eq!(ledger.offers, [offer("workstation", 0, 8 << 30)]);
@@ -761,17 +770,17 @@ fn the_coordinator_records_its_members_joins_in_its_ledger_one_entry_per_device(
         changes(&ledger),
         [
             (
-                Some(member("server", Trust::Owner, GIVE_BACK)),
+                Some(reported("server", Trust::Owner, GIVE_BACK)),
                 device("server", 0),
                 true
             ),
             (
-                Some(member("server", Trust::Owner, GIVE_BACK)),
+                Some(reported("server", Trust::Owner, GIVE_BACK)),
                 device("server", 1),
                 true
             ),
             (
-                Some(member("laptop", Trust::Site, GIVE_BACK)),
+                Some(reported("laptop", Trust::Site, GIVE_BACK)),
                 device("laptop", 0),
                 true
             ),
@@ -1046,12 +1055,12 @@ fn an_unlisted_member_is_recorded_at_outside_and_a_listed_one_at_the_lower_trust
         joins,
         [
             (
-                Some(member("laptop", Trust::Site, GIVE_BACK)),
+                Some(reported("laptop", Trust::Site, GIVE_BACK)),
                 device("laptop", 0),
                 true
             ),
             (
-                Some(member("rented", Trust::Outside, GIVE_BACK)),
+                Some(reported("rented", Trust::Outside, GIVE_BACK)),
                 device("rented", 0),
                 true
             ),
@@ -2549,7 +2558,7 @@ fn a_coordinator_started_again_joins_its_own_devices_as_they_are_and_records_one
     let (mut second, _) = coordinator_from(Program::command(Some(&start)));
     second.says("its own devices differ from the ledger's: 2 changes");
     second.says("awaits `laptop`");
-    let workstation = || Some(member("workstation", Trust::Owner, 30.0));
+    let workstation = || Some(reported("workstation", Trust::Owner, 30.0));
     assert_eq!(
         changes(&ledger_of(&pool, 3))[1..],
         [
