@@ -5,5 +5,5 @@ the same library runs under every host. A recipe here says only what has run.
 
 | recipe | host | what runs today |
 |---|---|---|
-| [`machine-list`](machine-list) | you: a list of machines written by hand, the program started by hand or over ssh | planning: a pool file for three machines and `mag plan` on it, with Rust or in Docker on CPU |
+| [`machine-list`](machine-list) | you: a list of machines written by hand, the program started by hand or over ssh | planning: a pool file for three machines and `mag plan` on it, with Rust or in Docker on CPU; three containers on CPU running two jobs, one machine taken back while they run |
 | Slurm | one Slurm job per machine | not yet |

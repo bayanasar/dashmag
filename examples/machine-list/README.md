@@ -11,8 +11,10 @@ joins the pool at the coordinator, which records the join in the pool's ledger, 
 machine back on SIGTERM; and at the coordinator's door you submit a job to the running pool,
 which places it and writes it to the ledger, and take a device back by need, which the pool
 chooses and its member gives back. A coordinator killed and started again takes up its ledger,
-and the members join it again. Nothing runs on any machine yet: running the parts placed on
-a member is not built.
+and the members join it again. The parts placed on each member run there, one item a step, and
+their results come back to the coordinator, which writes them out at the door. Three containers
+on CPU run two jobs so, one machine taken back while they run (below); the units they run are
+the two built into `mag-mar`, `split` and `sum`, since no unit of a real model is carried yet.
 
 ## The files
 
@@ -235,7 +237,62 @@ a member.
   Starting the coordinator on another machine, with the ledger copied to its start file's place
   and the other members' start files giving its address, is what you do when the coordinator's
   machine is gone; that has not been tried yet.
-- Three containers on CPU: two jobs submitted to the coordinator's door and placed against each
-  other, and one machine taken back with SIGTERM. This needs the members to run the parts placed
-  on them, in `mag-mar`.
+- Three containers on CPU (below).
 - The same on three real machines with CUDA, ROCm and MLX.
+
+## Three containers on CPU
+
+One machine of the list per container, on one Docker network, each running `mag-mar` from one
+image ([`Dockerfile.member`](Dockerfile.member)). From the repository's root:
+
+    examples/machine-list/three-containers.sh [DIR]
+
+It needs Docker, bash and python3, builds the image, makes the pool's certificates with `certs`
+in the image, and writes in DIR (a new directory under `/tmp` by default) a start file for each
+machine, a CPU device each (`flex`), and two graphs, `tally-a` and `tally-b`, each `split` then
+`sum` over 3000 items of 64 KiB, with no pin
+([`three-containers.py`](three-containers.py) writes them and makes every check). The pool file
+in the start files gives each machine's costs as if timed: the laptop splits fastest, the server
+sums fastest, the workstation between. The server is held to a tenth of a CPU (`SERVER_CPUS`),
+since a part that takes microseconds an item on a fast machine has sent every result before it
+can be taken back. Then:
+
+1. It submits `tally-a` with its items at the coordinator's door, and `tally-b` while `tally-a`
+   runs.
+2. Once `tally-a` has a tenth of its results in, it sends SIGTERM to the member running its
+   `sum`.
+3. It waits for both jobs to be done, writes their results out with `door result`, checks each
+   against the sum worked out in Python, bit for bit, and checks the ledger: one result for each
+   part and item, both jobs done, the member taken back's leave, and no step it ran after it.
+4. It stops the other two with SIGTERM, and removes the containers and the network. `KEEP=1`
+   leaves the containers when a check fails, to read their logs.
+
+What it printed on 2026-12-02, on one x86 machine under WSL2 with Docker 26, shortened:
+
+    tally-a: split on laptop/0, sum on server/0
+    tally-a: 428 of 3000 results in
+    == taking server back with SIGTERM
+    server exited 0 after 0.41 s
+    mag-mar server: stopped its parts of 1 jobs at their step boundary
+    mag-mar server: left: the coordinator recorded it
+    tally-b: split on laptop/0, sum on workstation/0
+    tally-a: 3000 results, each the sum worked out here, bit for bit
+    tally-b: 3000 results, each the sum worked out here, bit for bit
+    ledger: 6000 results, each once
+    ledger: tally-a split: 3291 steps (laptop 3291; 291 run again)
+    ledger: tally-a sum: 3001 steps (server 520, workstation 2481; 1 run again)
+    ledger: tally-b split: 3000 steps (laptop 3000)
+    ledger: tally-b sum: 3000 steps (workstation 3000)
+    ledger: both jobs done; server ran steps, then left, and ran none after
+
+- Each job's two parts are placed on two machines, where the costs say: `split` on the laptop,
+  `sum` on the server. `tally-b`, submitted once the server was gone, is placed on the two
+  left.
+- The server gave its device back within its `give_back_seconds` (10), and exited 0. The pool
+  placed `tally-a`'s `sum` again on the workstation, which ran the 2481 items without a result.
+  Only the step in flight ran twice, and is counted once.
+- The laptop ran `split` again on 291 items: those whose split it had sent to the server and
+  whose sum had not come back. A part holds no state between items, so an item without a result
+  runs again from its first part.
+- Throughput is not measured here: the parts are too small to say anything of a real unit's,
+  and the server is held back on purpose.

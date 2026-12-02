@@ -1,0 +1,17 @@
+# The member program of the list-of-machines recipe, and the command that makes the pool's
+# certificates: one image, run as each of the three machines. Build from the repository's root:
+#
+#   docker build -f examples/machine-list/Dockerfile.member -t mag-member .
+#
+# `three-containers.sh` builds it and runs it.
+
+FROM rust:1.97.1-slim-bookworm AS build
+WORKDIR /src
+COPY . .
+RUN cargo build --locked --release -p mag-mar \
+ && cargo build --locked --release -p mag-mar --features issue --example certs
+
+FROM debian:bookworm-slim
+COPY --from=build /src/target/release/mag-mar /usr/local/bin/mag-mar
+COPY --from=build /src/target/release/examples/certs /usr/local/bin/certs
+ENTRYPOINT ["mag-mar"]
