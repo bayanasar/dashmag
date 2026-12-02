@@ -258,3 +258,53 @@ fn a_member_that_reports_with_no_device_is_held_at_the_stricter_of_its_reports()
     assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(followed.describe().members, pool.describe().members);
 }
+
+#[test]
+fn a_job_placed_on_a_device_whose_offer_no_longer_holds_it_is_placed_again() {
+    // `a/0`, faster, holds the 12 GiB job; `b/0` could too.
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+            offer(device("b", 0), Backend::Rocm, 16, &[("u", 0.02)]),
+        ],
+    );
+    let big = |name: &str| {
+        job(
+            name,
+            1,
+            vec![input("frames", Owner)],
+            vec![part("detect", "u", Mark::Atomic, 12)],
+            vec![edge("frames", Some("detect"))],
+        )
+    };
+    pool.submit(big("first"), Stamp::default(), 0.0).unwrap();
+    assert_eq!(
+        pool.arrangement("first").unwrap().places,
+        [Place::On(device("a", 0))]
+    );
+    // `a/0` joins again offering 8 GiB: the job no longer fits there, and moves to `b/0`.
+    pool.join(
+        Some(member("a", Owner)),
+        offer(device("a", 0), Backend::Cuda, 8, &[("u", 0.01)]),
+        1.0,
+    )
+    .unwrap();
+    assert_eq!(
+        pool.arrangement("first").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    // And the device holding no more than it offers, a job that fits it is placed there.
+    let small = job(
+        "second",
+        1,
+        vec![input("frames", Owner)],
+        vec![part("detect", "u", Mark::Atomic, 4)],
+        vec![edge("frames", Some("detect"))],
+    );
+    pool.submit(small, Stamp::default(), 2.0).unwrap();
+    assert_eq!(
+        pool.arrangement("second").unwrap().places,
+        [Place::On(device("a", 0))]
+    );
+}

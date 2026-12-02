@@ -953,9 +953,12 @@ impl Pool {
 
     /// Takes every job with a part on a device of `member` that the part is no longer eligible
     /// for off the devices, to wait and be placed again by the loop that follows, as a device's
-    /// leave does. A report that lowers the member's trust below what a part reads, or drops a
-    /// unit a part runs, or an offer that no longer meets a part, does not leave the part where
-    /// it may no longer be; a part still eligible stays.
+    /// leave does; and then, while a device of the member holds more than it offers or a job on
+    /// its devices runs below the rate it needs, the jobs that do. A report that lowers the
+    /// member's trust below what a part reads, or drops a unit a part runs, or an offer that no
+    /// longer meets a part or no longer holds it, does not leave the part where it may no longer
+    /// be, where every candidate of every later run would be removed for it; a part still
+    /// eligible stays.
     fn unplace_ineligible(&mut self, member: &str) {
         let ineligible: Vec<usize> = (0..self.jobs.len())
             .filter(|&k| {
@@ -968,12 +971,49 @@ impl Pool {
             })
             .collect();
         for k in ineligible {
-            self.jobs[k]
-                .arrangement
-                .places
-                .iter_mut()
-                .for_each(|p| *p = Place::Waiting);
+            self.unplace(k);
         }
+        // Then what no one part breaks, but the parts together: a device of the member holding
+        // more than it now offers, or a job on its devices running below the rate it needs.
+        // Each turn takes one job or more off, so the turns end.
+        loop {
+            let on_member = |j: &Live| {
+                j.arrangement
+                    .places
+                    .iter()
+                    .any(|p| devices_of(p).into_iter().any(|d| d.member == member))
+            };
+            let off: Vec<usize> = match self.removal(&self.jobs) {
+                Some(Removal::Memory { device }) if device.member == member => (0..self.jobs.len())
+                    .filter(|&k| {
+                        self.jobs[k]
+                            .arrangement
+                            .places
+                            .iter()
+                            .any(|p| devices_of(p).contains(&&device))
+                    })
+                    .collect(),
+                Some(Removal::Need { job }) => (0..self.jobs.len())
+                    .filter(|&k| self.jobs[k].graph.job.name == job && on_member(&self.jobs[k]))
+                    .collect(),
+                _ => break,
+            };
+            if off.is_empty() {
+                break;
+            }
+            for k in off {
+                self.unplace(k);
+            }
+        }
+    }
+
+    /// Takes job `k` off its devices, to wait.
+    fn unplace(&mut self, k: usize) {
+        self.jobs[k]
+            .arrangement
+            .places
+            .iter_mut()
+            .for_each(|p| *p = Place::Waiting);
     }
 
     /// Records a member's report; returns its name if it lowers the trust the member was known
