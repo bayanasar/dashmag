@@ -87,8 +87,8 @@
 //!    writes as a `mag_by::Change::Step`. Those two are written and synced together once no event
 //!    waits, the results' blobs synced first, rather than each on its own. A job with every
 //!    result of every item is done, and ends by itself (`mag_by::Change::Done`). A coordinator
-//!    that takes up the ledger counts the results in it, and runs their items no more. The parts placed on
-//!    its own devices it runs as any member does (the `work` module).
+//!    that takes up the ledger counts the results in it, and runs their items no more. The parts
+//!    placed on its own devices it runs as any member does (the `work` module).
 //! 10. **On its own notice** it records its own devices' leave the same way, and returns. Its
 //!     members' channels end without a close: their leave is not recorded by this coordinator,
 //!     and a coordinator that takes up its ledger awaits them.
