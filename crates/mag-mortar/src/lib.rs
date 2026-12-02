@@ -954,11 +954,11 @@ impl Pool {
     /// Takes every job with a part on a device of `member` that the part is no longer eligible
     /// for off the devices, to wait and be placed again by the loop that follows, as a device's
     /// leave does; and then, while a device of the member holds more than it offers or a job,
-    /// on its devices or another's, runs below the rate it needs, the jobs that do. A report that lowers the
-    /// member's trust below what a part reads, or drops a unit a part runs, or an offer that no
-    /// longer meets a part or no longer holds it, does not leave the part where it may no longer
-    /// be, where every candidate of every later run would be removed for it; a part still
-    /// eligible stays.
+    /// on its devices or another's, runs below the rate it needs, the jobs that do. A report that
+    /// lowers the member's trust below what a part reads, or drops a unit a part runs, or an
+    /// offer that no longer meets a part or no longer holds it, does not leave the part where it
+    /// may no longer be, where every candidate of every later run would be removed for it; a part
+    /// still eligible stays.
     fn unplace_ineligible(&mut self, member: &str) {
         let ineligible: Vec<usize> = (0..self.jobs.len())
             .filter(|&k| {
