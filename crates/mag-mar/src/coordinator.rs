@@ -3003,6 +3003,37 @@ mod tests {
             join_changes(&pool, &stricter, &[]),
             [leave(0), leave(1), report(&stricter)]
         );
+        // Carrying other units than the pool holds: every device joins, so that the pool takes
+        // them; offering none, its report. Saying none, or the same: as it was.
+        let carrying = |units: Option<Vec<mag_by::Unit>>| Member {
+            units,
+            ..laptop.clone()
+        };
+        let split = mag_by::Unit {
+            name: "split".into(),
+            version: 1,
+        };
+        let other = carrying(Some(vec![split.clone()]));
+        assert_eq!(
+            join_changes(&pool, &other, &[offer("laptop", 0)]),
+            [leave(1), join(&other, &offer("laptop", 0))]
+        );
+        assert_eq!(
+            join_changes(&pool, &other, &[]),
+            [leave(0), leave(1), report(&other)]
+        );
+        assert_eq!(
+            join_changes(&pool, &carrying(None), &[offer("laptop", 0)]),
+            [leave(1)]
+        );
+        let held = Description {
+            members: vec![other.clone()],
+            ..pool.clone()
+        };
+        assert_eq!(
+            join_changes(&held, &other, &[offer("laptop", 0)]),
+            [leave(1)]
+        );
     }
 
     #[test]
