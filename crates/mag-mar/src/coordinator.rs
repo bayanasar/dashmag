@@ -2994,6 +2994,45 @@ mod tests {
     }
 
     #[test]
+    fn steps_noted_are_written_when_nothing_else_is_recorded() {
+        let temp = Temp::new("noted");
+        let path = temp.0.join("ledger.jsonl");
+        let path = path.to_str().unwrap();
+        let pool = Pool::new(vec![], vec![]);
+        let ledger = LedgerFile::create(path, pool.ledger()).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            ledger,
+            idle_seconds: 900.0,
+            trust: Trust::Site,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+        };
+        let submit = Change::Submit {
+            graph: graph(Trust::Site, None, None),
+            stamp: Default::default(),
+            items: vec![],
+        };
+        assert!(keeper.take(submit).unwrap().is_ok());
+        keeper.note(vec![Change::Step {
+            job: "tally".into(),
+            part: "split".into(),
+            item: 0,
+            member: "laptop".into(),
+            seconds: 0.5,
+        }]);
+        let lines = || std::fs::read_to_string(path).unwrap().lines().count();
+        assert_eq!(lines(), 2, "a step noted is not written by itself");
+        // As on a notice, with no device of its own to leave: no change, and still written.
+        keeper.record(vec![]).unwrap();
+        assert_eq!(lines(), 3);
+    }
+
+    #[test]
     fn a_job_done_and_submitted_again_begins_again_from_the_ledger() {
         let g = graph(Trust::Site, None, None);
         let hash = crate::store::hash_of(b"aaaaaaaa");
