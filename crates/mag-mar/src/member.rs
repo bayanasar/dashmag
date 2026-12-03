@@ -601,6 +601,9 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         )
     };
     let mut failures: Vec<(Control, Placing)> = Vec::new();
+    // Joined on a new channel, and not yet told what is placed here on it: the failures kept are
+    // said again once that word has pruned them, not before.
+    let mut say_failures = false;
     loop {
         match next() {
             Event::Notice => {
@@ -671,14 +674,7 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         offers.len()
                     ),
                 );
-                for (word, _) in &failures {
-                    if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(word)) {
-                        say(
-                            &name,
-                            format_args!("a part's failure was not said again ({e})"),
-                        );
-                    }
-                }
+                say_failures = !failures.is_empty();
             }
             Event::Heard(Control::GiveBack {
                 device,
@@ -774,6 +770,16 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     Control::Failed { job, .. } => placing(&now, job) == *then,
                     _ => false,
                 });
+                if std::mem::take(&mut say_failures) {
+                    for (word, _) in &failures {
+                        if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(word)) {
+                            say(
+                                &name,
+                                format_args!("a part's failure was not said again ({e})"),
+                            );
+                        }
+                    }
+                }
                 // Stored first: a fetch that fails looks at it, under the lock this one takes.
                 *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
                 match &fetcher {
@@ -810,6 +816,17 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         && now.runs(job, part) == Some(name.as_str())
                     {
                         failures.push((word.clone(), placing(&now, job)));
+                    } else {
+                        // Not said either: were the part placed back here meanwhile, the word
+                        // would end a job its new runner works on.
+                        say(
+                            &name,
+                            format_args!(
+                                "the part `{part}` of `{job}` failed as it was placed elsewhere: \
+                                 not said"
+                            ),
+                        );
+                        continue;
                     }
                 }
                 match control.as_mut().map(|s| s.send_word(&word)) {

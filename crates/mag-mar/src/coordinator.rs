@@ -1901,6 +1901,20 @@ impl Keeper {
             );
             return Ok(());
         }
+        // Nor for an item no longer pending, its results in from elsewhere since: the word is of a
+        // runner of an earlier placing, which the member may say late.
+        if let Some(i) = item
+            && self.runs.get(job).is_some_and(|r| !r.pending.contains(&i))
+        {
+            say(
+                &self.name,
+                format_args!(
+                    "`{who}` says the part `{part}` of `{job}` failed at item {i} ({reason}), and \
+                     the item is not pending: nothing changes"
+                ),
+            );
+            return Ok(());
+        }
         let failure = Failure {
             part,
             item,
@@ -3972,7 +3986,8 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_said_for_an_earlier_submission_or_by_a_member_the_part_is_not_on_ends_nothing() {
+    fn a_failure_for_an_earlier_submission_by_a_member_the_part_is_not_on_or_at_an_item_done_ends_nothing()
+     {
         let temp = Temp::new("failed-earlier");
         let path = temp.0.join("ledger.jsonl");
         let path = path.to_str().unwrap();
@@ -4022,20 +4037,31 @@ mod tests {
             keeper.runs_part("tally", "split").as_deref(),
             Some("laptop")
         );
-        keeper.runs.insert("tally".into(), Run::default());
+        keeper.runs.insert(
+            "tally".into(),
+            Run {
+                pending: vec![0],
+                ..Run::default()
+            },
+        );
         keeper.submissions.insert("tally".into(), 0);
-        let fail = |keeper: &mut Keeper, who: &str, submission| {
+        let fail_at = |keeper: &mut Keeper, who: &str, submission, item| {
             keeper
                 .failed(
                     who,
                     "tally",
                     submission,
                     "split".into(),
-                    Some(0),
+                    Some(item),
                     "its unit refused the step".into(),
                 )
                 .unwrap()
         };
+        let fail = |keeper: &mut Keeper, who: &str, submission| fail_at(keeper, who, submission, 0);
+        // At an item not pending, its results in from elsewhere: the same.
+        fail_at(&mut keeper, "laptop", 0, 1);
+        assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
+        assert_eq!(keeper.pool.ledger().entries.len(), 1);
         // For another submission: the job runs on, and nothing is written.
         fail(&mut keeper, "laptop", 7);
         assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());

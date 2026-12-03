@@ -94,9 +94,9 @@ synced, with every result before it. When every result of every item is
 in, the job is done, and ends: `Change::Done`, its end with its reason, and the members are told
 it is no longer placed. A part that fails, its unit not made or refusing a step, its outputs not
 what its edges carry (a shape that does not fill its bytes among them), or an item it reads
-unreadable, stops its runner, and its member says so (`Control::Failed`), again at each join until
-what is placed on it no longer holds the job. Taken only from the member the part runs on now,
-the job ends as failed, `Change::Failed` with the part, the item, the member
+unreadable, stops its runner, and its member says so (`Control::Failed`), and again after each join, once
+told what is placed on it, while the job is placed as it was. Taken only from the member the part
+runs on now, and for an item still pending, the job ends as failed, `Change::Failed` with the part, the item, the member
 and why, its devices free and its results counted so far kept. `status` names it failed with the
 reason, `door result` refuses it with the reason (`DoorRefusal::Failed`), and nothing of it runs
 again unless it is submitted again. A coordinator that takes up the ledger counts the results in it: a job
