@@ -2,8 +2,8 @@
 
 use mag_by::{
     Arrangement, Asks, Backend, Description, DeviceId, DeviceKind, DoorAnswer, DoorRefusal,
-    DoorRequest, Dtype, Event, Graph, Items, Place, Progress, Record, ResultFile, Stamp, TakeBack,
-    Trust,
+    DoorRequest, Dtype, Event, Failure, Graph, Items, Place, Progress, Record, ResultFile, Stamp,
+    TakeBack, Trust,
 };
 use serde_json::{Value, json};
 
@@ -223,20 +223,35 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
             "asks": { "gives_back": ["laptop"] }
         } }),
     );
-    // How far each job with data has run: one done, one not, left out when there is none.
+    // How far each job with data has run: one done, one not, one failed, left out when there is
+    // none.
+    let failure = Failure {
+        part: "sum".into(),
+        item: Some(2),
+        member: "server".into(),
+        reason: "the unit refused the step".into(),
+    };
     let progress = vec![
         Progress {
             job: "tally".into(),
             results: 3,
             of: 3,
+            failed: None,
         },
         Progress {
             job: "label".into(),
             results: 1,
             of: 4,
+            failed: None,
+        },
+        Progress {
+            job: "count".into(),
+            results: 2,
+            of: 4,
+            failed: Some(failure.clone()),
         },
     ];
-    assert!(progress[0].done() && !progress[1].done());
+    assert!(progress[0].done() && !progress[1].done() && !progress[2].done());
     round_trip(
         &DoorAnswer::Status {
             pool: pool.clone(),
@@ -247,7 +262,11 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
             "pool": serde_json::to_value(&pool).unwrap(),
             "progress": [
                 { "job": "tally", "results": 3, "of": 3 },
-                { "job": "label", "results": 1, "of": 4 }
+                { "job": "label", "results": 1, "of": 4 },
+                { "job": "count", "results": 2, "of": 4, "failed": {
+                    "part": "sum", "item": 2, "member": "server",
+                    "reason": "the unit refused the step"
+                } }
             ]
         } }),
     );
@@ -296,6 +315,16 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
                 of: 3,
             },
             json!({ "not_done": { "job": "tally", "results": 1, "of": 3 } }),
+        ),
+        (
+            DoorRefusal::Failed {
+                job: "count".into(),
+                failure: failure.clone(),
+            },
+            json!({ "failed": { "job": "count", "failure": {
+                "part": "sum", "item": 2, "member": "server",
+                "reason": "the unit refused the step"
+            } } }),
         ),
         (
             DoorRefusal::Unwritten {
@@ -375,6 +404,21 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
          longer than the deadline to give a device back"
     );
     assert!(DoorRefusal::ByName.to_string().contains("SIGTERM"));
+    assert_eq!(
+        DoorRefusal::Failed {
+            job: "count".into(),
+            failure: Failure {
+                item: None,
+                ..failure.clone()
+            },
+        }
+        .to_string(),
+        "`count` failed: the part `sum` failed on `server`: the unit refused the step"
+    );
+    assert_eq!(
+        failure.to_string(),
+        "the part `sum` failed at item 2 on `server`: the unit refused the step"
+    );
     assert_eq!(
         DoorRefusal::AboveCoordinator {
             what: "the input `frames`".into(),

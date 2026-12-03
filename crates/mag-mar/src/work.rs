@@ -8,7 +8,9 @@
 //! of its edges out, go to the part each enters, here or on the job's channel to the member that
 //! runs it, and a result goes to the coordinator. A member sends only as [`Placed::may_send`]
 //! allows when it sends: to itself, or to a member announced at the edge's level or above. Each
-//! step it says how long it took ([`Control::Stepped`]).
+//! step it says how long it took ([`Control::Stepped`]). A part that fails, its unit not made or
+//! refusing a step, its outputs not what its edges carry, or an item it reads unreadable, stops the
+//! runner, and the member says why ([`Control::Failed`]): the coordinator ends the job as failed.
 //!
 //! When the coordinator says a job's work or arrangement changed, its runner stops at its next
 //! step boundary and a new one starts on the items the coordinator now says are pending: what was
@@ -206,8 +208,8 @@ pub(crate) struct Context {
     pub mailboxes: Mailboxes,
     /// What it does with what it sends itself: a result, on the coordinator.
     pub deliver: Deliver,
-    /// Says a step's time to the coordinator.
-    pub stepped: Arc<dyn Fn(Control) + Send + Sync>,
+    /// Says a word to the coordinator: a step's time, or a part's failure.
+    pub tell: Arc<dyn Fn(Control) + Send + Sync>,
 }
 
 /// A runner, until it is dropped: then it stops at its next step boundary.
@@ -367,6 +369,27 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
     let me = context.name.as_str();
     let job = work.graph.job.name.as_str();
     let graph = &work.graph;
+    // A part that fails stops the job here, and the coordinator is told, so that it ends the job
+    // as failed instead of waiting for results that will not come.
+    let failed = |part: &str, item: Option<u64>, reason: String| {
+        match item {
+            Some(item) => say(
+                me,
+                format_args!("stops the job `{job}` at item {item}: the part `{part}`: {reason}"),
+            ),
+            None => say(
+                me,
+                format_args!("does not run the part `{part}` of `{job}`: {reason}"),
+            ),
+        }
+        (context.tell)(Control::Failed {
+            job: job.into(),
+            submission: work.submission,
+            part: part.into(),
+            item,
+            reason,
+        });
+    };
     let counts: Vec<usize> = work.items.iter().map(|i| i.items.len()).collect();
     let order = match order(graph, Some(&counts)) {
         Ok(order) => order,
@@ -404,10 +427,7 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
                 units.insert(p, unit);
             }
             Err(e) => {
-                return say(
-                    me,
-                    format_args!("does not run the part `{}` of `{job}`: {e}", part.name),
-                );
+                return failed(&part.name, None, format!("its unit could not be made: {e}"));
             }
         }
     }
@@ -441,12 +461,10 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
                     match read_item(context, stop, items, item, edge.dtype) {
                         Some(Ok(value)) => value,
                         Some(Err(why)) => {
-                            return say(
-                                me,
-                                format_args!(
-                                    "stops the job `{job}` at item {item}: the input `{}`: {why}",
-                                    edge.from
-                                ),
+                            return failed(
+                                &part.name,
+                                Some(item),
+                                format!("its input `{}` could not be read: {why}", edge.from),
                             );
                         }
                         None => return,
@@ -466,17 +484,15 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
             let outputs = match unit.step(&inputs) {
                 Ok(outputs) => outputs,
                 Err(e) => {
-                    return say(
-                        me,
-                        format_args!(
-                            "stops the job `{job}` at item {item}: the part `{}`: {e}",
-                            part.name
-                        ),
+                    return failed(
+                        &part.name,
+                        Some(item),
+                        format!("its unit refused the step: {e}"),
                     );
                 }
             };
             let seconds = began.elapsed().as_secs_f64();
-            (context.stepped)(Control::Stepped {
+            (context.tell)(Control::Stepped {
                 job: job.into(),
                 part: part.name.clone(),
                 item,
@@ -486,12 +502,11 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
                 .filter(|&k| graph.edges[k].from == part.name)
                 .collect();
             if outputs.len() != out.len() {
-                return say(
-                    me,
-                    format_args!(
-                        "stops the job `{job}` at item {item}: the part `{}` made {} outputs, and \
-                         it has {} edges out",
-                        part.name,
+                return failed(
+                    &part.name,
+                    Some(item),
+                    format!(
+                        "it made {} outputs, and it has {} edges out",
                         outputs.len(),
                         out.len()
                     ),
@@ -501,12 +516,11 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
                 let edge = &graph.edges[k];
                 let Value::Host(value) = output;
                 if value.dtype != edge.dtype || value.bytes.len() as u64 != edge.bytes {
-                    return say(
-                        me,
-                        format_args!(
-                            "stops the job `{job}` at item {item}: the part `{}` made {:?} of {} \
-                             bytes for {}, and the edge carries {:?} of {}",
-                            part.name,
+                    return failed(
+                        &part.name,
+                        Some(item),
+                        format!(
+                            "it made {:?} of {} bytes for {}, and the edge carries {:?} of {}",
                             value.dtype,
                             value.bytes.len(),
                             to_name(edge.to.as_deref()),

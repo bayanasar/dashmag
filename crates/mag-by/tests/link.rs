@@ -366,4 +366,37 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         )
         .is_err()
     );
+    // A part that failed: on an item, or before it began one.
+    round_trip(
+        &Control::Failed {
+            job: "tally".into(),
+            submission: 4,
+            part: "total".into(),
+            item: Some(2),
+            reason: "the unit refused the step".into(),
+        },
+        json!({ "failed": {
+            "job": "tally", "submission": 4, "part": "total", "item": 2,
+            "reason": "the unit refused the step"
+        } }),
+    );
+    round_trip(
+        &Control::Failed {
+            job: "tally".into(),
+            submission: 4,
+            part: "total".into(),
+            item: None,
+            reason: "its unit could not be made".into(),
+        },
+        json!({ "failed": {
+            "job": "tally", "submission": 4, "part": "total",
+            "reason": "its unit could not be made"
+        } }),
+    );
+    assert!(
+        serde_json::from_value::<Control>(json!({ "failed": {
+            "job": "tally", "submission": 4, "part": "total", "item": null, "reason": "x"
+        } }))
+        .is_err()
+    );
 }

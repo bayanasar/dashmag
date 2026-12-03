@@ -557,7 +557,7 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
             placed: placed.clone(),
             mailboxes,
             deliver: deliver.clone(),
-            stepped: Arc::new(move |word| {
+            tell: Arc::new(move |word| {
                 let _ = events.send(Event::Stepped(word));
             }),
         })
@@ -604,7 +604,12 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     match event {
                         Event::Stepped(word) => {
                             if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(&word)) {
-                                say(&name, format_args!("a step's time was not said ({e})"));
+                                say(
+                                    &name,
+                                    format_args!(
+                                        "a step's time or a part's failure was not said ({e})"
+                                    ),
+                                );
                             }
                         }
                         Event::Ended(_) => control = None,
@@ -750,7 +755,10 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
             }
             Event::Stepped(word) => {
                 if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(&word)) {
-                    say(&name, format_args!("a step's time was not said ({e})"));
+                    say(
+                        &name,
+                        format_args!("a step's time or a part's failure was not said ({e})"),
+                    );
                 }
             }
             Event::Heard(word) => say(

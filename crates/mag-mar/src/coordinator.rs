@@ -86,7 +86,9 @@
 //!    `mag_by::Change::Result`; each step a member says it ran (`mag_by::Control::Stepped`) it
 //!    writes as a `mag_by::Change::Step`. Those two are written and synced together once no event
 //!    waits, the results' blobs synced first, rather than each on its own. A job with every
-//!    result of every item is done, and ends by itself (`mag_by::Change::Done`). A coordinator
+//!    result of every item is done, and ends by itself (`mag_by::Change::Done`); one a member says
+//!    a part of failed (`mag_by::Control::Failed`) ends as failed (`mag_by::Change::Failed`), with
+//!    why, its results so far kept and none written at the door. A coordinator
 //!    that takes up the ledger counts the results in it, and runs their items no more. The parts
 //!    placed on its own devices it runs as any member does (the `work` module).
 //! 10. **On its own notice** it records its own devices' leave the same way, and returns. Its
@@ -120,8 +122,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mag_by::{
     Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
-    DoorRequest, Dtype, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer, Place,
-    Progress, Record, ResultFile, TakeBack, Trust, Work,
+    DoorRequest, Dtype, Failure, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer,
+    Place, Progress, Record, ResultFile, TakeBack, Trust, Work,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
@@ -983,6 +985,8 @@ struct Run {
     of: u64,
     /// Each part's steps: how many, and their seconds in all. A step run again counts again.
     steps: BTreeMap<String, (u64, f64)>,
+    /// Why it ended before its results were all in: a part failed.
+    failed: Option<Failure>,
 }
 
 /// A result as the coordinator keeps it: its hash in the store, and the tensor it is.
@@ -1257,7 +1261,7 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
                     },
                 );
             }
-            Change::End { job } | Change::Done { job } => {
+            Change::End { job } | Change::Done { job } | Change::Failed { job, .. } => {
                 data.remove(job);
             }
             _ => {}
@@ -1422,10 +1426,19 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
     let (mut runs, mut done): (BTreeMap<String, Run>, BTreeMap<String, Run>) = Default::default();
     for entry in &ledger.entries {
         match &entry.change {
-            Change::Submit { graph, .. } => {
+            Change::Submit { graph, items, .. } => {
                 // A job of a name done before begins again: the door gives the new one's results.
                 done.remove(&graph.job.name);
-                runs.insert(graph.job.name.clone(), Run::default());
+                // How many results it is to have, as a failed one's progress still says.
+                let of = result_parts(graph).len() as u64
+                    * items.first().map_or(0, |i| i.items.len() as u64);
+                runs.insert(
+                    graph.job.name.clone(),
+                    Run {
+                        of,
+                        ..Run::default()
+                    },
+                );
             }
             Change::Step {
                 job, part, seconds, ..
@@ -1462,6 +1475,12 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
             Change::Done { job } => {
                 if let Some(mut run) = runs.remove(job) {
                     run.of = run.results.len() as u64;
+                    done.insert(job.clone(), run);
+                }
+            }
+            Change::Failed { job, failure } => {
+                if let Some(mut run) = runs.remove(job) {
+                    run.failed = Some(failure.clone());
                     done.insert(job.clone(), run);
                 }
             }
@@ -1568,6 +1587,7 @@ impl Keeper {
                 job: job.clone(),
                 results: run.results.len() as u64,
                 of: run.of,
+                failed: run.failed.clone(),
             })
             .collect()
     }
@@ -1585,6 +1605,12 @@ impl Keeper {
         let Some(run) = self.done.get(job) else {
             return Err(DoorRefusal::NoJob { job: job.into() });
         };
+        if let Some(failure) = &run.failed {
+            return Err(DoorRefusal::Failed {
+                job: job.into(),
+                failure: failure.clone(),
+            });
+        }
         let unwritten = |reason: String| DoorRefusal::Unwritten { reason };
         // Each file is named by its part: a part whose name is not one plain file name, as one
         // with a `/` or `..` would not be, is not written, so that nothing is written outside
@@ -1675,6 +1701,57 @@ impl Keeper {
             member: who.into(),
             seconds,
         }]);
+        Ok(())
+    }
+
+    /// Takes a member's word that a part of `job`'s `submission` failed: the job ends as failed,
+    /// its end written to the ledger with why, its devices free, and its results counted so far
+    /// kept for the record. The door's `result` refuses it with the reason. A word for an earlier
+    /// submission of the name, or for a job that does not run here, changes nothing.
+    fn failed(
+        &mut self,
+        who: &str,
+        job: &str,
+        submission: u64,
+        part: String,
+        item: Option<u64>,
+        reason: String,
+    ) -> Result<(), MemberError> {
+        if self.submissions.get(job) != Some(&submission) || !self.runs.contains_key(job) {
+            say(
+                &self.name,
+                format_args!(
+                    "`{who}` says the part `{part}` of `{job}` failed ({reason}), for a job that \
+                     does not run here: nothing changes"
+                ),
+            );
+            return Ok(());
+        }
+        let failure = Failure {
+            part,
+            item,
+            member: who.into(),
+            reason,
+        };
+        match self.take(Change::Failed {
+            job: job.into(),
+            failure: failure.clone(),
+        })? {
+            Ok(_) => say(
+                &self.name,
+                format_args!("`{job}` failed: {failure}. It ends, written"),
+            ),
+            Err(e) => say(
+                &self.name,
+                format_args!("`{job}` failed ({failure}), and the pool refused its end ({e})"),
+            ),
+        }
+        if let Some(mut run) = self.runs.remove(job) {
+            run.failed = Some(failure);
+            self.done.insert(job.into(), run);
+        }
+        self.finished += 1;
+        self.data.remove(job);
         Ok(())
     }
 
@@ -1995,6 +2072,7 @@ fn describe(change: &Change) -> String {
             job, part, item, ..
         } => format!("the result of `{part}` for item {item} of `{job}`"),
         Change::Done { job } => format!("`{job}` done"),
+        Change::Failed { job, failure } => format!("`{job}` failed: {failure}"),
     }
 }
 
@@ -2326,7 +2404,7 @@ pub(crate) fn run(
             placed: own.clone(),
             mailboxes,
             deliver: deliver.clone(),
-            stepped: Arc::new(move |word| {
+            tell: Arc::new(move |word| {
                 let _ = events.send(Event::Stepped(word));
             }),
         })
@@ -2474,6 +2552,29 @@ pub(crate) fn run(
                             if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
                                 let who = m.peer.member.clone();
                                 keeper.stepped(&who, &job, &part, item, seconds)?;
+                            }
+                        }
+                        Event::Stepped(Control::Failed {
+                            job,
+                            submission,
+                            part,
+                            item,
+                            reason,
+                        }) => keeper.failed(&name, &job, submission, part, item, reason)?,
+                        Event::Said {
+                            id,
+                            word:
+                                Control::Failed {
+                                    job,
+                                    submission,
+                                    part,
+                                    item,
+                                    reason,
+                                },
+                        } => {
+                            if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
+                                let who = m.peer.member.clone();
+                                keeper.failed(&who, &job, submission, part, item, reason)?;
                             }
                         }
                         _ => {}
@@ -2786,7 +2887,34 @@ pub(crate) fn run(
                 item,
                 seconds,
             }) => keeper.stepped(&name, &job, &part, item, seconds)?,
+            Event::Stepped(Control::Failed {
+                job,
+                submission,
+                part,
+                item,
+                reason,
+            }) => keeper.failed(&name, &job, submission, part, item, reason)?,
             Event::Stepped(_) => {}
+            Event::Said {
+                id,
+                word:
+                    Control::Failed {
+                        job,
+                        submission,
+                        part,
+                        item,
+                        reason,
+                    },
+            } => match members.get(&id).filter(|m| m.joined.is_some()) {
+                Some(m) => {
+                    let who = m.peer.member.clone();
+                    keeper.failed(&who, &job, submission, part, item, reason)?;
+                }
+                None => say(
+                    &name,
+                    format_args!("a failure of `{job}` said on a channel not joined: not taken"),
+                ),
+            },
             Event::Result(arrived) => keeper.result(arrived)?,
             // Its request is on the door's queue, taken at the next turn, if not already.
             Event::Knock => {}
@@ -3291,6 +3419,58 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_said_for_an_earlier_submission_of_the_name_ends_nothing() {
+        let temp = Temp::new("failed-earlier");
+        let path = temp.0.join("ledger.jsonl");
+        let path = path.to_str().unwrap();
+        let pool = Pool::new(vec![], vec![]);
+        let ledger = LedgerFile::create(path, pool.ledger()).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            ledger,
+            idle_seconds: 900.0,
+            trust: Trust::Site,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+        };
+        let submit = Change::Submit {
+            graph: graph(Trust::Site, None, None),
+            stamp: Default::default(),
+            items: vec![],
+        };
+        assert!(keeper.take(submit).unwrap().is_ok());
+        keeper.runs.insert("tally".into(), Run::default());
+        keeper.submissions.insert("tally".into(), 0);
+        let fail = |keeper: &mut Keeper, submission| {
+            keeper
+                .failed(
+                    "laptop",
+                    "tally",
+                    submission,
+                    "split".into(),
+                    Some(0),
+                    "its unit refused the step".into(),
+                )
+                .unwrap()
+        };
+        // For another submission: the job runs on, and nothing is written.
+        fail(&mut keeper, 7);
+        assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
+        assert_eq!(keeper.pool.ledger().entries.len(), 1);
+        // For this one: it ends, failed.
+        fail(&mut keeper, 0);
+        assert!(!keeper.runs.contains_key("tally"));
+        assert!(keeper.done["tally"].failed.is_some());
+        assert!(keeper.pool.arrangement("tally").is_none());
+    }
+
+    #[test]
     fn a_result_sent_for_an_earlier_submission_of_the_name_is_not_counted() {
         let temp = Temp::new("submission");
         let path = temp.0.join("ledger.jsonl");
@@ -3580,6 +3760,61 @@ mod tests {
             ..Default::default()
         };
         assert!(levels_followed(&gone, "workstation").is_empty());
+    }
+
+    #[test]
+    fn a_job_failed_is_read_back_with_its_results_so_far_and_why() {
+        let g = graph(Trust::Site, None, None);
+        let items: Vec<String> = [b"aaaaaaaa", b"bbbbbbbb"]
+            .iter()
+            .map(|b| crate::store::hash_of(*b))
+            .collect();
+        let failure = Failure {
+            part: "split".into(),
+            item: Some(1),
+            member: "laptop".into(),
+            reason: "its unit refused the step".into(),
+        };
+        let mut ledger = ledger_of(vec![
+            Change::Submit {
+                graph: g.clone(),
+                stamp: Default::default(),
+                items: vec![InputItems {
+                    input: "numbers".into(),
+                    items,
+                }],
+            },
+            Change::Result {
+                job: "tally".into(),
+                part: "sum".into(),
+                item: 0,
+                member: "server".into(),
+                hash: crate::store::hash_of(b"r"),
+                dtype: Dtype::F32,
+                shape: vec![],
+            },
+            Change::Failed {
+                job: "tally".into(),
+                failure: failure.clone(),
+            },
+        ]);
+        let (runs, done) = runs_of(&ledger);
+        assert!(runs.is_empty());
+        let run = &done["tally"];
+        assert_eq!((run.results.len(), run.of), (1, 2));
+        assert_eq!(run.failed.as_ref(), Some(&failure));
+        assert!(data_of(&ledger).is_empty());
+        // Submitted again: it begins again, no longer failed.
+        ledger.entries.extend(
+            ledger_of(vec![Change::Submit {
+                graph: g,
+                stamp: Default::default(),
+                items: vec![],
+            }])
+            .entries,
+        );
+        let (runs, done) = runs_of(&ledger);
+        assert!(runs["tally"].failed.is_none() && done.is_empty());
     }
 
     #[test]

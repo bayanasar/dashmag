@@ -17,7 +17,8 @@ use alloc::vec::Vec;
 #[cfg(feature = "graph")]
 use crate::graph::present;
 use crate::{
-    Arrangement, Asks, Description, DeviceId, Dtype, Graph, Place, Record, Stamp, TakeBack, Trust,
+    Arrangement, Asks, Description, DeviceId, Dtype, Failure, Graph, Place, Record, Stamp,
+    TakeBack, Trust,
 };
 
 /// What a command asks at the door.
@@ -161,7 +162,7 @@ impl DoorAnswer {
 }
 
 /// How far a job has run: how many of its results are in, of how many, one for each item and
-/// each part with a result. It is done when every one is.
+/// each part with a result. It is done when every one is; `failed`, why it ended before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",
@@ -172,6 +173,15 @@ pub struct Progress {
     pub job: String,
     pub results: u64,
     pub of: u64,
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub failed: Option<Failure>,
 }
 
 impl Progress {
@@ -253,6 +263,9 @@ pub enum DoorRefusal {
     },
     /// The job's results are not all in: `results` of `of`.
     NotDone { job: String, results: u64, of: u64 },
+    /// The job ended because a part failed, and has no results to write: `failure` says which
+    /// part, on which item and member, and why.
+    Failed { job: String, failure: Failure },
     /// A result's file could not be written. Why, in words; the files written before it stay.
     Unwritten { reason: String },
 }
@@ -309,6 +322,7 @@ impl core::fmt::Display for DoorRefusal {
                 "{hash} is kept at `{known}` in this pool, and the submission gives it `{asked}`: \
                  a blob's level is never lowered"
             ),
+            DoorRefusal::Failed { job, failure } => write!(f, "`{job}` failed: {failure}"),
             DoorRefusal::NotDone { job, results, of } => {
                 write!(
                     f,

@@ -67,7 +67,8 @@ pub struct Tensor {
 }
 
 /// The words on a member's control channel to the coordinator ([`CONTROL`]): the member's,
-/// [`Control::Join`], [`Control::Leave`], [`Control::GaveBack`] and [`Control::Stepped`], and the
+/// [`Control::Join`], [`Control::Leave`], [`Control::GaveBack`], [`Control::Stepped`] and
+/// [`Control::Failed`], and the
 /// coordinator's, [`Control::Joined`], [`Control::Placed`] and [`Control::GiveBack`]. Each end
 /// takes only the other's.
 ///
@@ -156,6 +157,25 @@ pub enum Control {
         part: String,
         item: u64,
         seconds: f64,
+    },
+    /// The member's word: a part placed on it failed, on the item `item` if it had begun one,
+    /// and runs no more of the job's `submission`: its unit could not be made, refused a step, or
+    /// made outputs its edges do not carry, or an item could not be read. `reason` says which, in
+    /// words. The coordinator ends the job as failed.
+    Failed {
+        job: String,
+        submission: u64,
+        part: String,
+        #[cfg_attr(
+            feature = "graph",
+            serde(
+                default,
+                deserialize_with = "present",
+                skip_serializing_if = "Option::is_none"
+            )
+        )]
+        item: Option<u64>,
+        reason: String,
     },
 }
 

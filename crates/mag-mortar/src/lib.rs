@@ -447,7 +447,7 @@ impl Pool {
                     stamp,
                     items,
                 } => jobs.push((graph.clone(), stamp.clone(), items.clone())),
-                Change::End { job } | Change::Done { job } => {
+                Change::End { job } | Change::Done { job } | Change::Failed { job, .. } => {
                     jobs.retain(|(g, _, _)| &g.job.name != job)
                 }
                 // What ran of a job is this coordinator's to know, not the pool's.
@@ -726,7 +726,7 @@ impl Pool {
     /// order they happened, and a change reported a little late is still a change; refusing it
     /// would lose a job's end or a device's leaving. A replay takes the same path.
     pub fn apply(&mut self, change: Change, at: f64) -> Result<&Record, ChangeError> {
-        if let Change::End { job } | Change::Done { job } = &change
+        if let Change::End { job } | Change::Done { job } | Change::Failed { job, .. } = &change
             && !self.jobs.iter().any(|j| &j.graph.job.name == job)
         {
             return Err(ChangeError::NoJob { job: job.clone() });
@@ -794,6 +794,11 @@ impl Pool {
             Change::Done { job } => {
                 let mut record = self.finish(job, at);
                 record.event = Event::Done { job: job.clone() };
+                record
+            }
+            Change::Failed { job, .. } => {
+                let mut record = self.finish(job, at);
+                record.event = Event::Failed { job: job.clone() };
                 record
             }
             Change::Step {

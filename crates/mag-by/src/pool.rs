@@ -30,10 +30,10 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// submission's data, by hash ([`InputItems`]); the end of a member's lease on a certificate
 /// ([`Change::Ended`]); a take-back by need ([`Change::GiveUp`]); a member's report with no device
 /// ([`Change::Report`]); each step a part ran ([`Change::Step`]), each result counted
-/// ([`Change::Result`]), and a job that ended because it was done ([`Change::Done`]); the units a
-/// member carries ([`Member::units`]) and a candidate removed for a unit ([`Removal::Unit`]). It is
-/// open
-/// until the milestone that writes it ships, and takes what else that milestone records with it.
+/// ([`Change::Result`]), a job that ended because it was done ([`Change::Done`]) and one that ended
+/// because a part failed ([`Change::Failed`]); the units a member carries ([`Member::units`]) and a
+/// candidate removed for a unit ([`Removal::Unit`]). It stays open until M-1 is accepted or the
+/// crates are published, whichever comes first, and takes what is recorded before then.
 pub const LEDGER_VERSION: u64 = 3;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -246,6 +246,8 @@ pub enum Event {
     },
     /// A job is done, every result in, and ends: then it is as [`Event::End`] (version 3).
     Done { job: String },
+    /// A part of a job failed, and the job ends: then it is as [`Event::End`] (version 3).
+    Failed { job: String },
 }
 
 /// A device the pool weighed giving up for a need, and the score it loses by it: see
@@ -571,6 +573,43 @@ pub enum Change {
     /// A job is done, every result of every item in, and ends by itself: as [`Change::End`],
     /// with its reason (version 3).
     Done { job: String },
+    /// A part of `job` failed, as its member said, and the job ends: as [`Change::End`], with
+    /// its reason. Its results already counted stay; nothing of it runs again unless it is
+    /// submitted again (version 3).
+    Failed { job: String, failure: Failure },
+}
+
+/// Why a job's part failed: the part, the item it was running if it had begun one, the member
+/// that ran it, and why, in words.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Failure {
+    pub part: String,
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub item: Option<u64>,
+    pub member: String,
+    pub reason: String,
+}
+
+impl core::fmt::Display for Failure {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "the part `{}` failed", self.part)?;
+        if let Some(item) = self.item {
+            write!(f, " at item {item}")?;
+        }
+        write!(f, " on `{}`: {}", self.member, self.reason)
+    }
 }
 
 /// One input's items as a submission handed them in: the input, by its name in the graph, and the

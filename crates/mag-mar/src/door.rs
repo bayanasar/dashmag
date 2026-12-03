@@ -481,7 +481,12 @@ pub fn command(args: &[String]) -> u8 {
                 pool.jobs.len(),
                 progress
                     .iter()
-                    .map(|p| if p.done() {
+                    .map(|p| if let Some(failure) = &p.failed {
+                        format!(
+                            "; `{}` failed, {} of {} results in: {failure}",
+                            p.job, p.results, p.of
+                        )
+                    } else if p.done() {
                         format!("; `{}` done", p.job)
                     } else {
                         format!("; `{}` {} of {} results in", p.job, p.results, p.of)

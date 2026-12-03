@@ -10,7 +10,8 @@ writes a job's results out, or takes a device back by need, which the member hol
 to give back. It carries the units a part runs, by
 name and version: `split` and `sum`, built in. It runs the parts placed on each member, one item
 at a time, what an edge carries crossing between members on the job's channel, and the
-coordinator counts each result once; a job with every result in ends by itself.
+coordinator counts each result once; a job with every result in ends by itself, and one a part
+of which fails ends as failed, saying why.
 
 ## The units it carries
 
@@ -47,7 +48,8 @@ lacks, it fetches on the job's channel to the holder: dialled at the address its
 gives the holder, if it gives one, and otherwise where the coordinator announced it. It asks for
 each by hash (`mag_by::Fetch`), and keeps what it is given only once the count is the one the
 coordinator said and the bytes hash to the blob's. A blob not given, or failing its check, is
-said, and asked for again when the coordinator next says what is placed on it. The holder gives
+said, and asked for again after a wait that doubles from 250 ms to 2 s, for as long as what is
+placed on it names the blob. The holder gives
 a blob only to the member the coordinator named its reader for that job, announced at the blob's
 `keep` or above, and says why it does not. A member with no state directory keeps no blobs, and
 says so when its parts read some.
@@ -84,7 +86,12 @@ names a blob that is not. A crash loses only the steps and results since the las
 result's item runs again, and is counted once. A job is done only once its `Change::Done` is
 synced, with every result before it. When every result of every item is
 in, the job is done, and ends: `Change::Done`, its end with its reason, and the members are told
-it is no longer placed. A coordinator that takes up the ledger counts the results in it: a job
+it is no longer placed. A part that fails, its unit not made or refusing a step, its outputs not
+what its edges carry, or an item it reads unreadable, stops its runner, and its member says so
+(`Control::Failed`): the job ends as failed, `Change::Failed` with the part, the item, the member
+and why, its devices free and its results counted so far kept. `status` names it failed with the
+reason, `door result` refuses it with the reason (`DoorRefusal::Failed`), and nothing of it runs
+again unless it is submitted again. A coordinator that takes up the ledger counts the results in it: a job
 running when its coordinator stopped runs only the items without a result, and a job done before
 keeps its results for the door. When a job's arrangement changes, its pending items are worked out again, and each
 member's parts of it stop at their step boundary and run again on those. So a part placed again,
@@ -324,7 +331,8 @@ machine, with the coordinator's start file, asks the pool there:
     coordinator makes if it is not there: each `<part>-<item>`, its bytes as the part made them,
     never over a file there already. The answer lists each file with its part, item, hash, dtype
     and shape. A job not done yet is refused with how many of its results are in
-    (`not_done`), and one the coordinator holds no results of as any job it does not hold.
+    (`not_done`), one that failed with the part, item, member and reason (`failed`), and one the
+    coordinator holds no results of as any job it does not hold.
   - **`take-back`** takes a device back by need: a device of KIND, a `DeviceKind` as JSON such
     as `{"backend": "cuda", "memory_bytes": 17179869184}`, or `{}` for any device, within
     SECONDS. The pool chooses it (`Pool::give_up`): of the devices of the kind whose members

@@ -263,6 +263,42 @@ fn a_job_done_ends_and_its_steps_and_results_change_no_arrangement() {
 }
 
 #[test]
+fn a_job_a_part_of_which_failed_ends_and_its_devices_are_free() {
+    let mut pool = Pool::new(vec![member("a", Owner)], vec![cuda("a", 0, 16)]);
+    pool.apply(submit(one_part("tally", 1)), 1.0).unwrap();
+    let failed = || Change::Failed {
+        job: "tally".into(),
+        failure: mag_by::Failure {
+            part: "p".into(),
+            item: Some(0),
+            member: "a".into(),
+            reason: "the unit refused the step".into(),
+        },
+    };
+    // It ends, as an end does, its record saying why; and a job waiting for its device is placed.
+    pool.apply(submit(one_part("next", 16)), 2.0).unwrap();
+    let waiting = |pool: &Pool| pool.arrangement("next").unwrap().places == [Place::Waiting];
+    assert!(waiting(&pool));
+    let record = pool.apply(failed(), 3.0).unwrap();
+    assert_eq!(
+        record.event,
+        Event::Failed {
+            job: "tally".into()
+        }
+    );
+    assert_eq!(pool.arrangement("tally"), None);
+    assert!(!waiting(&pool));
+    assert!(matches!(
+        pool.apply(failed(), 4.0),
+        Err(ChangeError::NoJob { .. })
+    ));
+    assert_eq!(Pool::replay(pool.ledger()).unwrap().ledger(), pool.ledger());
+    // Another version following the ledger holds no job failed.
+    let (followed, _) = Pool::follow(pool.ledger(), "old", 7.0);
+    assert!(followed.arrangement("tally").is_none());
+}
+
+#[test]
 fn a_pool_following_a_ledger_holds_each_member_at_the_units_it_said_last() {
     let unit = |name: &str| mag_by::Unit {
         name: name.into(),

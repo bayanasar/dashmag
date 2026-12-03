@@ -440,6 +440,32 @@
             "done"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A part of `job` failed, as its member said, and the job ends: as [`Change::End`], with\nits reason. Its results already counted stay; nothing of it runs again unless it is\nsubmitted again (version 3).",
+          "properties": {
+            "failed": {
+              "additionalProperties": false,
+              "properties": {
+                "failure": {
+                  "$ref": "#/$defs/Failure"
+                },
+                "job": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job",
+                "failure"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "failed"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -921,8 +947,56 @@
             "done"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A part of a job failed, and the job ends: then it is as [`Event::End`] (version 3).",
+          "properties": {
+            "failed": {
+              "additionalProperties": false,
+              "properties": {
+                "job": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "failed"
+          ],
+          "type": "object"
         }
       ]
+    },
+    "Failure": {
+      "additionalProperties": false,
+      "description": "Why a job's part failed: the part, the item it was running if it had begun one, the member\nthat ran it, and why, in words.",
+      "properties": {
+        "item": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "member": {
+          "type": "string"
+        },
+        "part": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "part",
+        "member",
+        "reason"
+      ],
+      "type": "object"
     },
     "Graph": {
       "additionalProperties": false,

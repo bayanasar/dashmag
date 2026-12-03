@@ -613,6 +613,21 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
             }),
             r#""change":{"done":{"job":"label"}}"#,
         ),
+        (
+            Change::Failed {
+                job: "count".into(),
+                failure: mag_by::Failure {
+                    part: "sum".into(),
+                    item: Some(2),
+                    member: "server".into(),
+                    reason: "the unit refused the step".into(),
+                },
+            },
+            quiet(Event::Failed {
+                job: "count".into(),
+            }),
+            r#""change":{"failed":{"job":"count","failure":{"part":"sum","item":2,"member":"server","reason":"the unit refused the step"}}}"#,
+        ),
     ];
     for (i, (change, record, written)) in added.into_iter().enumerate() {
         ledger.entries.push(Entry {

@@ -3448,6 +3448,97 @@ fn a_blob_in_the_store_of_a_ledger_whose_followed_ledger_is_gone_is_held_at_owne
     );
 }
 
+/// The progress the door's status gives `job`.
+fn progress_of(start: &Path, job: &str) -> mag_by::Progress {
+    match door(start, &["status"]).answer {
+        Some(DoorAnswer::Status { progress, .. }) => progress
+            .into_iter()
+            .find(|p| p.job == job)
+            .unwrap_or_else(|| panic!("no progress of `{job}`")),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_part_that_fails_ends_its_job_as_failed_and_the_door_says_why_after_a_restart_too() {
+    let pool = Pool::new("failed-part");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    with_state(&pool, &start);
+    let (mut first, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    let laptop_state = with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    // Item 2 held already in the laptop's store, cut short, as a disk might leave it: a member
+    // fetches no blob it holds, so `split` reads 4095 bytes for it.
+    let items = numbered_items(&pool, 3);
+    let third = mag_mar::store::hash_of(&std::fs::read(&items[2]).unwrap());
+    std::fs::write(laptop_state.join("blobs").join(&third[7..]), vec![0; 4095]).unwrap();
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    laptop.says("stops the job `two` at item 2: the part `split`");
+    first.says("`two` failed: the part `split` failed at item 2 on `laptop`");
+    let reason = "its input `numbers` could not be read: its item 2 has 4095 bytes, not whole \
+                  elements of F32";
+    let failure = mag_by::Failure {
+        part: "split".into(),
+        item: Some(2),
+        member: "laptop".into(),
+        reason: reason.into(),
+    };
+    // The results counted before the failure stay: as many as the server's sums reached the
+    // coordinator before the laptop's word, none of item 2's. One that comes after is not taken.
+    let counted = progress_of(&start, "two").results;
+    assert!(counted <= 2, "{counted}");
+    let check = |start: &Path| {
+        // Its results counted stay, it says why it failed, and it holds no device.
+        let progress = progress_of(start, "two");
+        assert_eq!(
+            (progress.results, progress.of, progress.failed.as_ref()),
+            (counted, 3, Some(&failure))
+        );
+        assert!(status_at(start).jobs.is_empty());
+        let status = door(start, &["status"]);
+        assert!(
+            status.said.contains(&format!(
+                "`two` failed, {counted} of 3 results in: the part `split` failed at item 2 on \
+                 `laptop`: {reason}"
+            )),
+            "{}",
+            status.said
+        );
+        // The door writes no result of it, and says why.
+        assert_eq!(
+            refused_at(start, &["result", "two", path(&pool.dir.join("out"))]),
+            DoorRefusal::Failed {
+                job: "two".into(),
+                failure: failure.clone(),
+            }
+        );
+    };
+    check(&start);
+    // In the ledger, once, with why; nothing of it is run again.
+    let (ledger, _) = read_ledger(&pool);
+    let failed: Vec<_> = ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Failed { job, failure } => Some((job.as_str(), failure)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed, [("two", &failure)]);
+    // Started again on its ledger: the same.
+    kill(&mut first);
+    let (_again, _) = coordinator_from(Program::command(Some(&start)));
+    check(&start);
+}
+
 #[test]
 fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goes_on() {
     let pool = Pool::new("rewrite-2");

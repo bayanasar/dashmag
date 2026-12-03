@@ -344,6 +344,7 @@ fn version_3(entry: &Entry) -> Option<&'static str> {
         crate::Change::Step { .. } => Some("a step a part ran (`step`)"),
         crate::Change::Result { .. } => Some("a result counted (`result`)"),
         crate::Change::Done { .. } => Some("a job done (`done`)"),
+        crate::Change::Failed { .. } => Some("a job a part of which failed (`failed`)"),
         _ => match &entry.record.event {
             crate::Event::GivenUp { .. } => Some("a record of a device given up (`given_up`)"),
             crate::Event::Reported { .. } => Some("a record of a member's report (`reported`)"),
@@ -353,6 +354,7 @@ fn version_3(entry: &Entry) -> Option<&'static str> {
             crate::Event::Step { .. } => Some("a record of a step (`step`)"),
             crate::Event::Result { .. } => Some("a record of a result (`result`)"),
             crate::Event::Done { .. } => Some("a record of a job done (`done`)"),
+            crate::Event::Failed { .. } => Some("a record of a job failed (`failed`)"),
             _ => None,
         },
     }

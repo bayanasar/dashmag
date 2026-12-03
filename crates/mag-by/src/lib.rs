@@ -78,7 +78,7 @@ pub use keep::{Keeps, Trust};
 pub use ledger::{LedgerError, ReadLedger, ledger_schema};
 pub use link::{Announced, CONTROL, Control, Fetch, Holding, Open, Tensor, WIRE_VERSION, Work};
 pub use pool::{
-    Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Format, Held,
-    InputItems, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Member, Move, Offer, POOL_FORMAT,
+    Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Failure, Format,
+    Held, InputItems, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Member, Move, Offer, POOL_FORMAT,
     POOL_VERSION, Place, Record, Removal, Weighed, is_member_name,
 };
