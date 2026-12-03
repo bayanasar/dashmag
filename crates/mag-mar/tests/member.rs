@@ -4265,6 +4265,40 @@ fn a_part_placed_again_runs_only_the_items_without_a_result_and_each_counts_once
     );
 }
 
+#[test]
+fn more_items_than_a_sender_holds_untaken_go_through_each_counted_once() {
+    let pool = Pool::new("window");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    // 40 items, more than a sender holds before its part waits for the receiver's counts: the
+    // laptop's to the server, and the server's results to the coordinator, go on only as each
+    // receiver says it took them.
+    let items = numbered_items(&pool, 40);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    coordinating.says("`two` is done, its 40 results in");
+    assert!(
+        !coordinating
+            .said
+            .iter()
+            .any(|l| l.contains("already: the one `server` sent again")),
+        "{:#?}",
+        coordinating.said
+    );
+    laptop.says("ran its parts of the job `two` through its 40 pending items");
+    server.says("ran its parts of the job `two` through its 40 pending items");
+}
+
 /// The next channel `link` takes from one of `from`, within 20 s; the test fails if none comes.
 fn accept_within(link: &Arc<TlsLink>, from: &'static [&'static str]) -> mag_mar::TlsChannel {
     let (tx, rx) = mpsc::channel();
@@ -4310,7 +4344,7 @@ fn a_tensor_its_receiver_refuses_is_held_and_sent_again_and_its_result_counts_on
     assert_eq!(first.recv_tensor().unwrap().step, 0);
     first.read_body(&mut [0; 4096]).unwrap();
     first.close().unwrap();
-    laptop.says("which it did not say it took before the channel ended");
+    laptop.says("its channel ended before `server` said it took them");
     // Sent again on a new channel, item 0 first, and each taken.
     let mut again = accept_within(&answering, &["laptop"]);
     for item in 0..2u64 {

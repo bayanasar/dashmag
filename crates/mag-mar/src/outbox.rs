@@ -25,7 +25,7 @@ use std::time::Duration;
 use mag_by::{Taken, Tensor};
 
 use crate::member::{REDIAL, REDIAL_FIRST, say};
-use crate::placed::to_name;
+use crate::placed::{Placed, to_name};
 use crate::work::{Context, LOOK};
 use crate::{Channel, Link, Receiver, Sender, TlsReceiver, TlsSender};
 
@@ -139,7 +139,9 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
     let mut waiting = Waiting::new(me);
     loop {
         let mut state = shared.lock();
-        // A channel ended: what it held and was not counted goes first again, in its order.
+        // A channel ended: what it held and was not counted goes first again, in its order, after
+        // a wait whenever anything is left to send, so that a receiver refusing every channel at
+        // its opening is not dialled without pause.
         if let Some(why) = state.ended.take() {
             // A channel on which the receiver took something starts the waits again; one that
             // took nothing, refused or lost before a count, doubles them.
@@ -149,15 +151,15 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
             sender = None;
             state.channel += 1;
             let held = std::mem::take(&mut state.held);
-            let n = held.len();
             for h in held.into_iter().rev() {
                 state.unsent.push_front(h);
             }
+            let n = state.unsent.len();
             drop(state);
             if n > 0 {
                 waiting.not_yet(format!(
-                    "{n} tensors of `{job}` for `{to}`, which it did not say it took before the \
-                     channel ended ({why})"
+                    "{n} tensors of `{job}` for `{to}`: its channel ended before `{to}` said it took \
+                     them ({why})"
                 ));
             }
             continue;
@@ -174,22 +176,46 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
             let _ = shared.changed.wait_timeout(state, LOOK);
             continue;
         };
+        // Looked at once, just before it is sent: what is placed here may have changed since.
+        let (verdict, address) = {
+            let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                verdict(
+                    &placed,
+                    me,
+                    &context.coordinator,
+                    (job, submission),
+                    to,
+                    &next,
+                ),
+                crate::fetch::address(&context.peers, &placed, to),
+            )
+        };
+        match verdict {
+            Verdict::Send => {}
+            Verdict::Drop(why) => {
+                state.unsent.pop_front();
+                say_dropped(me, (job, to), &next, &why);
+                continue;
+            }
+            Verdict::Hold(why) => {
+                drop(state);
+                waiting.not_yet(format!(
+                    "what `{}` made for `{to}` of `{job}`: {why}",
+                    next.tensor.from
+                ));
+                continue;
+            }
+        }
         if sender.is_none() {
             let n = state.unsent.len();
             drop(state);
-            let address = {
-                let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
-                placed
-                    .may_send(me, &context.coordinator, job, next.edge)
-                    .map(|_| crate::fetch::address(&context.peers, &placed, to))
-            };
             let opened = match address {
-                Ok(Some(address)) => context
+                Some(address) => context
                     .link
                     .open(to, &address, job)
                     .map_err(|e| format!("its channel to `{to}` at {address} did not open ({e})")),
-                Ok(None) => Err(format!("`{to}` has no address")),
-                Err(why) => Err(why),
+                None => Err(format!("`{to}` has no address")),
             };
             match opened {
                 Ok(channel) => {
@@ -202,21 +228,6 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
                 }
                 Err(why) => waiting.not_yet(format!("{n} tensors of `{job}` for `{to}`: {why}")),
             }
-            continue;
-        }
-        // Each send as the edge's level allows when it is sent, as a runner's first send was.
-        let may = context
-            .placed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .may_send(me, &context.coordinator, job, next.edge)
-            .map(|_| ());
-        if let Err(why) = may {
-            drop(state);
-            waiting.not_yet(format!(
-                "what `{}` made for `{to}` of `{job}`: {why}",
-                next.tensor.from
-            ));
             continue;
         }
         state.unsent.pop_front();
@@ -234,6 +245,63 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
             }
         }
     }
+}
+
+/// What an outbox does with a tensor it holds for `to`, as what is placed here says now.
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    /// It sends it.
+    Send,
+    /// It holds it and looks again later, for why: `to` is not announced at the edge's level now.
+    Hold(String),
+    /// It drops it, for why: it is no longer for `to`, or no longer this member's to send.
+    Drop(String),
+}
+
+/// What `me`, sending to `to` what the runner of `job`'s submission `submission` made, does with
+/// `held` as `placed` says: drops it if the job's work here is another submission's, if `me` no
+/// longer runs the part that made it (its receiver would refuse it as not from that part's
+/// member), or if its edge goes to another member or to none; holds it while `to` may not be sent
+/// it ([`Placed::may_send`]); and otherwise sends it.
+fn verdict(
+    placed: &Placed,
+    me: &str,
+    coordinator: &str,
+    (job, submission): (&str, u64),
+    to: &str,
+    held: &Held,
+) -> Verdict {
+    if placed.submission(job) != Some(submission) {
+        return Verdict::Drop(
+            "the job's work here is no longer the submission it was made for".into(),
+        );
+    }
+    let from = &held.tensor.from;
+    if placed.runs(job, from) != Some(me) {
+        return Verdict::Drop(format!("the part `{from}` no longer runs here"));
+    }
+    match placed.goes_to(coordinator, job, held.edge) {
+        Ok(now) if now == to => {}
+        Ok(now) => return Verdict::Drop(format!("it goes to `{now}` now")),
+        Err(why) => return Verdict::Drop(why),
+    }
+    match placed.may_send(me, coordinator, job, held.edge) {
+        Ok(_) => Verdict::Send,
+        Err(why) => Verdict::Hold(why),
+    }
+}
+
+/// Says that `me` drops `held`, which it held for `to`, and why.
+fn say_dropped(me: &str, (job, to): (&str, &str), held: &Held, why: &str) {
+    say(
+        me,
+        format_args!(
+            "drops what `{}` made for {} at item {} of `{job}`, held for `{to}`: {why}",
+            held.tensor.from,
+            to_name(held.tensor.to.as_deref()),
+            held.tensor.step
+        ),
+    );
 }
 
 /// How long an outbox waits before it tries again, doubling until the receiver takes something,
@@ -273,35 +341,17 @@ impl<'a> Waiting<'a> {
     }
 }
 
-/// Drops, and says, each tensor not yet sent whose edge what is placed here no longer sends to
-/// `to`, or whose job's work here is no longer the submission `submission`.
+/// Drops, and says, each tensor not yet sent that [`verdict`] drops, as what is placed here says.
 fn drop_moved(context: &Context, state: &mut State, (job, submission): (&str, u64), to: &str) {
     let me = context.name.as_str();
     let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
     state.unsent.retain(|h| {
-        let why = if placed.submission(job) != Some(submission) {
-            Some("the job's work here is no longer the submission it was made for".to_string())
-        } else {
-            match placed.goes_to(&context.coordinator, job, h.edge) {
-                Ok(now) if now == to => None,
-                Ok(now) => Some(format!("it goes to `{now}` now")),
-                Err(why) => Some(why),
-            }
-        };
-        match why {
-            None => true,
-            Some(why) => {
-                say(
-                    me,
-                    format_args!(
-                        "drops what `{}` made for {} at item {} of `{job}`, held for `{to}`: {why}",
-                        h.tensor.from,
-                        to_name(h.tensor.to.as_deref()),
-                        h.tensor.step
-                    ),
-                );
+        match verdict(&placed, me, &context.coordinator, (job, submission), to, h) {
+            Verdict::Drop(why) => {
+                say_dropped(me, (job, to), h, &why);
                 false
             }
+            Verdict::Send | Verdict::Hold(_) => true,
         }
     });
 }
@@ -339,5 +389,116 @@ fn read_taken(shared: &Shared, channel: u64, mut receiver: TlsReceiver) {
         }
         shared.changed.notify_all();
         return;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mag_by::{Announced, Arrangement, DeviceId, Dtype, Place, Trust, Work};
+
+    fn on(member: &str) -> Place {
+        Place::On(DeviceId {
+            member: member.into(),
+            index: 0,
+        })
+    }
+
+    /// `tally`'s submission 1, its input kept at `site`: `a` on `places[0]`, then `b` on
+    /// `places[1]`, whose output is the result. Every member announced at `server`'s `trust`.
+    fn placed(places: [Place; 2], trust: Trust) -> Placed {
+        let part = |name: &str| {
+            serde_json::json!({ "name": name, "unit": { "name": "sum", "version": 1 },
+                "mark": "atomic", "step": "item", "memory_bytes": 1, "weights": [],
+                "tolerance": "exact" })
+        };
+        let edge = |from: &str, to: Option<&str>| match to {
+            Some(to) => serde_json::json!({ "from": from, "to": to, "dtype": "f32", "bytes": 4 }),
+            None => serde_json::json!({ "from": from, "dtype": "f32", "bytes": 4 }),
+        };
+        let graph = serde_json::from_value(serde_json::json!({
+            "job": { "name": "tally", "priority": 1 },
+            "inputs": [{ "name": "numbers", "bytes": 4, "keep": "site" }],
+            "parts": [part("a"), part("b")],
+            "edges": [edge("numbers", Some("a")), edge("a", Some("b")), edge("b", None)]
+        }))
+        .unwrap();
+        let announced = |member: &str| Announced {
+            member: member.into(),
+            address: None,
+            serial: "01".into(),
+            trust,
+        };
+        Placed {
+            jobs: vec![Arrangement {
+                job: "tally".into(),
+                places: places.into(),
+            }],
+            peers: vec![announced("server"), announced("workstation")],
+            blobs: vec![],
+            work: vec![Work {
+                submission: 1,
+                graph,
+                items: vec![],
+                pending: vec![],
+            }],
+        }
+    }
+
+    /// What `a` made for `b` at item 0: the edge 1.
+    fn from_a() -> Held {
+        Held {
+            edge: 1,
+            tensor: Tensor {
+                from: "a".into(),
+                to: Some("b".into()),
+                step: 0,
+                dtype: Dtype::F32,
+                shape: vec![1],
+                bytes: 4,
+            },
+            bytes: vec![0; 4],
+        }
+    }
+
+    fn of(placed: &Placed, submission: u64, to: &str) -> Verdict {
+        verdict(
+            placed,
+            "laptop",
+            "workstation",
+            ("tally", submission),
+            to,
+            &from_a(),
+        )
+    }
+
+    #[test]
+    fn a_tensor_is_sent_while_its_edge_goes_to_its_receiver_at_a_level_it_may_be_sent() {
+        let now = placed([on("laptop"), on("server")], Trust::Site);
+        assert_eq!(of(&now, 1, "server"), Verdict::Send);
+        // Its receiver announced below the edge's level: held, not sent, not dropped.
+        let lowered = placed([on("laptop"), on("server")], Trust::Outside);
+        assert!(matches!(of(&lowered, 1, "server"), Verdict::Hold(why) if why.contains("below")));
+    }
+
+    #[test]
+    fn a_tensor_no_longer_for_its_receiver_or_no_longer_this_members_is_dropped() {
+        let drop = |v: Verdict| match v {
+            Verdict::Drop(why) => why,
+            other => panic!("{other:?}"),
+        };
+        let now = placed([on("laptop"), on("server")], Trust::Site);
+        // Another submission's work now.
+        assert!(drop(of(&now, 2, "server")).contains("no longer the submission"));
+        // Its edge goes to another member, or to none while its part waits.
+        assert_eq!(drop(of(&now, 1, "workstation")), "it goes to `server` now");
+        let waits = placed([on("laptop"), Place::Waiting], Trust::Site);
+        assert!(drop(of(&waits, 1, "server")).contains("waits"));
+        // The part that made it moved off this member: its receiver would refuse it.
+        let moved = placed([on("phone"), on("server")], Trust::Site);
+        assert_eq!(
+            drop(of(&moved, 1, "server")),
+            "the part `a` no longer runs here"
+        );
     }
 }
