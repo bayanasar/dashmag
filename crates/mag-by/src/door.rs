@@ -242,6 +242,15 @@ pub enum DoorRefusal {
         keep: Trust,
         coordinator: Trust,
     },
+    /// The submission names or hands in a blob at a level below the one the pool knows it at:
+    /// within a pool a blob's level only rises, as a member's trust only falls. `known` is the
+    /// highest level it was kept at before, by an earlier submission's input or weight or as a
+    /// result, or by this submission elsewhere; `asked` the level the submission gives it.
+    BelowKnown {
+        hash: String,
+        known: Trust,
+        asked: Trust,
+    },
     /// The job's results are not all in: `results` of `of`.
     NotDone { job: String, results: u64, of: u64 },
     /// A result's file could not be written. Why, in words; the files written before it stay.
@@ -294,6 +303,11 @@ impl core::fmt::Display for DoorRefusal {
             } => write!(
                 f,
                 "{what} is kept at `{keep}`, above the coordinator's own trust, `{coordinator}`"
+            ),
+            DoorRefusal::BelowKnown { hash, known, asked } => write!(
+                f,
+                "{hash} is kept at `{known}` in this pool, and the submission gives it `{asked}`: \
+                 a blob's level is never lowered"
             ),
             DoorRefusal::NotDone { job, results, of } => {
                 write!(

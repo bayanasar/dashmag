@@ -337,6 +337,16 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
                 "what": "the input `frames`", "keep": "owner", "coordinator": "site"
             } }),
         ),
+        (
+            DoorRefusal::BelowKnown {
+                hash: "sha256:00".into(),
+                known: Trust::Owner,
+                asked: Trust::Outside,
+            },
+            json!({ "below_known": {
+                "hash": "sha256:00", "known": "owner", "asked": "outside"
+            } }),
+        ),
     ] {
         round_trip(
             &DoorAnswer::Refused {
@@ -373,6 +383,16 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
         }
         .to_string(),
         "the input `frames` is kept at `owner`, above the coordinator's own trust, `site`"
+    );
+    assert_eq!(
+        DoorRefusal::BelowKnown {
+            hash: "sha256:00".into(),
+            known: Trust::Owner,
+            asked: Trust::Outside,
+        }
+        .to_string(),
+        "sha256:00 is kept at `owner` in this pool, and the submission gives it `outside`: a \
+         blob's level is never lowered"
     );
 
     // A device taken back: the one chosen, the record of its leave, and whether its member said

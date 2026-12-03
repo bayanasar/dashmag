@@ -3289,6 +3289,81 @@ fn a_coordinator_started_again_knows_each_jobs_data_from_its_ledger() {
     assert!(state.join("blobs").read_dir().unwrap().count() >= 2);
 }
 
+/// A graph `reuse`, of one part `use` that reads its input `grid`, kept at `outside`, and
+/// names `weight` as a weight of `bytes` kept at `outside`.
+fn reuse_graph(pool: &Pool, weight: &str, bytes: u64) -> PathBuf {
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": "reuse", "priority": 1 },
+        "inputs": [{ "name": "grid", "bytes": 4096, "keep": "outside" }],
+        "parts": [{
+            "name": "use",
+            "unit": { "name": "use", "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 1 << 20,
+            "weights": [{ "hash": weight, "bytes": bytes, "keep": "outside" }],
+            "tolerance": "exact"
+        }],
+        "chains": [],
+        "edges": [
+            { "from": "grid", "to": "use", "dtype": "f32", "bytes": 4096 },
+            { "from": "use", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let path = pool.dir.join("reuse.json");
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn an_item_handed_in_at_site_is_refused_as_a_weight_at_outside_before_and_after_a_restart() {
+    let pool = Pool::new("below-known");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    with_state(&pool, &start);
+    let (mut first, _) = coordinator_from(Program::command(Some(&start)));
+    let (a, b) = two_items(&pool);
+    let graph = two_parts_on(&pool, "two", ["workstation", "workstation"]);
+    let taken = door(
+        &start,
+        &["submit", path(&graph), "--item", "numbers", path(&a)],
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    // The item `a`, kept at `site`, named and handed in by another job as a weight at `outside`.
+    let hash = mag_mar::store::hash_of(&[1; 4096]);
+    let reuse = reuse_graph(&pool, &hash, 4096);
+    let submit = [
+        "submit",
+        path(&reuse),
+        "--item",
+        "grid",
+        path(&b),
+        "--weight",
+        path(&a),
+    ];
+    let below = DoorRefusal::BelowKnown {
+        hash: hash.clone(),
+        known: Trust::Site,
+        asked: Trust::Outside,
+    };
+    assert_eq!(refused_at(&start, &submit), below);
+    // Named only, kept already: refused the same.
+    assert_eq!(
+        refused_at(
+            &start,
+            &["submit", path(&reuse), "--item", "grid", path(&b)]
+        ),
+        below
+    );
+    // Started again on its ledger: it knows the level from the job's arrival.
+    kill(&mut first);
+    let (_again, _) = coordinator_from(Program::command(Some(&start)));
+    assert_eq!(refused_at(&start, &submit), below);
+}
+
 #[test]
 fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goes_on() {
     let pool = Pool::new("rewrite-2");
@@ -3692,6 +3767,23 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
         refused_at(&start, &["result", "other", path(&out)]),
         DoorRefusal::NoJob { .. }
     ));
+    // A result, computed from `site` data, named by a later job as a weight at `outside`:
+    // refused, as the pool keeps it at `site`.
+    let result = mag_mar::store::hash_of(&1024.0f32.to_le_bytes());
+    let grid = pool.dir.join("grid");
+    std::fs::write(&grid, vec![3; 4096]).unwrap();
+    let reuse = reuse_graph(&pool, &result, 4);
+    assert_eq!(
+        refused_at(
+            &start,
+            &["submit", path(&reuse), "--item", "grid", path(&grid)]
+        ),
+        DoorRefusal::BelowKnown {
+            hash: result,
+            known: Trust::Site,
+            asked: Trust::Outside,
+        }
+    );
 }
 
 #[test]

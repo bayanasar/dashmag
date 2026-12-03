@@ -120,9 +120,10 @@ the files kept in [`tests/v1`](tests/v1) show:
   the pool meets (`Unmet`, with the devices of the kind whose members take longer than the
   deadline), a take-back by name (`ByName`), data handed in to a coordinator that keeps none
   (`NoStore`), data that does not hold together with its graph (`Data`), a weight no member
-  holds and the submission does not hand in (`NotHeld`), or an input, weight or result kept
-  above the coordinator's own trust (`AboveCoordinator`). With the `graph` feature each is one
-  line of JSON on the socket.
+  holds and the submission does not hand in (`NotHeld`), an input, weight or result kept above
+  the coordinator's own trust (`AboveCoordinator`), or a blob given a level below one the pool
+  kept it at before (`BelowKnown`). With the `graph` feature each is one line of JSON on the
+  socket.
 
 To print a graph file's DOT, or why the file is refused:
 

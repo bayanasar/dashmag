@@ -963,6 +963,11 @@ struct Keeper {
     /// Which submission of each job is the latest: the place of its `submit` among the ledger's
     /// entries ([`Work::submission`]).
     submissions: BTreeMap<String, u64>,
+    /// The highest level each blob the pool has held was kept at: an input's items and a weight
+    /// at their keep, a result at its edge's. A submission that gives one a lower level is
+    /// refused (`DoorRefusal::BelowKnown`): within a pool a blob's level only rises, as a
+    /// member's trust only falls. Read back from the ledger, and the ledgers it follows.
+    levels: BTreeMap<String, Trust>,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -1242,6 +1247,136 @@ fn submissions_of(ledger: &Ledger) -> BTreeMap<String, u64> {
         }
     }
     submissions
+}
+
+/// Raises `hash`'s level in `levels` to `keep`, if `keep` is higher.
+fn raise(levels: &mut BTreeMap<String, Trust>, hash: &str, keep: Trust) {
+    match levels.get_mut(hash) {
+        Some(level) => *level = (*level).max(keep),
+        None => {
+            levels.insert(hash.to_string(), keep);
+        }
+    }
+}
+
+/// The level a submission of `graph` with `items` gives each blob it names or hands in: each
+/// weight the graph names at its keep, and each item at its input's.
+fn levels_given<'a>(
+    graph: &'a Graph,
+    items: &'a [InputItems],
+) -> impl Iterator<Item = (&'a str, Trust)> {
+    let weights = graph
+        .parts
+        .iter()
+        .flat_map(|p| &p.weights)
+        .map(|b| (b.hash.as_str(), b.keep));
+    let items = items.iter().flat_map(move |given| {
+        let keep = graph
+            .inputs
+            .iter()
+            .find(|i| i.name == given.input)
+            .map(|i| i.keep);
+        given
+            .items
+            .iter()
+            .filter_map(move |hash| Some((hash.as_str(), keep?)))
+    });
+    weights.chain(items)
+}
+
+/// The level the result of `part` in `graph` is kept at: its edge's, as the graph's keeps work it
+/// out, after a release the released level.
+fn result_level(graph: &Graph, part: &str) -> Option<Trust> {
+    let keeps = graph.keeps().ok()?;
+    graph
+        .edges
+        .iter()
+        .zip(&keeps.edges)
+        .find(|(e, _)| e.from == part && e.to.is_none())
+        .map(|(_, &keep)| keep)
+}
+
+/// Why a submission of `graph` with `items` is refused for a blob it gives a level below the one
+/// `levels` holds it at, or below another this submission gives it: the first such blob.
+fn below_known(
+    levels: &BTreeMap<String, Trust>,
+    graph: &Graph,
+    items: &[InputItems],
+) -> Option<DoorRefusal> {
+    let mut own: BTreeMap<&str, Trust> = BTreeMap::new();
+    for (hash, keep) in levels_given(graph, items) {
+        let level = own.entry(hash).or_insert(keep);
+        *level = (*level).max(keep);
+    }
+    levels_given(graph, items).find_map(|(hash, asked)| {
+        let known = own[hash].max(levels.get(hash).copied().unwrap_or(asked));
+        (asked < known).then(|| DoorRefusal::BelowKnown {
+            hash: hash.to_string(),
+            known,
+            asked,
+        })
+    })
+}
+
+/// The highest level each blob `ledger` names was kept at: each submission's weights and items at
+/// theirs, and each result at its edge's in its job's graph as last submitted.
+fn levels_of(ledger: &Ledger) -> BTreeMap<String, Trust> {
+    let mut levels = BTreeMap::new();
+    let mut graphs: BTreeMap<&str, &Graph> = BTreeMap::new();
+    for entry in &ledger.entries {
+        match &entry.change {
+            Change::Submit { graph, items, .. } => {
+                for (hash, keep) in levels_given(graph, items) {
+                    raise(&mut levels, hash, keep);
+                }
+                graphs.insert(&graph.job.name, graph);
+            }
+            Change::Result {
+                job, part, hash, ..
+            } => {
+                if let Some(keep) = graphs.get(job.as_str()).and_then(|g| result_level(g, part)) {
+                    raise(&mut levels, hash, keep);
+                }
+            }
+            _ => {}
+        }
+    }
+    levels
+}
+
+/// [`levels_of`] `ledger`, and of each ledger it follows, read from where its header says: a
+/// coordinator of another version that followed one submitted again only the jobs it held, and
+/// the levels the earlier ones gave are in the ledger followed. One that cannot be read is said,
+/// and the ones before it are not looked for.
+fn levels_followed(ledger: &Ledger, name: &str) -> BTreeMap<String, Trust> {
+    let mut levels = levels_of(ledger);
+    let mut follows = ledger.follows.clone();
+    let mut seen = BTreeSet::new();
+    while let Some(path) = follows.take() {
+        if !seen.insert(path.clone()) {
+            break;
+        }
+        let read = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|text| Ledger::from_lines(&text).map_err(|e| e.to_string()));
+        match read {
+            Ok(read) => {
+                for (hash, keep) in levels_of(&read.ledger) {
+                    raise(&mut levels, &hash, keep);
+                }
+                follows = read.ledger.follows;
+            }
+            Err(e) => say(
+                name,
+                format_args!(
+                    "could not read {path}, the ledger its ledger follows, for the levels its blobs \
+                     were kept at ({e}): a submission naming one of them is held only to what \
+                     the ledgers after it say"
+                ),
+            ),
+        }
+    }
+    levels
 }
 
 /// What has run of each job `ledger` holds live, and of each it holds done, as its results and
@@ -1575,6 +1710,15 @@ impl Keeper {
             dtype: tensor.dtype,
             shape: tensor.shape.clone(),
         }]);
+        // Kept at its edge's level from now on, whatever a later submission names it as.
+        if let Some(keep) = self
+            .data
+            .get(&job)
+            .and_then(|d| d.graph.as_ref())
+            .and_then(|g| result_level(g, &from))
+        {
+            raise(&mut self.levels, &hash, keep);
+        }
         let run = self.runs.get_mut(&job).expect("found above");
         run.results.insert(
             (from.clone(), item),
@@ -1656,6 +1800,13 @@ impl Keeper {
                     Ok(data) => data,
                     Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
                 };
+                // Checked here, on the loop, against what every submission before it gave.
+                if let Some(refusal) = below_known(&self.levels, &graph, &data.inputs) {
+                    return Ok(Answering::Now(DoorAnswer::Refused { refusal }));
+                }
+                let given: Vec<(String, Trust)> = levels_given(&graph, &data.inputs)
+                    .map(|(hash, keep)| (hash.to_string(), keep))
+                    .collect();
                 let items = data.inputs.clone();
                 match self.take(Change::Submit {
                     graph,
@@ -1667,6 +1818,9 @@ impl Keeper {
                         self.done.remove(&job);
                         let at = self.pool.ledger().entries.len() as u64 - 1;
                         self.submissions.insert(job.clone(), at);
+                        for (hash, keep) in &given {
+                            raise(&mut self.levels, hash, *keep);
+                        }
                         if data != Data::default() {
                             say(
                                 &self.name,
@@ -1956,12 +2110,14 @@ pub(crate) fn run(
         done: BTreeMap::new(),
         finished: 0,
         submissions: BTreeMap::new(),
+        levels: BTreeMap::new(),
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
     keeper.data = data_of(keeper.pool.ledger());
     (keeper.runs, keeper.done) = runs_of(keeper.pool.ledger());
     keeper.submissions = submissions_of(keeper.pool.ledger());
+    keeper.levels = levels_followed(keeper.pool.ledger(), &name);
     keeper.runs.retain(|job, _| keeper.data.contains_key(job));
     for (job, run) in &keeper.runs {
         if !run.results.is_empty() {
@@ -3044,6 +3200,7 @@ mod tests {
             done: BTreeMap::new(),
             finished: 0,
             submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3083,6 +3240,7 @@ mod tests {
             done: BTreeMap::new(),
             finished: 0,
             submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3205,6 +3363,155 @@ mod tests {
         assert!(runs["tally"].results.is_empty());
         assert!(done_runs.is_empty());
         assert!(data_of(&ledger).is_empty());
+    }
+
+    /// A ledger of `changes`, each with a record that does not matter here.
+    fn ledger_of(changes: Vec<Change>) -> Ledger {
+        let entry = |change: Change| mag_by::Entry {
+            at: 0.0,
+            change,
+            record: Record {
+                event: mag_by::Event::Arrival {
+                    job: "tally".into(),
+                },
+                candidates: vec![],
+                chosen: None,
+                greedy: false,
+                lowered: vec![],
+            },
+        };
+        Ledger {
+            entries: changes.into_iter().map(entry).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_blob_is_never_given_a_level_below_one_the_pool_kept_it_at() {
+        let item = crate::store::hash_of(b"aaaaaaaa");
+        let submit = |g: Graph, items: Vec<String>| Change::Submit {
+            graph: g,
+            stamp: Default::default(),
+            items: vec![InputItems {
+                input: "numbers".into(),
+                items,
+            }],
+        };
+        // An input's item, kept at `owner`.
+        let owner = graph(Trust::Owner, None, None);
+        let levels = levels_of(&ledger_of(vec![submit(owner, vec![item.clone()])]));
+        assert_eq!(levels[&item], Trust::Owner);
+        // Named by a later job as a weight at `outside`: refused; at `owner`: taken.
+        let as_weight = |keep| graph(Trust::Outside, Some((b"aaaaaaaa", 8, keep)), None);
+        assert_eq!(
+            below_known(&levels, &as_weight(Trust::Outside), &[]),
+            Some(DoorRefusal::BelowKnown {
+                hash: item.clone(),
+                known: Trust::Owner,
+                asked: Trust::Outside,
+            })
+        );
+        assert_eq!(below_known(&levels, &as_weight(Trust::Owner), &[]), None);
+        // Handed in by a later job as an item at a lower level: refused too.
+        let items = [InputItems {
+            input: "numbers".into(),
+            items: vec![item.clone()],
+        }];
+        assert_eq!(
+            below_known(&levels, &graph(Trust::Site, None, None), &items),
+            Some(DoorRefusal::BelowKnown {
+                hash: item.clone(),
+                known: Trust::Owner,
+                asked: Trust::Site,
+            })
+        );
+        // One submission giving one blob two levels: the lower is refused, with nothing before.
+        assert_eq!(
+            below_known(
+                &BTreeMap::new(),
+                &graph(Trust::Owner, Some((b"aaaaaaaa", 8, Trust::Site)), None),
+                &items
+            ),
+            Some(DoorRefusal::BelowKnown {
+                hash: item.clone(),
+                known: Trust::Owner,
+                asked: Trust::Site,
+            })
+        );
+        // A hash the pool never held: any level.
+        assert_eq!(
+            below_known(&levels, &graph(Trust::Outside, None, None), &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_result_is_kept_at_its_edges_level_and_refused_below_it_as_a_later_weight() {
+        let result = crate::store::hash_of(b"rrrrrrrr");
+        let submit = |g: Graph| Change::Submit {
+            graph: g,
+            stamp: Default::default(),
+            items: vec![InputItems {
+                input: "numbers".into(),
+                items: vec![crate::store::hash_of(b"aaaaaaaa")],
+            }],
+        };
+        let counted = Change::Result {
+            job: "tally".into(),
+            part: "sum".into(),
+            item: 0,
+            member: "server".into(),
+            hash: result.clone(),
+            dtype: Dtype::F32,
+            shape: vec![],
+        };
+        // Computed from `site` data and not released: kept at `site`.
+        let site = graph(Trust::Site, None, None);
+        let levels = levels_of(&ledger_of(vec![submit(site.clone()), counted.clone()]));
+        assert_eq!(levels[&result], Trust::Site);
+        assert_eq!(result_level(&site, "sum"), Some(Trust::Site));
+        let as_weight = graph(Trust::Outside, Some((b"rrrrrrrr", 8, Trust::Outside)), None);
+        assert_eq!(
+            below_known(&levels, &as_weight, &[]),
+            Some(DoorRefusal::BelowKnown {
+                hash: result.clone(),
+                known: Trust::Site,
+                asked: Trust::Outside,
+            })
+        );
+        // Released to `outside`: kept there, and named at `outside` freely.
+        let released = graph(Trust::Site, None, Some(Trust::Outside));
+        let levels = levels_of(&ledger_of(vec![submit(released), counted]));
+        assert_eq!(levels[&result], Trust::Outside);
+        assert_eq!(below_known(&levels, &as_weight, &[]), None);
+    }
+
+    #[test]
+    fn the_levels_of_a_ledger_followed_are_read_from_where_its_header_says() {
+        let temp = Temp::new("followed");
+        let item = crate::store::hash_of(b"aaaaaaaa");
+        let old = ledger_of(vec![Change::Submit {
+            graph: graph(Trust::Owner, None, None),
+            stamp: Default::default(),
+            items: vec![InputItems {
+                input: "numbers".into(),
+                items: vec![item.clone()],
+            }],
+        }]);
+        let path = temp.0.join("ledger.jsonl.1");
+        std::fs::write(&path, old.to_lines()).unwrap();
+        let new = Ledger {
+            follows: Some(path.display().to_string()),
+            ..Default::default()
+        };
+        assert!(levels_of(&new).is_empty());
+        assert_eq!(levels_followed(&new, "workstation")[&item], Trust::Owner);
+        // One that cannot be read: what the others say.
+        let gone = Ledger {
+            follows: Some(temp.0.join("nothing").display().to_string()),
+            ..Default::default()
+        };
+        assert!(levels_followed(&gone, "workstation").is_empty());
     }
 
     #[test]
