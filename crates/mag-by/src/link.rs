@@ -177,7 +177,18 @@ pub enum Control {
         item: Option<u64>,
         reason: String,
     },
+    /// The coordinator's word: of `blobs`, each kept above this member's trust, it may hold none.
+    /// Said after each join, in words of at most [`DROP_AT_ONCE`] hashes, for every blob the
+    /// coordinator knows above the member's trust, so that a member lowered drops what it fetched
+    /// before, and one that missed the word drops it at its next join.
+    Drop { blobs: Vec<String> },
+    /// The member's answer to [`Control::Drop`]: the blobs of it its store held, which it removes
+    /// once this is said. The coordinator records that it held them.
+    Dropped { blobs: Vec<String> },
 }
+
+/// The most hashes one [`Control::Drop`] names: about 0.7 MiB, so that the word fits a header.
+pub const DROP_AT_ONCE: usize = 10_000;
 
 /// A job's work, as the members holding its parts run it: its graph, each input's items in order,
 /// and the items still to run.

@@ -70,6 +70,20 @@ impl Store {
         Ok(hashes)
     }
 
+    /// Removes the blob of `hash`, synced so that it stays removed: whether it was kept.
+    pub fn remove(&self, hash: &str) -> io::Result<bool> {
+        let Some(path) = self.path(hash) else {
+            return Ok(false);
+        };
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        fs::File::open(&self.dir)?.sync_all()?;
+        Ok(true)
+    }
+
     /// Where the blob of `hash` is, if it is kept.
     pub fn path(&self, hash: &str) -> Option<PathBuf> {
         let path = self.dir.join(digits(hash).ok()?);
@@ -325,6 +339,19 @@ mod tests {
     }
 
     /// The files in the store, by name, the ones being written among them.
+    #[test]
+    fn a_blob_removed_is_kept_no_more_and_one_not_kept_is_not_removed() {
+        let temp = Temp::new("remove");
+        let store = Store::open(temp.0.join("blobs")).unwrap();
+        let (_, hash, _) = store.put(&mut &b"gone"[..]).unwrap();
+        let (_, other, _) = store.put(&mut &b"stays"[..]).unwrap();
+        assert!(store.remove(&hash).unwrap());
+        assert!(store.path(&hash).is_none());
+        assert!(!store.remove(&hash).unwrap());
+        assert!(!store.remove("not a hash").unwrap());
+        assert_eq!(store.hashes().unwrap(), [other]);
+    }
+
     fn files(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()

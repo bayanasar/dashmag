@@ -34,6 +34,9 @@
 //!    ([`crate::placed`]), and on it the other member fetches blobs or sends what an edge
 //!    carries, each only as that allows. What it was told stands while the coordinator cannot be
 //!    reached.
+//!    After each join it is told the blobs kept above its trust (`mag_by::Control::Drop`): those
+//!    its store holds, fetched when its trust was higher, it says it held
+//!    (`mag_by::Control::Dropped`) and removes.
 //! 7. It runs the parts placed on it (the `work` module), one item at a time, through the items
 //!    the coordinator says are pending, and says each step's time (`mag_by::Control::Stepped`).
 //!    When what it is told of a job changes, its parts there stop at their step boundary and run
@@ -760,6 +763,47 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         format_args!("a step's time or a part's failure was not said ({e})"),
                     );
                 }
+            }
+            Event::Heard(Control::Drop { blobs }) => {
+                let Some(store) = store.as_ref() else {
+                    continue;
+                };
+                let held: Vec<String> = blobs
+                    .into_iter()
+                    .filter(|h| store.path(h).is_some())
+                    .collect();
+                if held.is_empty() {
+                    continue;
+                }
+                // Said first: that it held them is what cannot be had back, and the coordinator
+                // records it. Removed even if it could not be said: holding them is worse.
+                let said = match control.as_mut() {
+                    Some(sending) => sending.send_word(&Control::Dropped {
+                        blobs: held.clone(),
+                    }),
+                    None => Err(LinkError::Closed),
+                };
+                let mut removed = 0;
+                for hash in &held {
+                    match store.remove(hash) {
+                        Ok(gone) => removed += usize::from(gone),
+                        Err(e) => say(&name, format_args!("could not remove {hash} ({e})")),
+                    }
+                }
+                say(
+                    &name,
+                    format_args!(
+                        "held {} blobs above its trust, and removed {removed} of them{}",
+                        held.len(),
+                        match &said {
+                            Ok(()) => String::new(),
+                            Err(e) => format!(
+                                "; it could not say so ({e}): they were {}",
+                                held.join(", ")
+                            ),
+                        }
+                    ),
+                );
             }
             Event::Heard(word) => say(
                 &name,

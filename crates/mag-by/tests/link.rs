@@ -399,4 +399,21 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         } }))
         .is_err()
     );
+    // The blobs a member may not hold, and those of them it held.
+    let hash = format!("sha256:{}", "b".repeat(64));
+    round_trip(
+        &Control::Drop {
+            blobs: vec![hash.clone()],
+        },
+        json!({ "drop": { "blobs": [hash] } }),
+    );
+    round_trip(
+        &Control::Dropped { blobs: vec![] },
+        json!({ "dropped": { "blobs": [] } }),
+    );
+    // As many as one word names, at the longest a hash is, fit a header.
+    let most = Control::Drop {
+        blobs: vec![hash; mag_by::DROP_AT_ONCE],
+    };
+    assert!(serde_json::to_vec(&most).unwrap().len() < 1 << 20);
 }

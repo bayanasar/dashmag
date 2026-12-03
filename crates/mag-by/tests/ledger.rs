@@ -628,6 +628,17 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
             }),
             r#""change":{"failed":{"job":"count","failure":{"part":"sum","item":2,"member":"server","reason":"the unit refused the step"}}}"#,
         ),
+        (
+            Change::Dropped {
+                member: "lab".into(),
+                trust: Trust::Site,
+                blobs: vec![format!("sha256:{}", "a".repeat(64))],
+            },
+            quiet(Event::Dropped {
+                member: "lab".into(),
+            }),
+            r#""change":{"dropped":{"member":"lab","trust":"site","blobs":["sha256:aaaa"#,
+        ),
     ];
     for (i, (change, record, written)) in added.into_iter().enumerate() {
         ledger.entries.push(Entry {

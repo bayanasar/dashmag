@@ -51,7 +51,12 @@ coordinator said and the bytes hash to the blob's. A blob not given, or failing 
 said, and asked for again after a wait that doubles from 250 ms to 2 s, for as long as what is
 placed on it names the blob. The holder gives
 a blob only to the member the coordinator named its reader for that job, announced at the blob's
-`keep` or above, and says why it does not. A member with no state directory keeps no blobs, and
+`keep` or above, and says why it does not. After each join the coordinator tells the member every
+blob it knows kept above the member's trust (`Control::Drop`): a member that joins lower than
+before, its start file or the coordinator's saying so, says which of them its store holds
+(`Control::Dropped`) and removes them, and the ledger records that it held them
+(`Change::Dropped`, with its trust now). Said before they are removed, the record is lost only if
+the control channel fails then, which the member says on stderr with the blobs' hashes. A member with no state directory keeps no blobs, and
 says so when its parts read some.
 
 ## Running parts

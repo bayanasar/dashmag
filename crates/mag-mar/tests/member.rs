@@ -3460,6 +3460,68 @@ fn progress_of(start: &Path, job: &str) -> mag_by::Progress {
 }
 
 #[test]
+fn a_member_lowered_below_the_items_it_fetched_removes_them_and_the_ledger_says_it_held_them() {
+    let pool = Pool::new("lowered");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    let server_state = with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    // The server, at `owner`, runs both parts on items kept at `owner`, which it fetches.
+    let graph = two_parts_on(&pool, "two", ["server", "server"]);
+    let text = std::fs::read_to_string(&graph).unwrap();
+    std::fs::write(
+        &graph,
+        text.replace(r#""keep": "site""#, r#""keep": "owner""#),
+    )
+    .unwrap();
+    let items = numbered_items(&pool, 3);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    coordinating.says("`two` is done, its 3 results in");
+    let mut hashes: Vec<String> = items
+        .iter()
+        .map(|i| mag_mar::store::hash_of(&std::fs::read(i).unwrap()))
+        .collect();
+    hashes.sort();
+    let held = |hash: &String| server_state.join("blobs").join(&hash[7..]).is_file();
+    assert!(hashes.iter().all(held));
+    // Its start file now says `site`: it joins lower, and holds none of them after.
+    let (status, _) = server.terminate(Duration::from_secs(10));
+    assert!(status.success());
+    let mut lower = description();
+    for m in &mut lower.members {
+        if m.name == "server" {
+            m.trust = Trust::Site;
+        }
+    }
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), lower);
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    server.says("held 3 blobs above its trust, and removed 3 of them");
+    coordinating.says("`server` held 3 blobs kept above its trust site, and removes them: written");
+    assert!(!hashes.iter().any(held));
+    // In the ledger: that it held them, at the trust it was lowered to.
+    let (ledger, _) = read_ledger(&pool);
+    let dropped: Vec<_> = ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Dropped {
+                member,
+                trust,
+                blobs,
+            } => Some((member.as_str(), *trust, blobs.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dropped, [("server", Trust::Site, hashes)]);
+}
+
+#[test]
 fn a_part_that_fails_ends_its_job_as_failed_and_the_door_says_why_after_a_restart_too() {
     let pool = Pool::new("failed-part");
     let start = pool.start("workstation", Some(&steady_address()), None);

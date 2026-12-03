@@ -31,7 +31,8 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// ([`Change::Ended`]); a take-back by need ([`Change::GiveUp`]); a member's report with no device
 /// ([`Change::Report`]); each step a part ran ([`Change::Step`]), each result counted
 /// ([`Change::Result`]), a job that ended because it was done ([`Change::Done`]) and one that ended
-/// because a part failed ([`Change::Failed`]); the units a member carries ([`Member::units`]) and a
+/// because a part failed ([`Change::Failed`]); the blobs a member held above its trust and drops
+/// ([`Change::Dropped`]); the units a member carries ([`Member::units`]) and a
 /// candidate removed for a unit ([`Removal::Unit`]). It stays open until M-1 is accepted or the
 /// crates are published, whichever comes first, and takes what is recorded before then.
 pub const LEDGER_VERSION: u64 = 3;
@@ -248,6 +249,9 @@ pub enum Event {
     Done { job: String },
     /// A part of a job failed, and the job ends: then it is as [`Event::End`] (version 3).
     Failed { job: String },
+    /// A member held blobs above its trust, and drops them: the loop does not run on it
+    /// (version 3).
+    Dropped { member: String },
 }
 
 /// A device the pool weighed giving up for a need, and the score it loses by it: see
@@ -577,6 +581,15 @@ pub enum Change {
     /// its reason. Its results already counted stay; nothing of it runs again unless it is
     /// submitted again (version 3).
     Failed { job: String, failure: Failure },
+    /// `member`, at `trust`, said it held `blobs`, each kept above `trust` (the ledger's
+    /// submissions give their levels), and drops them from its store: it held them, at an earlier,
+    /// higher trust, which cannot be undone, so it is recorded (version 3). The pool's arrangement
+    /// is unchanged.
+    Dropped {
+        member: String,
+        trust: Trust,
+        blobs: Vec<String>,
+    },
 }
 
 /// Why a job's part failed: the part, the item it was running if it had begun one, the member

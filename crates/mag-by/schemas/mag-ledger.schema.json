@@ -466,6 +466,39 @@
             "failed"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "`member`, at `trust`, said it held `blobs`, each kept above `trust` (the ledger's\nsubmissions give their levels), and drops them from its store: it held them, at an earlier,\nhigher trust, which cannot be undone, so it is recorded (version 3). The pool's arrangement\nis unchanged.",
+          "properties": {
+            "dropped": {
+              "additionalProperties": false,
+              "properties": {
+                "blobs": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "member": {
+                  "type": "string"
+                },
+                "trust": {
+                  "$ref": "#/$defs/Trust"
+                }
+              },
+              "required": [
+                "member",
+                "trust",
+                "blobs"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "dropped"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -967,6 +1000,28 @@
           },
           "required": [
             "failed"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A member held blobs above its trust, and drops them: the loop does not run on it\n(version 3).",
+          "properties": {
+            "dropped": {
+              "additionalProperties": false,
+              "properties": {
+                "member": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "member"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "dropped"
           ],
           "type": "object"
         }

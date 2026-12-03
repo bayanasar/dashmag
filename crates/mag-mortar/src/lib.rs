@@ -451,7 +451,7 @@ impl Pool {
                     jobs.retain(|(g, _, _)| &g.job.name != job)
                 }
                 // What ran of a job is this coordinator's to know, not the pool's.
-                Change::Step { .. } | Change::Result { .. } => {}
+                Change::Step { .. } | Change::Result { .. } | Change::Dropped { .. } => {}
                 Change::Ended { .. } => ended.push(e.change.clone()),
             }
         }
@@ -800,6 +800,18 @@ impl Pool {
                 let mut record = self.finish(job, at);
                 record.event = Event::Failed { job: job.clone() };
                 record
+            }
+            Change::Dropped { member, .. } => {
+                self.advance(at);
+                Record {
+                    event: Event::Dropped {
+                        member: member.clone(),
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                }
             }
             Change::Step {
                 job, part, item, ..

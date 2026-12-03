@@ -13,7 +13,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::*;
-use mag_by::{Backend, Change, DeviceKind, Dtype, Event, Ledger, Mark, Removal};
+use mag_by::{Backend, Change, DeviceKind, Dtype, Event, Failure, Ledger, Mark, Removal};
 use mag_mortar::{Pool, VERSION};
 
 fn kept() -> PathBuf {
@@ -123,6 +123,15 @@ fn written() -> Pool {
             member: member("house", Site),
         },
     );
+    // It held an `owner` blob, and drops it.
+    next(
+        &mut pool,
+        Change::Dropped {
+            member: "house".into(),
+            trust: Site,
+            blobs: vec!["sha256:01".into()],
+        },
+    );
     // `rented` offers less memory than its copy needs.
     next(
         &mut pool,
@@ -158,6 +167,19 @@ fn written() -> Pool {
         &mut pool,
         Change::Done {
             job: "sweep".into(),
+        },
+    );
+    // A part of the tally failed.
+    next(
+        &mut pool,
+        Change::Failed {
+            job: "tally".into(),
+            failure: Failure {
+                part: "sum".into(),
+                item: Some(0),
+                member: "lab".into(),
+                reason: "its unit refused the step".into(),
+            },
         },
     );
     // A device given up, one left, and the other job withdrawn.

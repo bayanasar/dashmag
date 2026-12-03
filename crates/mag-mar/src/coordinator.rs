@@ -44,7 +44,10 @@
 //!    new lines written to the ledger and synced, and only then the coordinator says
 //!    `mag_by::Control::Joined`. A member with no offers is recorded by its report
 //!    (`mag_by::Change::Report`, ledger version 3), unless the pool holds it as it reports: it
-//!    holds its channel, is told it joined, and leaves as any other.
+//!    holds its channel, is told it joined, and leaves as any other. Then it tells the member the
+//!    blobs it knows kept above the member's trust (`mag_by::Control::Drop`); those the member says
+//!    its store held (`mag_by::Control::Dropped`), fetched when its trust was higher, it records
+//!    as `mag_by::Change::Dropped`, and the member removes them.
 //! 5. **It records a leave**: on `mag_by::Control::Leave`, one `mag_by::Change::Leave` per device
 //!    the member joined with, the lines written and synced, and only then the coordinator closes
 //!    its way of the channel. That close is the acknowledgement the member waits for, within its
@@ -1704,6 +1707,73 @@ impl Keeper {
         Ok(())
     }
 
+    /// The words that tell `member` the blobs kept above its trust, of which it may hold none:
+    /// every blob whose level the coordinator knows above it, [`mag_by::DROP_AT_ONCE`] to a word.
+    /// None for a member at the highest trust, or one the pool does not hold.
+    fn drops(&self, member: &str) -> Vec<Control> {
+        let Some(trust) = self.trust_of(member) else {
+            return Vec::new();
+        };
+        let above: Vec<String> = self
+            .levels
+            .iter()
+            .filter(|&(_, &level)| level > trust)
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        above
+            .chunks(mag_by::DROP_AT_ONCE)
+            .map(|blobs| Control::Drop {
+                blobs: blobs.to_vec(),
+            })
+            .collect()
+    }
+
+    /// The trust the pool holds `member` at.
+    fn trust_of(&self, member: &str) -> Option<Trust> {
+        self.pool
+            .describe()
+            .members
+            .iter()
+            .find(|m| m.name == member)
+            .map(|m| m.trust)
+    }
+
+    /// Takes `who`'s word that its store held `blobs`, which it was told are kept above its trust,
+    /// and that it removes them: written, as `Change::Dropped`, with the blobs of them the
+    /// coordinator knows above its trust. A word naming none of those changes nothing.
+    fn dropped(&mut self, who: &str, blobs: Vec<String>) -> Result<(), MemberError> {
+        let Some(trust) = self.trust_of(who) else {
+            return Ok(());
+        };
+        let blobs: Vec<String> = blobs
+            .into_iter()
+            .filter(|h| self.levels.get(h).is_some_and(|&level| level > trust))
+            .collect();
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        let n = blobs.len();
+        match self.take(Change::Dropped {
+            member: who.into(),
+            trust,
+            blobs,
+        })? {
+            Ok(_) => say(
+                &self.name,
+                format_args!(
+                    "`{who}` held {n} blobs kept above its trust {trust}, and removes them: written"
+                ),
+            ),
+            Err(e) => say(
+                &self.name,
+                format_args!(
+                    "`{who}` held {n} blobs above its trust, and the pool refused it ({e})"
+                ),
+            ),
+        }
+        Ok(())
+    }
+
     /// Takes a member's word that a part of `job`'s `submission` failed: the job ends as failed,
     /// its end written to the ledger with why, its devices free, and its results counted so far
     /// kept for the record. The door's `result` refuses it with the reason. A word for an earlier
@@ -2073,6 +2143,9 @@ fn describe(change: &Change) -> String {
         } => format!("the result of `{part}` for item {item} of `{job}`"),
         Change::Done { job } => format!("`{job}` done"),
         Change::Failed { job, failure } => format!("`{job}` failed: {failure}"),
+        Change::Dropped { member, blobs, .. } => {
+            format!("`{member}`'s {} blobs above its trust", blobs.len())
+        }
     }
 }
 
@@ -2577,6 +2650,15 @@ pub(crate) fn run(
                                 keeper.failed(&who, &job, submission, part, item, reason)?;
                             }
                         }
+                        Event::Said {
+                            id,
+                            word: Control::Dropped { blobs },
+                        } => {
+                            if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
+                                let who = m.peer.member.clone();
+                                keeper.dropped(&who, blobs)?;
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2705,6 +2787,36 @@ pub(crate) fn run(
                     if let Some(Err(e)) = m.sending.as_mut().map(|s| s.send_word(&Control::Joined))
                     {
                         say(&name, format_args!("`{who}` was not told it joined ({e})"));
+                    }
+                    // The blobs above its trust, which it may have fetched when that was higher:
+                    // after each join, so that one that missed the word is told again.
+                    let drops = keeper.drops(&who);
+                    let named: usize = drops
+                        .iter()
+                        .map(|d| match d {
+                            Control::Drop { blobs } => blobs.len(),
+                            _ => 0,
+                        })
+                        .sum();
+                    for word in &drops {
+                        if let Some(Err(e)) = m.sending.as_mut().map(|s| s.send_word(word)) {
+                            say(
+                                &name,
+                                format_args!(
+                                    "`{who}` was not told the blobs above its trust ({e})"
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                    if named > 0 {
+                        say(
+                            &name,
+                            format_args!(
+                                "tells `{who}` the {named} blobs kept above its trust, to hold none \
+                                 of them"
+                            ),
+                        );
                     }
                 }
             }
@@ -2897,6 +3009,15 @@ pub(crate) fn run(
             Event::Stepped(_) => {}
             Event::Said {
                 id,
+                word: Control::Dropped { blobs },
+            } => {
+                if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
+                    let who = m.peer.member.clone();
+                    keeper.dropped(&who, blobs)?;
+                }
+            }
+            Event::Said {
+                id,
                 word:
                     Control::Failed {
                         job,
@@ -2920,7 +3041,11 @@ pub(crate) fn run(
             Event::Knock => {}
             Event::Said {
                 id,
-                word: word @ (Control::GiveBack { .. } | Control::Joined | Control::Placed { .. }),
+                word:
+                    word @ (Control::GiveBack { .. }
+                    | Control::Joined
+                    | Control::Placed { .. }
+                    | Control::Drop { .. }),
             } => {
                 let who = members.get(&id).map(|m| m.peer.member.clone());
                 say(
@@ -3416,6 +3541,63 @@ mod tests {
         // As on a notice, with no device of its own to leave: no change, and still written.
         keeper.record(vec![]).unwrap();
         assert_eq!(lines(), 3);
+    }
+
+    #[test]
+    fn a_member_is_told_the_blobs_above_its_trust_and_only_those_it_held_are_written() {
+        let temp = Temp::new("dropped");
+        let path = temp.0.join("ledger.jsonl");
+        let member = |name: &str, trust| Member {
+            name: name.into(),
+            trust,
+            give_back_seconds: 30.0,
+            units: None,
+        };
+        let pool = Pool::new(
+            vec![member("lab", Trust::Site), member("home", Trust::Owner)],
+            vec![],
+        );
+        let ledger = LedgerFile::create(path.to_str().unwrap(), pool.ledger()).unwrap();
+        let (owner, site) = (
+            crate::store::hash_of(b"owner"),
+            crate::store::hash_of(b"site"),
+        );
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            ledger,
+            idle_seconds: 900.0,
+            trust: Trust::Owner,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::from([(owner.clone(), Trust::Owner), (site.clone(), Trust::Site)]),
+        };
+        assert_eq!(
+            keeper.drops("lab"),
+            [Control::Drop {
+                blobs: vec![owner.clone()]
+            }]
+        );
+        assert!(keeper.drops("home").is_empty() && keeper.drops("nobody").is_empty());
+        let written = |keeper: &Keeper| keeper.pool.ledger().entries.len();
+        // Naming only blobs it may hold, or none the coordinator knows: nothing is written.
+        keeper
+            .dropped("lab", vec![site.clone(), "sha256:unknown".into()])
+            .unwrap();
+        assert_eq!(written(&keeper), 0);
+        keeper.dropped("lab", vec![owner.clone(), site]).unwrap();
+        assert_eq!(
+            keeper.pool.ledger().entries[0].change,
+            Change::Dropped {
+                member: "lab".into(),
+                trust: Trust::Site,
+                blobs: vec![owner],
+            }
+        );
     }
 
     #[test]
