@@ -43,7 +43,7 @@ cargo update -p cubecl-hip-sys --precise 7.14.6085001
 ```
 
 `cargo update -p cubecl-core --precise 0.11.1` alone is refused, because the other crates at 0.11.4 ask
-for 0.11.4. Checked on 2026-11-21 with an application that depends on dash-mag at 242c024 with
+for 0.11.4. Checked on 2026-11-21 with an application that depends on dash-mag at c7743a7 with
 `cuda`: from the lock file Cargo first wrote, this gives every CubeCL crate the version this workspace
 locks, and the application builds and runs a matmul on an RTX 5070 Ti both ways.
 
