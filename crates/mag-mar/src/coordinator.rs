@@ -973,10 +973,11 @@ struct Keeper {
     /// refused (`DoorRefusal::BelowKnown`): within a pool a blob's level only rises, as a
     /// member's trust only falls. Read back from the ledger, and the ledgers it follows.
     levels: BTreeMap<String, Trust>,
-    /// A ledger its ledger follows could not be read: the levels it gave are lost, and a later
-    /// one may give a blob a lower level than it did. Every blob in the store is then taken as
-    /// kept at `owner` when a submission names it.
-    levels_lost: bool,
+    /// The blobs in its store when it started, if a ledger its ledger follows could not be read:
+    /// the levels that one gave are lost, and a later one may give a blob a lower level than it
+    /// did. Each is taken as kept at `owner` when a submission names it; a blob read in since is
+    /// not.
+    levels_lost: BTreeSet<String>,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -2106,8 +2107,9 @@ impl Keeper {
                 // Another submission's items may be in the store already, read in on its own
                 // connection, their level not known until its turn here: taken as `owner`.
                 let owned = |hash: &str| {
-                    (self.levels_lost || !self.levels.contains_key(hash))
-                        && self.store.as_ref().is_some_and(|s| s.path(hash).is_some())
+                    self.levels_lost.contains(hash)
+                        || (!self.levels.contains_key(hash)
+                            && self.store.as_ref().is_some_and(|s| s.path(hash).is_some()))
                 };
                 if let Some(refusal) = below_known(&self.levels, &owned, &graph, &data.inputs) {
                     return Ok(Answering::Now(DoorAnswer::Refused { refusal }));
@@ -2423,14 +2425,15 @@ pub(crate) fn run(
         finished: 0,
         submissions: BTreeMap::new(),
         levels: BTreeMap::new(),
-        levels_lost: false,
+        levels_lost: BTreeSet::new(),
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
     keeper.data = data_of(keeper.pool.ledger());
     (keeper.runs, keeper.done) = runs_of(keeper.pool.ledger());
     keeper.submissions = submissions_of(keeper.pool.ledger());
-    (keeper.levels, keeper.levels_lost) = levels_followed(keeper.pool.ledger(), &name);
+    let lost;
+    (keeper.levels, lost) = levels_followed(keeper.pool.ledger(), &name);
     // A blob in its store that no ledger gives a level: read in for a submission refused, or
     // named by a ledger that could not be read. Held at the highest level.
     if let Some(store) = &keeper.store {
@@ -2441,6 +2444,9 @@ pub(crate) fn run(
                 .to_string(),
             error,
         })?;
+        if lost {
+            keeper.levels_lost = hashes.iter().cloned().collect();
+        }
         let unknown: Vec<String> = hashes
             .into_iter()
             .filter(|h| !keeper.levels.contains_key(h))
@@ -3574,7 +3580,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
-            levels_lost: false,
+            levels_lost: BTreeSet::new(),
         };
         let submit = |keeper: &mut Keeper| {
             let request = DoorRequest::Submit {
@@ -3597,9 +3603,23 @@ mod tests {
         assert_eq!(submit(&mut keeper), below);
         // Known at `site`: taken, unless the levels a lost ledger gave are not known.
         keeper.levels.insert(weight.clone(), Trust::Site);
-        keeper.levels_lost = true;
+        keeper.levels_lost = BTreeSet::from([weight.clone()]);
         assert_eq!(submit(&mut keeper), below);
-        keeper.levels_lost = false;
+        // An item read in since, under a lost ledger: taken at the level it is given.
+        let item = temp.item("new", b"cccccccc");
+        let mut fresh = graph(Trust::Site, None, None);
+        fresh.job.name = "fresh".into();
+        let request = DoorRequest::Submit {
+            graph: fresh,
+            stamp: Default::default(),
+            inputs: vec![items("numbers", &[&item])],
+            weights: vec![],
+        };
+        assert!(matches!(
+            keeper.door(request, None).unwrap(),
+            Answering::Now(DoorAnswer::Submitted { .. })
+        ));
+        keeper.levels_lost.clear();
         assert_eq!(submit(&mut keeper), None);
     }
 
@@ -3791,7 +3811,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
-            levels_lost: false,
+            levels_lost: BTreeSet::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3845,7 +3865,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::from([(owner.clone(), Trust::Owner), (site.clone(), Trust::Site)]),
-            levels_lost: false,
+            levels_lost: BTreeSet::new(),
         };
         assert_eq!(
             keeper.drops("lab"),
@@ -3925,7 +3945,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::from([(item.clone(), Trust::Owner), (other.clone(), Trust::Owner)]),
-            levels_lost: false,
+            levels_lost: BTreeSet::new(),
         };
         let submit = Change::Submit {
             graph: g.clone(),
@@ -3978,7 +3998,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
-            levels_lost: false,
+            levels_lost: BTreeSet::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4050,7 +4070,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
-            levels_lost: false,
+            levels_lost: BTreeSet::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),

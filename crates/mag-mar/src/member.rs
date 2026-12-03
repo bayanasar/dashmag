@@ -761,9 +761,12 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                 );
                 // A failure is kept while its job's submission is placed here: once it is not, the
                 // coordinator took it, or the job ended or was submitted again.
+                // Nor one of a part placed elsewhere now: the coordinator took no word of it from
+                // here, and must not if the part comes back.
                 failures.retain(|word| {
-                    matches!(word, Control::Failed { job, submission, .. }
-                        if now.submission(job) == Some(*submission))
+                    matches!(word, Control::Failed { job, submission, part, .. }
+                        if now.submission(job) == Some(*submission)
+                            && now.runs(job, part) == Some(name.as_str()))
                 });
                 // Stored first: a fetch that fails looks at it, under the lock this one takes.
                 *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();

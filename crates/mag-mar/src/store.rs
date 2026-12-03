@@ -396,6 +396,7 @@ mod tests {
         assert!(store.hashes().unwrap().is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_blob_kept_whole_is_not_replaced_by_a_copy_not_synced_and_one_cut_short_is() {
         use std::os::unix::fs::MetadataExt;
