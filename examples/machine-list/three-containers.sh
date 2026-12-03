@@ -75,7 +75,11 @@ door status 2>&1 >/dev/null
 submit() {
     local job=$1 args=()
     for i in $(seq -f '%04g' 0 $((ITEMS - 1))); do args+=(--item numbers "/w/items/$job-$i"); done
+    local started took
+    started=$(date +%s.%N)
     door submit "/w/tally-$job.json" "${args[@]}" >"$dir/submitted-$job.json"
+    took=$(python3 -c "import time; print(f'{time.time() - $started:.2f}')")
+    echo "tally-$job submitted with its $ITEMS items in $took s"
     python3 -I "$here/three-containers.py" placed "$dir/submitted-$job.json"
 }
 

@@ -203,6 +203,11 @@ impl Store {
     pub fn put_file(&self, path: &Path) -> Result<(PathBuf, String, u64), StoreError> {
         self.put(&mut open(path)?)
     }
+
+    /// Keeps the file at `path` under its own hash, as [`Store::put_unsynced`] does.
+    pub fn put_file_unsynced(&self, path: &Path) -> Result<(PathBuf, String, u64), StoreError> {
+        self.put_unsynced(&mut open(path)?)
+    }
 }
 
 fn open(path: &Path) -> Result<File, StoreError> {

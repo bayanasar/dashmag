@@ -1165,8 +1165,10 @@ fn hand_in_into(
             .expect("checked above");
         let mut hashes = Vec::new();
         for (n, file) in items.files.iter().enumerate() {
+            // Not synced one by one: the sync before the submission's line is written covers
+            // them all, as it does a batch of results, and nothing names them before it.
             let (_, hash, bytes) = store
-                .put_file(Path::new(file))
+                .put_file_unsynced(Path::new(file))
                 .map_err(|e| data(e.to_string()))?;
             read.push((hash.clone(), input.keep));
             if bytes != input.bytes {

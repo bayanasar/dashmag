@@ -309,7 +309,7 @@ machine, with the coordinator's start file, asks the pool there:
   - **The data a job reads** goes with `submit` as files on the coordinator's machine, which the
     coordinator reads into its store of blobs (its start file's `state_directory`, under
     `blobs`): `--item INPUT FILE` once for each item of an input, in order, each a file of the
-    input's `bytes`, and `--weight FILE` for each weight the graph names that the pool does not
+    input's `bytes`, the items synced all together before the submission's line is written, and `--weight FILE` for each weight the graph names that the pool does not
     hold. The command makes each path absolute, since the coordinator does not run in its
     directory. A submission that hands in anything must hand in all: items for every input, and
     every weight kept already or handed in. A result kept above the coordinator's own member's
