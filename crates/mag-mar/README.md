@@ -78,7 +78,15 @@ above, by the same check as a holder giving a blob; it waits while it may not, a
 It takes what is sent to it only from the member running the part it comes from, for a part it
 runs, at an item of the job, of the edge's dtype and size; anything else closes the channel, once
 it has waited 2 s to be told what would allow it, since the coordinator tells the members in turn.
-What comes before its part needs it waits in the job's mailbox. Each step it says how long the
+After each tensor it takes it says how many it has taken on the channel (`mag_by::Taken`), and the
+sender holds each tensor until a count covers it. A channel that ends first, refused when it opens
+by a member not yet told the job is placed on it, closed on a refused tensor, or lost, is opened
+again after a wait that doubles from 250 ms to 2 s, and what it held is sent again in its order,
+for as long as what is placed on the sender sends that edge to that member; a tensor whose edge
+goes elsewhere now is dropped, and said, and its item runs again when the job is placed again. A
+sender holding 16 tensors for one member waits before its part makes more. A count lost with its
+channel has a tensor taken twice: a result is counted once, and a part takes an item's tensor
+once. What comes before its part needs it waits in the job's mailbox. Each step it says how long the
 part took (`mag_by::Control::Stepped`).
 
 The coordinator keeps each result by hash in its store and counts it once, by the part that made
