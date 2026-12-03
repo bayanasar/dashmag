@@ -1905,9 +1905,11 @@ impl Keeper {
             );
             return Ok(());
         }
-        // Nor from a runner of a placing since changed, which its member may say late. One of the
-        // placing now is taken even at an item whose result came in from elsewhere since: its
-        // runner has stopped, and nothing would start it again.
+        // Nor from a runner of a placing since changed, which its member may say late: the word
+        // names the arrangement its runner was started on, and an item of the pending items it
+        // was given, which are worked out again with the arrangement, and after a restart. One of
+        // the runner now is taken even at an item whose result came in from elsewhere since: it
+        // has stopped, and nothing would start it again.
         let placed_now = self
             .pool
             .describe()
@@ -1915,7 +1917,8 @@ impl Keeper {
             .iter()
             .find(|h| h.arrangement.job == job)
             .map(|h| h.arrangement.places.clone());
-        if placed_now.as_ref() != Some(&places) {
+        let pending = |i: u64| self.runs.get(job).is_some_and(|r| r.pending.contains(&i));
+        if placed_now.as_ref() != Some(&places) || item.is_some_and(|i| !pending(i)) {
             say(
                 &self.name,
                 format_args!(
@@ -4059,6 +4062,10 @@ mod tests {
         let fail = |keeper: &mut Keeper, who: &str, submission| {
             fail_at(keeper, said(who, submission, &now, 0))
         };
+        // At an item not among the pending ones the runner now was given: the same.
+        fail_at(&mut keeper, said("laptop", 0, &now, 2));
+        assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
+        assert_eq!(keeper.pool.ledger().entries.len(), 1);
         // From a runner of another placing, said late: the same.
         let before = vec![mag_by::Place::Waiting; now.len()];
         fail_at(&mut keeper, said("laptop", 0, &before, 0));

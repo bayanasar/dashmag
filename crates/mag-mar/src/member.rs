@@ -809,12 +809,15 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     submission,
                     part,
                     places,
+                    item,
                     ..
                 } = &word
                 {
                     let now = placed.lock().unwrap_or_else(|e| e.into_inner());
                     if now.submission(job) == Some(*submission)
                         && now.arrangement(job).is_some_and(|a| a.places == *places)
+                        && item
+                            .is_none_or(|i| now.work(job).is_some_and(|w| w.pending.contains(&i)))
                         && now.runs(job, part) == Some(name.as_str())
                     {
                         failures.push((word.clone(), placing(&now, job)));
