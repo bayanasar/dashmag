@@ -173,11 +173,14 @@ pub enum Control {
     /// The member's word: a part placed on it failed, on the item `item` if it had begun one,
     /// and runs no more of the job's `submission`: its unit could not be made, refused a step, or
     /// made outputs its edges do not carry, or an item could not be read. `reason` says which, in
-    /// words. The coordinator ends the job as failed.
+    /// words. `places` is the job's arrangement its runner was started on: a runner of a placing
+    /// since changed may say it late, and the coordinator takes it only while the job is placed
+    /// so. The coordinator ends the job as failed.
     Failed {
         job: String,
         submission: u64,
         part: String,
+        places: Vec<crate::Place>,
         #[cfg_attr(
             feature = "graph",
             serde(

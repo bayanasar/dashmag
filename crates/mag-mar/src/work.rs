@@ -325,7 +325,8 @@ impl Runners {
             let stop = Arc::new(AtomicBool::new(false));
             let mailbox = mailbox_for(&self.context.mailboxes, &job, work.submission);
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
-            let thread = Some(thread::spawn(move || run(&context, &w, &mailbox, &s)));
+            let p = places.clone();
+            let thread = Some(thread::spawn(move || run(&context, &w, &p, &mailbox, &s)));
             self.running.insert(
                 job,
                 Running {
@@ -389,8 +390,9 @@ fn wait_for<T>(stop: &AtomicBool, mut f: impl FnMut() -> Option<T>) -> Option<T>
     }
 }
 
-/// Runs this member's parts of `work`'s job through its pending items, until done or `stop`.
-fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
+/// Runs this member's parts of `work`'s job, placed at `places`, through its pending items, until
+/// done or `stop`.
+fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop: &AtomicBool) {
     let me = context.name.as_str();
     let job = work.graph.job.name.as_str();
     let graph = &work.graph;
@@ -411,6 +413,7 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
             job: job.into(),
             submission: work.submission,
             part: part.into(),
+            places: places.to_vec(),
             item,
             reason,
         });

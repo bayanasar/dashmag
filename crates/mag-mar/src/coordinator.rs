@@ -1870,15 +1870,19 @@ impl Keeper {
     /// its end written to the ledger with why, its devices free, and its results counted so far
     /// kept for the record. The door's `result` refuses it with the reason. A word for an earlier
     /// submission of the name, or for a job that does not run here, changes nothing.
-    fn failed(
-        &mut self,
-        who: &str,
-        job: &str,
-        submission: u64,
-        part: String,
-        item: Option<u64>,
-        reason: String,
-    ) -> Result<(), MemberError> {
+    fn failed(&mut self, who: &str, said: Control) -> Result<(), MemberError> {
+        let Control::Failed {
+            job,
+            submission,
+            part,
+            places,
+            item,
+            reason,
+        } = said
+        else {
+            return Ok(());
+        };
+        let job = job.as_str();
         if self.submissions.get(job) != Some(&submission) || !self.runs.contains_key(job) {
             say(
                 &self.name,
@@ -1901,16 +1905,33 @@ impl Keeper {
             );
             return Ok(());
         }
-        // Nor for an item no longer pending, its results in from elsewhere since: the word is of a
-        // runner of an earlier placing, which the member may say late.
+        // Nor from a runner of a placing since changed, which its member may say late, nor at an
+        // item whose results are all in, from elsewhere since.
+        let placed_now = self
+            .pool
+            .describe()
+            .jobs
+            .iter()
+            .find(|h| h.arrangement.job == job)
+            .map(|h| h.arrangement.places.clone());
+        if placed_now.as_ref() != Some(&places) {
+            say(
+                &self.name,
+                format_args!(
+                    "`{who}` says the part `{part}` of `{job}` failed ({reason}), as it was placed \
+                     before: nothing changes"
+                ),
+            );
+            return Ok(());
+        }
         if let Some(i) = item
-            && self.runs.get(job).is_some_and(|r| !r.pending.contains(&i))
+            && self.item_done(job, i)
         {
             say(
                 &self.name,
                 format_args!(
                     "`{who}` says the part `{part}` of `{job}` failed at item {i} ({reason}), and \
-                     the item is not pending: nothing changes"
+                     its results are in: nothing changes"
                 ),
             );
             return Ok(());
@@ -1941,6 +1962,19 @@ impl Keeper {
         self.finished += 1;
         self.data.remove(job);
         Ok(())
+    }
+
+    /// Whether every result of `job`'s item `item` is in.
+    fn item_done(&self, job: &str, item: u64) -> bool {
+        let (Some(run), Some(graph)) = (
+            self.runs.get(job),
+            self.data.get(job).and_then(|d| d.graph.as_ref()),
+        ) else {
+            return false;
+        };
+        result_parts(graph)
+            .into_iter()
+            .all(|part| run.results.contains_key(&(part, item)))
     }
 
     /// The member the part `part` of `job` runs on now, as the pool places it: the member of its
@@ -2768,27 +2802,16 @@ pub(crate) fn run(
                                 keeper.stepped(&who, &job, &part, item, seconds)?;
                             }
                         }
-                        Event::Stepped(Control::Failed {
-                            job,
-                            submission,
-                            part,
-                            item,
-                            reason,
-                        }) => keeper.failed(&name, &job, submission, part, item, reason)?,
+                        Event::Stepped(word @ Control::Failed { .. }) => {
+                            keeper.failed(&name, word)?
+                        }
                         Event::Said {
                             id,
-                            word:
-                                Control::Failed {
-                                    job,
-                                    submission,
-                                    part,
-                                    item,
-                                    reason,
-                                },
+                            word: word @ Control::Failed { .. },
                         } => {
                             if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
                                 let who = m.peer.member.clone();
-                                keeper.failed(&who, &job, submission, part, item, reason)?;
+                                keeper.failed(&who, word)?;
                             }
                         }
                         Event::Said {
@@ -3140,13 +3163,7 @@ pub(crate) fn run(
                 item,
                 seconds,
             }) => keeper.stepped(&name, &job, &part, item, seconds)?,
-            Event::Stepped(Control::Failed {
-                job,
-                submission,
-                part,
-                item,
-                reason,
-            }) => keeper.failed(&name, &job, submission, part, item, reason)?,
+            Event::Stepped(word @ Control::Failed { .. }) => keeper.failed(&name, word)?,
             Event::Stepped(_) => {}
             Event::Said {
                 id,
@@ -3159,22 +3176,15 @@ pub(crate) fn run(
             }
             Event::Said {
                 id,
-                word:
-                    Control::Failed {
-                        job,
-                        submission,
-                        part,
-                        item,
-                        reason,
-                    },
+                word: word @ Control::Failed { .. },
             } => match members.get(&id).filter(|m| m.joined.is_some()) {
                 Some(m) => {
                     let who = m.peer.member.clone();
-                    keeper.failed(&who, &job, submission, part, item, reason)?;
+                    keeper.failed(&who, word)?;
                 }
                 None => say(
                     &name,
-                    format_args!("a failure of `{job}` said on a channel not joined: not taken"),
+                    "a part's failure said on a channel not joined: not taken",
                 ),
             },
             Event::Result(arrived) => keeper.result(arrived)?,
@@ -3986,8 +3996,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_for_an_earlier_submission_by_a_member_the_part_is_not_on_or_at_an_item_done_ends_nothing()
-     {
+    fn a_failure_of_another_submission_member_or_placing_or_at_an_item_done_ends_nothing() {
         let temp = Temp::new("failed-earlier");
         let path = temp.0.join("ledger.jsonl");
         let path = path.to_str().unwrap();
@@ -4037,29 +4046,50 @@ mod tests {
             keeper.runs_part("tally", "split").as_deref(),
             Some("laptop")
         );
+        // Item 1's result is in.
         keeper.runs.insert(
             "tally".into(),
             Run {
-                pending: vec![0],
+                pending: vec![0, 1],
+                results: BTreeMap::from([(
+                    ("sum".to_string(), 1),
+                    Kept {
+                        hash: crate::store::hash_of(b"sum"),
+                        dtype: Dtype::F32,
+                        shape: vec![],
+                    },
+                )]),
                 ..Run::default()
             },
         );
         keeper.submissions.insert("tally".into(), 0);
-        let fail_at = |keeper: &mut Keeper, who: &str, submission, item| {
-            keeper
-                .failed(
-                    who,
-                    "tally",
+        let now = keeper.pool.arrangement("tally").unwrap().places.clone();
+        let said = |who: &str, submission, places: &[mag_by::Place], item| {
+            (
+                who.to_string(),
+                Control::Failed {
+                    job: "tally".into(),
                     submission,
-                    "split".into(),
-                    Some(item),
-                    "its unit refused the step".into(),
-                )
-                .unwrap()
+                    part: "split".into(),
+                    places: places.to_vec(),
+                    item: Some(item),
+                    reason: "its unit refused the step".into(),
+                },
+            )
         };
-        let fail = |keeper: &mut Keeper, who: &str, submission| fail_at(keeper, who, submission, 0);
-        // At an item not pending, its results in from elsewhere: the same.
-        fail_at(&mut keeper, "laptop", 0, 1);
+        let fail_at = |keeper: &mut Keeper, (who, word): (String, Control)| {
+            keeper.failed(&who, word).unwrap()
+        };
+        let fail = |keeper: &mut Keeper, who: &str, submission| {
+            fail_at(keeper, said(who, submission, &now, 0))
+        };
+        // At an item whose results are in, from elsewhere since: nothing changes.
+        fail_at(&mut keeper, said("laptop", 0, &now, 1));
+        assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
+        assert_eq!(keeper.pool.ledger().entries.len(), 1);
+        // From a runner of another placing, said late: the same.
+        let before = vec![mag_by::Place::Waiting; now.len()];
+        fail_at(&mut keeper, said("laptop", 0, &before, 0));
         assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
         assert_eq!(keeper.pool.ledger().entries.len(), 1);
         // For another submission: the job runs on, and nothing is written.

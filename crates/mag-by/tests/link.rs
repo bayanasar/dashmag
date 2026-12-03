@@ -423,11 +423,12 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             job: "tally".into(),
             submission: 4,
             part: "total".into(),
+            places: vec![mag_by::Place::Waiting],
             item: Some(2),
             reason: "the unit refused the step".into(),
         },
         json!({ "failed": {
-            "job": "tally", "submission": 4, "part": "total", "item": 2,
+            "job": "tally", "submission": 4, "part": "total", "places": ["waiting"], "item": 2,
             "reason": "the unit refused the step"
         } }),
     );
@@ -436,17 +437,19 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             job: "tally".into(),
             submission: 4,
             part: "total".into(),
+            places: vec![],
             item: None,
             reason: "its unit could not be made".into(),
         },
         json!({ "failed": {
-            "job": "tally", "submission": 4, "part": "total",
+            "job": "tally", "submission": 4, "part": "total", "places": [],
             "reason": "its unit could not be made"
         } }),
     );
     assert!(
         serde_json::from_value::<Control>(json!({ "failed": {
-            "job": "tally", "submission": 4, "part": "total", "item": null, "reason": "x"
+            "job": "tally", "submission": 4, "part": "total", "places": [], "item": null,
+            "reason": "x"
         } }))
         .is_err()
     );
