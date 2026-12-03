@@ -121,6 +121,8 @@ pub(crate) struct Mlx;
 
 impl Arm for Mlx {
     type Array = Array;
+    /// MLX records nothing: its own graph is built lazily and evaluated, and every step runs.
+    type Recording = ();
 
     const HAS_ROPE: bool = true;
     const LORA_AS_ROWS: bool = false;

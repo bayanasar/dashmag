@@ -335,4 +335,51 @@ pub(crate) trait Arm {
     ) -> Result<Self::Array> {
         crate::refuse("quantized_linear: not on this side yet")
     }
+
+    /// Whether the device records the kernels a step launches and replays them as one dispatch
+    /// ([`crate::step`]): CUDA's and ROCm's graphs. A side that does not runs every step.
+    fn records() -> bool {
+        false
+    }
+    /// Readies the device for a recording, before the runs that warm it up.
+    fn record_prepare() -> Result<()> {
+        crate::refuse("record: this side does not record")
+    }
+    /// Waits for the device to finish what it was given.
+    fn sync() -> Result<()> {
+        Ok(())
+    }
+    /// From here the device records what is launched instead of running it.
+    fn record_begin() -> Result<()> {
+        crate::refuse("record: this side does not record")
+    }
+    /// Ends the recording and returns it.
+    fn record_end() -> Result<Self::Recording> {
+        crate::refuse("record: this side does not record")
+    }
+    /// Runs a recording once more, against the buffers it was recorded with.
+    ///
+    /// # Safety
+    ///
+    /// Every buffer the recorded kernels read and write is alive, and nothing else uses one while
+    /// the replay runs (the backend's own contract: Burn's `Backend::graph_replay`).
+    unsafe fn replay(_: &Self::Recording) -> Result<()> {
+        crate::refuse("record: this side does not record")
+    }
+    /// Whether nothing but `a` holds its buffer, so that a write into it changes no other array.
+    fn unique(_: &Self::Array) -> bool {
+        false
+    }
+    /// A copy of `a` in a buffer of its own.
+    fn copy(a: &Self::Array) -> Result<Self::Array> {
+        Ok(a.clone())
+    }
+    /// `values` written over all of `a`, in `a`'s buffer where [`Arm::unique`] holds of it: one
+    /// shape and one dtype, checked by the caller.
+    fn assign(_: Self::Array, values: &Self::Array) -> Result<Self::Array> {
+        Ok(values.clone())
+    }
+
+    /// What [`Arm::record_end`] returns.
+    type Recording;
 }

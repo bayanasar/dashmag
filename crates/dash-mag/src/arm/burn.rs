@@ -8,8 +8,8 @@
 use std::marker::PhantomData;
 use std::sync::OnceLock;
 
-use burn::backend::Dispatch;
 use burn::backend::tensor::FloatTensor;
+use burn::backend::{Backend, BackendGraph, Dispatch, TensorMetadata};
 use burn::tensor::activation::{sigmoid, silu, softplus};
 use burn::tensor::{
     Bool, DType as BurnDType, Device, IndexingUpdateOp, Int, IntDType, Tensor, TensorData,
@@ -1097,4 +1097,84 @@ impl Arm for Burn {
             ranked!(x.rank(), quantized_ranked; x, qweight, scales, bias, group, on),
         ))
     }
+
+    /// Burn's graph of the device's launches: CUDA's graphs, and HIP's on ROCm. Flex has none.
+    type Recording = BackendGraph<Dispatch>;
+
+    fn records() -> bool {
+        cfg!(any(feature = "cuda", feature = "rocm"))
+    }
+
+    fn record_prepare() -> Result<()> {
+        Dispatch::graph_prepare(device().as_dispatch()).map_err(failed)
+    }
+
+    fn sync() -> Result<()> {
+        Dispatch::sync(device().as_dispatch()).map_err(failed)
+    }
+
+    fn record_begin() -> Result<()> {
+        Dispatch::graph_start_capture(device().as_dispatch()).map_err(failed)
+    }
+
+    fn record_end() -> Result<Self::Recording> {
+        Dispatch::graph_stop_capture(device().as_dispatch()).map_err(failed)
+    }
+
+    unsafe fn replay(recording: &Self::Recording) -> Result<()> {
+        // SAFETY: the caller's contract, which is Burn's.
+        unsafe { Dispatch::graph_replay(device().as_dispatch(), recording) }.map_err(failed)
+    }
+
+    fn unique(a: &Array) -> bool {
+        TensorMetadata::can_mut(&a.raw)
+    }
+
+    fn copy(a: &Array) -> Result<Array> {
+        let raw = kinded!(a.kind, a.rank(), copy_of; &a.raw);
+        Ok(Array::new(raw, a.kind, a.scalar))
+    }
+
+    fn assign(a: Array, values: &Array) -> Result<Array> {
+        let (kind, rank, scalar) = (a.kind, a.rank(), a.scalar);
+        let raw = kinded!(kind, rank, assign_to; a.raw, values);
+        Ok(Array::new(raw, kind, scalar))
+    }
+}
+
+fn failed(error: burn::backend::ExecutionError) -> crate::Error {
+    crate::Error(format!("{error:?}"))
+}
+
+/// Every element of each axis.
+fn whole<const D: usize>(dims: [usize; D]) -> [std::ops::Range<usize>; D] {
+    dims.map(|n| 0..n)
+}
+
+/// `raw` written into a new buffer: Burn's slice assignment into an empty tensor, which nothing
+/// else holds and which it therefore writes in place, bit for bit.
+fn copy_of<const D: usize, K: Kindly>(raw: &Raw) -> Raw {
+    let t = Tensor::<D, K>::from_dispatch(raw.clone());
+    let dims = t.dims();
+    if dims.contains(&0) {
+        return t.into_dispatch();
+    }
+    Tensor::<D, K>::empty(dims, (device(), t.dtype()))
+        .slice_assign(whole(dims), t)
+        .into_dispatch()
+}
+
+/// `values` written over all of `raw`: in `raw`'s buffer when nothing else holds it, as Burn's
+/// slice assignment does on every backend that tracks its buffers.
+fn assign_to<const D: usize, K: Kindly>(raw: Raw, values: &Array) -> Raw {
+    let t = Tensor::<D, K>::from_dispatch(raw);
+    let dims = t.dims();
+    if dims.contains(&0) {
+        return t.into_dispatch();
+    }
+    t.slice_assign(
+        whole(dims),
+        Tensor::<D, K>::from_dispatch(values.raw.clone()),
+    )
+    .into_dispatch()
 }
