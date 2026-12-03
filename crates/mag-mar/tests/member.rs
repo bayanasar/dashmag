@@ -903,6 +903,30 @@ const NOTHING_PLACED: Control = Control::Placed {
     work: vec![],
 };
 
+/// Writes at `path` an item as the door takes one: a safetensors file of one tensor of `bytes`,
+/// `F32` of one dimension if they are whole elements of it, `U8` otherwise.
+fn write_item(path: &Path, bytes: &[u8]) {
+    use safetensors::{Dtype as Stored, tensor::TensorView};
+    let (dtype, n) = if bytes.len().is_multiple_of(4) {
+        (Stored::F32, bytes.len() / 4)
+    } else {
+        (Stored::U8, bytes.len())
+    };
+    let view = TensorView::new(dtype, vec![n], bytes).unwrap();
+    std::fs::write(
+        path,
+        safetensors::serialize([("item", view)], None).unwrap(),
+    )
+    .unwrap();
+}
+
+/// The hash an item handed in from the file at `path` is kept by: its tensor's bytes'.
+fn item_hash(path: &Path) -> String {
+    let file = std::fs::read(path).unwrap();
+    let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
+    mag_mar::store::hash_of(tensors.tensor("item").unwrap().data())
+}
+
 /// What a `Placed` word, the first on its channel, says is placed: its items and blobs whole.
 fn placed_of(word: Control) -> mag_mar::placed::Placed {
     match word {
@@ -2853,7 +2877,7 @@ fn a_jobs_data_handed_in_at_the_door_is_kept_by_the_coordinator_by_hash() {
     let graph = two_parts_on(&pool, "two", ["workstation", "workstation"]);
     let item = |name: &str, byte: u8, n: usize| {
         let p = pool.dir.join(name);
-        std::fs::write(&p, vec![byte; n]).unwrap();
+        write_item(&p, &vec![byte; n]);
         p
     };
     let (a, b, short) = (
@@ -2882,7 +2906,7 @@ fn a_jobs_data_handed_in_at_the_door_is_kept_by_the_coordinator_by_hash() {
             &refused.answer,
             Some(DoorAnswer::Refused {
                 refusal: DoorRefusal::Data { reason }
-            }) if reason.contains("has 4095 bytes")
+            }) if reason.contains("its tensor is U8, and the input's edges carry F32")
         ),
         "{:?}",
         refused.answer
@@ -2925,8 +2949,8 @@ fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
         &join_with("laptop", Trust::Site, 4 << 30, None),
     );
     let (a, b) = (pool.dir.join("a"), pool.dir.join("b"));
-    std::fs::write(&a, vec![1; 4096]).unwrap();
-    std::fs::write(&b, vec![2; 4096]).unwrap();
+    write_item(&a, &[1; 4096]);
+    write_item(&b, &[2; 4096]);
     // `split` on the laptop reads the items; `sum`, on the coordinator, reads nothing from it.
     let graph = two_parts_on(&pool, "two", ["laptop", "workstation"]);
     let taken = door(
@@ -2975,8 +2999,8 @@ fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
 /// Two items of 4096 bytes in the pool's directory, `a` of 1s and `b` of 2s: their paths.
 fn two_items(pool: &Pool) -> (PathBuf, PathBuf) {
     let (a, b) = (pool.dir.join("a"), pool.dir.join("b"));
-    std::fs::write(&a, vec![1; 4096]).unwrap();
-    std::fs::write(&b, vec![2; 4096]).unwrap();
+    write_item(&a, &[1; 4096]);
+    write_item(&b, &[2; 4096]);
     (a, b)
 }
 
@@ -3287,6 +3311,8 @@ fn a_coordinator_started_again_knows_each_jobs_data_from_its_ledger() {
         &e.change,
         Change::Submit { items, .. } if items == &[InputItems {
             input: "numbers".into(),
+            dtype: mag_by::Dtype::F32,
+            shape: vec![1024],
             items: hashes.clone(),
         }]
     )));
@@ -3355,6 +3381,9 @@ fn an_item_handed_in_at_site_is_refused_as_a_weight_at_outside_before_and_after_
     // The item `a`, kept at `site`, named and handed in by another job as a weight at `outside`.
     let hash = mag_mar::store::hash_of(&[1; 4096]);
     let reuse = reuse_graph(&pool, &hash, 4096);
+    // A weight is handed in as its bytes alone.
+    let weight = pool.dir.join("weight");
+    std::fs::write(&weight, [1; 4096]).unwrap();
     let submit = [
         "submit",
         path(&reuse),
@@ -3362,7 +3391,7 @@ fn an_item_handed_in_at_site_is_refused_as_a_weight_at_outside_before_and_after_
         "grid",
         path(&b),
         "--weight",
-        path(&a),
+        path(&weight),
     ];
     let below = DoorRefusal::BelowKnown {
         hash: hash.clone(),
@@ -3409,7 +3438,7 @@ fn an_item_read_in_for_a_submission_the_pool_refused_is_not_taken_at_a_lower_lev
     assert!(!read_ledger(&pool).1.contains(&hash));
     // Named by another job as a weight at `outside`: refused at the level it was read in at.
     let grid = pool.dir.join("grid");
-    std::fs::write(&grid, vec![3; 4096]).unwrap();
+    write_item(&grid, &[3; 4096]);
     let reuse = reuse_graph(&pool, &hash, 4096);
     let submit = ["submit", path(&reuse), "--item", "grid", path(&grid)];
     let below = |known| DoorRefusal::BelowKnown {
@@ -3453,7 +3482,7 @@ fn a_blob_in_the_store_of_a_ledger_whose_followed_ledger_is_gone_is_held_at_owne
     again.says("blobs in its store at `owner`");
     let hash = mag_mar::store::hash_of(&[1; 4096]);
     let grid = pool.dir.join("grid");
-    std::fs::write(&grid, vec![3; 4096]).unwrap();
+    write_item(&grid, &[3; 4096]);
     let reuse = reuse_graph(&pool, &hash, 4096);
     assert_eq!(
         refused_at(
@@ -3587,10 +3616,7 @@ fn a_member_lowered_below_the_items_it_fetched_removes_them_and_the_ledger_says_
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
     coordinating.says("`two` is done, its 3 results in");
-    let mut hashes: Vec<String> = items
-        .iter()
-        .map(|i| mag_mar::store::hash_of(&std::fs::read(i).unwrap()))
-        .collect();
+    let mut hashes: Vec<String> = items.iter().map(|i| item_hash(i)).collect();
     hashes.sort();
     let held = |hash: &String| server_state.join("blobs").join(&hash[7..]).is_file();
     assert!(hashes.iter().all(held));
@@ -3644,15 +3670,15 @@ fn a_part_that_fails_ends_its_job_as_failed_and_the_door_says_why_after_a_restar
     // Item 2 held already in the laptop's store, cut short, as a disk might leave it: a member
     // fetches no blob it holds, so `split` reads 4095 bytes for it.
     let items = numbered_items(&pool, 3);
-    let third = mag_mar::store::hash_of(&std::fs::read(&items[2]).unwrap());
+    let third = item_hash(&items[2]);
     std::fs::write(laptop_state.join("blobs").join(&third[7..]), vec![0; 4095]).unwrap();
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
     laptop.says("stops the job `two` at item 2: the part `split`");
     first.says("`two` failed: the part `split` failed at item 2 on `laptop`");
-    let reason = "its input `numbers` could not be read: its item 2 has 4095 bytes, not whole \
-                  elements of F32";
+    let reason = "its input `numbers` could not be read: its item 2 has 4095 bytes, and a F32 \
+                  tensor of shape [1024] has 4096";
     let failure = mag_by::Failure {
         part: "split".into(),
         item: Some(2),
@@ -3985,7 +4011,7 @@ fn numbered_items(pool: &Pool, n: usize) -> Vec<PathBuf> {
             let bytes: Vec<u8> = std::iter::repeat_n((i + 1) as f32, 1024)
                 .flat_map(f32::to_le_bytes)
                 .collect();
-            std::fs::write(&path, bytes).unwrap();
+            write_item(&path, &bytes);
             path
         })
         .collect()
@@ -4094,9 +4120,19 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
             for (item, file) in files.iter().enumerate() {
                 assert_eq!((file.part.as_str(), file.item), ("sum", item as u64));
                 assert_eq!(file.shape, Vec::<u64>::new());
-                assert_eq!(Path::new(&file.path), out.join(format!("sum-{item}")));
+                assert_eq!(
+                    Path::new(&file.path),
+                    out.join(format!("sum-{item}.safetensors"))
+                );
+                // A safetensors file of one tensor, named by its part, as the member made it.
                 let sum = 1024.0 * (item + 1) as f32;
-                assert_eq!(std::fs::read(&file.path).unwrap(), sum.to_le_bytes());
+                let bytes = std::fs::read(&file.path).unwrap();
+                let read = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+                assert_eq!(read.names(), ["sum"]);
+                let tensor = read.tensor("sum").unwrap();
+                assert_eq!(tensor.dtype(), safetensors::Dtype::F32);
+                assert!(tensor.shape().is_empty());
+                assert_eq!(tensor.data(), sum.to_le_bytes());
             }
         }
         other => panic!("{other:?}"),
@@ -4114,7 +4150,7 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
     // refused, as the pool keeps it at `site`.
     let result = mag_mar::store::hash_of(&1024.0f32.to_le_bytes());
     let grid = pool.dir.join("grid");
-    std::fs::write(&grid, vec![3; 4096]).unwrap();
+    write_item(&grid, &[3; 4096]);
     let reuse = reuse_graph(&pool, &result, 4);
     assert_eq!(
         refused_at(

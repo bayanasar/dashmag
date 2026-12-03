@@ -572,8 +572,8 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
     );
 }
 
-/// Item `item` of an input, read from the store once it is fetched, as a tensor of `dtype` with
-/// one dimension; `None` if stopped first.
+/// Item `item` of an input, read from the store once it is fetched, as a tensor of `dtype` and
+/// of the shape the input's items were handed in with; `None` if stopped first.
 fn read_item(
     context: &Context,
     stop: &AtomicBool,
@@ -588,21 +588,35 @@ fn read_item(
     Some(
         std::fs::read(&path)
             .map_err(|e| format!("{}: {e}", path.display()))
-            .and_then(|bytes| {
-                let size = element_bytes(dtype);
-                let n = bytes.len() as u64;
-                if !n.is_multiple_of(size) {
-                    return Err(format!(
-                        "its item {item} has {n} bytes, not whole elements of {dtype:?}"
-                    ));
-                }
-                Ok(HostTensor {
-                    dtype,
-                    shape: vec![n / size],
-                    bytes,
-                })
-            }),
+            .and_then(|bytes| item_tensor(items, item, dtype, bytes)),
     )
+}
+
+/// Item `item` of `items`, its bytes `bytes`, as a tensor of `dtype` and of the items' shape;
+/// refused, with why, if the bytes do not fill that shape exactly.
+fn item_tensor(
+    items: &mag_by::InputItems,
+    item: u64,
+    dtype: Dtype,
+    bytes: Vec<u8>,
+) -> Result<HostTensor, String> {
+    let n = bytes.len() as u64;
+    let whole = items
+        .shape
+        .iter()
+        .try_fold(element_bytes(dtype), |m, &d| m.checked_mul(d));
+    if whole != Some(n) {
+        return Err(format!(
+            "its item {item} has {n} bytes, and a {dtype:?} tensor of shape {:?} has {}",
+            items.shape,
+            whole.map_or("more than can be counted".into(), |w| w.to_string())
+        ));
+    }
+    Ok(HostTensor {
+        dtype,
+        shape: items.shape.clone(),
+        bytes,
+    })
 }
 
 /// Sends `tensor`, what the edge `edge` carries, as [`Placed::may_send`] allows when it is sent:
@@ -691,6 +705,31 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_item_is_read_as_a_tensor_of_the_shape_it_was_handed_in_with() {
+        let items = mag_by::InputItems {
+            input: "frames".into(),
+            dtype: Dtype::F32,
+            shape: vec![2, 3],
+            items: vec![],
+        };
+        let tensor = item_tensor(&items, 4, Dtype::F32, vec![0; 24]).unwrap();
+        assert_eq!((tensor.dtype, tensor.shape), (Dtype::F32, vec![2, 3]));
+        assert_eq!(
+            item_tensor(&items, 4, Dtype::F32, vec![0; 20]).unwrap_err(),
+            "its item 4 has 20 bytes, and a F32 tensor of shape [2, 3] has 24"
+        );
+        let huge = mag_by::InputItems {
+            shape: vec![u64::MAX, 2],
+            ..items
+        };
+        assert!(
+            item_tensor(&huge, 0, Dtype::F32, vec![])
+                .unwrap_err()
+                .contains("more than can be counted")
+        );
+    }
 
     fn graph(edges: &[(&str, Option<&str>)]) -> Graph {
         let part = |name: &str| {

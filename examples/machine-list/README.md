@@ -250,7 +250,7 @@ image ([`Dockerfile.member`](Dockerfile.member)). From the repository's root:
 It needs Docker, bash and python3, builds the image, makes the pool's certificates with `certs`
 in the image, and writes in DIR (a new directory under `/tmp` by default) a start file for each
 machine, a CPU device each (`flex`), and two graphs, `tally-a` and `tally-b`, each `split` then
-`sum` over 3000 items of 64 KiB, with no pin
+`sum` over 3000 items of 64 KiB, each a safetensors file of one `F32` tensor, with no pin
 ([`three-containers.py`](three-containers.py) writes them and makes every check). The pool file
 in the start files gives each machine's costs as if timed: the laptop splits fastest, the server
 sums fastest, the workstation between. The server is held to a tenth of a CPU (`SERVER_CPUS`),
@@ -261,44 +261,45 @@ can be taken back. Then:
    runs.
 2. Once `tally-a` has a tenth of its results in, it sends SIGTERM to the member running its
    `sum`.
-3. It waits for both jobs to be done, writes their results out with `door result`, checks each
-   against the sum worked out in Python, bit for bit, and checks the ledger: one result for each
+3. It waits for both jobs to be done, writes their results out with `door result`, each a
+   safetensors file of one tensor named `sum`, checks each against the sum worked out in Python,
+   bit for bit, and checks the ledger: one result for each
    part and item, both jobs done, the member taken back's leave, and no step it ran after it.
 4. It stops the other two with SIGTERM, and removes the containers and the network. `KEEP=1`
    leaves the containers when a check fails, to read their logs.
 
 What it printed on 2026-12-03, on one x86 machine under WSL2 with Docker 26, shortened:
 
-    tally-a submitted with its 3000 items in 0.83 s
+    tally-a submitted with its 3000 items in 0.92 s
     tally-a: split on laptop/0, sum on server/0
-    tally-b submitted with its 3000 items in 1.36 s
+    tally-b submitted with its 3000 items in 1.07 s
     tally-b: split on workstation/0, sum on workstation/0
-    tally-a: 391 of 3000 results in
+    tally-a: 354 of 3000 results in
     tally-b: 3000 of 3000 results in
     == taking server back with SIGTERM
-    server exited 0 after 0.66 s
+    server exited 0 after 0.45 s
     mag-mar server: stopped its parts of 1 jobs at their step boundary
     mag-mar server: left: the coordinator recorded it
     tally-a: 3000 results, each the sum worked out here, bit for bit
     tally-b: 3000 results, each the sum worked out here, bit for bit
     ledger: 6000 results, each once
-    ledger: tally-a split: 3522 steps (laptop 3522; 522 run again)
-    ledger: tally-a sum: 3000 steps (server 575, workstation 2425)
+    ledger: tally-a split: 3293 steps (laptop 3293; 293 run again)
+    ledger: tally-a sum: 3000 steps (server 472, workstation 2528)
     ledger: tally-b split: 3000 steps (workstation 3000)
     ledger: tally-b sum: 3000 steps (workstation 3000)
     ledger: both jobs done; server ran steps, then left, and ran none after
 
 - The two jobs are placed against each other. `tally-a`'s parts go where the costs say, `split`
-  on the laptop and `sum` on the server. `tally-b`, submitted 1.36 s later while `tally-a` runs,
+  on the laptop and `sum` on the server. `tally-b`, submitted 1.07 s later while `tally-a` runs,
   finds those two devices taken, and both its parts go to the workstation's, the one left. It
   was done before the server was taken back. A submission's items are synced together with its
   line in the ledger, not one by one: before that, handing in 3000 items took about 10 s, and
   `tally-b` came in only after the server was gone (the run of 2026-12-02).
 - The server gave its device back within its `give_back_seconds` (10), and exited 0. The pool
-  placed `tally-a`'s `sum` again on the workstation, which ran the 2425 items without a result.
+  placed `tally-a`'s `sum` again on the workstation, which ran the 2528 items without a result.
   The step in flight when the server was told to stop finished, and sent its result, so no
   `sum` ran twice; had one run twice, it would be counted once.
-- The laptop ran `split` again on 522 items: those whose split it had sent to the server and
+- The laptop ran `split` again on 293 items: those whose split it had sent to the server and
   whose sum had not come back. A part holds no state between items, so an item without a result
   runs again from its first part.
 - Throughput is not measured here: the parts are too small to say anything of a real unit's,

@@ -87,6 +87,8 @@ fn sample() -> Ledger {
                     },
                     items: vec![InputItems {
                         input: "frames".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![2],
                         items: vec![
                             format!("sha256:{}", "a".repeat(64)),
                             format!("sha256:{}", "b".repeat(64)),
@@ -208,7 +210,11 @@ fn a_ledger_written_as_lines_reads_back_and_writes_back_byte_for_byte() {
         r#"{"format":"mag-ledger","version":3,"at":0.0,"written_by":"0.0.1","follows":"the ledger before","members":"#
     ));
     assert!(text.contains(r#""stamp":{"by":"someone","devices":"#));
-    assert!(text.contains(r#""items":[{"input":"frames","items":["sha256:aaaa"#));
+    assert!(
+        text.contains(
+            r#""items":[{"input":"frames","dtype":"f32","shape":[2],"items":["sha256:aaaa"#
+        )
+    );
     let read = Ledger::from_lines(&text).unwrap();
     assert_eq!(read.dropped, None);
     assert_eq!(read.ledger, ledger);

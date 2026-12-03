@@ -356,6 +356,8 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         graph: serde_json::from_value::<Graph>(graph.clone()).unwrap(),
         items: vec![InputItems {
             input: "numbers".into(),
+            dtype: Dtype::F32,
+            shape: vec![2],
             items: vec!["sha256:01".into(), "sha256:02".into(), "sha256:03".into()],
         }],
         pending: vec![1, 2],
@@ -363,7 +365,8 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
     let written = json!({
         "submission": 4,
         "graph": graph,
-        "items": [{ "input": "numbers", "items": ["sha256:01", "sha256:02", "sha256:03"] }],
+        "items": [{ "input": "numbers", "dtype": "f32", "shape": [2],
+                    "items": ["sha256:01", "sha256:02", "sha256:03"] }],
         "pending": [1, 2]
     });
     round_trip(&work, written.clone());
@@ -382,7 +385,8 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
     let written = json!({
         "submission": 4,
         "graph": graph,
-        "items": [{ "input": "numbers", "items": ["sha256:01", "sha256:02", "sha256:03"] }],
+        "items": [{ "input": "numbers", "dtype": "f32", "shape": [2],
+                    "items": ["sha256:01", "sha256:02", "sha256:03"] }],
         "pending": [[1, 3]]
     });
     round_trip(&told, written.clone());

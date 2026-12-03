@@ -64,6 +64,7 @@ pub mod issue;
 pub mod member;
 pub mod placed;
 pub mod store;
+mod tensors;
 mod tls;
 pub mod unit;
 mod work;

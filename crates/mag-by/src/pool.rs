@@ -625,8 +625,11 @@ impl core::fmt::Display for Failure {
     }
 }
 
-/// One input's items as a submission handed them in: the input, by its name in the graph, and the
-/// hash of each item, in order, as the coordinator keeps it.
+/// One input's items as a submission handed them in: the input, by its name in the graph, each
+/// item's tensor's `dtype` and `shape`, the same for all of them, and the hash of each item, in
+/// order, as the coordinator keeps it. An item is handed in as a safetensors file of one tensor;
+/// the coordinator keeps the tensor's bytes, little-endian and row-major, by their hash, and a
+/// part reads it back as a tensor of this dtype and shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",
@@ -635,6 +638,8 @@ impl core::fmt::Display for Failure {
 #[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
 pub struct InputItems {
     pub input: String,
+    pub dtype: Dtype,
+    pub shape: Vec<u64>,
     pub items: Vec<String>,
 }
 

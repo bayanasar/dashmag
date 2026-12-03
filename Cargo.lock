@@ -4255,6 +4255,7 @@ dependencies = [
  "ring",
  "rustls",
  "rustls-webpki",
+ "safetensors 0.8.0",
  "serde",
  "serde_json",
  "socket2",

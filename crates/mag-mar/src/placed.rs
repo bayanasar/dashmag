@@ -1053,6 +1053,8 @@ mod tests {
             graph: serde_json::from_value(graph).unwrap(),
             items: vec![mag_by::InputItems {
                 input: "numbers".into(),
+                dtype: mag_by::Dtype::F32,
+                shape: vec![2],
                 items: vec!["a".into(), "b".into(), "c".into()],
             }],
             pending: vec![0, 1, 2],

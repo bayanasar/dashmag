@@ -1178,8 +1178,11 @@
     },
     "InputItems": {
       "additionalProperties": false,
-      "description": "One input's items as a submission handed them in: the input, by its name in the graph, and the\nhash of each item, in order, as the coordinator keeps it.",
+      "description": "One input's items as a submission handed them in: the input, by its name in the graph, each\nitem's tensor's `dtype` and `shape`, the same for all of them, and the hash of each item, in\norder, as the coordinator keeps it. An item is handed in as a safetensors file of one tensor;\nthe coordinator keeps the tensor's bytes, little-endian and row-major, by their hash, and a\npart reads it back as a tensor of this dtype and shape.",
       "properties": {
+        "dtype": {
+          "$ref": "#/$defs/Dtype"
+        },
         "input": {
           "type": "string"
         },
@@ -1188,10 +1191,20 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "shape": {
+          "items": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
         }
       },
       "required": [
         "input",
+        "dtype",
+        "shape",
         "items"
       ],
       "type": "object"

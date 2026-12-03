@@ -49,6 +49,27 @@ def item(job, i, elements):
     return [((k * m + i * 13) % 1000) / 8.0 for k in range(elements)]
 
 
+def safetensors(name, dtype, shape, data):
+    """A safetensors file of the one tensor `name`, as the door takes an item."""
+    header = json.dumps(
+        {name: {"dtype": dtype, "shape": shape, "data_offsets": [0, len(data)]}},
+        separators=(",", ":"),
+    ).encode()
+    header += b" " * (-len(header) % 8)
+    return struct.pack("<Q", len(header)) + header + data
+
+
+def tensor(blob):
+    """The one tensor of a safetensors file: its name, dtype, shape and bytes."""
+    (n,) = struct.unpack("<Q", blob[:8])
+    header = json.loads(blob[8 : 8 + n])
+    header.pop("__metadata__", None)
+    assert len(header) == 1, f"{len(header)} tensors in a file of one"
+    [(name, info)] = header.items()
+    begin, end = info["data_offsets"]
+    return name, info["dtype"], info["shape"], blob[8 + n + begin : 8 + n + end]
+
+
 def expected(job, i, elements):
     return struct.pack("<f", sum(item(job, i, elements)))
 
@@ -116,7 +137,8 @@ def write(dir, items, elements):
         os.makedirs(os.path.join(dir, "items"), exist_ok=True)
         for i in range(items):
             with open(os.path.join(dir, "items", f"{job}-{i:04}"), "wb") as f:
-                f.write(struct.pack(f"<{elements}f", *item(job, i, elements)))
+                data = struct.pack(f"<{elements}f", *item(job, i, elements))
+                f.write(safetensors("numbers", "F32", [elements], data))
 
 
 def where(place):
@@ -176,14 +198,15 @@ def progress(path):
 
 
 def check(dir, items, member):
-    elements = os.path.getsize(os.path.join(dir, "items", "a-0000")) // 4
+    [elements] = tensor(open(os.path.join(dir, "items", "a-0000"), "rb").read())[2]
     for job in JOBS:
         results = os.path.join(dir, f"results-{job}")
         files = sorted(os.listdir(results))
         assert len(files) == items, f"tally-{job}: {len(files)} result files, not {items}"
         for i in range(items):
-            got = open(os.path.join(results, f"sum-{i}"), "rb").read()
-            assert got == expected(job, i, elements), f"tally-{job} item {i}: {got!r}"
+            got = tensor(open(os.path.join(results, f"sum-{i}.safetensors"), "rb").read())
+            want = ("sum", "F32", [], expected(job, i, elements))
+            assert got == want, f"tally-{job} item {i}: {got!r}"
         print(f"tally-{job}: {items} results, each the sum worked out here, bit for bit")
 
     lines = open(os.path.join(dir, "ledger.jsonl")).read().splitlines()

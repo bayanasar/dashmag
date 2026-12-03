@@ -1163,25 +1163,55 @@ fn hand_in_into(
             .iter()
             .find(|g| g.name == items.input)
             .expect("checked above");
+        // The dtype the input's edges carry, which each item's tensor is to be.
+        let carried: Vec<Dtype> = graph
+            .edges
+            .iter()
+            .filter(|e| e.from == input.name)
+            .map(|e| e.dtype)
+            .collect();
         let mut hashes = Vec::new();
+        let mut first: Option<(Dtype, Vec<u64>)> = None;
         for (n, file) in items.files.iter().enumerate() {
-            // Not synced one by one: the sync before the submission's line is written covers
-            // them all, as it does a batch of results, and nothing names them before it.
-            let (_, hash, bytes) = store
-                .put_file_unsynced(Path::new(file))
-                .map_err(|e| data(e.to_string()))?;
-            read.push((hash.clone(), input.keep));
-            if bytes != input.bytes {
+            let what = format!("{file}, item {n} of the input `{}`", input.name);
+            let bytes = std::fs::read(file).map_err(|e| data(format!("{file}: {e}")))?;
+            let (dtype, shape, tensor) =
+                crate::tensors::one(&bytes).map_err(|why| data(format!("{what}: {why}")))?;
+            if let Some(&wanted) = carried.iter().find(|&&w| !crate::tensors::meets(dtype, w)) {
                 return Err(data(format!(
-                    "{file}, item {n} of the input `{}`, has {bytes} bytes, and the input's \
-                     items have {}",
-                    input.name, input.bytes
+                    "{what}: its tensor is {dtype:?}, and the input's edges carry {wanted:?}"
                 )));
             }
+            if tensor.len() as u64 != input.bytes {
+                return Err(data(format!(
+                    "{what}: its tensor has {} bytes, and the input's items have {}",
+                    tensor.len(),
+                    input.bytes
+                )));
+            }
+            match &first {
+                None => first = Some((carried.first().copied().unwrap_or(dtype), shape)),
+                Some((_, kept)) if *kept != shape => {
+                    return Err(data(format!(
+                        "{what}: its tensor's shape is {shape:?}, and item 0's is {kept:?}: an \
+                         input's items are of one shape"
+                    )));
+                }
+                Some(_) => {}
+            }
+            // Not synced one by one: the sync before the submission's line is written covers
+            // them all, as it does a batch of results, and nothing names them before it.
+            let (_, hash, _) = store
+                .put_unsynced(&mut &tensor[..])
+                .map_err(|e| data(e.to_string()))?;
+            read.push((hash.clone(), input.keep));
             hashes.push(hash);
         }
+        let (dtype, shape) = first.expect("an input with no items is refused above");
         kept.inputs.push(InputItems {
             input: items.input.clone(),
+            dtype,
+            shape,
             items: hashes,
         });
     }
@@ -1630,13 +1660,16 @@ impl Keeper {
         std::fs::create_dir_all(directory).map_err(|e| unwritten(format!("{directory}: {e}")))?;
         let mut files = Vec::new();
         for ((part, item), kept) in &run.results {
-            let path = Path::new(directory).join(format!("{part}-{item}"));
+            let path = Path::new(directory).join(format!("{part}-{item}.safetensors"));
             store
                 .path(&kept.hash)
                 .ok_or_else(|| format!("{} is not in the store", kept.hash))
                 .and_then(|from| {
-                    let bytes =
+                    let tensor =
                         std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+                    // One tensor, named by its part, with the dtype and shape its member said.
+                    let bytes = crate::tensors::file(part, kept.dtype, &kept.shape, &tensor)
+                        .map_err(|e| format!("the result of `{part}` for item {item}: {e}"))?;
                     let mut file = OpenOptions::new()
                         .write(true)
                         .create_new(true)
@@ -3116,6 +3149,15 @@ mod tests {
             path.to_str().unwrap().into()
         }
 
+        /// An item as the door takes one: a safetensors file of one `F32` tensor of `bytes`.
+        fn item(&self, name: &str, bytes: &[u8]) -> String {
+            let n = bytes.len() as u64 / 4;
+            self.file(
+                name,
+                &crate::tensors::file("item", mag_by::Dtype::F32, &[n], bytes).unwrap(),
+            )
+        }
+
         fn store(&self) -> Store {
             Store::open(self.0.join("blobs")).unwrap()
         }
@@ -3182,6 +3224,8 @@ mod tests {
         let g = graph(Trust::Site, Some((b"w", 1, Trust::Site)), None);
         let items = vec![InputItems {
             input: "numbers".into(),
+            dtype: mag_by::Dtype::F32,
+            shape: vec![2],
             items: vec!["sha256:b".into(), "sha256:a".into()],
         }];
         let entry = |change| mag_by::Entry {
@@ -3262,7 +3306,7 @@ mod tests {
     fn data_handed_in_is_kept_by_hash_in_order() {
         let temp = Temp::new("kept");
         let store = temp.store();
-        let (a, b) = (temp.file("a", b"aaaaaaaa"), temp.file("b", b"bbbbbbbb"));
+        let (a, b) = (temp.item("a", b"aaaaaaaa"), temp.item("b", b"bbbbbbbb"));
         let w = temp.file("w", b"weights");
         let g = graph(Trust::Site, Some((b"weights", 7, Trust::Site)), None);
         let data = hand_in(
@@ -3279,6 +3323,8 @@ mod tests {
             Data {
                 inputs: vec![InputItems {
                     input: "numbers".into(),
+                    dtype: mag_by::Dtype::F32,
+                    shape: vec![2],
                     items: vec![hash(b"bbbbbbbb"), hash(b"aaaaaaaa")],
                 }],
                 weights: vec![hash(b"weights")],
@@ -3308,7 +3354,7 @@ mod tests {
             assert!(store.path(&h).is_some(), "{h}");
         }
         // The weight kept now: items alone are enough.
-        let a = temp.file("a", b"aaaaaaaa");
+        let a = temp.item("a", b"aaaaaaaa");
         assert!(
             hand_in(
                 &g,
@@ -3325,7 +3371,7 @@ mod tests {
     fn data_that_does_not_hold_together_with_its_graph_is_refused_and_says_why() {
         let temp = Temp::new("refused");
         let store = temp.store();
-        let a = temp.file("a", b"aaaaaaaa");
+        let a = temp.item("a", b"aaaaaaaa");
         let g = graph(Trust::Site, None, None);
         let at = |inputs: &[Items], weights: &[String]| {
             hand_in(&g, inputs, weights, Trust::Site, Some(&store))
@@ -3359,14 +3405,39 @@ mod tests {
             )),
             "the input `numbers` has no items"
         );
-        let short = temp.file("short", b"aaaa");
+        let short = temp.item("short", b"aaaa");
         assert_eq!(
             reason(at(&[items("numbers", &[&a, &short])], &[])),
             format!(
-                "{short}, item 1 of the input `numbers`, has 4 bytes, and the input's items \
-                 have 8"
+                "{short}, item 1 of the input `numbers`: its tensor has 4 bytes, and the input's \
+                 items have 8"
             )
         );
+        // Each item one tensor, of the dtype the input's edges carry, all of one shape.
+        let wide = temp.file(
+            "wide",
+            &crate::tensors::file("item", mag_by::Dtype::F32, &[1, 2], b"bbbbbbbb").unwrap(),
+        );
+        assert_eq!(
+            reason(at(&[items("numbers", &[&a, &wide])], &[])),
+            format!(
+                "{wide}, item 1 of the input `numbers`: its tensor's shape is [1, 2], and item \
+                 0's is [2]: an input's items are of one shape"
+            )
+        );
+        let ints = temp.file(
+            "ints",
+            &crate::tensors::file("item", mag_by::Dtype::I32, &[2], b"bbbbbbbb").unwrap(),
+        );
+        assert_eq!(
+            reason(at(&[items("numbers", &[&ints])], &[])),
+            format!(
+                "{ints}, item 0 of the input `numbers`: its tensor is I32, and the input's edges \
+                 carry F32"
+            )
+        );
+        let raw = temp.file("raw", b"bbbbbbbb");
+        assert!(reason(at(&[items("numbers", &[&raw])], &[])).contains("no safetensors file"));
         let missing = temp.0.join("missing");
         let missing = missing.to_str().unwrap();
         assert!(reason(at(&[items("numbers", &[missing])], &[])).starts_with(missing));
@@ -3398,7 +3469,7 @@ mod tests {
     fn a_weight_neither_kept_nor_handed_in_is_refused() {
         let temp = Temp::new("not-held");
         let store = temp.store();
-        let a = temp.file("a", b"aaaaaaaa");
+        let a = temp.item("a", b"aaaaaaaa");
         let g = graph(Trust::Site, Some((b"absent", 6, Trust::Site)), None);
         assert_eq!(
             hand_in(
@@ -3418,7 +3489,7 @@ mod tests {
     fn a_weight_kept_already_is_held_to_the_graphs_keep_and_bytes() {
         let temp = Temp::new("kept-weight");
         let store = temp.store();
-        let a = temp.file("a", b"aaaaaaaa");
+        let a = temp.item("a", b"aaaaaaaa");
         store.put(&mut &b"w"[..]).unwrap();
         let hand = |g: &Graph| {
             hand_in(
@@ -3481,6 +3552,8 @@ mod tests {
             &g,
             &[InputItems {
                 input: "numbers".into(),
+                dtype: mag_by::Dtype::F32,
+                shape: vec![2],
                 items: vec![hash.clone()],
             }],
         );
@@ -3748,6 +3821,8 @@ mod tests {
             stamp: Default::default(),
             items: vec![InputItems {
                 input: "numbers".into(),
+                dtype: mag_by::Dtype::F32,
+                shape: vec![2],
                 items: vec![hash.clone()],
             }],
         };
@@ -3826,6 +3901,8 @@ mod tests {
             stamp: Default::default(),
             items: vec![InputItems {
                 input: "numbers".into(),
+                dtype: mag_by::Dtype::F32,
+                shape: vec![2],
                 items,
             }],
         };
@@ -3847,6 +3924,8 @@ mod tests {
         // Handed in by a later job as an item at a lower level: refused too.
         let items = [InputItems {
             input: "numbers".into(),
+            dtype: mag_by::Dtype::F32,
+            shape: vec![2],
             items: vec![item.clone()],
         }];
         assert_eq!(
@@ -3885,6 +3964,8 @@ mod tests {
             stamp: Default::default(),
             items: vec![InputItems {
                 input: "numbers".into(),
+                dtype: mag_by::Dtype::F32,
+                shape: vec![2],
                 items: vec![crate::store::hash_of(b"aaaaaaaa")],
             }],
         };
@@ -3927,6 +4008,8 @@ mod tests {
             stamp: Default::default(),
             items: vec![InputItems {
                 input: "numbers".into(),
+                dtype: mag_by::Dtype::F32,
+                shape: vec![2],
                 items: vec![item.clone()],
             }],
         }]);
@@ -3965,6 +4048,8 @@ mod tests {
                 stamp: Default::default(),
                 items: vec![InputItems {
                     input: "numbers".into(),
+                    dtype: mag_by::Dtype::F32,
+                    shape: vec![2],
                     items,
                 }],
             },
@@ -4005,7 +4090,7 @@ mod tests {
     fn data_kept_above_the_coordinators_trust_is_refused_before_it_is_read_in() {
         let temp = Temp::new("above");
         let store = temp.store();
-        let a = temp.file("a", b"aaaaaaaa");
+        let a = temp.item("a", b"aaaaaaaa");
         let owner = graph(Trust::Owner, None, Some(Trust::Site));
         assert_eq!(
             hand_in(

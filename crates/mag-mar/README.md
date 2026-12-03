@@ -314,9 +314,13 @@ machine, with the coordinator's start file, asks the pool there:
     device or waiting.
   - **The data a job reads** goes with `submit` as files on the coordinator's machine, which the
     coordinator reads into its store of blobs (its start file's `state_directory`, under
-    `blobs`): `--item INPUT FILE` once for each item of an input, in order, each a file of the
-    input's `bytes`, the items synced all together before the submission's line is written, and `--weight FILE` for each weight the graph names that the pool does not
-    hold. The command makes each path absolute, since the coordinator does not run in its
+    `blobs`): `--item INPUT FILE` once for each item of an input, in order, each a safetensors
+    file of one tensor, of the dtype the input's edges carry and the input's `bytes`, every item
+    of an input of one shape; the coordinator keeps the tensor's bytes by their hash, the items
+    synced all together before the submission's line is written, and records the input's dtype
+    and shape with them (`InputItems`), so that a part reads each item as a tensor of that shape.
+    And `--weight FILE` for each weight the graph names that the pool does not hold, as its
+    bytes alone, which the graph names by their hash. The command makes each path absolute, since the coordinator does not run in its
     directory. A submission that hands in anything must hand in all: items for every input, and
     every weight kept already or handed in. A result kept above the coordinator's own member's
     trust is refused, since the coordinator could not hand it back; so is an input or a weight
@@ -339,8 +343,9 @@ machine, with the coordinator's start file, asks the pool there:
     many of its results are in, of how many, the jobs done among them. The command's line for a
     person says which jobs are done, and ends with what the pool asks.
   - **`result`** writes the results of a job that is done as files in DIRECTORY, which the
-    coordinator makes if it is not there: each `<part>-<item>`, its bytes as the part made them,
-    never over a file there already. The answer lists each file with its part, item, hash, dtype
+    coordinator makes if it is not there: each `<part>-<item>.safetensors`, one tensor named by
+    its part, of the dtype and shape and with the bytes the part made, never over a file there
+    already. The answer lists each file with its part, item, hash, dtype
     and shape. A job not done yet is refused with how many of its results are in
     (`not_done`), one that failed with the part, item, member and reason (`failed`), and one the
     coordinator holds no results of as any job it does not hold.
