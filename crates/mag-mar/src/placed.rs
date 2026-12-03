@@ -456,6 +456,12 @@ impl Placed {
                 tensor.dtype, tensor.bytes, edge.dtype, edge.bytes
             ));
         }
+        if !crate::tensors::fills(tensor.dtype, &tensor.shape, tensor.bytes) {
+            return Err(format!(
+                "its shape is {:?}, and a {:?} tensor of that shape is not {} bytes",
+                tensor.shape, tensor.dtype, tensor.bytes
+            ));
+        }
         Ok(edge)
     }
 }
@@ -488,7 +494,7 @@ pub(crate) fn to_name(to: Option<&str>) -> String {
 }
 
 /// The devices a part is on: none while it waits.
-fn devices(place: &Place) -> impl Iterator<Item = &DeviceId> {
+pub(crate) fn devices(place: &Place) -> impl Iterator<Item = &DeviceId> {
     match place {
         Place::Waiting => &[][..],
         Place::On(device) => std::slice::from_ref(device),
@@ -1366,6 +1372,14 @@ mod tests {
                 "laptop",
                 tensor("halves", None, 0, 16),
                 "no edge from `halves` to a result",
+            ),
+            (
+                "laptop",
+                Tensor {
+                    shape: vec![3],
+                    ..ok.clone()
+                },
+                "its shape is [3], and a F32 tensor of that shape is not 16 bytes",
             ),
         ] {
             let refused = server

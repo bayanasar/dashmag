@@ -72,16 +72,42 @@ impl Store {
 
     /// Removes the blob of `hash`, synced so that it stays removed: whether it was kept.
     pub fn remove(&self, hash: &str) -> io::Result<bool> {
+        let gone = self.unlink(hash)?;
+        if gone {
+            fs::File::open(&self.dir)?.sync_all()?;
+        }
+        Ok(gone)
+    }
+
+    /// [`Store::remove`]s each of `hashes`, the directory synced once after them all, not once
+    /// each: how many were removed, and what could not be done, with why: a blob not removed by
+    /// its hash, or the sync by the store's directory.
+    pub fn remove_all(&self, hashes: &[String]) -> (usize, Vec<(String, io::Error)>) {
+        let (mut removed, mut failed) = (0, Vec::new());
+        for hash in hashes {
+            match self.unlink(hash) {
+                Ok(gone) => removed += usize::from(gone),
+                Err(e) => failed.push((hash.clone(), e)),
+            }
+        }
+        if removed > 0
+            && let Err(e) = fs::File::open(&self.dir).and_then(|d| d.sync_all())
+        {
+            failed.push((self.dir.display().to_string(), e));
+        }
+        (removed, failed)
+    }
+
+    /// Unlinks the blob of `hash`, not synced: whether it was kept.
+    fn unlink(&self, hash: &str) -> io::Result<bool> {
         let Some(path) = self.path(hash) else {
             return Ok(false);
         };
         match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e),
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
         }
-        fs::File::open(&self.dir)?.sync_all()?;
-        Ok(true)
     }
 
     /// Where the blob of `hash` is, if it is kept.
@@ -178,6 +204,13 @@ impl Store {
                 file.sync_all()?;
             }
             let kept = self.dir.join(&hash[SHA256.len()..]);
+            // Kept already, whole, and perhaps synced: a copy not synced does not take its place,
+            // which a crash before the next sync could leave empty.
+            if !sync && fs::metadata(&kept).is_ok_and(|m| m.is_file() && m.len() == bytes) {
+                drop(file);
+                fs::remove_file(&writing)?;
+                return Ok(Ok((kept, hash, bytes)));
+            }
             fs::rename(&writing, &kept)?;
             Ok(Ok((kept, hash, bytes)))
         })();
@@ -354,7 +387,35 @@ mod tests {
         assert!(store.path(&hash).is_none());
         assert!(!store.remove(&hash).unwrap());
         assert!(!store.remove("not a hash").unwrap());
-        assert_eq!(store.hashes().unwrap(), [other]);
+        assert_eq!(store.hashes().unwrap(), std::slice::from_ref(&other));
+        // Many at once: those kept removed, the rest not counted.
+        let (_, third, _) = store.put(&mut &b"third"[..]).unwrap();
+        let (removed, failed) = store.remove_all(&[other, hash, third, "not a hash".into()]);
+        assert_eq!(removed, 2);
+        assert!(failed.is_empty());
+        assert!(store.hashes().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_blob_kept_whole_is_not_replaced_by_a_copy_not_synced_and_one_cut_short_is() {
+        use std::os::unix::fs::MetadataExt;
+        let temp = Temp::new("unsynced");
+        let store = Store::open(temp.0.join("blobs")).unwrap();
+        let (path, hash, _) = store.put(&mut &b"kept whole"[..]).unwrap();
+        let inode = |p: &Path| fs::metadata(p).unwrap().ino();
+        let before = inode(&path);
+        let (again, same, _) = store.put_unsynced(&mut &b"kept whole"[..]).unwrap();
+        assert_eq!((&again, &same), (&path, &hash));
+        assert_eq!(inode(&path), before, "the synced file stays");
+        assert_eq!(
+            files(&temp.0.join("blobs")).len(),
+            1,
+            "no file being written is left"
+        );
+        // Cut short, as a crash may leave it: the copy takes its place.
+        fs::write(&path, b"kept").unwrap();
+        store.put_unsynced(&mut &b"kept whole"[..]).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"kept whole");
     }
 
     fn files(dir: &Path) -> Vec<String> {

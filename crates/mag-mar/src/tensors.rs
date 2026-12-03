@@ -42,6 +42,15 @@ pub(crate) fn meets(dtype: Dtype, wanted: Dtype) -> bool {
     dtype == wanted || (dtype == Dtype::U8 && wanted == Dtype::Bytes)
 }
 
+/// Whether a tensor of `dtype` and `shape` is `bytes` long: what a result is written out as at
+/// the door, and so what a part's output and a tensor on a link are held to.
+pub(crate) fn fills(dtype: Dtype, shape: &[u64], bytes: u64) -> bool {
+    shape
+        .iter()
+        .try_fold(crate::work::element_bytes(dtype), |n, &d| n.checked_mul(d))
+        == Some(bytes)
+}
+
 /// The one tensor of the safetensors file `file` holds: its dtype, its shape, and its bytes.
 /// Refused, with why, if it is no safetensors file, holds other than one tensor, or stores a
 /// dtype this crate does not carry.
@@ -133,5 +142,15 @@ mod tests {
         )
         .unwrap();
         assert!(one(&u16).unwrap_err().contains("which mag does not carry"));
+    }
+
+    #[test]
+    fn a_tensor_fills_its_bytes_only_in_its_shape() {
+        assert!(fills(Dtype::F32, &[], 4));
+        assert!(fills(Dtype::F32, &[2, 3], 24));
+        assert!(fills(Dtype::Bytes, &[16], 16));
+        assert!(!fills(Dtype::F32, &[2], 4));
+        assert!(!fills(Dtype::Bytes, &[], 16));
+        assert!(!fills(Dtype::F32, &[u64::MAX, 2], 8), "no overflow");
     }
 }

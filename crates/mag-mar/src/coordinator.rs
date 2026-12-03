@@ -973,6 +973,10 @@ struct Keeper {
     /// refused (`DoorRefusal::BelowKnown`): within a pool a blob's level only rises, as a
     /// member's trust only falls. Read back from the ledger, and the ledgers it follows.
     levels: BTreeMap<String, Trust>,
+    /// A ledger its ledger follows could not be read: the levels it gave are lost, and a later
+    /// one may give a blob a lower level than it did. Every blob in the store is then taken as
+    /// kept at `owner` when a submission names it.
+    levels_lost: bool,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -1071,6 +1075,15 @@ pub fn hand_in_reading(
 ) -> Handed {
     let mut read = Vec::new();
     let data = hand_in_into(graph, inputs, weights, trust, store, &mut read);
+    // A blob the graph names twice, as an item and a weight or as two weights, is held at the
+    // higher of the levels it gives it, refused or not.
+    for (hash, level) in &mut read {
+        for blob in graph.parts.iter().flat_map(|p| &p.weights) {
+            if blob.hash == *hash {
+                *level = (*level).max(blob.keep);
+            }
+        }
+    }
     Handed { data, read }
 }
 
@@ -1190,7 +1203,13 @@ fn hand_in_into(
                 )));
             }
             match &first {
-                None => first = Some((carried.first().copied().unwrap_or(dtype), shape)),
+                None => first = Some((dtype, shape)),
+                Some((kept, _)) if *kept != dtype => {
+                    return Err(data(format!(
+                        "{what}: its tensor is {dtype:?}, and item 0's is {kept:?}: an input's \
+                         items are of one dtype"
+                    )));
+                }
                 Some((_, kept)) if *kept != shape => {
                     return Err(data(format!(
                         "{what}: its tensor's shape is {shape:?}, and item 0's is {kept:?}: an \
@@ -1208,6 +1227,8 @@ fn hand_in_into(
             hashes.push(hash);
         }
         let (dtype, shape) = first.expect("an input with no items is refused above");
+        // Recorded as its edges carry it: a tensor of bytes is read in as `u8`.
+        let dtype = carried.first().copied().unwrap_or(dtype);
         kept.inputs.push(InputItems {
             input: items.input.clone(),
             dtype,
@@ -1372,8 +1393,13 @@ fn result_level(graph: &Graph, part: &str) -> Option<Trust> {
 
 /// Why a submission of `graph` with `items` is refused for a blob it gives a level below the one
 /// `levels` holds it at, or below another this submission gives it: the first such blob.
+///
+/// `owned` says whether a blob is taken as kept at `owner` whatever `levels` says: one in the
+/// store that no level is known for, being read in for another submission at the door, or any in
+/// the store once the levels a lost ledger gave are not known.
 fn below_known(
     levels: &BTreeMap<String, Trust>,
+    owned: &dyn Fn(&str) -> bool,
     graph: &Graph,
     items: &[InputItems],
 ) -> Option<DoorRefusal> {
@@ -1383,7 +1409,10 @@ fn below_known(
         *level = (*level).max(keep);
     }
     levels_given(graph, items).find_map(|(hash, asked)| {
-        let known = own[hash].max(levels.get(hash).copied().unwrap_or(asked));
+        let mut known = own[hash].max(levels.get(hash).copied().unwrap_or(asked));
+        if owned(hash) {
+            known = Trust::Owner;
+        }
         (asked < known).then(|| DoorRefusal::BelowKnown {
             hash: hash.to_string(),
             known,
@@ -1423,8 +1452,9 @@ fn levels_of(ledger: &Ledger) -> BTreeMap<String, Trust> {
 /// the levels the earlier ones gave are in the ledger followed. One that cannot be read is said,
 /// and the ones before it are not looked for: the coordinator then holds every blob in its store
 /// that no ledger gives a level at `owner`.
-fn levels_followed(ledger: &Ledger, name: &str) -> BTreeMap<String, Trust> {
+fn levels_followed(ledger: &Ledger, name: &str) -> (BTreeMap<String, Trust>, bool) {
     let mut levels = levels_of(ledger);
+    let mut lost = false;
     let mut follows = ledger.follows.clone();
     let mut seen = BTreeSet::new();
     while let Some(path) = follows.take() {
@@ -1441,17 +1471,21 @@ fn levels_followed(ledger: &Ledger, name: &str) -> BTreeMap<String, Trust> {
                 }
                 follows = read.ledger.follows;
             }
-            Err(e) => say(
-                name,
-                format_args!(
-                    "could not read {path}, the ledger its ledger follows, for the levels its blobs \
-                     were kept at ({e}): the blobs in its store that no other ledger gives a \
-                     level are held at `owner`"
-                ),
-            ),
+            Err(e) => {
+                lost = true;
+                say(
+                    name,
+                    format_args!(
+                        "could not read {path}, the ledger its ledger follows, for the levels its \
+                         blobs were kept at ({e}): the blobs in its store that no other ledger \
+                         gives a level are held at `owner`, and a submission naming any blob in \
+                         its store is taken to name one kept at `owner`"
+                    ),
+                )
+            }
         }
     }
-    levels
+    (levels, lost)
 }
 
 /// What has run of each job `ledger` holds live, and of each it holds done, as its results and
@@ -1745,14 +1779,36 @@ impl Keeper {
     /// The words that tell `member` the blobs kept above its trust, of which it may hold none:
     /// every blob whose level the coordinator knows above it, [`mag_by::DROP_AT_ONCE`] to a word.
     /// None for a member at the highest trust, or one the pool does not hold.
+    ///
+    /// Not one a part placed on it reads now: a job live at a lower level, from before a later
+    /// submission raised the blob's, keeps the member it was placed on, which would fetch it
+    /// again at once. It is told at a join after that job leaves it.
     fn drops(&self, member: &str) -> Vec<Control> {
         let Some(trust) = self.trust_of(member) else {
             return Vec::new();
         };
+        let described = self.pool.describe();
+        let reads: BTreeSet<&str> = described
+            .jobs
+            .iter()
+            .flat_map(|held| {
+                let reads = self
+                    .data
+                    .get(&held.arrangement.job)
+                    .map(|d| d.reads.as_slice())
+                    .unwrap_or_default();
+                held.arrangement
+                    .places
+                    .iter()
+                    .zip(reads)
+                    .filter(|(place, _)| crate::placed::devices(place).any(|d| d.member == member))
+                    .flat_map(|(_, blobs)| blobs.iter().map(|b| b.hash.as_str()))
+            })
+            .collect();
         let above: Vec<String> = self
             .levels
             .iter()
-            .filter(|&(_, &level)| level > trust)
+            .filter(|&(hash, &level)| level > trust && !reads.contains(hash.as_str()))
             .map(|(hash, _)| hash.clone())
             .collect();
         above
@@ -1832,6 +1888,18 @@ impl Keeper {
             );
             return Ok(());
         }
+        // Only the member the part runs on now may end the job: one it was taken from may still
+        // finish a step there, and its word is of a placing that is gone.
+        if self.runs_part(job, &part).as_deref() != Some(who) {
+            say(
+                &self.name,
+                format_args!(
+                    "`{who}` says the part `{part}` of `{job}` failed ({reason}), and the part does \
+                     not run on it: nothing changes"
+                ),
+            );
+            return Ok(());
+        }
         let failure = Failure {
             part,
             item,
@@ -1858,6 +1926,17 @@ impl Keeper {
         self.finished += 1;
         self.data.remove(job);
         Ok(())
+    }
+
+    /// The member the part `part` of `job` runs on now, as the pool places it: the member of its
+    /// device, or of its first copy's, which works through the items. `None` while it waits, or if
+    /// the job has no such part here.
+    fn runs_part(&self, job: &str, part: &str) -> Option<String> {
+        let graph = self.data.get(job)?.graph.as_ref()?;
+        let index = graph.parts.iter().position(|p| p.name == part)?;
+        let described = self.pool.describe();
+        let held = described.jobs.iter().find(|h| h.arrangement.job == job)?;
+        crate::placed::runs_on(held.arrangement.places.get(index)?).map(str::to_string)
     }
 
     /// Takes a result a member sent, or that a part on the coordinator's own devices made: kept
@@ -2024,7 +2103,13 @@ impl Keeper {
                     Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
                 };
                 // Checked here, on the loop, against what every submission before it gave.
-                if let Some(refusal) = below_known(&self.levels, &graph, &data.inputs) {
+                // Another submission's items may be in the store already, read in on its own
+                // connection, their level not known until its turn here: taken as `owner`.
+                let owned = |hash: &str| {
+                    (self.levels_lost || !self.levels.contains_key(hash))
+                        && self.store.as_ref().is_some_and(|s| s.path(hash).is_some())
+                };
+                if let Some(refusal) = below_known(&self.levels, &owned, &graph, &data.inputs) {
                     return Ok(Answering::Now(DoorAnswer::Refused { refusal }));
                 }
                 let given: Vec<(String, Trust)> = levels_given(&graph, &data.inputs)
@@ -2338,13 +2423,14 @@ pub(crate) fn run(
         finished: 0,
         submissions: BTreeMap::new(),
         levels: BTreeMap::new(),
+        levels_lost: false,
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
     keeper.data = data_of(keeper.pool.ledger());
     (keeper.runs, keeper.done) = runs_of(keeper.pool.ledger());
     keeper.submissions = submissions_of(keeper.pool.ledger());
-    keeper.levels = levels_followed(keeper.pool.ledger(), &name);
+    (keeper.levels, keeper.levels_lost) = levels_followed(keeper.pool.ledger(), &name);
     // A blob in its store that no ledger gives a level: read in for a submission refused, or
     // named by a ledger that could not be read. Held at the highest level.
     if let Some(store) = &keeper.store {
@@ -3466,6 +3552,114 @@ mod tests {
     }
 
     #[test]
+    fn a_blob_in_the_store_of_no_known_level_or_under_a_lost_ledger_is_taken_as_owner_at_the_door()
+    {
+        let temp = Temp::new("owned");
+        let path = temp.0.join("ledger.jsonl");
+        let store = Arc::new(temp.store());
+        // Read in for another submission still reading: in the store, its level not known yet.
+        let (_, weight, _) = store.put(&mut &b"aaaaaaaa"[..]).unwrap();
+        let pool = Pool::new(vec![], vec![]);
+        let ledger = LedgerFile::create(path.to_str().unwrap(), pool.ledger()).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            ledger,
+            idle_seconds: 900.0,
+            trust: Trust::Owner,
+            store: Some(store),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            levels_lost: false,
+        };
+        let submit = |keeper: &mut Keeper| {
+            let request = DoorRequest::Submit {
+                graph: graph(Trust::Site, Some((b"aaaaaaaa", 8, Trust::Site)), None),
+                stamp: Default::default(),
+                inputs: vec![],
+                weights: vec![],
+            };
+            match keeper.door(request, None).unwrap() {
+                Answering::Now(DoorAnswer::Refused { refusal }) => Some(refusal),
+                Answering::Now(_) => None,
+                _ => panic!("answered later"),
+            }
+        };
+        let below = Some(DoorRefusal::BelowKnown {
+            hash: weight.clone(),
+            known: Trust::Owner,
+            asked: Trust::Site,
+        });
+        assert_eq!(submit(&mut keeper), below);
+        // Known at `site`: taken, unless the levels a lost ledger gave are not known.
+        keeper.levels.insert(weight.clone(), Trust::Site);
+        keeper.levels_lost = true;
+        assert_eq!(submit(&mut keeper), below);
+        keeper.levels_lost = false;
+        assert_eq!(submit(&mut keeper), None);
+    }
+
+    #[test]
+    fn an_input_no_edge_leaves_still_takes_items_of_one_dtype() {
+        let temp = Temp::new("aux");
+        let store = temp.store();
+        let mut g = graph(Trust::Site, None, None);
+        let mut aux = g.inputs[0].clone();
+        aux.name = "aux".into();
+        g.inputs.push(aux);
+        let a = temp.item("a", b"aaaaaaaa");
+        let floats = temp.item("floats", b"cccccccc");
+        let ints = temp.file(
+            "ints",
+            &crate::tensors::file("item", mag_by::Dtype::I32, &[2], b"dddddddd").unwrap(),
+        );
+        let given = |aux: &[&str]| {
+            hand_in(
+                &g,
+                &[items("numbers", &[&a, &a]), items("aux", aux)],
+                &[],
+                Trust::Site,
+                Some(&store),
+            )
+        };
+        let data = given(&[&floats, &floats]).unwrap();
+        assert_eq!(data.inputs[1].dtype, mag_by::Dtype::F32);
+        assert_eq!(
+            given(&[&floats, &ints]),
+            Err(DoorRefusal::Data {
+                reason: format!(
+                    "{ints}, item 1 of the input `aux`: its tensor is I32, and item 0's is F32: \
+                     an input's items are of one dtype"
+                )
+            })
+        );
+    }
+
+    #[test]
+    fn a_blob_read_in_as_an_item_and_named_a_weight_is_held_at_the_higher_level() {
+        let temp = Temp::new("item-weight");
+        let store = temp.store();
+        // The item's bytes are the weight's, which the graph keeps at `owner`.
+        let g = graph(Trust::Site, Some((b"aaaaaaaa", 8, Trust::Owner)), None);
+        let a = temp.item("a", b"aaaaaaaa");
+        let handed = hand_in_reading(
+            &g,
+            &[items("numbers", &[&a])],
+            &[],
+            Trust::Owner,
+            Some(&store),
+        );
+        assert_eq!(
+            handed.read,
+            [(crate::store::hash_of(b"aaaaaaaa"), Trust::Owner)]
+        );
+    }
+
+    #[test]
     fn a_weight_neither_kept_nor_handed_in_is_refused() {
         let temp = Temp::new("not-held");
         let store = temp.store();
@@ -3597,6 +3791,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
+            levels_lost: false,
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3650,6 +3845,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::from([(owner.clone(), Trust::Owner), (site.clone(), Trust::Site)]),
+            levels_lost: false,
         };
         assert_eq!(
             keeper.drops("lab"),
@@ -3675,12 +3871,99 @@ mod tests {
         );
     }
 
+    /// A device of `member` that runs both parts of [`graph`]'s job.
+    fn runs_tally(member: &str) -> Offer {
+        let mut device = offer(member, 0);
+        device.tolerances = vec![mag_by::Tolerance::Exact];
+        device.dtypes = vec![Dtype::F32];
+        device.costs = ["split", "sum"]
+            .iter()
+            .map(|u| mag_by::Cost {
+                unit: mag_by::Unit {
+                    name: (*u).into(),
+                    version: 1,
+                },
+                seconds_per_step: 0.01,
+                band: 0.05,
+                estimate: false,
+            })
+            .collect();
+        device
+    }
+
     #[test]
-    fn a_failure_said_for_an_earlier_submission_of_the_name_ends_nothing() {
+    fn a_member_is_not_told_to_drop_a_blob_a_part_placed_on_it_reads_now() {
+        let temp = Temp::new("drops-read");
+        let path = temp.0.join("ledger.jsonl");
+        let pool = Pool::new(
+            vec![member("laptop", Trust::Site, 5.0)],
+            vec![runs_tally("laptop")],
+        );
+        let ledger = LedgerFile::create(path.to_str().unwrap(), pool.ledger()).unwrap();
+        let (item, other) = (
+            crate::store::hash_of(b"aaaaaaaa"),
+            crate::store::hash_of(b"bbbbbbbb"),
+        );
+        // A job live at `site` reads `item`; a later submission raised it to `owner`.
+        let g = graph(Trust::Site, None, None);
+        let items = vec![InputItems {
+            input: "numbers".into(),
+            dtype: Dtype::F32,
+            shape: vec![2],
+            items: vec![item.clone()],
+        }];
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            ledger,
+            idle_seconds: 900.0,
+            trust: Trust::Owner,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::from([(item.clone(), Trust::Owner), (other.clone(), Trust::Owner)]),
+            levels_lost: false,
+        };
+        let submit = Change::Submit {
+            graph: g.clone(),
+            stamp: Default::default(),
+            items: items.clone(),
+        };
+        assert!(keeper.take(submit).unwrap().is_ok());
+        let blobs = |keeper: &Keeper| match keeper.drops("laptop").as_slice() {
+            [Control::Drop { blobs }] => blobs.clone(),
+            other => panic!("{other:?}"),
+        };
+        // Its data not held here, no part reads it: both.
+        assert_eq!(blobs(&keeper), [item.clone(), other.clone()]);
+        keeper.data.insert(
+            "tally".into(),
+            Data {
+                reads: reads_of(&g, &items),
+                inputs: items,
+                graph: Some(g),
+                ..Data::default()
+            },
+        );
+        assert_eq!(blobs(&keeper), [other]);
+    }
+
+    #[test]
+    fn a_failure_said_for_an_earlier_submission_or_by_a_member_the_part_is_not_on_ends_nothing() {
         let temp = Temp::new("failed-earlier");
         let path = temp.0.join("ledger.jsonl");
         let path = path.to_str().unwrap();
-        let pool = Pool::new(vec![], vec![]);
+        // One device, on the laptop, that runs both parts: the server holds none.
+        let pool = Pool::new(
+            vec![
+                member("laptop", Trust::Site, 5.0),
+                member("server", Trust::Site, 5.0),
+            ],
+            vec![runs_tally("laptop")],
+        );
         let ledger = LedgerFile::create(path, pool.ledger()).unwrap();
         let mut keeper = Keeper {
             name: "workstation".into(),
@@ -3695,6 +3978,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
+            levels_lost: false,
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3702,12 +3986,28 @@ mod tests {
             items: vec![],
         };
         assert!(keeper.take(submit).unwrap().is_ok());
+        assert_eq!(
+            keeper.runs_part("tally", "split"),
+            None,
+            "no data, no graph"
+        );
+        keeper.data.insert(
+            "tally".into(),
+            Data {
+                graph: Some(graph(Trust::Site, None, None)),
+                ..Data::default()
+            },
+        );
+        assert_eq!(
+            keeper.runs_part("tally", "split").as_deref(),
+            Some("laptop")
+        );
         keeper.runs.insert("tally".into(), Run::default());
         keeper.submissions.insert("tally".into(), 0);
-        let fail = |keeper: &mut Keeper, submission| {
+        let fail = |keeper: &mut Keeper, who: &str, submission| {
             keeper
                 .failed(
-                    "laptop",
+                    who,
                     "tally",
                     submission,
                     "split".into(),
@@ -3717,11 +4017,15 @@ mod tests {
                 .unwrap()
         };
         // For another submission: the job runs on, and nothing is written.
-        fail(&mut keeper, 7);
+        fail(&mut keeper, "laptop", 7);
         assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
         assert_eq!(keeper.pool.ledger().entries.len(), 1);
-        // For this one: it ends, failed.
-        fail(&mut keeper, 0);
+        // By a member the part does not run on, as one it was taken from: the same.
+        fail(&mut keeper, "server", 0);
+        assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
+        assert_eq!(keeper.pool.ledger().entries.len(), 1);
+        // For this one, by the member it runs on: it ends, failed.
+        fail(&mut keeper, "laptop", 0);
         assert!(!keeper.runs.contains_key("tally"));
         assert!(keeper.done["tally"].failed.is_some());
         assert!(keeper.pool.arrangement("tally").is_none());
@@ -3746,6 +4050,7 @@ mod tests {
             finished: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
+            levels_lost: false,
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3913,14 +4218,17 @@ mod tests {
         // Named by a later job as a weight at `outside`: refused; at `owner`: taken.
         let as_weight = |keep| graph(Trust::Outside, Some((b"aaaaaaaa", 8, keep)), None);
         assert_eq!(
-            below_known(&levels, &as_weight(Trust::Outside), &[]),
+            below_known(&levels, &|_| false, &as_weight(Trust::Outside), &[]),
             Some(DoorRefusal::BelowKnown {
                 hash: item.clone(),
                 known: Trust::Owner,
                 asked: Trust::Outside,
             })
         );
-        assert_eq!(below_known(&levels, &as_weight(Trust::Owner), &[]), None);
+        assert_eq!(
+            below_known(&levels, &|_| false, &as_weight(Trust::Owner), &[]),
+            None
+        );
         // Handed in by a later job as an item at a lower level: refused too.
         let items = [InputItems {
             input: "numbers".into(),
@@ -3929,7 +4237,7 @@ mod tests {
             items: vec![item.clone()],
         }];
         assert_eq!(
-            below_known(&levels, &graph(Trust::Site, None, None), &items),
+            below_known(&levels, &|_| false, &graph(Trust::Site, None, None), &items),
             Some(DoorRefusal::BelowKnown {
                 hash: item.clone(),
                 known: Trust::Owner,
@@ -3940,6 +4248,7 @@ mod tests {
         assert_eq!(
             below_known(
                 &BTreeMap::new(),
+                &|_| false,
                 &graph(Trust::Owner, Some((b"aaaaaaaa", 8, Trust::Site)), None),
                 &items
             ),
@@ -3951,8 +4260,28 @@ mod tests {
         );
         // A hash the pool never held: any level.
         assert_eq!(
-            below_known(&levels, &graph(Trust::Outside, None, None), &[]),
+            below_known(&levels, &|_| false, &graph(Trust::Outside, None, None), &[]),
             None
+        );
+        // One in the store taken as kept at `owner`, being read in for another submission or its
+        // level lost with a ledger: refused below it, whatever the levels say.
+        let site = BTreeMap::from([(item.clone(), Trust::Site)]);
+        assert_eq!(
+            below_known(&site, &|_| false, &graph(Trust::Site, None, None), &items),
+            None
+        );
+        assert_eq!(
+            below_known(
+                &site,
+                &|h| h == item,
+                &graph(Trust::Site, None, None),
+                &items
+            ),
+            Some(DoorRefusal::BelowKnown {
+                hash: item.clone(),
+                known: Trust::Owner,
+                asked: Trust::Site,
+            })
         );
     }
 
@@ -3985,7 +4314,7 @@ mod tests {
         assert_eq!(result_level(&site, "sum"), Some(Trust::Site));
         let as_weight = graph(Trust::Outside, Some((b"rrrrrrrr", 8, Trust::Outside)), None);
         assert_eq!(
-            below_known(&levels, &as_weight, &[]),
+            below_known(&levels, &|_| false, &as_weight, &[]),
             Some(DoorRefusal::BelowKnown {
                 hash: result.clone(),
                 known: Trust::Site,
@@ -3996,7 +4325,7 @@ mod tests {
         let released = graph(Trust::Site, None, Some(Trust::Outside));
         let levels = levels_of(&ledger_of(vec![submit(released), counted]));
         assert_eq!(levels[&result], Trust::Outside);
-        assert_eq!(below_known(&levels, &as_weight, &[]), None);
+        assert_eq!(below_known(&levels, &|_| false, &as_weight, &[]), None);
     }
 
     #[test]
@@ -4020,13 +4349,14 @@ mod tests {
             ..Default::default()
         };
         assert!(levels_of(&new).is_empty());
-        assert_eq!(levels_followed(&new, "workstation")[&item], Trust::Owner);
+        assert_eq!(levels_followed(&new, "workstation").0[&item], Trust::Owner);
         // One that cannot be read: what the others say.
         let gone = Ledger {
             follows: Some(temp.0.join("nothing").display().to_string()),
             ..Default::default()
         };
-        assert!(levels_followed(&gone, "workstation").is_empty());
+        let (levels, lost) = levels_followed(&gone, "workstation");
+        assert!(levels.is_empty() && lost);
     }
 
     #[test]

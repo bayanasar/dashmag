@@ -116,6 +116,31 @@ pub(crate) fn element_bytes(dtype: Dtype) -> u64 {
     }
 }
 
+/// Why a part's output `value` is not what `edge` carries: its dtype or size, or a shape that
+/// does not fill its bytes, which is how a result is written out at the door.
+fn output_refused(value: &HostTensor, edge: &mag_by::Edge) -> Option<String> {
+    if value.dtype != edge.dtype || value.bytes.len() as u64 != edge.bytes {
+        return Some(format!(
+            "it made {:?} of {} bytes for {}, and the edge carries {:?} of {}",
+            value.dtype,
+            value.bytes.len(),
+            to_name(edge.to.as_deref()),
+            edge.dtype,
+            edge.bytes
+        ));
+    }
+    if !crate::tensors::fills(value.dtype, &value.shape, edge.bytes) {
+        return Some(format!(
+            "it made {:?} of shape {:?} for {}, which is not {} bytes",
+            value.dtype,
+            value.shape,
+            to_name(edge.to.as_deref()),
+            edge.bytes
+        ));
+    }
+    None
+}
+
 /// What has come for a job's parts on this member and not been taken yet: each tensor by the part
 /// it comes from, the part it enters and its item.
 #[derive(Default)]
@@ -515,19 +540,8 @@ fn run(context: &Context, work: &Work, mailbox: &Mailbox, stop: &AtomicBool) {
             for (k, output) in out.into_iter().zip(outputs) {
                 let edge = &graph.edges[k];
                 let Value::Host(value) = output;
-                if value.dtype != edge.dtype || value.bytes.len() as u64 != edge.bytes {
-                    return failed(
-                        &part.name,
-                        Some(item),
-                        format!(
-                            "it made {:?} of {} bytes for {}, and the edge carries {:?} of {}",
-                            value.dtype,
-                            value.bytes.len(),
-                            to_name(edge.to.as_deref()),
-                            edge.dtype,
-                            edge.bytes
-                        ),
-                    );
+                if let Some(why) = output_refused(&value, edge) {
+                    return failed(&part.name, Some(item), why);
                 }
                 let here = edge
                     .to
@@ -893,6 +907,30 @@ mod tests {
         assert_eq!(
             mailbox.take("a", "b", 2, &go).unwrap().bytes,
             2f32.to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn an_output_is_held_to_its_edges_dtype_size_and_a_shape_that_fills_it() {
+        let edge: mag_by::Edge =
+            serde_json::from_str(r#"{ "from": "sum", "dtype": "f32", "bytes": 8 }"#).unwrap();
+        let value = |dtype, shape: Vec<u64>, n: usize| HostTensor {
+            dtype,
+            shape,
+            bytes: vec![0; n],
+        };
+        assert_eq!(output_refused(&value(Dtype::F32, vec![2], 8), &edge), None);
+        assert_eq!(
+            output_refused(&value(Dtype::F32, vec![1], 4), &edge).unwrap(),
+            "it made F32 of 4 bytes for a result, and the edge carries F32 of 8"
+        );
+        assert_eq!(
+            output_refused(&value(Dtype::I32, vec![2], 8), &edge).unwrap(),
+            "it made I32 of 8 bytes for a result, and the edge carries F32 of 8"
+        );
+        assert_eq!(
+            output_refused(&value(Dtype::F32, vec![], 8), &edge).unwrap(),
+            "it made F32 of shape [] for a result, which is not 8 bytes"
         );
     }
 }

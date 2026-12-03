@@ -589,6 +589,10 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
     let mut control: Option<TlsSender> = None;
     // Whether the coordinator said the join on this control channel is in.
     let mut joined = false;
+    // Each part's failure said, kept until what is placed here no longer holds its job's
+    // submission: a word lost with a channel is said again at the next join, as its runner has
+    // stopped and is not started again for the same work.
+    let mut failures: Vec<Control> = Vec::new();
     loop {
         match next() {
             Event::Notice => {
@@ -659,6 +663,14 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         offers.len()
                     ),
                 );
+                for word in &failures {
+                    if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(word)) {
+                        say(
+                            &name,
+                            format_args!("a part's failure was not said again ({e})"),
+                        );
+                    }
+                }
             }
             Event::Heard(Control::GiveBack {
                 device,
@@ -747,6 +759,12 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         crate::coordinator::sharing(&now)
                     ),
                 );
+                // A failure is kept while its job's submission is placed here: once it is not, the
+                // coordinator took it, or the job ended or was submitted again.
+                failures.retain(|word| {
+                    matches!(word, Control::Failed { job, submission, .. }
+                        if now.submission(job) == Some(*submission))
+                });
                 // Stored first: a fetch that fails looks at it, under the lock this one takes.
                 *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
                 match &fetcher {
@@ -769,11 +787,20 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                 }
             }
             Event::Stepped(word) => {
-                if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(&word)) {
-                    say(
+                if matches!(word, Control::Failed { .. }) {
+                    failures.push(word.clone());
+                }
+                match control.as_mut().map(|s| s.send_word(&word)) {
+                    Some(Err(e)) => say(
                         &name,
                         format_args!("a step's time or a part's failure was not said ({e})"),
-                    );
+                    ),
+                    None if matches!(word, Control::Failed { .. }) => say(
+                        &name,
+                        "a part failed while it has no channel to the coordinator: it says so \
+                         when it joins again",
+                    ),
+                    _ => {}
                 }
             }
             Event::Heard(Control::Drop { blobs }) => {
@@ -795,12 +822,11 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     }),
                     None => Err(LinkError::Closed),
                 };
-                let mut removed = 0;
-                for hash in &held {
-                    match store.remove(hash) {
-                        Ok(gone) => removed += usize::from(gone),
-                        Err(e) => say(&name, format_args!("could not remove {hash} ({e})")),
-                    }
+                // The directory synced once for them all: one sync each, thousands of them, would
+                // keep this loop from a take-back's word for seconds.
+                let (removed, failed) = store.remove_all(&held);
+                for (what, e) in failed {
+                    say(&name, format_args!("could not remove or sync {what} ({e})"));
                 }
                 say(
                     &name,
