@@ -1,0 +1,238 @@
+//! A ledger this loop wrote, kept in `tests/kept/ledger.jsonl`, replays to the records it logged.
+//!
+//! A coordinator replays a ledger whose `written_by` is its own [`VERSION`], and stops at the first
+//! record that differs; one of another `written_by` it follows. So a change to what the loop
+//! records for the same changes must raise the loop's number in [`VERSION`], or a coordinator would
+//! refuse to start on a ledger the loop before it wrote. This test is what says so: it fails when
+//! the loop no longer makes the records it made, and when the number was raised and the ledger
+//! not written again. Write it again with
+//! `MAG_KEEP_LEDGER=1 cargo test -p mag-mortar --test kept_ledger`.
+
+mod common;
+
+use std::path::PathBuf;
+
+use common::*;
+use mag_by::{Backend, Change, DeviceKind, Dtype, Event, Ledger, Mark, Removal};
+use mag_mortar::{Pool, VERSION};
+
+fn kept() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/kept/ledger.jsonl")
+}
+
+/// The changes the kept ledger was written from: each kind of change, and the loop's decisions
+/// that a change of this milestone altered among them (the guard, units, a lowered trust, an
+/// offer of less memory, the steps and results of a job done).
+fn written() -> Pool {
+    let mut pool = Pool::new(
+        vec![member("house", Owner), member("rented", Outside)],
+        vec![
+            offer(
+                device("house", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 0.05), ("c", 0.05)],
+            ),
+            offer(
+                device("rented", 0),
+                Backend::Cuda,
+                80,
+                &[("u", 0.01), ("c", 0.01)],
+            ),
+        ],
+    );
+    let mut t = 0.0;
+    let mut next = |pool: &mut Pool, change: Change| {
+        t += 1.0;
+        pool.apply(change, t).unwrap();
+    };
+    // A job whose input is kept at `owner`: the guard keeps it off `rented`.
+    let label = job(
+        "label",
+        2,
+        vec![input("frames", Owner)],
+        vec![
+            part("detect", "u", Mark::Atomic, 4),
+            part("count", "c", Mark::Atomic, 1),
+        ],
+        vec![
+            edge("frames", Some("detect")),
+            edge("detect", Some("count")),
+            edge("count", None),
+        ],
+    );
+    next(
+        &mut pool,
+        Change::Submit {
+            graph: label,
+            stamp: Stamp::default(),
+            items: vec![],
+        },
+    );
+    // One that may run anywhere, in copies.
+    let sweep = job(
+        "sweep",
+        1,
+        vec![input("grid", Outside)],
+        vec![part("try", "u", Mark::Replicable, 2)],
+        vec![edge("grid", Some("try")), edge("try", None)],
+    );
+    next(
+        &mut pool,
+        Change::Submit {
+            graph: sweep,
+            stamp: Stamp::default(),
+            items: vec![],
+        },
+    );
+    // A member that carries only `u` joins: `c` is removed from its device.
+    let mut lab = member("lab", Site);
+    lab.units = Some(vec![unit("u")]);
+    next(
+        &mut pool,
+        Change::Join {
+            member: Some(lab),
+            offer: offer(
+                device("lab", 0),
+                Backend::Rocm,
+                32,
+                &[("u", 0.02), ("c", 0.001)],
+            ),
+        },
+    );
+    // A job of `c` on `site` data: `lab`, the fastest at `c`, is removed for the unit.
+    let tally = job(
+        "tally",
+        1,
+        vec![input("counts", Site)],
+        vec![part("sum", "c", Mark::Atomic, 1)],
+        vec![edge("counts", Some("sum")), edge("sum", None)],
+    );
+    next(
+        &mut pool,
+        Change::Submit {
+            graph: tally,
+            stamp: Stamp::default(),
+            items: vec![],
+        },
+    );
+    // `house` reports itself at `site`: what reads `owner` data leaves it.
+    next(
+        &mut pool,
+        Change::Report {
+            member: member("house", Site),
+        },
+    );
+    // `rented` offers less memory than its copy needs.
+    next(
+        &mut pool,
+        Change::Join {
+            member: None,
+            offer: offer(device("rented", 0), Backend::Cuda, 1, &[("u", 0.01)]),
+        },
+    );
+    // The copies' job runs an item and is done.
+    next(
+        &mut pool,
+        Change::Step {
+            job: "sweep".into(),
+            part: "try".into(),
+            item: 0,
+            member: "lab".into(),
+            seconds: 0.02,
+        },
+    );
+    next(
+        &mut pool,
+        Change::Result {
+            job: "sweep".into(),
+            part: "try".into(),
+            item: 0,
+            member: "lab".into(),
+            hash: "sha256:00".into(),
+            dtype: Dtype::Bf16,
+            shape: vec![1],
+        },
+    );
+    next(
+        &mut pool,
+        Change::Done {
+            job: "sweep".into(),
+        },
+    );
+    // A device given up, one left, and the other job withdrawn.
+    next(
+        &mut pool,
+        Change::GiveUp {
+            device: device("lab", 0),
+            kind: DeviceKind {
+                backend: Some(Backend::Rocm),
+                ..DeviceKind::default()
+            },
+            deadline_seconds: 60.0,
+            coordinator: "house".into(),
+        },
+    );
+    next(
+        &mut pool,
+        Change::Leave {
+            device: device("rented", 0),
+        },
+    );
+    next(
+        &mut pool,
+        Change::End {
+            job: "label".into(),
+        },
+    );
+    pool
+}
+
+#[test]
+fn a_ledger_this_loop_wrote_replays_to_the_records_it_logged() {
+    let path = kept();
+    if std::env::var_os("MAG_KEEP_LEDGER").is_some() {
+        std::fs::write(&path, written().ledger().to_lines()).unwrap();
+    }
+    let read = Ledger::from_lines(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        read.ledger.written_by.as_deref(),
+        Some(VERSION),
+        "the kept ledger was written by another loop: if the loop's number in `VERSION` was \
+         raised, write it again (`MAG_KEEP_LEDGER=1 cargo test -p mag-mortar --test kept_ledger`)"
+    );
+    match Pool::replay(&read.ledger) {
+        Ok(pool) => assert_eq!(pool.ledger(), &read.ledger),
+        Err(e) => panic!(
+            "{e:?}: the loop no longer makes the records it made for these changes, and a \
+             coordinator would refuse a ledger the loop before it wrote. Raise the loop's number \
+             in `VERSION` (src/lib.rs), then write the kept ledger again \
+             (`MAG_KEEP_LEDGER=1 cargo test -p mag-mortar --test kept_ledger`)"
+        ),
+    }
+}
+
+/// The kept ledger holds the decisions it is kept for.
+#[test]
+fn the_kept_ledger_holds_the_decisions_it_is_kept_for() {
+    let read = Ledger::from_lines(&std::fs::read_to_string(kept()).unwrap()).unwrap();
+    let records: Vec<_> = read.ledger.entries.iter().map(|e| &e.record).collect();
+    let removed = |f: &dyn Fn(&Removal) -> bool| {
+        records.iter().any(|r| {
+            r.candidates
+                .iter()
+                .any(|c| c.removed.as_ref().is_some_and(f))
+        })
+    };
+    assert!(removed(&|r| matches!(r, Removal::Guard { .. })));
+    assert!(removed(&|r| matches!(r, Removal::Unit { .. })));
+    assert!(records.iter().any(|r| r.lowered == ["house"]));
+    for event in [
+        |e: &Event| matches!(e, Event::Step { .. }),
+        |e: &Event| matches!(e, Event::Result { .. }),
+        |e: &Event| matches!(e, Event::Done { .. }),
+        |e: &Event| matches!(e, Event::GivenUp { .. }),
+    ] {
+        assert!(records.iter().any(|r| event(&r.event)));
+    }
+}

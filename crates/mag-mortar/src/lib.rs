@@ -91,8 +91,19 @@ use mag_by::{
     Pin, Place, Record, Refusal, Removal, Stamp, Trust, Unit, Weighed,
 };
 
-/// This crate's version, which a ledger it begins records as `written_by`.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Which loop wrote a ledger, as a ledger it begins records it in `written_by`: this crate's
+/// version and, after `+loop.`, the number of the loop's decisions.
+///
+/// A coordinator replays a ledger of its own `written_by`, a record that differs from the one
+/// logged being a defect that stops it, and follows a ledger of another. The workspace's version
+/// does not change with what the loop decides, so the loop's number does: raise it with any change
+/// that alters a record the loop makes for the same changes. `tests/kept_ledger.rs` replays a
+/// ledger the current loop wrote, and fails when that was forgotten.
+///
+/// Loop 1 is the loop before parts ran; loop 2 takes off its devices a job the pool may no longer
+/// hold where it runs (`unplace_unsound`), and removes a device for a unit its member does not
+/// carry.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.2");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
