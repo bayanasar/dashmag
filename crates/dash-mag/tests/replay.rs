@@ -319,6 +319,8 @@ fn a_state_of_another_shape_is_refused() {
         })
         .expect_err("the logits lost a column")
         .0;
+    // A state of a step that was refused was not copied anywhere.
+    assert_eq!(stepper.copied(), 0);
     assert!(
         why.starts_with("step: f returned F32 [3, 39] for state 6"),
         "{why}"

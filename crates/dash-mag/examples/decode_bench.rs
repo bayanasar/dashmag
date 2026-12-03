@@ -124,6 +124,14 @@ fn linear(seed: u64, shape: &[usize], scale: f32) -> Linear {
     }
 }
 
+/// An RMSNorm inside a part of the model, counted as a norm.
+fn norm_within(x: &Tensor, weight: &Tensor, within: &'static str) -> Result<Tensor> {
+    part::set("norm");
+    let y = x.rms_norm(Some(weight), EPS);
+    part::set(within);
+    y
+}
+
 fn norm(seed: u64, n: usize) -> Tensor {
     weight(seed, &[n], 0.1).add_scalar(1.0).unwrap()
 }
@@ -310,9 +318,7 @@ impl Model {
                     )?;
                     // The gated norm: per head, then by the gate's SiLU, in f32.
                     let z = heads(&w.z.apply(&h)?)?.as_dtype(DType::F32)?;
-                    let o = o
-                        .as_dtype(DType::F32)?
-                        .rms_norm(Some(&w.out_norm), EPS)?
+                    let o = norm_within(&o.as_dtype(DType::F32)?, &w.out_norm, "gated delta rule")?
                         .mul(&z.silu()?)?
                         .as_dtype(DType::BF16)?;
                     let o = o.reshape(&[r, (DELTA_HEADS * DELTA_DIM) as isize])?;
@@ -328,10 +334,10 @@ impl Model {
                     let (q, kv, d) = (QUERY_HEADS as isize, KEY_HEADS as isize, HEAD as isize);
                     let both = w.query.apply(&h)?.reshape(&[r, q, 2 * d])?;
                     let both = both.split_at(&[HEAD], -1)?;
-                    let query = both[0].rms_norm(Some(&w.query_norm), EPS)?;
+                    let query = norm_within(&both[0], &w.query_norm, "attention")?;
                     let query = self.rope.apply_at(&query, &positions)?;
                     let key = w.key.apply(&h)?.reshape(&[r, kv, d])?;
-                    let key = key.rms_norm(Some(&w.key_norm), EPS)?;
+                    let key = norm_within(&key, &w.key_norm, "attention")?;
                     let key = self
                         .rope
                         .apply_at(&key, &positions)?
@@ -455,6 +461,8 @@ impl Around {
             left -= bytes;
             held.push(Tensor::zeros(&[bytes / 2], DType::BF16).unwrap());
         }
+        // Made before half are freed, on MLX too, whose tensors are lazy.
+        dash_mag::eval(&held.iter().collect::<Vec<_>>()).unwrap();
         let mut kept = 0;
         held.retain(|_| {
             kept += 1;
