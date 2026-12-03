@@ -47,3 +47,6 @@ dash-mlx = { workspace = true }
 
 [target.'cfg(not(target_os = "macos"))'.dev-dependencies]
 burn = { workspace = true, features = ["autodiff"] }
+# `examples/decode_bench.rs` counts the kernels a step launches through CubeCL's launch observer,
+# which the `cubecl` crate does not re-export. The version Burn 0.22.1 builds with.
+cubecl-runtime = "=0.11.1"

@@ -2461,6 +2461,7 @@ name = "dash-mag"
 version = "0.0.1"
 dependencies = [
  "burn",
+ "cubecl-runtime",
  "dash-contract",
  "dash-mlx",
  "dash-ops",

@@ -30,10 +30,11 @@
 //!   Without fusion, one thread fewer: 24 matmuls 0.71 ms.
 //!
 //! CUDA graphs remove all of it but the kernels and the read. CubeCL 0.11.1 has them on its client
-//! (`graph_prepare`, `start_capture`, `stop_capture`, `Graph::replay`); Burn's tensor API, and
-//! fusion, do not reach them. The `graph` phase records one step on Burn's CubeCL backend and
-//! replays it, checked bit for bit against eager steps (eager without fusion: 4.5-8.3 and
-//! 0.73-1.55 ms).
+//! (`graph_prepare`, `start_capture`, `stop_capture`, `Graph::replay`), and Burn 0.22.1 reaches
+//! them from its backends, fusion and `Dispatch` included (`Backend::graph_start_capture` and the
+//! rest), which is how `dash_mag::step` replays a decoding step. The `graph` phase records one
+//! step on Burn's CubeCL backend through CubeCL's client and replays it, checked bit for bit
+//! against eager steps (eager without fusion: 4.5-8.3 and 0.73-1.55 ms).
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use burn::tensor::{DType, Device, Distribution, Tensor};
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -129,7 +130,7 @@ fn back_to_back(device: &Device, n: usize, dependent: bool) -> (f64, f64) {
 
 /// The chain run straight on Burn's CubeCL backend, without fusion: eagerly, and recorded once
 /// as a CUDA graph through CubeCL's capture API (`Client::graph_prepare`, `start_capture`,
-/// `stop_capture`, `Graph::replay`), which Burn's tensor API does not reach.
+/// `stop_capture`, `Graph::replay`).
 #[cfg(feature = "cuda")]
 mod graph {
     use burn::backend::ops::FloatTensorOps;

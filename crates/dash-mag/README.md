@@ -54,6 +54,16 @@ runtime finds the card only with `HSA_ENABLE_DXG_DETECTION=1`. The same TF32 che
 needed. dash-ops' tests pass on a Radeon AI PRO R9700 (gfx1201) with ROCm 7.2.1; its speed there has not
 been measured (`PROGRESS.md`).
 
+## Replaying a decoding step
+
+`dash_mag::step::Stepper` runs a step from a state to the next one. With
+`StepOptions::default().with_replay(true)`, on CUDA and ROCm, it records the step once per set
+of shapes as a device graph and replays it after, one dispatch for the step's thousand or so
+kernels; off, the default, it calls the step. It is for a host that cannot keep up with the
+device, and the application turns it on from its own configuration. What a replayed step must
+keep to is in the module's documentation; the figures are in `PROGRESS.md` and
+`examples/decode_bench.rs`.
+
 ## Which device
 
 A build runs on one side and, in one process, on one device: `dash_mag::use_device(index)` chooses
