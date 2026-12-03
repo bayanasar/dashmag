@@ -378,9 +378,20 @@ impl Program {
 }
 
 impl Drop for Program {
+    /// Kills it; in a test that failed, then says every line it said, so that a failure shows
+    /// what each program did and not only the one whose line was awaited.
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if thread::panicking() {
+            // Killed, its stderr ends, and the thread reading it lets go of the channel.
+            while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(1)) {
+                self.said.push(line);
+            }
+            for line in &self.said {
+                eprintln!("  said: {line}");
+            }
+        }
     }
 }
 
