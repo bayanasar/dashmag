@@ -471,3 +471,41 @@ fn a_step_that_panics_while_recorded_leaves_the_device_working() {
         .unwrap();
     assert_eq!(bytes(replayed.tensors()), bytes(&direct));
 }
+
+#[test]
+fn a_first_state_that_is_a_view_leaves_its_source_as_it_was() {
+    let _alone = alone();
+    let plus = |s: Vec<Tensor>| Ok(vec![s[0].add(&Tensor::from_f32(&[1.0], &[1])?)?]);
+    let base = square();
+    let want = bytes(std::slice::from_ref(&base));
+    let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
+    let mut state = State::new(vec![base.t().unwrap()]);
+    for _ in 0..3 {
+        state = stepper.step(state, plus).unwrap();
+    }
+    let direct = plus(vec![square().t().unwrap()]).unwrap();
+    let direct = plus(plus(direct).unwrap()).unwrap();
+    assert_eq!(bytes(state.tensors()), bytes(&direct));
+    assert_eq!(
+        bytes(std::slice::from_ref(&base)),
+        want,
+        "the source changed"
+    );
+}
+
+#[test]
+fn a_state_another_stepper_returned_is_copied_in() {
+    let _alone = alone();
+    let plus = |s: Vec<Tensor>| Ok(vec![s[0].add(&Tensor::from_f32(&[1.0], &[1])?)?]);
+    let mut first = Stepper::new(StepOptions::default().with_replay(true));
+    let mut second = Stepper::new(StepOptions::default().with_replay(true));
+    // One recording each, of the same shape and the same serial, from different values.
+    let from_first = first.step(State::new(vec![square()]), plus).unwrap();
+    let ten = Tensor::from_f32(&[10.0; 16], &[4, 4]).unwrap();
+    drop(second.step(State::new(vec![ten]), plus).unwrap());
+    let want = plus(vec![from_first[0].clone()]).unwrap();
+    let want = bytes(&want);
+    let got = second.step(from_first, plus).unwrap();
+    assert_eq!(bytes(got.tensors()), want);
+    assert_eq!(second.copied(), if second.replays() { 1 } else { 0 });
+}

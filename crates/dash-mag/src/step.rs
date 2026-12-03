@@ -33,10 +33,12 @@
 //! - **Nothing else on the device while a step records**, the first step of each set of shapes:
 //!   CubeCL records in CUDA's global capture mode, in which a read or a wait on the device from
 //!   another thread fails, and the recording with it.
-//! - **With fusion, no view of the state returned as it** (a transposed square matrix, a
-//!   permutation of axes of one length): fusion gives a view an identity of its own, so it is not
-//!   seen to share its source's buffer, and the write back goes wrong. Without fusion such a view
-//!   is seen and copied.
+//! - **With fusion, no view of the state returned as it, and none kept** (a transposed square
+//!   matrix, a permutation of axes of one length): fusion gives a view an identity of its own, so
+//!   it is not seen to share its source's buffer. Returned by `f` as the next state, the write
+//!   back goes wrong; kept by the caller from a state a replay returned, the next replay changes
+//!   it, without the refusal below. Copy such a view. Without fusion a view is seen, and copied
+//!   or refused as its source is.
 //!
 //! The state a replay returns lives in the recording's own buffers, which the next replay writes
 //! over. Hand it back to the next step, read from it, or copy what is kept: a tensor of it still
@@ -227,8 +229,9 @@ impl Stepper {
             }
             None => {
                 self.serials += 1;
-                self.copied = state.len();
+                let copied = state.len();
                 let recorded = record(key, self.serials, state.tensors, &mut f)?;
+                self.copied = copied;
                 self.recorded.push(recorded);
                 self.recorded.len() - 1
             }
