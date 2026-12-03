@@ -18,8 +18,9 @@
 //! and in eval mode, from the tensor's own reductions; [`activation`], `relu`, `hard_sigmoid` and
 //! `hard_swish`, from its comparisons and arithmetic; [`dropout`], from a mask drawn on the host;
 //! [`schedule`], `OneCycleLR`; [`step`], a decoding step replayed from a graph of the device's
-//! launches where the host cannot keep up with them, on request; and on the host, [`random`], a seeded generator for initial weights
-//! and dropout's masks, the same bits on every side, [`metrics`] and [`calibrate`].
+//! launches where the host cannot keep up with them, on request; and on the host, [`random`], a
+//! seeded generator for initial weights and dropout's masks, the same bits on every side,
+//! [`metrics`] and [`calibrate`].
 //!
 //! This crate holds no model, generation loop or training algorithm: those are the application's.
 //!
