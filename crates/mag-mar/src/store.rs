@@ -52,6 +52,24 @@ impl Store {
         })
     }
 
+    /// The hash of every blob kept, in order: the files named by a hash's digits, not the ones
+    /// being written.
+    pub fn hashes(&self) -> io::Result<Vec<String>> {
+        let mut hashes = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let hash = format!("{SHA256}{name}");
+            if digits(&hash).is_ok() {
+                hashes.push(hash);
+            }
+        }
+        hashes.sort();
+        Ok(hashes)
+    }
+
     /// Where the blob of `hash` is, if it is kept.
     pub fn path(&self, hash: &str) -> Option<PathBuf> {
         let path = self.dir.join(digits(hash).ok()?);
@@ -411,6 +429,21 @@ mod tests {
             store.keep_file(&b, &temp.0.join("missing")),
             Err(StoreError::Open { .. })
         ));
+    }
+
+    #[test]
+    fn the_hashes_kept_are_listed_and_nothing_else_in_the_store() {
+        let temp = Temp::new("hashes");
+        let store = Store::open(&temp.0).unwrap();
+        assert!(store.hashes().unwrap().is_empty());
+        let (_, b, _) = store.put(&mut &b"b"[..]).unwrap();
+        let (_, a, _) = store.put(&mut &b"a"[..]).unwrap();
+        // A file being written, and one of no hash's form: not blobs.
+        fs::write(temp.0.join(".writing-1"), b"x").unwrap();
+        fs::write(temp.0.join("ABC"), b"x").unwrap();
+        let mut expected = vec![a, b];
+        expected.sort();
+        assert_eq!(store.hashes().unwrap(), expected);
     }
 
     #[test]

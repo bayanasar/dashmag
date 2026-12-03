@@ -181,7 +181,10 @@ impl fmt::Display for MemberError {
                 write!(f, "the door {path} cannot be served: {error}")
             }
             MemberError::Store { path, error } => {
-                write!(f, "the store of blobs {path} cannot be made: {error}")
+                write!(
+                    f,
+                    "the store of blobs {path} cannot be made or read: {error}"
+                )
             }
         }
     }

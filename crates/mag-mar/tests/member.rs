@@ -3365,6 +3365,90 @@ fn an_item_handed_in_at_site_is_refused_as_a_weight_at_outside_before_and_after_
 }
 
 #[test]
+fn an_item_read_in_for_a_submission_the_pool_refused_is_not_taken_at_a_lower_level() {
+    let pool = Pool::new("refused-read");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    with_state(&pool, &start);
+    let (mut first, _) = coordinator_from(Program::command(Some(&start)));
+    let (a, b) = two_items(&pool);
+    // Pinned to a member that never joins: it waits, and its name stays taken.
+    let graph = two_parts_on(&pool, "two", ["laptop", "laptop"]);
+    let taken = door(
+        &start,
+        &["submit", path(&graph), "--item", "numbers", path(&b)],
+    );
+    assert!(taken.said.contains("`two` waits"), "{}", taken.said);
+    // A second job named `two`, its item `a` at `site`: read into the store, and refused by the
+    // pool, which holds a job of that name.
+    let again = ["submit", path(&graph), "--item", "numbers", path(&a)];
+    assert!(matches!(
+        refused_at(&start, &again),
+        DoorRefusal::Pool { .. }
+    ));
+    let hash = mag_mar::store::hash_of(&[1; 4096]);
+    assert!(!read_ledger(&pool).1.contains(&hash));
+    // Named by another job as a weight at `outside`: refused at the level it was read in at.
+    let grid = pool.dir.join("grid");
+    std::fs::write(&grid, vec![3; 4096]).unwrap();
+    let reuse = reuse_graph(&pool, &hash, 4096);
+    let submit = ["submit", path(&reuse), "--item", "grid", path(&grid)];
+    let below = |known| DoorRefusal::BelowKnown {
+        hash: hash.clone(),
+        known,
+        asked: Trust::Outside,
+    };
+    assert_eq!(refused_at(&start, &submit), below(Trust::Site));
+    // Started again: no ledger names it, and the store holds it, so it is held at `owner`.
+    kill(&mut first);
+    let (mut again, _) = coordinator_from(Program::command(Some(&start)));
+    // `a`, and the item of the job refused just now.
+    again.says("holds 2 blobs in its store at `owner`");
+    assert_eq!(refused_at(&start, &submit), below(Trust::Owner));
+}
+
+#[test]
+fn a_blob_in_the_store_of_a_ledger_whose_followed_ledger_is_gone_is_held_at_owner() {
+    let pool = Pool::new("followed-gone");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    with_state(&pool, &start);
+    let (mut first, _) = coordinator_from(Program::command(Some(&start)));
+    let (a, _) = two_items(&pool);
+    let graph = two_parts_on(&pool, "two", ["workstation", "workstation"]);
+    let taken = door(
+        &start,
+        &["submit", path(&graph), "--item", "numbers", path(&a)],
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    kill(&mut first);
+    // The ledger made one that follows a ledger no longer there, holding none of its entries:
+    // as a coordinator of another version leaves it once the job is done, and the old file lost.
+    let (_, text) = read_ledger(&pool);
+    let mut header: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let gone = pool.dir.join("ledger.jsonl.1");
+    header["follows"] = path(&gone).into();
+    std::fs::write(pool.dir.join("ledger.jsonl"), format!("{header}\n")).unwrap();
+    let (mut again, _) = coordinator_from(Program::command(Some(&start)));
+    again.says("could not read");
+    // The item, and the result its job made if it ran before it was killed.
+    again.says("blobs in its store at `owner`");
+    let hash = mag_mar::store::hash_of(&[1; 4096]);
+    let grid = pool.dir.join("grid");
+    std::fs::write(&grid, vec![3; 4096]).unwrap();
+    let reuse = reuse_graph(&pool, &hash, 4096);
+    assert_eq!(
+        refused_at(
+            &start,
+            &["submit", path(&reuse), "--item", "grid", path(&grid)]
+        ),
+        DoorRefusal::BelowKnown {
+            hash,
+            known: Trust::Owner,
+            asked: Trust::Outside,
+        }
+    );
+}
+
+#[test]
 fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goes_on() {
     let pool = Pool::new("rewrite-2");
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);

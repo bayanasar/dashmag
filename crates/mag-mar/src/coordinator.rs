@@ -699,7 +699,7 @@ enum Event {
         /// For a submission, its data handed in, or why it is refused: read on the door's own
         /// thread, so that the coordinator goes on taking steps and results, and answering, while
         /// a submission's files are read and synced into the store.
-        handed: Option<Box<Result<Data, DoorRefusal>>>,
+        handed: Option<Box<Handed>>,
         reply: mpsc::Sender<DoorAnswer>,
     },
     /// A result, sent on a job's channel or made by a part on the coordinator's own devices.
@@ -1042,6 +1042,39 @@ pub fn hand_in(
     trust: Trust,
     store: Option<&Store>,
 ) -> Result<Data, DoorRefusal> {
+    hand_in_reading(graph, inputs, weights, trust, store).data
+}
+
+/// A submission's data as [`hand_in`] takes it, and what it read into the store whatever it
+/// answers: each blob's hash, and the level the submission gave it.
+#[derive(Debug)]
+pub struct Handed {
+    pub data: Result<Data, DoorRefusal>,
+    pub read: Vec<(String, Trust)>,
+}
+
+/// [`hand_in`], and what it read into the store: a refusal after reading leaves that in the
+/// store, and the coordinator holds it at the level the submission gave it all the same.
+pub fn hand_in_reading(
+    graph: &Graph,
+    inputs: &[Items],
+    weights: &[String],
+    trust: Trust,
+    store: Option<&Store>,
+) -> Handed {
+    let mut read = Vec::new();
+    let data = hand_in_into(graph, inputs, weights, trust, store, &mut read);
+    Handed { data, read }
+}
+
+fn hand_in_into(
+    graph: &Graph,
+    inputs: &[Items],
+    weights: &[String],
+    trust: Trust,
+    store: Option<&Store>,
+    read: &mut Vec<(String, Trust)>,
+) -> Result<Data, DoorRefusal> {
     let data = |reason: String| DoorRefusal::Data { reason };
     let above = |what: String, keep: Trust| DoorRefusal::AboveCoordinator {
         what,
@@ -1128,6 +1161,7 @@ pub fn hand_in(
             let (_, hash, bytes) = store
                 .put_file(Path::new(file))
                 .map_err(|e| data(e.to_string()))?;
+            read.push((hash.clone(), input.keep));
             if bytes != input.bytes {
                 return Err(data(format!(
                     "{file}, item {n} of the input `{}`, has {bytes} bytes, and the input's \
@@ -1146,6 +1180,7 @@ pub fn hand_in(
         store
             .keep_file(blob, Path::new(file))
             .map_err(|e| data(format!("{file}: {e}")))?;
+        read.push((blob.hash.clone(), blob.keep));
         kept.weights.push(blob.hash.clone());
     }
     for blob in named {
@@ -1347,7 +1382,8 @@ fn levels_of(ledger: &Ledger) -> BTreeMap<String, Trust> {
 /// [`levels_of`] `ledger`, and of each ledger it follows, read from where its header says: a
 /// coordinator of another version that followed one submitted again only the jobs it held, and
 /// the levels the earlier ones gave are in the ledger followed. One that cannot be read is said,
-/// and the ones before it are not looked for.
+/// and the ones before it are not looked for: the coordinator then holds every blob in its store
+/// that no ledger gives a level at `owner`.
 fn levels_followed(ledger: &Ledger, name: &str) -> BTreeMap<String, Trust> {
     let mut levels = levels_of(ledger);
     let mut follows = ledger.follows.clone();
@@ -1370,8 +1406,8 @@ fn levels_followed(ledger: &Ledger, name: &str) -> BTreeMap<String, Trust> {
                 name,
                 format_args!(
                     "could not read {path}, the ledger its ledger follows, for the levels its blobs \
-                     were kept at ({e}): a submission naming one of them is held only to what \
-                     the ledgers after it say"
+                     were kept at ({e}): the blobs in its store that no other ledger gives a \
+                     level are held at `owner`"
                 ),
             ),
         }
@@ -1778,7 +1814,7 @@ impl Keeper {
     fn door(
         &mut self,
         request: DoorRequest,
-        handed: Option<Result<Data, DoorRefusal>>,
+        handed: Option<Handed>,
     ) -> Result<Answering, MemberError> {
         let refused = |e: ChangeError| DoorAnswer::Refused {
             refusal: DoorRefusal::Pool {
@@ -1793,10 +1829,15 @@ impl Keeper {
                 weights,
             } => {
                 let job = graph.job.name.clone();
-                let handed = handed.unwrap_or_else(|| {
-                    hand_in(&graph, &inputs, &weights, self.trust, self.store.as_deref())
+                let Handed { data, read } = handed.unwrap_or_else(|| {
+                    hand_in_reading(&graph, &inputs, &weights, self.trust, self.store.as_deref())
                 });
-                let data = match handed {
+                // What it read into the store is held at the level it gave, whatever the answer:
+                // refused, its blobs stay in the store, and no ledger line names them.
+                for (hash, keep) in &read {
+                    raise(&mut self.levels, hash, *keep);
+                }
+                let data = match data {
                     Ok(data) => data,
                     Err(refusal) => return Ok(Answering::Now(DoorAnswer::Refused { refusal })),
                 };
@@ -2118,6 +2159,33 @@ pub(crate) fn run(
     (keeper.runs, keeper.done) = runs_of(keeper.pool.ledger());
     keeper.submissions = submissions_of(keeper.pool.ledger());
     keeper.levels = levels_followed(keeper.pool.ledger(), &name);
+    // A blob in its store that no ledger gives a level: read in for a submission refused, or
+    // named by a ledger that could not be read. Held at the highest level.
+    if let Some(store) = &keeper.store {
+        let hashes = store.hashes().map_err(|error| MemberError::Store {
+            path: Path::new(start.state_directory.as_deref().unwrap_or_default())
+                .join("blobs")
+                .display()
+                .to_string(),
+            error,
+        })?;
+        let unknown: Vec<String> = hashes
+            .into_iter()
+            .filter(|h| !keeper.levels.contains_key(h))
+            .collect();
+        if !unknown.is_empty() {
+            say(
+                &name,
+                format_args!(
+                    "holds {} blobs in its store at `owner`: no ledger it reads gives their level",
+                    unknown.len()
+                ),
+            );
+        }
+        for hash in unknown {
+            keeper.levels.insert(hash, Trust::Owner);
+        }
+    }
     keeper.runs.retain(|job, _| keeper.data.contains_key(job));
     for (job, run) in &keeper.runs {
         if !run.results.is_empty() {
@@ -2197,7 +2265,7 @@ pub(crate) fn run(
                     inputs,
                     weights,
                     ..
-                } => Some(Box::new(hand_in(
+                } => Some(Box::new(hand_in_reading(
                     graph,
                     inputs,
                     weights,
