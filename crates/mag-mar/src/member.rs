@@ -526,7 +526,15 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         }
         None => None,
     };
-    let fetching = crate::fetch::Fetching::default();
+    // Its fetches of those blobs, which look at what is placed here now each time one fails.
+    let fetcher = store.clone().map(|store| crate::fetch::Fetcher {
+        name: name.clone(),
+        link: link.clone(),
+        peers: start.peers.clone(),
+        placed: placed.clone(),
+        store,
+        fetching: crate::fetch::Fetching::default(),
+    });
     // What other members send this member's parts waits in each job's mailbox until they take it.
     let mailboxes: crate::work::Mailboxes = Arc::default();
     let deliver: crate::placed::Deliver = {
@@ -716,10 +724,10 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         crate::coordinator::sharing(&now)
                     ),
                 );
-                match &store {
-                    Some(store) => {
-                        crate::fetch::fetch(&name, &link, &start.peers, &now, store, &fetching)
-                    }
+                // Stored first: a fetch that fails looks at it, under the lock this one takes.
+                *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
+                match &fetcher {
+                    Some(fetcher) => crate::fetch::fetch(fetcher),
                     None if now.blobs.iter().any(|b| b.reader == name) => say(
                         &name,
                         "keeps no blobs, its start file naming no state directory: the blobs its \
@@ -727,7 +735,6 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     ),
                     None => {}
                 }
-                *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
                 match runners.as_mut() {
                     Some(runners) => runners.update(&now),
                     None if !now.work.is_empty() => say(

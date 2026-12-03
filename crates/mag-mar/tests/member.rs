@@ -3175,15 +3175,57 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
     give(&mut channel, &hash, b"8by");
     laptop.says("it gave 3 bytes, and the coordinator says the blob has 8");
     drop(channel);
-    // And again: given 8 bytes that are not the blob's, not kept either.
-    control
-        .send_word(&placed(vec![holding(&short, 8, "laptop")]))
-        .unwrap();
+    // Asked again with nothing more said by the coordinator: given 8 bytes that are not the
+    // blob's, not kept either.
     let (hash, mut channel) = asked(&link);
     assert_eq!(hash, short_hash);
     give(&mut channel, &hash, b"8 BYTES!");
     laptop.says("hash to");
     assert!(!laptop_state.join("blobs").join(&short_hash[7..]).exists());
+    drop(channel);
+    // And again: not given, as by a holder not yet told it may give it; then, asked once more,
+    // given, and kept.
+    let (hash, mut channel) = asked(&link);
+    assert_eq!(hash, short_hash);
+    let word = Fetch::NotGiven {
+        hash: hash.clone(),
+        reason: "not yet".into(),
+    };
+    channel.send_word(&word).unwrap();
+    laptop.says("not given: not yet");
+    drop(channel);
+    let (hash, mut channel) = asked(&link);
+    assert_eq!(hash, short_hash);
+    give(&mut channel, &hash, &short);
+    laptop.says(&format!(
+        "fetched {hash}, 8 bytes, for the job `two` from `workstation`"
+    ));
+    assert_eq!(
+        std::fs::read(laptop_state.join("blobs").join(&short_hash[7..])).unwrap(),
+        short
+    );
+    drop(channel);
+
+    // A blob the coordinator stops naming while it is asked for: not given, and not asked for
+    // again.
+    let gone = b"gone".to_vec();
+    let gone_hash = mag_mar::store::hash_of(&gone);
+    control
+        .send_word(&placed(vec![holding(&gone, 4, "laptop")]))
+        .unwrap();
+    let (hash, mut channel) = asked(&link);
+    assert_eq!(hash, gone_hash);
+    control.send_word(&placed(vec![])).unwrap();
+    // The fourth `Placed` it is told, before it hears the answer.
+    laptop.says_times("is told what is placed on it", 4);
+    let word = Fetch::NotGiven {
+        hash: hash.clone(),
+        reason: "no longer".into(),
+    };
+    channel.send_word(&word).unwrap();
+    laptop.says(&format!(
+        "stops fetching {gone_hash}: what is placed here no longer names it a reader of it"
+    ));
 }
 
 #[test]

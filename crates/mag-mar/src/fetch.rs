@@ -5,60 +5,78 @@
 //! file gives that member if it gives one, as the host wrote it, and otherwise where the
 //! coordinator announced it. On the channel it asks for each blob in turn (`mag_by::Fetch`), and
 //! keeps each it is given in its store once the bytes are checked against the hash. A blob it is
-//! not given, or that fails its check, is said, and asked for again when the coordinator next
-//! says what is placed here.
+//! not given, or that fails its check, is said, and asked for again after a wait that doubles from
+//! [`REDIAL_FIRST`] to [`REDIAL`], as the redial's does, for as long as what is placed here names
+//! it, whether or not the coordinator says so again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use mag_by::{Blob, Fetch, Holding, Peer};
 
-use crate::member::say;
+use crate::member::{REDIAL, REDIAL_FIRST, say};
 use crate::placed::Placed;
 use crate::store::Store;
 use crate::{Link, Receiver, Sender, TlsChannel, TlsLink};
 
-/// The blobs being fetched now, by hash, so that one is not fetched twice at once.
+/// The blobs being fetched now, by hash, so that one is not fetched twice at once. A hash stays in
+/// it from the moment a fetch takes it until that fetch has it kept, or finds under this lock that
+/// what is placed here no longer names it.
 pub(crate) type Fetching = Arc<Mutex<BTreeSet<String>>>;
 
-/// Fetches, each holder on a thread of its own, every blob `placed` names `name` a reader of that
-/// `store` does not hold and no fetch is getting already. `peers` are the start file's.
-pub(crate) fn fetch(
-    name: &str,
-    link: &Arc<TlsLink>,
-    peers: &[Peer],
-    placed: &Placed,
-    store: &Arc<Store>,
-    fetching: &Fetching,
-) {
+/// What a member's fetches share: who it is, its link and peers, what is placed on it now, its
+/// store, and the blobs being fetched.
+#[derive(Clone)]
+pub(crate) struct Fetcher {
+    pub(crate) name: String,
+    pub(crate) link: Arc<TlsLink>,
+    /// The start file's.
+    pub(crate) peers: Vec<Peer>,
+    /// What the coordinator said last is placed here: stored before [`fetch`] is called on it.
+    pub(crate) placed: Arc<Mutex<Placed>>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) fetching: Fetching,
+}
+
+/// Fetches, each holder on a thread of its own, every blob what is placed here now names this
+/// member a reader of, that its store does not hold and no fetch is getting already.
+pub(crate) fn fetch(fetcher: &Fetcher) {
+    let fetching = fetcher.fetching.clone();
+    let mut now = fetching.lock().unwrap_or_else(|e| e.into_inner());
+    start(fetcher, &mut now, REDIAL_FIRST);
+}
+
+/// Takes, under the lock on `now`, every blob the current `Placed` names this member a reader of
+/// that its store lacks and `now` does not hold, and starts a fetch for each job and holder. A
+/// fetch that fails waits `wait` before the blobs it did not get are looked at again.
+fn start(fetcher: &Fetcher, now: &mut BTreeSet<String>, wait: Duration) {
+    let placed = fetcher
+        .placed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let mut by_holder: BTreeMap<(String, String), Vec<Holding>> = BTreeMap::new();
-    {
-        let mut now = fetching.lock().unwrap_or_else(|e| e.into_inner());
-        for holding in placed.blobs.iter().filter(|b| b.reader == name) {
-            if store.path(&holding.hash).is_some() || !now.insert(holding.hash.clone()) {
-                continue;
-            }
-            by_holder
-                .entry((holding.job.clone(), holding.holder.clone()))
-                .or_default()
-                .push(holding.clone());
+    for holding in placed.blobs.iter().filter(|b| b.reader == fetcher.name) {
+        if fetcher.store.path(&holding.hash).is_some() || !now.insert(holding.hash.clone()) {
+            continue;
         }
+        by_holder
+            .entry((holding.job.clone(), holding.holder.clone()))
+            .or_default()
+            .push(holding.clone());
     }
     for ((job, holder), wanted) in by_holder {
-        let address = address(peers, placed, &holder);
-        let (name, link, store, fetching) = (
-            name.to_string(),
-            link.clone(),
-            store.clone(),
-            fetching.clone(),
-        );
+        let address = address(&fetcher.peers, &placed, &holder);
+        let fetcher = fetcher.clone();
         thread::spawn(move || {
+            let name = &fetcher.name;
             match address {
-                Some(address) => match link.open(&holder, &address, &job) {
-                    Ok(channel) => ask(&name, channel, &holder, &wanted, &store),
+                Some(address) => match fetcher.link.open(&holder, &address, &job) {
+                    Ok(channel) => ask(name, channel, &holder, &wanted, &fetcher.store),
                     Err(e) => say(
-                        &name,
+                        name,
                         format_args!(
                             "could not open the job `{job}`'s channel to `{holder}` at \
                              {address} to fetch {} blobs ({e})",
@@ -67,7 +85,7 @@ pub(crate) fn fetch(
                     ),
                 },
                 None => say(
-                    &name,
+                    name,
                     format_args!(
                         "has no address for `{holder}`, which holds {} blobs of the job `{job}` \
                          its parts read",
@@ -75,9 +93,34 @@ pub(crate) fn fetch(
                     ),
                 ),
             }
+            let lacking = wanted.iter().any(|h| fetcher.store.path(&h.hash).is_none());
+            if lacking {
+                // Held as being fetched while it waits, so that what the coordinator says
+                // meanwhile starts no second fetch of them.
+                thread::sleep(wait);
+            }
+            let fetching = fetcher.fetching.clone();
             let mut now = fetching.lock().unwrap_or_else(|e| e.into_inner());
             for holding in &wanted {
                 now.remove(&holding.hash);
+            }
+            if lacking {
+                // Under the same lock as a new `Placed`'s fetch takes, and that `Placed` is
+                // stored before it does: what it names is either taken here or there, never
+                // left by both.
+                start(&fetcher, &mut now, (wait * 2).min(REDIAL));
+                for holding in &wanted {
+                    let hash = &holding.hash;
+                    if fetcher.store.path(hash).is_none() && !now.contains(hash) {
+                        say(
+                            name,
+                            format_args!(
+                                "stops fetching {hash}: what is placed here no longer names \
+                                 it a reader of it"
+                            ),
+                        );
+                    }
+                }
             }
         });
     }
