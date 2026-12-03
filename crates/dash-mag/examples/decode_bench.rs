@@ -111,9 +111,11 @@ impl Linear {
 fn linear(seed: u64, shape: &[usize], scale: f32) -> Linear {
     let rank = lora_rank();
     let lora = (rank > 0).then(|| {
+        // In f32, as LoRA's factors are kept.
+        let f32 = |t: Tensor| t.as_dtype(DType::F32).unwrap();
         (
-            weight(seed << 32, &[shape[0], rank], scale),
-            weight((seed << 32) + 1, &[rank, shape[1]], 0.01),
+            f32(weight(seed << 32, &[shape[0], rank], scale)),
+            f32(weight((seed << 32) + 1, &[rank, shape[1]], 0.01)),
         )
     });
     Linear {
