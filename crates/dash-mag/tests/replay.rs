@@ -12,7 +12,7 @@ mod common;
 use common::tensor;
 use dash_mag::ops::GatedDeltaStepOptions;
 use dash_mag::ops::{self, Activation, AttentionOptions, CausalConv1dStepOptions};
-use dash_mag::step::{StepOptions, Stepper};
+use dash_mag::step::{State, StepOptions, Stepper};
 use dash_mag::{DType, Result, Tensor};
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
@@ -183,18 +183,30 @@ fn run(
     rows: usize,
     steps: usize,
 ) -> Vec<Vec<Vec<u8>>> {
-    let mut state = start(rows);
+    let mut state = State::new(start(rows));
     let mut seen = Vec::new();
     let mut stepper = stepper;
     for i in 0..steps {
         if i == 2 || i == 3 {
-            state[0] = tokens(rows, i as i32);
+            state.set(0, tokens(rows, i as i32));
         }
         state = match stepper.as_deref_mut() {
-            Some(stepper) => stepper.step(state, |s| weights.step(s)).unwrap(),
-            None => weights.step(state).unwrap(),
+            Some(stepper) => {
+                let state = stepper.step(state, |s| weights.step(s)).unwrap();
+                // A new state is copied in whole, the tokens set by the caller alone, and a
+                // state handed back as it was returned not at all.
+                let copied = match i {
+                    _ if !stepper.replays() => 0,
+                    0 => 7,
+                    2 | 3 => 1,
+                    _ => 0,
+                };
+                assert_eq!(stepper.copied(), copied, "step {i}");
+                state
+            }
+            None => State::new(weights.step(state.into_tensors()).unwrap()),
         };
-        seen.push(bytes(&state));
+        seen.push(bytes(state.tensors()));
     }
     seen
 }
@@ -232,7 +244,7 @@ fn without_replay_every_step_calls_the_function() {
     let calls = Cell::new(0);
     let mut stepper = Stepper::new(StepOptions::default());
     assert!(!stepper.replays());
-    let mut state = start(3);
+    let mut state = State::new(start(3));
     for _ in 0..4 {
         state = stepper
             .step(state, |s| {
@@ -251,7 +263,7 @@ fn a_replay_calls_the_function_only_to_record() {
     let weights = Weights::new();
     let calls = Cell::new(0);
     let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
-    let mut state = start(3);
+    let mut state = State::new(start(3));
     for _ in 0..6 {
         state = stepper
             .step(state, |s| {
@@ -273,7 +285,9 @@ fn a_state_tensor_still_held_is_not_written_over() {
     if !stepper.replays() {
         return;
     }
-    let state = stepper.step(start(3), |s| weights.step(s)).unwrap();
+    let state = stepper
+        .step(State::new(start(3)), |s| weights.step(s))
+        .unwrap();
     let kept = state[0].clone();
     let before = kept.to_i32().unwrap();
     let why = stepper
@@ -298,7 +312,7 @@ fn a_state_of_another_shape_is_refused() {
         return;
     }
     let why = stepper
-        .step(start(3), |s| {
+        .step(State::new(start(3)), |s| {
             let mut next = weights.step(s)?;
             next[6] = next[6].slice(-1, 0..VOCAB - 1)?;
             Ok(next)
@@ -326,10 +340,10 @@ fn a_state_returned_unchanged_stays_as_it_was() {
     };
     let first = start(3);
     let want = bytes(&first[4..6]);
-    let mut state = first;
+    let mut state = State::new(first);
     for _ in 0..3 {
         state = stepper.step(state, frozen).unwrap();
-        assert_eq!(bytes(&state[4..6]), want);
+        assert_eq!(bytes(&state.tensors()[4..6]), want);
     }
 }
 
@@ -342,7 +356,118 @@ fn a_first_state_the_caller_keeps_is_left_as_it_was() {
     let kept = first.clone();
     let want = bytes(&kept);
     let direct = weights.step(start(3)).unwrap();
-    let replayed = stepper.step(first, |s| weights.step(s)).unwrap();
-    assert_eq!(bytes(&replayed), bytes(&direct));
+    let replayed = stepper
+        .step(State::new(first), |s| weights.step(s))
+        .unwrap();
+    assert_eq!(bytes(replayed.tensors()), bytes(&direct));
     assert_eq!(bytes(&kept), want, "the state the caller kept changed");
+}
+
+/// A square matrix and its step: transposed, or transposed and one added.
+fn square() -> Tensor {
+    let values: Vec<f32> = (0..16).map(|v| v as f32).collect();
+    Tensor::from_f32(&values, &[4, 4]).unwrap()
+}
+
+fn turned(s: Vec<Tensor>, plus: bool) -> Result<Vec<Tensor>> {
+    let t = s[0].t()?;
+    Ok(vec![match plus {
+        true => t.add(&Tensor::from_f32(&[1.0], &[1])?)?,
+        false => t,
+    }])
+}
+
+#[test]
+fn a_view_of_the_state_returned_is_written_back_as_a_view() {
+    let _alone = alone();
+    for plus in [false, true] {
+        if cfg!(feature = "fusion") && !plus {
+            // The view returned as it is: fusion does not see it share the state's buffer, a
+            // rule of `step` with fusion.
+            continue;
+        }
+        let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
+        let mut direct = vec![square()];
+        let mut replayed = State::new(vec![square()]);
+        for step in 0..6 {
+            direct = turned(direct, plus).unwrap();
+            replayed = stepper.step(replayed, |s| turned(s, plus)).unwrap();
+            let got = bytes(replayed.tensors());
+            assert_eq!(got, bytes(&direct), "plus {plus}, step {step}");
+        }
+    }
+}
+
+#[test]
+fn a_view_of_a_replayed_state_handed_back_is_read_as_the_view() {
+    let _alone = alone();
+    let plus = |s: Vec<Tensor>| Ok(vec![s[0].add(&Tensor::from_f32(&[1.0], &[1])?)?]);
+    let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
+    let mut direct = vec![square()];
+    let mut replayed = State::new(vec![square()]);
+    for step in 0..6 {
+        direct = plus(vec![direct[0].t().unwrap()]).unwrap();
+        // The view put in place of the tensor it is a view of.
+        let turned = replayed[0].t().unwrap();
+        replayed.set(0, turned);
+        replayed = stepper.step(replayed, plus).unwrap();
+        assert_eq!(bytes(replayed.tensors()), bytes(&direct), "step {step}");
+    }
+}
+
+#[test]
+fn states_returned_swapped_are_swapped() {
+    let _alone = alone();
+    let swap = |s: Vec<Tensor>| -> Result<Vec<Tensor>> {
+        let one = Tensor::from_f32(&[1.0], &[1])?;
+        Ok(vec![s[1].add(&one)?, s[0].clone()])
+    };
+    let pair = || vec![square(), square().t().unwrap()];
+    let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
+    let mut direct = pair();
+    let mut replayed = State::new(pair());
+    for step in 0..5 {
+        direct = swap(direct).unwrap();
+        replayed = stepper.step(replayed, swap).unwrap();
+        assert_eq!(bytes(replayed.tensors()), bytes(&direct), "step {step}");
+    }
+    // And handed back swapped by the caller, to the same recording.
+    drop(replayed);
+    let mut caller = State::new(pair());
+    let mut direct = pair();
+    for step in 0..5 {
+        direct = swap(vec![direct[1].clone(), direct[0].clone()]).unwrap();
+        let (a, b) = (caller[0].clone(), caller[1].clone());
+        caller.set(0, b);
+        caller.set(1, a);
+        caller = stepper.step(caller, swap).unwrap();
+        assert_eq!(
+            bytes(caller.tensors()),
+            bytes(&direct),
+            "swapped, step {step}"
+        );
+    }
+}
+
+#[test]
+fn a_step_that_panics_while_recorded_leaves_the_device_working() {
+    let _alone = alone();
+    let weights = Weights::new();
+    let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
+    let calls = Cell::new(0);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stepper.step(State::new(start(3)), |s| {
+            calls.set(calls.get() + 1);
+            // The fourth call is the recorded one, after three warm-ups.
+            assert!(calls.get() < 4, "f fails while recorded");
+            weights.step(s)
+        })
+    }));
+    assert_eq!(panicked.is_err(), stepper.replays());
+    let direct = weights.step(start(3)).unwrap();
+    let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
+    let replayed = stepper
+        .step(State::new(start(3)), |s| weights.step(s))
+        .unwrap();
+    assert_eq!(bytes(replayed.tensors()), bytes(&direct));
 }

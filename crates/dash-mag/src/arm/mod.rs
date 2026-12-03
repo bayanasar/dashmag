@@ -367,6 +367,8 @@ pub(crate) trait Arm {
         crate::refuse("record: this side does not record")
     }
     /// Whether nothing but `a` holds its buffer, so that a write into it changes no other array.
+    /// On Burn with fusion, a view of the buffer made by another operation (a transpose) is an
+    /// array of its own, and not counted.
     fn unique(_: &Self::Array) -> bool {
         false
     }

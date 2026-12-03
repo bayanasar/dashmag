@@ -9,13 +9,13 @@
 //! that decodes on a host which cannot keep up with the device sets it, from its own
 //! configuration.
 //!
-//! [`Stepper::step`] takes the step's state, the tensors one step reads and the next one reads
-//! again, and a function `f` from that state to the next one, tensor for tensor of the same shapes
-//! and dtypes. Without replay it is `f(state)`, the same call as without a [`Stepper`]. With
-//! replay, on CUDA and ROCm, the first step of a set of shapes and dtypes runs `f` to warm the
-//! device up, records it, and replays it; every later step of those shapes replays it, and `f` is
-//! not called. A new set of shapes (another number of rows, a grown cache) records again. Flex
-//! and MLX record nothing, and run `f` every step with or without replay.
+//! [`Stepper::step`] takes the step's [`State`], the tensors one step reads and the next one
+//! reads again, and a function `f` from those tensors to the next ones, tensor for tensor of the
+//! same shapes and dtypes. Without replay it is `f(state)`, the same call as without a
+//! [`Stepper`]. With replay, on CUDA and ROCm, the first step of a set of shapes and dtypes runs
+//! `f` to warm the device up, records it, and replays it; every later step of those shapes
+//! replays it, and `f` is not called. A new set of shapes (another number of rows, a grown cache)
+//! records again. Flex and MLX record nothing, and run `f` every step with or without replay.
 //!
 //! What replay asks of `f`, each the cost of skipping it:
 //!
@@ -26,18 +26,28 @@
 //!   returns.
 //! - **The same tensors besides the state.** The weights `f` reads are recorded by their buffers:
 //!   after changing one, call [`Stepper::reset`], or the replays keep reading the old values.
+//! - **Nothing kept.** A tensor `f` makes and keeps somewhere besides its result lives in a
+//!   buffer every replay writes again: it reads as the last replay left it, and a read of it
+//!   while a replay runs, from another thread, reads it half written.
 //! - **No reads to the host inside `f`**: a recording cannot wait for one, and refuses it.
 //! - **Nothing else on the device while a step records**, the first step of each set of shapes:
 //!   CubeCL records in CUDA's global capture mode, in which a read or a wait on the device from
 //!   another thread fails, and the recording with it.
+//! - **With fusion, no view of the state returned as it** (a transposed square matrix, a
+//!   permutation of axes of one length): fusion gives a view an identity of its own, so it is not
+//!   seen to share its source's buffer, and the write back goes wrong. Without fusion such a view
+//!   is seen and copied.
 //!
 //! The state a replay returns lives in the recording's own buffers, which the next replay writes
 //! over. Hand it back to the next step, read from it, or copy what is kept: a tensor of it still
 //! held elsewhere when the next step comes makes that step refuse, rather than change it under
-//! its holder.
+//! its holder. A tensor put into the state with [`State::set`], and every tensor of a state the
+//! recording did not return, is copied into the recording's buffers before the replay.
 
 use crate::arm::{Arm, Selected};
 use crate::{DType, Result, Tensor, refuse};
+use std::ops::Index;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// How [`Stepper::step`] runs a step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +61,70 @@ impl StepOptions {
     /// The options with replay on or off.
     pub fn with_replay(self, replay: bool) -> Self {
         Self { replay }
+    }
+}
+
+/// The tensors one step reads and the next one reads again (see the [module](self)).
+///
+/// A state a replay returned knows the recording whose buffers its tensors are, so that handing
+/// it back costs nothing; [`State::set`] replaces a tensor of it, which the next step copies in.
+#[derive(Clone, Debug)]
+pub struct State {
+    tensors: Vec<Tensor>,
+    /// The stepper and the recording that returned the tensors, when one did.
+    from: Option<(u64, u64)>,
+    /// Which tensors were set since.
+    set: Vec<bool>,
+}
+
+impl State {
+    pub fn new(tensors: Vec<Tensor>) -> Self {
+        let set = vec![true; tensors.len()];
+        Self {
+            tensors,
+            from: None,
+            set,
+        }
+    }
+
+    pub fn tensors(&self) -> &[Tensor] {
+        &self.tensors
+    }
+
+    pub fn len(&self) -> usize {
+        self.tensors.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tensors.is_empty()
+    }
+
+    /// Puts `t` in place of tensor `i`.
+    ///
+    /// # Panics
+    ///
+    /// When there is no tensor `i`.
+    pub fn set(&mut self, i: usize, t: Tensor) {
+        self.tensors[i] = t;
+        self.set[i] = true;
+    }
+
+    pub fn into_tensors(self) -> Vec<Tensor> {
+        self.tensors
+    }
+}
+
+impl From<Vec<Tensor>> for State {
+    fn from(tensors: Vec<Tensor>) -> Self {
+        Self::new(tensors)
+    }
+}
+
+impl Index<usize> for State {
+    type Output = Tensor;
+
+    fn index(&self, i: usize) -> &Tensor {
+        &self.tensors[i]
     }
 }
 
@@ -69,6 +143,8 @@ fn key_of(state: &[Tensor]) -> Key {
 /// A recorded step: the graph, and the buffers its state is read from and written back to.
 struct Recorded {
     key: Key,
+    /// Which of the stepper's recordings it is, for [`State`]'s `from`.
+    serial: u64,
     recording: <Selected as Arm>::Recording,
     slots: Vec<Tensor>,
 }
@@ -76,14 +152,21 @@ struct Recorded {
 /// Runs a step: directly, or replayed from a recording (see the [module](self)).
 pub struct Stepper {
     options: StepOptions,
+    id: u64,
+    serials: u64,
     recorded: Vec<Recorded>,
+    copied: usize,
 }
 
 impl Stepper {
     pub fn new(options: StepOptions) -> Self {
+        static IDS: AtomicU64 = AtomicU64::new(0);
         Self {
             options,
+            id: IDS.fetch_add(1, Ordering::Relaxed),
+            serials: 0,
             recorded: Vec::new(),
+            copied: 0,
         }
     }
 
@@ -101,6 +184,13 @@ impl Stepper {
         self.recorded.len()
     }
 
+    /// How many tensors of its state the last step copied into a recording's buffers: those set
+    /// since the replay that returned them, or all of a state no replay returned. A state handed
+    /// back as the replay returned it copies none.
+    pub fn copied(&self) -> usize {
+        self.copied
+    }
+
     /// Drops every recording, and the memory each holds: after a change to a tensor the step
     /// reads besides its state, a weight above all.
     pub fn reset(&mut self) {
@@ -108,26 +198,25 @@ impl Stepper {
     }
 
     /// The state after one step of `f` from `state` (see the [module](self)).
-    pub fn step<F>(&mut self, state: Vec<Tensor>, mut f: F) -> Result<Vec<Tensor>>
+    pub fn step<F>(&mut self, state: State, mut f: F) -> Result<State>
     where
         F: FnMut(Vec<Tensor>) -> Result<Vec<Tensor>>,
     {
+        self.copied = 0;
         if !self.replays() {
-            return f(state);
+            return f(state.tensors).map(State::new);
         }
-        let key = key_of(&state);
+        let key = key_of(&state.tensors);
         let at = match self.recorded.iter().position(|r| r.key == key) {
             Some(at) => {
                 let recorded = &mut self.recorded[at];
+                let returned = state.from == Some((self.id, recorded.serial));
                 let slots = std::mem::take(&mut recorded.slots);
-                let brought = slots
-                    .into_iter()
-                    .zip(state)
-                    .enumerate()
-                    .map(|(i, (slot, given))| bring(i, slot, given))
-                    .collect::<Result<Vec<_>>>();
-                match brought {
-                    Ok(slots) => recorded.slots = slots,
+                match bring(slots, state, returned) {
+                    Ok((slots, copied)) => {
+                        recorded.slots = slots;
+                        self.copied = copied;
+                    }
                     Err(why) => {
                         // The recording's buffers went with the refusal: record again next time.
                         self.recorded.remove(at);
@@ -137,39 +226,64 @@ impl Stepper {
                 at
             }
             None => {
-                self.recorded.push(record(key, state, &mut f)?);
+                self.serials += 1;
+                self.copied = state.len();
+                let recorded = record(key, self.serials, state.tensors, &mut f)?;
+                self.recorded.push(recorded);
                 self.recorded.len() - 1
             }
         };
         let recorded = &self.recorded[at];
         // SAFETY: the buffers the recording reads and writes are alive: the state's are in
         // `slots`, held here, and every other one it touched is kept by the recording's guard on
-        // its pages, which nothing new is carved from while it lives. Everything on this thread
-        // runs on the one stream the recording replays on, in order.
+        // its pages, which nothing new is carved from while it lives. Nothing else writes the
+        // slots, held only here; the other buffers are the recording's own unless `f` kept a
+        // tensor it made, which the module's rules forbid, and which costs that tensor's values,
+        // not the host's memory, since the device writes only its own buffers. Everything on
+        // this thread runs on the one stream the recording replays on, in order.
         unsafe { Selected::replay(&recorded.recording)? };
-        Ok(recorded.slots.clone())
+        let set = vec![false; recorded.slots.len()];
+        Ok(State {
+            tensors: recorded.slots.clone(),
+            from: Some((self.id, recorded.serial)),
+            set,
+        })
     }
 }
 
-/// `given`, the state's tensor `i`, in the recording's buffer `slot`: nothing to do when it is
-/// that buffer, as when the last step's state comes back, and written into it otherwise.
-fn bring(i: usize, slot: Tensor, given: Tensor) -> Result<Tensor> {
-    if Selected::unique(&slot.0) {
-        // Not the slot, nor anything else holding it: a new value.
-        return Ok(Tensor(Selected::assign(slot.0, &given.0)?));
+/// `state` in the recording's buffers `slots`: a tensor the recording returned, and not set
+/// since, is its slot, and is let go; any other is copied, then written into its slot.
+fn bring(slots: Vec<Tensor>, state: State, returned: bool) -> Result<(Vec<Tensor>, usize)> {
+    // Copies first: a tensor set may be a view of any slot, read before the slots are written.
+    let values = state
+        .tensors
+        .into_iter()
+        .zip(&state.set)
+        .map(|(given, &set)| match returned && !set {
+            true => Ok(None),
+            false => Ok(Some(Tensor(Selected::copy(&given.0)?))),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let copied = values.iter().flatten().count();
+    if let Some(i) = slots.iter().position(|slot| !Selected::unique(&slot.0)) {
+        return refuse(format!(
+            "step: state {i}, which the last replay returned, is still held elsewhere, and this \
+             replay would write over it; copy what is kept"
+        ));
     }
-    drop(given);
-    if Selected::unique(&slot.0) {
-        return Ok(slot);
-    }
-    refuse(format!(
-        "step: state {i}, which the last replay returned, is still held elsewhere, and this \
-         replay would write over it; copy what is kept"
-    ))
+    let slots = slots
+        .into_iter()
+        .zip(values)
+        .map(|(slot, value)| match value {
+            Some(value) => Ok(Tensor(Selected::assign(slot.0, &value.0)?)),
+            None => Ok(slot),
+        })
+        .collect::<Result<_>>()?;
+    Ok((slots, copied))
 }
 
 /// `slots` after `f` gave `out` from them: each written over by its successor, in its own
-/// buffer, unless it is its own successor. What the recording writes back.
+/// buffer. What the recording writes back.
 fn write_back(slots: Vec<Tensor>, out: Vec<Tensor>) -> Result<Vec<Tensor>> {
     if out.len() != slots.len() {
         return refuse(format!(
@@ -189,45 +303,66 @@ fn write_back(slots: Vec<Tensor>, out: Vec<Tensor>) -> Result<Vec<Tensor>> {
             ));
         }
     }
-    let mut out: Vec<Option<Tensor>> = out.into_iter().map(Some).collect();
-    for (i, slot) in slots.iter().enumerate() {
-        if !Selected::unique(&slot.0) {
-            // Something still holds the slot: `f` returned it as it was, or kept it.
-            out[i] = None;
-            if !Selected::unique(&slot.0) {
-                return refuse(format!(
-                    "step: f kept state {i}, or returned it as another; return a copy"
-                ));
+    // A successor that shares a slot's buffer (the state returned as it was, a view of it, or
+    // another state's slot) is copied out of it first, its own slot's or, when slots are still
+    // held after that, every one.
+    let mut out: Vec<(Tensor, bool)> = out.into_iter().map(|t| (t, false)).collect();
+    for all in [false, true] {
+        for (slot, (next, copied)) in slots.iter().zip(&mut out) {
+            if !*copied && (all || !Selected::unique(&slot.0)) {
+                *next = Tensor(Selected::copy(&next.0)?);
+                *copied = true;
             }
         }
+        if slots.iter().all(|slot| Selected::unique(&slot.0)) {
+            break;
+        }
+    }
+    if let Some(i) = slots.iter().position(|slot| !Selected::unique(&slot.0)) {
+        return refuse(format!(
+            "step: f kept state {i}; return a copy, or nothing of it"
+        ));
     }
     slots
         .into_iter()
         .zip(out)
-        .map(|(slot, next)| match next {
-            Some(next) => Ok(Tensor(Selected::assign(slot.0, &next.0)?)),
-            None => Ok(slot),
-        })
+        .map(|(slot, (next, _))| Ok(Tensor(Selected::assign(slot.0, &next.0)?)))
         .collect()
 }
 
-/// The buffer the recording keeps tensor `t` of the state in: `t`'s own when nothing else holds
-/// it, a copy otherwise.
-fn adopt(t: Tensor) -> Result<Tensor> {
-    match Selected::unique(&t.0) {
-        true => Ok(t),
-        false => Ok(Tensor(Selected::copy(&t.0)?)),
+/// Ends a recording when dropped before [`Capturing::end`], as when `f` panics: else the device
+/// would go on recording whatever comes next.
+struct Capturing(bool);
+
+impl Capturing {
+    fn end(mut self) -> Result<<Selected as Arm>::Recording> {
+        self.0 = false;
+        Selected::record_end()
+    }
+}
+
+impl Drop for Capturing {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = Selected::record_end();
+        }
     }
 }
 
 /// `f` recorded from `state`: warmed up on copies, then recorded on buffers of the recording's
-/// own, which hold `state` until the first replay.
-fn record<F>(key: Key, state: Vec<Tensor>, f: &mut F) -> Result<Recorded>
+/// own, copies of `state`, which hold the state until the first replay.
+fn record<F>(key: Key, serial: u64, state: Vec<Tensor>, f: &mut F) -> Result<Recorded>
 where
     F: FnMut(Vec<Tensor>) -> Result<Vec<Tensor>>,
 {
     Selected::record_prepare()?;
-    let slots = state.into_iter().map(adopt).collect::<Result<Vec<_>>>()?;
+    // Copies, even of a tensor nothing else seems to hold: with fusion, a view of another
+    // tensor's buffer is not seen to share it, and the recording writes its slots.
+    let slots = state
+        .iter()
+        .map(|t| Ok(Tensor(Selected::copy(&t.0)?)))
+        .collect::<Result<Vec<_>>>()?;
+    drop(state);
     // Each warm-up run does what the recording will, on buffers of its own: `f` from tensors
     // that are also held here, then the write back.
     for _ in 0..WARMUPS {
@@ -241,12 +376,13 @@ where
         drop(scratch);
     }
     Selected::record_begin()?;
+    let capturing = Capturing(true);
     let written = f(slots.clone()).and_then(|out| write_back(slots, out));
-    // The recording ends whatever `f` did, or the device keeps recording.
-    let recording = Selected::record_end();
+    let recording = capturing.end();
     let slots = written?;
     Ok(Recorded {
         key,
+        serial,
         recording: recording?,
         slots,
     })
