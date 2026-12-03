@@ -808,11 +808,13 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                     job,
                     submission,
                     part,
+                    places,
                     ..
                 } = &word
                 {
                     let now = placed.lock().unwrap_or_else(|e| e.into_inner());
                     if now.submission(job) == Some(*submission)
+                        && now.arrangement(job).is_some_and(|a| a.places == *places)
                         && now.runs(job, part) == Some(name.as_str())
                     {
                         failures.push((word.clone(), placing(&now, job)));

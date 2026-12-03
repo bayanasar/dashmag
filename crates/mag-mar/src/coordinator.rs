@@ -1905,8 +1905,9 @@ impl Keeper {
             );
             return Ok(());
         }
-        // Nor from a runner of a placing since changed, which its member may say late, nor at an
-        // item whose results are all in, from elsewhere since.
+        // Nor from a runner of a placing since changed, which its member may say late. One of the
+        // placing now is taken even at an item whose result came in from elsewhere since: its
+        // runner has stopped, and nothing would start it again.
         let placed_now = self
             .pool
             .describe()
@@ -1920,18 +1921,6 @@ impl Keeper {
                 format_args!(
                     "`{who}` says the part `{part}` of `{job}` failed ({reason}), as it was placed \
                      before: nothing changes"
-                ),
-            );
-            return Ok(());
-        }
-        if let Some(i) = item
-            && self.item_done(job, i)
-        {
-            say(
-                &self.name,
-                format_args!(
-                    "`{who}` says the part `{part}` of `{job}` failed at item {i} ({reason}), and \
-                     its results are in: nothing changes"
                 ),
             );
             return Ok(());
@@ -1962,19 +1951,6 @@ impl Keeper {
         self.finished += 1;
         self.data.remove(job);
         Ok(())
-    }
-
-    /// Whether every result of `job`'s item `item` is in.
-    fn item_done(&self, job: &str, item: u64) -> bool {
-        let (Some(run), Some(graph)) = (
-            self.runs.get(job),
-            self.data.get(job).and_then(|d| d.graph.as_ref()),
-        ) else {
-            return false;
-        };
-        result_parts(graph)
-            .into_iter()
-            .all(|part| run.results.contains_key(&(part, item)))
     }
 
     /// The member the part `part` of `job` runs on now, as the pool places it: the member of its
@@ -3996,7 +3972,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_of_another_submission_member_or_placing_or_at_an_item_done_ends_nothing() {
+    fn a_failure_of_another_submission_member_or_placing_ends_nothing() {
         let temp = Temp::new("failed-earlier");
         let path = temp.0.join("ledger.jsonl");
         let path = path.to_str().unwrap();
@@ -4083,10 +4059,6 @@ mod tests {
         let fail = |keeper: &mut Keeper, who: &str, submission| {
             fail_at(keeper, said(who, submission, &now, 0))
         };
-        // At an item whose results are in, from elsewhere since: nothing changes.
-        fail_at(&mut keeper, said("laptop", 0, &now, 1));
-        assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
-        assert_eq!(keeper.pool.ledger().entries.len(), 1);
         // From a runner of another placing, said late: the same.
         let before = vec![mag_by::Place::Waiting; now.len()];
         fail_at(&mut keeper, said("laptop", 0, &before, 0));
@@ -4100,8 +4072,9 @@ mod tests {
         fail(&mut keeper, "server", 0);
         assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
         assert_eq!(keeper.pool.ledger().entries.len(), 1);
-        // For this one, by the member it runs on: it ends, failed.
-        fail(&mut keeper, "laptop", 0);
+        // For this one, by the member it runs on, of the placing now: it ends, failed, even at an
+        // item whose result came in from elsewhere, as its runner has stopped.
+        fail_at(&mut keeper, said("laptop", 0, &now, 1));
         assert!(!keeper.runs.contains_key("tally"));
         assert!(keeper.done["tally"].failed.is_some());
         assert!(keeper.pool.arrangement("tally").is_none());

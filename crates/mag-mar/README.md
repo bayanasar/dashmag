@@ -96,8 +96,8 @@ it is no longer placed. A part that fails, its unit not made or refusing a step,
 what its edges carry (a shape that does not fill its bytes among them), or an item it reads
 unreadable, stops its runner, and its member says so (`Control::Failed`), and again after each join, once
 told what is placed on it, while the job is placed as it was. Taken only from the member the part
-runs on now, of a runner started on the job's arrangement now (the word says it), and at an item
-whose results are not all in, the job ends as failed, `Change::Failed` with the part, the item, the member
+runs on now, and of a runner started on the job's arrangement now (the word says it), the job ends as
+failed, `Change::Failed` with the part, the item, the member
 and why, its devices free and its results counted so far kept. `status` names it failed with the
 reason, `door result` refuses it with the reason (`DoorRefusal::Failed`), and nothing of it runs
 again unless it is submitted again. A coordinator that takes up the ledger counts the results in it: a job
