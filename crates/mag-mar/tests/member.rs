@@ -10,14 +10,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mag_by::{
     Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
     DeviceKind, DoorAnswer, DoorRefusal, Dtype, Event, Fetch, Holding, InputItems, Ledger, Member,
-    Offer, Peer, Place, Record, Start, Tolerance, Trust,
+    Offer, Peer, Place, Record, Start, Taken, Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
 use mag_mar::{ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
@@ -4263,6 +4263,81 @@ fn a_part_placed_again_runs_only_the_items_without_a_result_and_each_counts_once
         "{:#?}",
         coordinating.said
     );
+}
+
+/// The next channel `link` takes from one of `from`, within 20 s; the test fails if none comes.
+fn accept_within(link: &Arc<TlsLink>, from: &'static [&'static str]) -> mag_mar::TlsChannel {
+    let (tx, rx) = mpsc::channel();
+    let link = link.clone();
+    thread::spawn(move || {
+        let _ = tx.send(link.accept(from));
+    });
+    rx.recv_timeout(Duration::from_secs(20))
+        .expect("no channel came within 20 s")
+        .unwrap()
+}
+
+#[test]
+fn a_tensor_its_receiver_refuses_is_held_and_sent_again_and_its_result_counts_once() {
+    let pool = Pool::new("sent-again");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    // A stand-in server, which the test speaks for: it refuses the first tensor the laptop
+    // sends, as a member not yet told what is placed on it does, and takes what comes again.
+    let on_server = pool.credentials("server");
+    let answering = Arc::new(TlsLink::bind(on_server.clone(), "127.0.0.1:0").unwrap());
+    let port = answering.local_addr().unwrap().port();
+    let mut control = join_on(
+        on_server.clone(),
+        &at,
+        &join_with("server", Trust::Owner, 16 << 30, Some(port)),
+    );
+    let items = numbered_items(&pool, 2);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    assert_eq!(
+        placed_of(control.recv_word::<Control>().unwrap()).work[0].pending,
+        [0, 1]
+    );
+    // Item 0's, read and refused: its channel closed, as the receiver closes it on a refusal.
+    let mut first = accept_within(&answering, &["laptop"]);
+    assert_eq!(first.recv_tensor().unwrap().step, 0);
+    first.read_body(&mut [0; 4096]).unwrap();
+    first.close().unwrap();
+    laptop.says("which it did not say it took before the channel ended");
+    // Sent again on a new channel, item 0 first, and each taken.
+    let mut again = accept_within(&answering, &["laptop"]);
+    for item in 0..2u64 {
+        assert_eq!(again.recv_tensor().unwrap().step, item);
+        let mut body = [0; 4096];
+        again.read_body(&mut body).unwrap();
+        assert_eq!(&body[..4], ((item + 1) as f32).to_le_bytes());
+        again.send_word(&Taken { tensors: item + 1 }).unwrap();
+    }
+    // As `sum`, each item's result to the coordinator: each counted once, and the job done.
+    let mut to_coordinator = open_on(on_server, &at, "two");
+    for item in 0..2u64 {
+        let result = mag_by::Tensor {
+            from: "sum".into(),
+            to: None,
+            step: item,
+            dtype: Dtype::F32,
+            shape: vec![],
+            bytes: 4,
+        };
+        let sum = 1024.0 * (item + 1) as f32;
+        to_coordinator
+            .send_tensor(&result, &sum.to_le_bytes())
+            .unwrap();
+    }
+    coordinating.says("takes the result of `sum` for item 1 of `two` from `server`: 2 of 2");
+    coordinating.says("`two` is done, its 2 results in");
 }
 
 #[test]

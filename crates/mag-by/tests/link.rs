@@ -2,7 +2,7 @@
 
 use mag_by::{
     Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Fetch, Graph, Holding,
-    InputItems, ItemsHeld, Member, Offer, Open, Place, Refusal, Tensor, Tolerance, Trust,
+    InputItems, ItemsHeld, Member, Offer, Open, Place, Refusal, Taken, Tensor, Tolerance, Trust,
     WIRE_VERSION, Work, WorkTold,
 };
 use serde_json::{Value, json};
@@ -219,6 +219,21 @@ fn a_reader_asks_a_holder_for_a_blob_and_is_given_it_or_told_why_not() {
     ] {
         assert!(
             serde_json::from_value::<Fetch>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn a_receiver_says_how_many_tensors_it_has_taken_on_a_channel() {
+    round_trip(&Taken { tensors: 3 }, json!({ "tensors": 3 }));
+    for bad in [
+        json!({}),
+        json!({ "tensors": -1 }),
+        json!({ "tensors": 3, "job": "two" }),
+    ] {
+        assert!(
+            serde_json::from_value::<Taken>(bad.clone()).is_err(),
             "{bad}"
         );
     }

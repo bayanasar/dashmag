@@ -13,8 +13,9 @@
 //! On a channel taken ([`answer`]) the member that opened it asks for blobs this member holds for
 //! it, each given only as [`Placed::may_give`] allows, or sends what an edge of the job carries to
 //! a part placed here, or a result to the coordinator, each taken only as [`Placed::may_receive`]
-//! allows. Whatever is not allowed closes the channel. A refused channel the dialling end finds cut
-//! short.
+//! allows, and answers each tensor taken with the count taken so far (`mag_by::Taken`). Whatever
+//! is not allowed closes the channel. A refused channel the dialling end finds cut short, and it
+//! sends again what was not counted ([`crate::outbox`]).
 //!
 //! A member sends what an edge carries only to a member announced at the edge's level or above
 //! ([`Placed::may_send`]), as a holder gives a blob only to a reader announced at the blob's: both
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use mag_by::{
     Announced, Arrangement, Blob, CONTROL, Control, Description, DeviceId, Edge, Fetch, Holding,
-    ItemsHeld, Place, Tensor, Trust, Work, WorkTold,
+    ItemsHeld, Place, Taken, Tensor, Trust, Work, WorkTold,
 };
 
 use crate::member::say;
@@ -380,6 +381,32 @@ impl Placed {
         job: &str,
         edge: usize,
     ) -> Result<&'a str, String> {
+        let to = self.goes_to(coordinator, job, edge)?;
+        if to == me {
+            return Ok(to);
+        }
+        let work = self
+            .work(job)
+            .ok_or_else(|| format!("the job `{job}` has no work here"))?;
+        let keep = work
+            .graph
+            .keeps()
+            .map_err(|e| format!("the graph of `{job}` is refused: {e}"))?
+            .edges[edge];
+        self.trusted(to, keep, "the edge's")?;
+        Ok(to)
+    }
+
+    /// The member what the edge `edge` of `job` carries goes to, whoever sends it: the member that
+    /// runs the part it enters, or for a result `coordinator`. Or why it goes to none: the job has
+    /// no work here, no such edge, or its part waits. Whether it may be sent there is
+    /// [`Placed::may_send`]'s.
+    pub fn goes_to<'a>(
+        &'a self,
+        coordinator: &'a str,
+        job: &str,
+        edge: usize,
+    ) -> Result<&'a str, String> {
         let work = self
             .work(job)
             .ok_or_else(|| format!("the job `{job}` has no work here"))?;
@@ -388,22 +415,12 @@ impl Placed {
             .edges
             .get(edge)
             .ok_or_else(|| format!("the job `{job}` has no edge {edge}"))?;
-        let to = match &e.to {
+        match &e.to {
             Some(part) => self
                 .runs(job, part)
-                .ok_or_else(|| format!("the part `{part}` of `{job}` waits"))?,
-            None => coordinator,
-        };
-        if to == me {
-            return Ok(to);
+                .ok_or_else(|| format!("the part `{part}` of `{job}` waits")),
+            None => Ok(coordinator),
         }
-        let keep = work
-            .graph
-            .keeps()
-            .map_err(|e| format!("the graph of `{job}` is refused: {e}"))?
-            .edges[edge];
-        self.trusted(to, keep, "the edge's")?;
-        Ok(to)
     }
 
     /// Whether `me` takes `tensor` from `peer` on the job `job`'s channel: it is what an edge of
@@ -611,8 +628,9 @@ pub(crate) fn answer(
 
 /// Serves a job's channel another member opened, until it closes it: gives each blob it asks for
 /// as `placed` allows when it is asked ([`Placed::may_give`]), and takes each tensor it sends as
-/// `placed` allows when it comes ([`Placed::may_receive`]), handing it to `deliver`. Anything else,
-/// or anything not allowed, closes the channel.
+/// `placed` allows when it comes ([`Placed::may_receive`]), handing it to `deliver` and then saying
+/// how many it has taken ([`Taken`]). Anything else, or anything not allowed, closes the channel:
+/// a tensor refused so is not counted, and its sender sends it again.
 fn serve_channel(
     name: &str,
     placed: &Mutex<Placed>,
@@ -631,6 +649,8 @@ fn serve_channel(
             ),
         )
     };
+    // The tensors taken on this channel so far, said after each ([`Taken`]).
+    let mut taken = 0;
     loop {
         let incoming = match channel.recv() {
             Ok(incoming) => incoming,
@@ -688,6 +708,11 @@ fn serve_channel(
                                 tensor,
                                 bytes,
                             });
+                            // Said once it is handed on: the sender holds it until then.
+                            taken += 1;
+                            if let Err(e) = channel.send_word(&Taken { tensors: taken }) {
+                                return ended(e);
+                            }
                             continue;
                         }
                         Err(why) => format!(

@@ -62,6 +62,7 @@ mod frame;
 #[cfg(feature = "issue")]
 pub mod issue;
 pub mod member;
+mod outbox;
 pub mod placed;
 pub mod store;
 mod tensors;

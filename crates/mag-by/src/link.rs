@@ -297,6 +297,20 @@ pub enum Fetch {
     NotGiven { hash: String, reason: String },
 }
 
+/// What the member a job's channel was opened to says after each [`Tensor`] it takes on it: how
+/// many it has taken on the channel so far. The member that sends holds each tensor until a count
+/// covers it, and sends it again on a new channel if this one ends first: a tensor refused, or
+/// lost with its channel, is not lost with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Taken {
+    pub tensors: u64,
+}
+
 /// A blob a part reads, as the coordinator says where it is: the job, the blob, the member that
 /// holds it, and the member whose part reads it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

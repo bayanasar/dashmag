@@ -7,7 +7,8 @@
 //! the same item, made here or sent from the member that runs that part; its outputs, in the order
 //! of its edges out, go to the part each enters, here or on the job's channel to the member that
 //! runs it, and a result goes to the coordinator. A member sends only as [`Placed::may_send`]
-//! allows when it sends: to itself, or to a member announced at the edge's level or above. Each
+//! allows when it sends: to itself, or to a member announced at the edge's level or above. What it
+//! sends another member is held until that member says it took it ([`crate::outbox`]). Each
 //! step it says how long it took ([`Control::Stepped`]). A part that fails, its unit not made or
 //! refusing a step, its outputs not what its edges carry, or an item it reads unreadable, stops the
 //! runner, and the member says why ([`Control::Failed`]): the coordinator ends the job as failed.
@@ -28,17 +29,18 @@ use std::time::{Duration, Instant};
 
 use mag_by::{Control, Dtype, Graph, Peer, Place, Tensor, Work};
 
+use crate::TlsLink;
 use crate::member::say;
+use crate::outbox::Outbox;
 use crate::placed::{Arrived, Deliver, Placed, to_name};
 use crate::store::Store;
 use crate::unit::{HostTensor, Registry, Unit, Value, Weight};
-use crate::{Link, Sender, TlsChannel, TlsLink};
 
 /// How often a runner that waits, for a blob to be fetched, a tensor to come or a member to send
 /// to, looks again, and whether it is to stop.
-const LOOK: Duration = Duration::from_millis(50);
+pub(crate) const LOOK: Duration = Duration::from_millis(50);
 
-/// How long a runner waits before it opens a channel again, after a send that failed.
+/// How long a runner waits before it looks again where to send what a part made, while it may not.
 const RESEND: Duration = Duration::from_millis(250);
 
 /// The order a step runs a job's parts in, by their index in the graph: each after every part
@@ -470,7 +472,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             work.pending.len()
         ),
     );
-    let mut outgoing: BTreeMap<String, TlsChannel> = BTreeMap::new();
+    // What goes to each other member, held there until it says it took it.
+    let mut outboxes: BTreeMap<String, Outbox> = BTreeMap::new();
     for &item in &work.pending {
         // What this member's parts made for this item, by edge.
         let mut made: BTreeMap<usize, HostTensor> = BTreeMap::new();
@@ -566,7 +569,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 if !send(
                     context,
                     stop,
-                    &mut outgoing,
+                    &mut outboxes,
                     (job, submission),
                     k,
                     tensor,
@@ -577,9 +580,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             }
         }
     }
-    for (_, channel) in outgoing {
-        let _ = channel.close();
-    }
+    // Each outbox goes on until what it holds is taken, and then closes its channel.
+    drop(outboxes);
     say(
         me,
         format_args!(
@@ -637,16 +639,15 @@ fn item_tensor(
 }
 
 /// Sends `tensor`, what the edge `edge` carries, as [`Placed::may_send`] allows when it is sent:
-/// to this member itself through its `deliver`, or on the job's channel to the member it goes to,
-/// opened once and kept in `outgoing`. While it may not, or the send fails, it tries again, until
-/// `stop`; false then. It tries once even when stopped, on a channel already open: a step that
-/// ran, and was said to have run, sends what it made if it can, rather than leave it to run
+/// to this member itself through its `deliver`, or to the outbox of the member it goes to, made
+/// once and kept in `outboxes`, which holds it until that member says it took it. While it may
+/// not, it looks again, until `stop`; false then. It looks once even when stopped: a step that
+/// ran, and was said to have run, hands on what it made if it can, rather than leave it to run
 /// again.
-#[allow(clippy::too_many_arguments)]
 fn send(
     context: &Context,
     stop: &AtomicBool,
-    outgoing: &mut BTreeMap<String, TlsChannel>,
+    outboxes: &mut BTreeMap<String, Outbox>,
     (job, submission): (&str, u64),
     edge: usize,
     tensor: Tensor,
@@ -664,15 +665,10 @@ fn send(
             }
             placed
                 .may_send(me, &context.coordinator, job, edge)
-                .map(|to| {
-                    (
-                        to.to_string(),
-                        crate::fetch::address(&context.peers, &placed, to),
-                    )
-                })
+                .map(str::to_string)
         };
         let why = match to {
-            Ok((to, _)) if to == me => {
+            Ok(to) if to == me => {
                 (context.deliver)(Arrived {
                     job: job.into(),
                     submission,
@@ -682,22 +678,12 @@ fn send(
                 });
                 return true;
             }
-            Ok((to, Some(address))) => {
-                let channel = match outgoing.remove(&to) {
-                    Some(channel) => Ok(channel),
-                    // Stopped, it opens no channel, which could take longer than it may wait.
-                    None if stop.load(Ordering::Relaxed) => return false,
-                    None => context.link.open(&to, &address, job),
-                };
-                match channel.and_then(|mut c| c.send_tensor(&tensor, &bytes).map(|()| c)) {
-                    Ok(channel) => {
-                        outgoing.insert(to, channel);
-                        return true;
-                    }
-                    Err(e) => format!("sending to `{to}` at {address} failed ({e})"),
-                }
+            Ok(to) => {
+                return outboxes
+                    .entry(to.clone())
+                    .or_insert_with(|| Outbox::new(context, (job, submission), &to))
+                    .push(edge, tensor, bytes, stop);
             }
-            Ok((to, None)) => format!("`{to}` has no address"),
             Err(why) => why,
         };
         if why != said {
