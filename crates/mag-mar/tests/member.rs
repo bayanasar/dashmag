@@ -2953,26 +2953,23 @@ fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
     };
     let mut expected = vec![holding(&[1; 4096]), holding(&[2; 4096])];
     expected.sort();
-    match placed_of(laptop.recv_word::<Control>().unwrap()) {
-        mag_mar::placed::Placed {
-            jobs,
-            peers,
-            blobs,
-            work,
-        } => {
-            assert_eq!(jobs.len(), 1);
-            assert_eq!(blobs, expected);
-            // Its work: the graph, the two items by hash, and both pending.
-            assert_eq!(work.len(), 1);
-            assert_eq!(work[0].graph.job.name, "two");
-            assert_eq!(work[0].items[0].items.len(), 2);
-            assert_eq!(work[0].pending, [0, 1]);
-            assert_eq!(peers.len(), 1, "{peers:?}");
-            assert_eq!(peers[0].member, "workstation");
-            assert_eq!(peers[0].trust, Trust::Owner);
-            assert_eq!(peers[0].address.as_deref(), Some(at.as_str()));
-        }
-    }
+    let mag_mar::placed::Placed {
+        jobs,
+        peers,
+        blobs,
+        work,
+    } = placed_of(laptop.recv_word::<Control>().unwrap());
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(blobs, expected);
+    // Its work: the graph, the two items by hash, and both pending.
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].graph.job.name, "two");
+    assert_eq!(work[0].items[0].items.len(), 2);
+    assert_eq!(work[0].pending, [0, 1]);
+    assert_eq!(peers.len(), 1, "{peers:?}");
+    assert_eq!(peers[0].member, "workstation");
+    assert_eq!(peers[0].trust, Trust::Owner);
+    assert_eq!(peers[0].address.as_deref(), Some(at.as_str()));
 }
 
 /// Two items of 4096 bytes in the pool's directory, `a` of 1s and `b` of 2s: their paths.
