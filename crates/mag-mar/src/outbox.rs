@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mag_by::{Taken, Tensor};
 
@@ -33,6 +33,11 @@ use crate::{Channel, Link, Receiver, Sender, TlsReceiver, TlsSender};
 /// so that a member that cannot take them holds back the part that makes them, as a full socket
 /// did.
 pub(crate) const WINDOW: usize = 16;
+
+/// How long a runner that ends waits for its outboxes to have what they hold taken: long enough
+/// for a receiver that answers to count the last of it, short enough that a receiver gone does
+/// not hold a member's notice or a runner replaced for long.
+pub(crate) const FLUSH: Duration = Duration::from_secs(1);
 
 /// A tensor handed to an outbox: what the edge `edge` carries, and its bytes.
 struct Held {
@@ -124,6 +129,25 @@ impl Outbox {
     }
 }
 
+impl Outbox {
+    /// Waits until all it was handed is taken or dropped, or until `until`.
+    pub(crate) fn flush(&self, until: Instant) {
+        let mut state = self.shared.lock();
+        while !(state.unsent.is_empty() && state.held.is_empty()) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, left.min(LOOK))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
 impl Drop for Outbox {
     fn drop(&mut self) {
         self.shared.lock().done = true;
@@ -154,6 +178,9 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
             for h in held.into_iter().rev() {
                 state.unsent.push_front(h);
             }
+            // What is no longer for `to` is dropped before it waits, not sent after.
+            drop_moved(context, &mut state, (job, submission), to);
+            shared.changed.notify_all();
             let n = state.unsent.len();
             drop(state);
             if n > 0 {
@@ -166,6 +193,12 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
         }
         drop_moved(context, &mut state, (job, submission), to);
         let Some(next) = state.unsent.front().cloned() else {
+            // Sent and not yet counted, and no longer for `to`: the channel is ended here, so
+            // that what it held is dropped, rather than held while the receiver says nothing.
+            if let Some(why) = no_longer_for(context, &state, (job, submission), to) {
+                state.ended = Some(why);
+                continue;
+            }
             if state.held.is_empty() && state.done {
                 drop(state);
                 if let Some(sender) = sender {
@@ -339,6 +372,24 @@ impl<'a> Waiting<'a> {
         self.wait = REDIAL_FIRST;
         self.said.clear();
     }
+}
+
+/// Why some tensor sent on the current channel and not yet counted is no longer for `to`, as
+/// [`verdict`] says: none if all of them still are.
+fn no_longer_for(
+    context: &Context,
+    state: &State,
+    (job, submission): (&str, u64),
+    to: &str,
+) -> Option<String> {
+    let me = context.name.as_str();
+    let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+    state.held.iter().find_map(|h| {
+        match verdict(&placed, me, &context.coordinator, (job, submission), to, h) {
+            Verdict::Drop(why) => Some(format!("what it held is no longer for `{to}`: {why}")),
+            Verdict::Send | Verdict::Hold(_) => None,
+        }
+    })
 }
 
 /// Drops, and says, each tensor not yet sent that [`verdict`] drops, as what is placed here says.

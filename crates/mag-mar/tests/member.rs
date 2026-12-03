@@ -4339,12 +4339,22 @@ fn a_tensor_its_receiver_refuses_is_held_and_sent_again_and_its_result_counts_on
         placed_of(control.recv_word::<Control>().unwrap()).work[0].pending,
         [0, 1]
     );
+    // Refused at its opening, as a member not yet told the job is placed on it drops it.
+    drop(accept_within(&answering, &["laptop"]));
     // Item 0's, read and refused: its channel closed, as the receiver closes it on a refusal.
-    let mut first = accept_within(&answering, &["laptop"]);
-    assert_eq!(first.recv_tensor().unwrap().step, 0);
-    first.read_body(&mut [0; 4096]).unwrap();
-    first.close().unwrap();
+    let mut second = accept_within(&answering, &["laptop"]);
+    assert_eq!(second.recv_tensor().unwrap().step, 0);
+    second.read_body(&mut [0; 4096]).unwrap();
+    second.close().unwrap();
+    // Two channels that took nothing: the second wait is twice the first.
     laptop.says("its channel ended before `server` said it took them");
+    laptop.says("tries again in 500ms");
+    // A count of more than was sent is no count: the channel ends, and all is sent again.
+    let mut third = accept_within(&answering, &["laptop"]);
+    assert_eq!(third.recv_tensor().unwrap().step, 0);
+    third.read_body(&mut [0; 4096]).unwrap();
+    third.send_word(&Taken { tensors: 7 }).unwrap();
+    laptop.says("it said it took 7 tensors");
     // Sent again on a new channel, item 0 first, and each taken.
     let mut again = accept_within(&answering, &["laptop"]);
     for item in 0..2u64 {

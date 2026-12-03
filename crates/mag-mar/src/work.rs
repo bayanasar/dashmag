@@ -31,7 +31,7 @@ use mag_by::{Control, Dtype, Graph, Peer, Place, Tensor, Work};
 
 use crate::TlsLink;
 use crate::member::say;
-use crate::outbox::Outbox;
+use crate::outbox::{FLUSH, Outbox};
 use crate::placed::{Arrived, Deliver, Placed, to_name};
 use crate::store::Store;
 use crate::unit::{HostTensor, Registry, Unit, Value, Weight};
@@ -472,8 +472,9 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             work.pending.len()
         ),
     );
-    // What goes to each other member, held there until it says it took it.
-    let mut outboxes: BTreeMap<String, Outbox> = BTreeMap::new();
+    // What goes to each other member, held there until it says it took it. However the runner
+    // ends, it first gives them a while to be taken ([`Outboxes`]).
+    let mut outboxes = Outboxes::default();
     for &item in &work.pending {
         // What this member's parts made for this item, by edge.
         let mut made: BTreeMap<usize, HostTensor> = BTreeMap::new();
@@ -569,7 +570,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 if !send(
                     context,
                     stop,
-                    &mut outboxes,
+                    &mut outboxes.0,
                     (job, submission),
                     k,
                     tensor,
@@ -580,7 +581,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             }
         }
     }
-    // Each outbox goes on until what it holds is taken, and then closes its channel.
+    // What its parts made is taken, or given its while, before it says it ran them.
     drop(outboxes);
     say(
         me,
@@ -589,6 +590,22 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             work.pending.len()
         ),
     );
+}
+
+/// A runner's outboxes, by the member each sends to. Dropped, however the runner ends, it waits
+/// until each has had what it holds taken or dropped, for at most [`FLUSH`]: so that a member
+/// stopped on its notice, or giving a device back, has had what its last steps made taken before
+/// it says it leaves or gave it back, where it can be. An outbox not emptied by then goes on.
+#[derive(Default)]
+struct Outboxes(BTreeMap<String, Outbox>);
+
+impl Drop for Outboxes {
+    fn drop(&mut self) {
+        let until = Instant::now() + FLUSH;
+        for outbox in self.0.values() {
+            outbox.flush(until);
+        }
+    }
 }
 
 /// Item `item` of an input, read from the store once it is fetched, as a tensor of `dtype` and

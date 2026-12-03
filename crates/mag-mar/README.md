@@ -84,7 +84,8 @@ by a member not yet told the job is placed on it, closed on a refused tensor, or
 again after a wait that doubles from 250 ms to 2 s, and what it held is sent again in its order,
 for as long as what is placed on the sender sends that edge to that member; a tensor whose edge
 goes elsewhere now is dropped, and said, and its item runs again when the job is placed again. A
-sender holding 16 tensors for one member waits before its part makes more. A count lost with its
+sender holding 16 tensors for one member waits before its part makes more, and a runner that ends,
+done, replaced or stopped on its notice, gives what it holds up to 1 s to be taken first. A count lost with its
 channel has a tensor taken twice: a result is counted once, and a part takes an item's tensor
 once. What comes before its part needs it waits in the job's mailbox. Each step it says how long the
 part took (`mag_by::Control::Stepped`).
