@@ -459,9 +459,10 @@ impl Around {
             // Between 4 KiB and 64 MiB, in bf16.
             let bytes = (4096 << (z % 15)).min(left);
             left -= bytes;
-            held.push(Tensor::zeros(&[bytes / 2], DType::BF16).unwrap());
+            // From host bytes, so that each has a buffer of its size: MLX makes zeros a broadcast scalar.
+            held.push(Tensor::from_bytes(&vec![0; bytes], &[bytes / 2], DType::BF16).unwrap());
         }
-        // Made before half are freed, on MLX too, whose tensors are lazy.
+        // Made before half are freed, on MLX too, whose arrays are lazy.
         dash_mag::eval(&held.iter().collect::<Vec<_>>()).unwrap();
         let mut kept = 0;
         held.retain(|_| {
