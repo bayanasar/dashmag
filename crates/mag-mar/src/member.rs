@@ -589,10 +589,18 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
     let mut control: Option<TlsSender> = None;
     // Whether the coordinator said the join on this control channel is in.
     let mut joined = false;
-    // Each part's failure said, kept until what is placed here no longer holds its job's
-    // submission: a word lost with a channel is said again at the next join, as its runner has
-    // stopped and is not started again for the same work.
-    let mut failures: Vec<Control> = Vec::new();
+    // Each part's failure said, with its job's work and places as they were then, kept while
+    // they are: a word lost with a channel is said again at the next join, as its runner has
+    // stopped and is not started again for the same work. Once they change, its runner is
+    // replaced, and the failure, if it comes again, is said again.
+    type Placing = (Option<mag_by::Work>, Option<Vec<mag_by::Place>>);
+    let placing = |p: &crate::placed::Placed, job: &str| -> Placing {
+        (
+            p.work(job).cloned(),
+            p.arrangement(job).map(|a| a.places.clone()),
+        )
+    };
+    let mut failures: Vec<(Control, Placing)> = Vec::new();
     loop {
         match next() {
             Event::Notice => {
@@ -663,7 +671,7 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         offers.len()
                     ),
                 );
-                for word in &failures {
+                for (word, _) in &failures {
                     if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(word)) {
                         say(
                             &name,
@@ -759,14 +767,12 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                         crate::coordinator::sharing(&now)
                     ),
                 );
-                // A failure is kept while its job's submission is placed here: once it is not, the
-                // coordinator took it, or the job ended or was submitted again.
-                // Nor one of a part placed elsewhere now: the coordinator took no word of it from
-                // here, and must not if the part comes back.
-                failures.retain(|word| {
-                    matches!(word, Control::Failed { job, submission, part, .. }
-                        if now.submission(job) == Some(*submission)
-                            && now.runs(job, part) == Some(name.as_str()))
+                // A failure is kept while its job is placed as it was: once it is not, the
+                // coordinator took it, the job ended or was submitted again, or the part moved,
+                // and its runner is gone either way.
+                failures.retain(|(word, then)| match word {
+                    Control::Failed { job, .. } => placing(&now, job) == *then,
+                    _ => false,
                 });
                 // Stored first: a fetch that fails looks at it, under the lock this one takes.
                 *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
@@ -790,8 +796,21 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                 }
             }
             Event::Stepped(word) => {
-                if matches!(word, Control::Failed { .. }) {
-                    failures.push(word.clone());
+                // Kept only if the part still runs here, on this submission: a runner stopping as
+                // its part moves may fail on its last step, and that word the coordinator refuses.
+                if let Control::Failed {
+                    job,
+                    submission,
+                    part,
+                    ..
+                } = &word
+                {
+                    let now = placed.lock().unwrap_or_else(|e| e.into_inner());
+                    if now.submission(job) == Some(*submission)
+                        && now.runs(job, part) == Some(name.as_str())
+                    {
+                        failures.push((word.clone(), placing(&now, job)));
+                    }
                 }
                 match control.as_mut().map(|s| s.send_word(&word)) {
                     Some(Err(e)) => say(
