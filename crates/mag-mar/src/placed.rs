@@ -203,7 +203,8 @@ impl Placed {
     /// What a [`Control::Placed`] says, on a channel whose last word said `before`: the work's
     /// items and pending items, and the blobs held, each whole, the blobs in order. Refused, with
     /// why, if a work comes without items that `before` does not give for its submission, or
-    /// names a run past its items, or an input held that its work does not have.
+    /// names a run past its items or not after the run before it, or an input held that its work
+    /// does not have.
     pub fn from_word(
         jobs: Vec<Arrangement>,
         peers: Vec<Announced>,
@@ -236,6 +237,14 @@ impl Placed {
                         return Err(format!(
                             "the work of `{name}` has the pending run [{first}, {end}) of its \
                              {count} items"
+                        ));
+                    }
+                    // In order, each after the one before: so a member finds an item among them
+                    // by halving.
+                    if first < end && pending.last().is_some_and(|&last| first <= last) {
+                        return Err(format!(
+                            "the work of `{name}` has the pending run [{first}, {end}) after one \
+                             that ends past {first}"
                         ));
                     }
                     pending.extend(first..end);
@@ -1200,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn a_placed_word_naming_a_run_past_its_items_or_an_input_its_work_lacks_is_refused() {
+    fn a_placed_word_naming_a_run_past_its_items_or_out_of_order_or_an_input_it_lacks_is_refused() {
         let placed = placed_with("laptop", 3, vec![0, 1, 2]);
         let Control::Placed {
             jobs,
@@ -1224,6 +1233,21 @@ mod tests {
         )
         .unwrap_err();
         assert!(why.contains("[2, 4) of its 3 items"), "{why}");
+        // Runs out of order, or overlapping: refused, so that the pending items are in order.
+        for runs in [vec![[2, 3], [0, 1]], vec![[0, 2], [1, 3]]] {
+            let mut unordered = work.clone();
+            unordered[0].pending = runs;
+            let why = Placed::from_word(
+                jobs.clone(),
+                peers.clone(),
+                blobs.clone(),
+                items_held.clone(),
+                unordered,
+                &Placed::default(),
+            )
+            .unwrap_err();
+            assert!(why.contains("after one that ends past"), "{why}");
+        }
         work[0].pending = vec![[2, 1]];
         assert!(
             Placed::from_word(

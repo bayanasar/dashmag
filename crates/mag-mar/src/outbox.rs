@@ -192,13 +192,13 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
             continue;
         }
         drop_moved(context, &mut state, (job, submission), to);
+        // Sent and not yet counted, and no longer for `to`: the channel is ended here, so that
+        // what it held is dropped, rather than held while the receiver says nothing.
+        if let Some(why) = no_longer_for(context, &state, (job, submission), to) {
+            state.ended = Some(why);
+            continue;
+        }
         let Some(next) = state.unsent.front().cloned() else {
-            // Sent and not yet counted, and no longer for `to`: the channel is ended here, so
-            // that what it held is dropped, rather than held while the receiver says nothing.
-            if let Some(why) = no_longer_for(context, &state, (job, submission), to) {
-                state.ended = Some(why);
-                continue;
-            }
             if state.held.is_empty() && state.done {
                 drop(state);
                 if let Some(sender) = sender {
@@ -292,10 +292,11 @@ enum Verdict {
 }
 
 /// What `me`, sending to `to` what the runner of `job`'s submission `submission` made, does with
-/// `held` as `placed` says: drops it if the job's work here is another submission's, if `me` no
-/// longer runs the part that made it (its receiver would refuse it as not from that part's
-/// member), or if its edge goes to another member or to none; holds it while `to` may not be sent
-/// it ([`Placed::may_send`]); and otherwise sends it.
+/// `held` as `placed` says: drops it if the job's work here is another submission's, if its item
+/// is no longer pending (it has its result), if `me` no longer runs the part that made it (its
+/// receiver would refuse it as not from that part's member), or if its edge goes to another member
+/// or to none; holds it while `to` may not be sent it ([`Placed::may_send`]); and otherwise sends
+/// it.
 fn verdict(
     placed: &Placed,
     me: &str,
@@ -304,10 +305,15 @@ fn verdict(
     to: &str,
     held: &Held,
 ) -> Verdict {
-    if placed.submission(job) != Some(submission) {
+    let Some(work) = placed.work(job).filter(|w| w.submission == submission) else {
         return Verdict::Drop(
             "the job's work here is no longer the submission it was made for".into(),
         );
+    };
+    // The pending items are in order, as the coordinator says them.
+    let step = held.tensor.step;
+    if work.pending.binary_search(&step).is_err() {
+        return Verdict::Drop(format!("item {step} is no longer pending"));
     }
     let from = &held.tensor.from;
     if placed.runs(job, from) != Some(me) {
@@ -354,14 +360,13 @@ impl<'a> Waiting<'a> {
         }
     }
 
-    /// Says `why` it holds what it holds, unless that was said last, and waits.
+    /// Says `why` it holds what it holds and how long it waits, unless that was said last, and
+    /// waits.
     fn not_yet(&mut self, why: String) {
-        if why != self.said {
-            say(
-                self.me,
-                format_args!("holds {why}: tries again in {:?}", self.wait),
-            );
-            self.said = why;
+        let said = format!("holds {why}: tries again in {:?}", self.wait);
+        if said != self.said {
+            say(self.me, &said);
+            self.said = said;
         }
         thread::sleep(self.wait);
         self.wait = (self.wait * 2).min(REDIAL);
@@ -491,7 +496,7 @@ mod tests {
                 submission: 1,
                 graph,
                 items: vec![],
-                pending: vec![],
+                pending: vec![0, 1, 2],
             }],
         }
     }
@@ -545,6 +550,10 @@ mod tests {
         assert_eq!(drop(of(&now, 1, "workstation")), "it goes to `server` now");
         let waits = placed([on("laptop"), Place::Waiting], Trust::Site);
         assert!(drop(of(&waits, 1, "server")).contains("waits"));
+        // Its item has its result now, and is no longer pending.
+        let mut done = now.clone();
+        done.work[0].pending = vec![1, 2];
+        assert_eq!(drop(of(&done, 1, "server")), "item 0 is no longer pending");
         // The part that made it moved off this member: its receiver would refuse it.
         let moved = placed([on("phone"), on("server")], Trust::Site);
         assert_eq!(
