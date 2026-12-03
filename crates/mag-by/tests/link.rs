@@ -2,7 +2,8 @@
 
 use mag_by::{
     Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Fetch, Graph, Holding,
-    InputItems, Member, Offer, Open, Place, Refusal, Tensor, Tolerance, Trust, WIRE_VERSION, Work,
+    InputItems, ItemsHeld, Member, Offer, Open, Place, Refusal, Tensor, Tolerance, Trust,
+    WIRE_VERSION, Work, WorkTold,
 };
 use serde_json::{Value, json};
 
@@ -260,6 +261,7 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
             holder: "server".into(),
             reader: "laptop".into(),
         }],
+        items_held: vec![],
         work: vec![],
     };
     let written = json!({ "placed": {
@@ -283,9 +285,28 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
             jobs: vec![],
             peers: vec![],
             blobs: vec![],
+            items_held: vec![],
             work: vec![],
         },
         json!({ "placed": { "jobs": [], "peers": [], "blobs": [], "work": [] } }),
+    );
+    // A whole input's items held for a reader, said as one.
+    round_trip(
+        &Control::Placed {
+            jobs: vec![],
+            peers: vec![],
+            blobs: vec![],
+            items_held: vec![ItemsHeld {
+                job: "label".into(),
+                input: "pages".into(),
+                holder: "server".into(),
+                reader: "laptop".into(),
+            }],
+            work: vec![],
+        },
+        json!({ "placed": { "jobs": [], "peers": [], "blobs": [], "items_held": [
+            { "job": "label", "input": "pages", "holder": "server", "reader": "laptop" }
+        ], "work": [] } }),
     );
     for bad in [
         json!({ "placed": { "jobs": [], "peers": [], "work": [] } }),
@@ -351,6 +372,32 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         bad.as_object_mut().unwrap().remove(missing);
         assert!(serde_json::from_value::<Work>(bad).is_err(), "{missing}");
     }
+    // As a `Placed` says it: the pending items as runs, and its items the first time only.
+    let told = WorkTold {
+        submission: 4,
+        graph: work.graph.clone(),
+        items: Some(work.items.clone()),
+        pending: vec![[1, 3]],
+    };
+    let written = json!({
+        "submission": 4,
+        "graph": graph,
+        "items": [{ "input": "numbers", "items": ["sha256:01", "sha256:02", "sha256:03"] }],
+        "pending": [[1, 3]]
+    });
+    round_trip(&told, written.clone());
+    let mut again = written.clone();
+    again.as_object_mut().unwrap().remove("items");
+    round_trip(
+        &WorkTold {
+            items: None,
+            ..told
+        },
+        again,
+    );
+    let mut null = written;
+    null["items"] = Value::Null;
+    assert!(serde_json::from_value::<WorkTold>(null).is_err());
     round_trip(
         &Control::Stepped {
             job: "tally".into(),

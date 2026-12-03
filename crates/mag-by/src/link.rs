@@ -140,14 +140,26 @@ pub enum Control {
     /// reader: the reader fetches each from the holder on the job's channel, and the holder gives
     /// it only to a reader that `blobs` names, announced at the blob's `keep` or above.
     ///
+    /// `items_held` stands for the blobs of `blobs` that are a whole input's items: each names
+    /// the input, and stands for a [`Holding`] of each of its items in the job's work, at the
+    /// input's `bytes` and `keep`. So a job's items are not said again for every member that
+    /// reads them on every change.
+    ///
     /// `work` is each of these jobs' work, for a job whose data the coordinator holds: what a
     /// member needs to run the parts placed on it, and, for the coordinator's own member, to take
-    /// the job's results.
+    /// the job's results. Its items are said the first time on the channel the work of a
+    /// submission is, and not again while each word after it holds that submission's work: see
+    /// [`WorkTold`].
     Placed {
         jobs: Vec<Arrangement>,
         peers: Vec<Announced>,
         blobs: Vec<Holding>,
-        work: Vec<Work>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        items_held: Vec<ItemsHeld>,
+        work: Vec<WorkTold>,
     },
     /// The member's word: a part placed on it ran one step, on the item `item` (counted from 0),
     /// in `seconds`, from its inputs being there to its outputs being made. What the pool measures
@@ -216,6 +228,46 @@ pub struct Work {
     pub items: Vec<InputItems>,
     /// The items still to run, in order, each counted from 0.
     pub pending: Vec<u64>,
+}
+
+/// A job's [`Work`] as a [`Control::Placed`] says it. `items` is said only when the word before it
+/// on the channel held no work of this submission: otherwise it is absent, and the items are the
+/// ones that word gave. `pending` is the pending items as runs, each `[first, end)`: so a job of
+/// 100 000 items with none run is `[[0, 100000]]`.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct WorkTold {
+    pub submission: u64,
+    pub graph: Graph,
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub items: Option<Vec<InputItems>>,
+    pub pending: Vec<[u64; 2]>,
+}
+
+/// Every item of the input `input` of `job`'s work, held by `holder` for `reader`: a [`Holding`]
+/// of each, at the bytes and the keep the job's graph gives the input.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct ItemsHeld {
+    pub job: String,
+    pub input: String,
+    pub holder: String,
+    pub reader: String,
 }
 
 /// The words on a job's channel by which a member whose part reads a blob fetches it from the

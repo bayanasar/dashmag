@@ -719,13 +719,25 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
                 jobs,
                 peers,
                 blobs,
+                items_held,
                 work,
             }) => {
-                let now = crate::placed::Placed {
-                    jobs,
-                    peers,
-                    blobs,
-                    work,
+                // Read against what the word before said: a job's items are said once.
+                let before = placed.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let now = match crate::placed::Placed::from_word(
+                    jobs, peers, blobs, items_held, work, &before,
+                ) {
+                    Ok(now) => now,
+                    Err(why) => {
+                        say(
+                            &name,
+                            format_args!(
+                                "is told what is placed on it, and cannot read it ({why}): it \
+                                 holds to what it was told before"
+                            ),
+                        );
+                        continue;
+                    }
                 };
                 say(
                     &name,

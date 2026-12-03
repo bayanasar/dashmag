@@ -20,14 +20,15 @@
 //! ([`Placed::may_send`]), as a holder gives a blob only to a reader announced at the blob's: both
 //! are [`Placed::trusted`].
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mag_by::{
-    Announced, Arrangement, Blob, CONTROL, Description, DeviceId, Edge, Fetch, Holding, Place,
-    Tensor, Trust, Work,
+    Announced, Arrangement, Blob, CONTROL, Control, Description, DeviceId, Edge, Fetch, Holding,
+    ItemsHeld, Place, Tensor, Trust, Work, WorkTold,
 };
 
 use crate::member::say;
@@ -125,6 +126,159 @@ impl Placed {
             blobs,
             work,
         }
+    }
+
+    /// The word that says this on a channel whose last word said `before`, `None` if none was
+    /// said on it: a whole input's items held for a reader as one [`ItemsHeld`], a job's pending
+    /// items as runs, and its items only if `before` held no work of the same submission.
+    pub fn word(&self, before: Option<&Placed>) -> Control {
+        let all: BTreeSet<&Holding> = self.blobs.iter().collect();
+        let mut covered: BTreeSet<Holding> = BTreeSet::new();
+        let mut items_held = Vec::new();
+        let ways: BTreeSet<(&str, &str, &str)> = self
+            .blobs
+            .iter()
+            .map(|b| (b.job.as_str(), b.holder.as_str(), b.reader.as_str()))
+            .collect();
+        for (job, holder, reader) in ways {
+            let Some(work) = self.work(job) else {
+                continue;
+            };
+            for items in work.items.iter().filter(|i| !i.items.is_empty()) {
+                let Some(input) = work.graph.inputs.iter().find(|i| i.name == items.input) else {
+                    continue;
+                };
+                let held: Vec<Holding> = items
+                    .items
+                    .iter()
+                    .map(|hash| Holding {
+                        job: job.into(),
+                        hash: hash.clone(),
+                        bytes: input.bytes,
+                        keep: input.keep,
+                        holder: holder.into(),
+                        reader: reader.into(),
+                    })
+                    .collect();
+                if held.iter().all(|h| all.contains(h)) {
+                    covered.extend(held);
+                    items_held.push(ItemsHeld {
+                        job: job.into(),
+                        input: input.name.clone(),
+                        holder: holder.into(),
+                        reader: reader.into(),
+                    });
+                }
+            }
+        }
+        let told_before = |w: &Work| {
+            before
+                .and_then(|b| b.work(&w.graph.job.name))
+                .is_some_and(|b| b.submission == w.submission && b.items == w.items)
+        };
+        Control::Placed {
+            jobs: self.jobs.clone(),
+            peers: self.peers.clone(),
+            blobs: self
+                .blobs
+                .iter()
+                .filter(|b| !covered.contains(*b))
+                .cloned()
+                .collect(),
+            items_held,
+            work: self
+                .work
+                .iter()
+                .map(|w| WorkTold {
+                    submission: w.submission,
+                    graph: w.graph.clone(),
+                    items: (!told_before(w)).then(|| w.items.clone()),
+                    pending: runs(&w.pending),
+                })
+                .collect(),
+        }
+    }
+
+    /// What a [`Control::Placed`] says, on a channel whose last word said `before`: the work's
+    /// items and pending items, and the blobs held, each whole, the blobs in order. Refused, with
+    /// why, if a work comes without items that `before` does not give for its submission, or
+    /// names a run past its items, or an input held that its work does not have.
+    pub fn from_word(
+        jobs: Vec<Arrangement>,
+        peers: Vec<Announced>,
+        mut blobs: Vec<Holding>,
+        items_held: Vec<ItemsHeld>,
+        work: Vec<WorkTold>,
+        before: &Placed,
+    ) -> Result<Placed, String> {
+        let work = work
+            .into_iter()
+            .map(|w| {
+                let name = &w.graph.job.name;
+                let items = match w.items {
+                    Some(items) => items,
+                    None => before
+                        .work(name)
+                        .filter(|b| b.submission == w.submission)
+                        .map(|b| b.items.clone())
+                        .ok_or_else(|| {
+                            format!(
+                                "the work of `{name}` came without its items, and no word before \
+                                 gave them"
+                            )
+                        })?,
+                };
+                let count = items.first().map_or(0, |i| i.items.len() as u64);
+                let mut pending = Vec::new();
+                for &[first, end] in &w.pending {
+                    if first > end || end > count {
+                        return Err(format!(
+                            "the work of `{name}` has the pending run [{first}, {end}) of its \
+                             {count} items"
+                        ));
+                    }
+                    pending.extend(first..end);
+                }
+                Ok(Work {
+                    submission: w.submission,
+                    graph: w.graph,
+                    items,
+                    pending,
+                })
+            })
+            .collect::<Result<Vec<Work>, String>>()?;
+        for held in items_held {
+            let found = work
+                .iter()
+                .find(|w| w.graph.job.name == held.job)
+                .and_then(|w| {
+                    let input = w.graph.inputs.iter().find(|i| i.name == held.input)?;
+                    let items = w.items.iter().find(|i| i.input == held.input)?;
+                    Some((input, items))
+                });
+            let Some((input, items)) = found else {
+                return Err(format!(
+                    "the items of `{}`'s input `{}` are held, and its work has no such input",
+                    held.job, held.input
+                ));
+            };
+            blobs.extend(items.items.iter().map(|hash| Holding {
+                job: held.job.clone(),
+                hash: hash.clone(),
+                bytes: input.bytes,
+                keep: input.keep,
+                holder: held.holder.clone(),
+                reader: held.reader.clone(),
+            }));
+        }
+        blobs.sort();
+        blobs.dedup();
+        Ok(Placed {
+            jobs,
+            peers,
+            blobs,
+            work,
+        })
     }
 
     /// Which submission of `job` its work here is for ([`Work::submission`]), if it has work here.
@@ -627,6 +781,18 @@ pub(crate) fn serve(
     });
 }
 
+/// `items` as runs of items one after another, each `[first, end)`, in their order.
+fn runs(items: &[u64]) -> Vec<[u64; 2]> {
+    let mut runs: Vec<[u64; 2]> = Vec::new();
+    for &item in items {
+        match runs.last_mut() {
+            Some(run) if run[1] == item && item != u64::MAX => run[1] += 1,
+            _ => runs.push([item, item.saturating_add(1)]),
+        }
+    }
+    runs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,6 +1056,188 @@ mod tests {
                 items: vec!["a".into(), "b".into(), "c".into()],
             }],
             pending: vec![0, 1, 2],
+        }
+    }
+
+    /// What is placed on `member` with `tally` of `n` items, `halves` on the laptop reading them
+    /// and a weight `w`, `total` on the server, and the items from `pending` on still to run.
+    fn placed_with(member: &str, n: usize, pending: Vec<u64>) -> Placed {
+        let mut tally = work();
+        tally.items[0].items = (0..n)
+            .map(|i| crate::store::hash_of(&i.to_le_bytes()))
+            .collect();
+        tally.pending = pending;
+        let items = tally.items[0].items.clone();
+        let reads = move |_: &str, part: usize| {
+            if part != 0 {
+                return vec![];
+            }
+            let mut reads: Vec<Blob> = items
+                .iter()
+                .map(|hash| Blob {
+                    hash: hash.clone(),
+                    bytes: 16,
+                    keep: Trust::Site,
+                })
+                .collect();
+            reads.push(blob("w"));
+            reads
+        };
+        let pool = pool(vec![
+            Place::On(device("laptop", 0)),
+            Place::On(device("server", 0)),
+        ]);
+        Placed::of(member, &pool, announce, reads, "workstation", |_| {
+            Some(tally.clone())
+        })
+    }
+
+    /// The word's bytes as JSON, as it goes on the control channel.
+    fn bytes(word: &Control) -> usize {
+        serde_json::to_vec(word).unwrap().len()
+    }
+
+    /// What `word`, a `Placed`, says, read against `before`.
+    fn read(word: Control, before: &Placed) -> Result<Placed, String> {
+        match word {
+            Control::Placed {
+                jobs,
+                peers,
+                blobs,
+                items_held,
+                work,
+            } => Placed::from_word(jobs, peers, blobs, items_held, work, before),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_placed_word_says_a_jobs_items_once_and_is_read_back_whole() {
+        for member in ["laptop", "workstation", "server"] {
+            let placed = placed_with(member, 5, vec![0, 1, 3, 4]);
+            // The first on a channel: everything, read back whole.
+            let first = placed.word(None);
+            assert_eq!(read(first.clone(), &Placed::default()).unwrap(), placed);
+            // The pending items as runs, and the items held as one.
+            let Control::Placed {
+                blobs,
+                items_held,
+                work,
+                ..
+            } = &first
+            else {
+                unreachable!()
+            };
+            assert_eq!(work[0].pending, [[0, 2], [3, 5]]);
+            assert!(work[0].items.is_some());
+            if member == "server" {
+                assert!(blobs.is_empty() && items_held.is_empty());
+            } else {
+                assert_eq!(items_held.len(), 1, "{member}");
+                assert_eq!(
+                    blobs.iter().map(|b| b.hash.as_str()).collect::<Vec<_>>(),
+                    ["w"]
+                );
+            }
+            // After it, without the items, and read back whole against it.
+            let pending = placed_with(member, 5, vec![3, 4]);
+            let next = pending.word(Some(&placed));
+            match &next {
+                Control::Placed { work, .. } => assert!(work[0].items.is_none()),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(read(next.clone(), &placed).unwrap(), pending);
+            // Against a word that held another submission, or none: refused, with why.
+            let mut other = placed.clone();
+            other.work[0].submission = 9;
+            for before in [Placed::default(), other.clone()] {
+                assert!(
+                    read(next.clone(), &before)
+                        .unwrap_err()
+                        .contains("came without its items"),
+                    "{member}"
+                );
+            }
+            // After a word of another submission, the items are said again.
+            match pending.word(Some(&other)) {
+                Control::Placed { work, .. } => assert!(work[0].items.is_some()),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_placed_word_naming_a_run_past_its_items_or_an_input_its_work_lacks_is_refused() {
+        let placed = placed_with("laptop", 3, vec![0, 1, 2]);
+        let Control::Placed {
+            jobs,
+            peers,
+            blobs,
+            items_held,
+            mut work,
+        } = placed.word(None)
+        else {
+            unreachable!()
+        };
+        let mut past = work.clone();
+        past[0].pending = vec![[2, 4]];
+        let why = Placed::from_word(
+            jobs.clone(),
+            peers.clone(),
+            blobs.clone(),
+            items_held.clone(),
+            past,
+            &Placed::default(),
+        )
+        .unwrap_err();
+        assert!(why.contains("[2, 4) of its 3 items"), "{why}");
+        work[0].pending = vec![[2, 1]];
+        assert!(
+            Placed::from_word(
+                jobs.clone(),
+                peers.clone(),
+                blobs.clone(),
+                items_held.clone(),
+                work.clone(),
+                &Placed::default()
+            )
+            .is_err()
+        );
+        work[0].pending = vec![];
+        let mut held = items_held;
+        held[0].input = "pages".into();
+        let why =
+            Placed::from_word(jobs, peers, blobs, held, work, &Placed::default()).unwrap_err();
+        assert!(why.contains("no such input"), "{why}");
+    }
+
+    #[test]
+    fn runs_are_the_items_one_after_another() {
+        assert_eq!(runs(&[]), Vec::<[u64; 2]>::new());
+        assert_eq!(runs(&[0, 1, 2, 5, 7, 8]), [[0, 3], [5, 6], [7, 9]]);
+        assert_eq!(runs(&[4, 2, 3]), [[4, 5], [2, 4]]);
+    }
+
+    /// The word's size for a job of 3000 and of 100 000 items, read by one member: as it was
+    /// said before, every item's hash in the work and in a holding on every word, and now, the
+    /// first word on a channel and each after it. Run with `--nocapture` to see them.
+    #[test]
+    fn a_placed_word_after_the_first_does_not_grow_with_the_items() {
+        for n in [3000, 100_000] {
+            let placed = placed_with("laptop", n, (0..n as u64).collect());
+            let whole = serde_json::json!({ "placed": {
+                "jobs": placed.jobs, "peers": placed.peers, "blobs": placed.blobs,
+                "work": placed.work,
+            } });
+            let whole = serde_json::to_vec(&whole).unwrap().len();
+            let first = bytes(&placed.word(None));
+            let later = placed_with("laptop", n, (1..n as u64).collect());
+            let next = bytes(&later.word(Some(&placed)));
+            println!(
+                "{n} items: before {whole} bytes every word; now {first} the first, {next} after"
+            );
+            assert!(first * 2 < whole, "{n}: {first} of {whole}");
+            assert!(next < 4096, "{n}: {next}");
         }
     }
 

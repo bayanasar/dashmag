@@ -140,7 +140,13 @@ start file (`mag-by`'s `Start`):
   `mag_by::Control::Placed`: every job with a part on this member's devices, where each part is,
   and the members holding those jobs' other parts, each with where it answers and the serial of
   the certificate it joined on, and its trust; and the blobs its parts read, each with the member
-  holding it, which is the coordinator for the data handed in at the door. The coordinator is told,
+  holding it, which is the coordinator for the data handed in at the door. A job's items are said
+  once on a channel, with the first word that holds its submission's work, and a whole input's
+  items held for one reader as one `ItemsHeld`; the words after it give the pending items as runs
+  (`WorkTold`), and the member reads them against the word before. So the word for a job of
+  100 000 items read by one member is 7.4 MB the first time and about 1 KiB after it, where it was
+  24.3 MB every time (`a_placed_word_after_the_first_does_not_grow_with_the_items`, 2026-12-03).
+  The coordinator is told,
   for the blobs it holds, which member's part reads each, and takes that member's channel for the
   job though it holds no part of it. So a member that joins again keeps nothing of a job ended while
   it was away. A channel another member opens for a job is taken only if the job is placed here,

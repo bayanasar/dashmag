@@ -899,8 +899,31 @@ const NOTHING_PLACED: Control = Control::Placed {
     jobs: vec![],
     peers: vec![],
     blobs: vec![],
+    items_held: vec![],
     work: vec![],
 };
+
+/// What a `Placed` word, the first on its channel, says is placed: its items and blobs whole.
+fn placed_of(word: Control) -> mag_mar::placed::Placed {
+    match word {
+        Control::Placed {
+            jobs,
+            peers,
+            blobs,
+            items_held,
+            work,
+        } => mag_mar::placed::Placed::from_word(
+            jobs,
+            peers,
+            blobs,
+            items_held,
+            work,
+            &Default::default(),
+        )
+        .unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
 
 /// What a join the coordinator takes hears next: `Joined`, then `placed`, which it is told after
 /// each join even if nothing is placed on it.
@@ -2783,6 +2806,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
                 trust: Trust::Site,
             }],
             blobs: vec![],
+            items_held: vec![],
             work: vec![],
         }
     );
@@ -2797,6 +2821,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
                 trust: Trust::Owner,
             }],
             blobs: vec![],
+            items_held: vec![],
             work: vec![],
         }
     );
@@ -2928,8 +2953,8 @@ fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
     };
     let mut expected = vec![holding(&[1; 4096]), holding(&[2; 4096])];
     expected.sort();
-    match laptop.recv_word::<Control>().unwrap() {
-        Control::Placed {
+    match placed_of(laptop.recv_word::<Control>().unwrap()) {
+        mag_mar::placed::Placed {
             jobs,
             peers,
             blobs,
@@ -2947,7 +2972,6 @@ fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
             assert_eq!(peers[0].trust, Trust::Owner);
             assert_eq!(peers[0].address.as_deref(), Some(at.as_str()));
         }
-        other => panic!("{other:?}"),
     }
 }
 
@@ -3033,10 +3057,12 @@ fn the_holder_gives_a_blob_only_to_a_reader_named_for_it() {
         ],
     );
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    assert!(matches!(
-        laptop.recv_word::<Control>().unwrap(),
-        Control::Placed { blobs, .. } if blobs.len() == 2
-    ));
+    assert_eq!(
+        placed_of(laptop.recv_word::<Control>().unwrap())
+            .blobs
+            .len(),
+        2
+    );
     let a_hash = mag_mar::store::hash_of(&[1; 4096]);
 
     // The laptop, named its reader: given it, its bytes in the body.
@@ -3121,6 +3147,7 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
             trust: Trust::Owner,
         }],
         blobs,
+        items_held: vec![],
         work: vec![],
     };
     // Asked on the job's channel: the hash, and the channel.
@@ -3276,16 +3303,12 @@ fn a_coordinator_started_again_knows_each_jobs_data_from_its_ledger() {
     again.says("coordinates");
     let mut laptop = say_on(on_laptop, &at, &join);
     assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
-    match laptop.recv_word::<Control>().unwrap() {
-        Control::Placed { blobs, .. } => {
-            let mut told: Vec<&str> = blobs.iter().map(|b| b.hash.as_str()).collect();
-            told.sort_unstable();
-            let mut expected: Vec<&str> = hashes.iter().map(String::as_str).collect();
-            expected.sort_unstable();
-            assert_eq!(told, expected);
-        }
-        other => panic!("{other:?}"),
-    }
+    let blobs = placed_of(laptop.recv_word::<Control>().unwrap()).blobs;
+    let mut told: Vec<&str> = blobs.iter().map(|b| b.hash.as_str()).collect();
+    told.sort_unstable();
+    let mut expected: Vec<&str> = hashes.iter().map(String::as_str).collect();
+    expected.sort_unstable();
+    assert_eq!(told, expected);
     assert!(state.join("blobs").read_dir().unwrap().count() >= 2);
 }
 
@@ -3457,6 +3480,92 @@ fn progress_of(start: &Path, job: &str) -> mag_by::Progress {
             .unwrap_or_else(|| panic!("no progress of `{job}`")),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_member_told_its_jobs_work_again_without_its_items_runs_on_with_those_it_was_told() {
+    let pool = Pool::new("told-again");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (_coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    // Two devices each, so that a second job is placed beside the first.
+    let mut two_each = description();
+    two_each.offers.push(offer("laptop", 1, 4 << 30));
+    let laptop_start = pool.start_in("laptop", None, Some(&at), two_each);
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    // A stand-in server, which the test speaks for: it takes what `split` makes, and sends no
+    // sum, so that `two` runs on.
+    let on_server = pool.credentials("server");
+    let answering = TlsLink::bind(on_server.clone(), "127.0.0.1:0").unwrap();
+    let port = answering.local_addr().unwrap().port();
+    let mut control = join_on(
+        on_server.clone(),
+        &at,
+        &Control::Join {
+            member: member("server", Trust::Owner, GIVE_BACK),
+            offers: vec![offer("server", 0, 16 << 30), offer("server", 1, 24 << 30)],
+            port: Some(port),
+        },
+    );
+    let items = numbered_items(&pool, 3);
+    let taken = submit_with(
+        &start,
+        &two_parts_on(&pool, "two", ["laptop", "server"]),
+        &items,
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let first = control.recv_word::<Control>().unwrap();
+    let told = placed_of(first.clone());
+    let mut from_laptop = answering.accept(&["laptop"]).unwrap();
+    for _ in 0..3 {
+        from_laptop.recv_tensor().unwrap();
+        from_laptop.read_body(&mut vec![0; 4096]).unwrap();
+    }
+    // A second job on the same two: each is told again, `two`'s items left out, `three`'s not.
+    let taken = submit_with(
+        &start,
+        &two_parts_on(&pool, "three", ["laptop", "server"]),
+        &items,
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let second = control.recv_word::<Control>().unwrap();
+    match &second {
+        Control::Placed { work, .. } => {
+            let items_of = |job: &str| {
+                work.iter()
+                    .find(|w| w.graph.job.name == job)
+                    .map(|w| w.items.is_some())
+            };
+            assert_eq!(
+                (items_of("two"), items_of("three")),
+                (Some(false), Some(true))
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Read against the first, it is both jobs' work whole; and the laptop reads it so.
+    let Control::Placed {
+        jobs,
+        peers,
+        blobs,
+        items_held,
+        work,
+    } = second
+    else {
+        unreachable!()
+    };
+    let both =
+        mag_mar::placed::Placed::from_word(jobs, peers, blobs, items_held, work, &told).unwrap();
+    assert_eq!(both.work("two"), told.work("two"));
+    laptop.says("is told what is placed on it: 2 jobs");
+    let mut from_laptop = answering.accept(&["laptop"]).unwrap();
+    for _ in 0..3 {
+        from_laptop.recv_tensor().unwrap();
+        from_laptop.read_body(&mut vec![0; 4096]).unwrap();
+    }
+    assert!(!laptop.said("cannot read it"));
 }
 
 #[test]
@@ -4047,10 +4156,10 @@ fn a_part_placed_again_runs_only_the_items_without_a_result_and_each_counts_once
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    match control.recv_word::<Control>().unwrap() {
-        Control::Placed { work, .. } => assert_eq!(work[0].pending, [0, 1, 2]),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        placed_of(control.recv_word::<Control>().unwrap()).work[0].pending,
+        [0, 1, 2]
+    );
     // What `split` made of each item, from the laptop: two rows of the item's numbers.
     let mut from_laptop = answering.accept(&["laptop"]).unwrap();
     for item in 0..3u64 {
@@ -4128,10 +4237,10 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    assert!(matches!(
-        server.recv_word::<Control>().unwrap(),
-        Control::Placed { work, .. } if work[0].pending == [0, 1, 2]
-    ));
+    assert_eq!(
+        placed_of(server.recv_word::<Control>().unwrap()).work[0].pending,
+        [0, 1, 2]
+    );
     let result = |step: u64| mag_by::Tensor {
         from: "sum".into(),
         to: None,
@@ -4170,10 +4279,10 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
     let _laptop = say_on(on_laptop, &at, &laptop_join);
     let mut server = say_on(on_server.clone(), &at, &server_join);
     assert_eq!(server.recv_word::<Control>().unwrap(), Control::Joined);
-    match server.recv_word::<Control>().unwrap() {
-        Control::Placed { work, .. } => assert_eq!(work[0].pending, [1, 2]),
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        placed_of(server.recv_word::<Control>().unwrap()).work[0].pending,
+        [1, 2]
+    );
     // Item 0 sent again is not counted again; items 1 and 2 finish the job.
     let mut results = open_on(on_server, &at, "two");
     for step in [0, 1, 2] {

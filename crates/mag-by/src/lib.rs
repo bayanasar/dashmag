@@ -77,7 +77,8 @@ pub use keep::{Keeps, Trust};
 #[cfg(feature = "graph")]
 pub use ledger::{LedgerError, ReadLedger, ledger_schema};
 pub use link::{
-    Announced, CONTROL, Control, DROP_AT_ONCE, Fetch, Holding, Open, Tensor, WIRE_VERSION, Work,
+    Announced, CONTROL, Control, DROP_AT_ONCE, Fetch, Holding, ItemsHeld, Open, Tensor,
+    WIRE_VERSION, Work, WorkTold,
 };
 pub use pool::{
     Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Failure, Format,

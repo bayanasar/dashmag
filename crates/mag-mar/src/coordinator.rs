@@ -842,12 +842,8 @@ fn tell(
         if m.told.as_ref() == Some(&placed) {
             continue;
         }
-        let word = Control::Placed {
-            jobs: placed.jobs.clone(),
-            peers: placed.peers.clone(),
-            blobs: placed.blobs.clone(),
-            work: placed.work.clone(),
-        };
+        // Only what the last word on this channel did not say: a job's items once.
+        let word = placed.word(m.told.as_ref());
         match m.sending.as_mut().map(|s| s.send_word(&word)) {
             Some(Ok(())) => {
                 say(
@@ -861,13 +857,17 @@ fn tell(
                 );
                 m.told = Some(placed);
             }
-            Some(Err(e)) => say(
-                name,
-                format_args!(
-                    "could not tell `{}` what is placed on it ({e})",
-                    m.peer.member
-                ),
-            ),
+            Some(Err(e)) => {
+                // Whether it heard is not known: the next word says everything again.
+                m.told = None;
+                say(
+                    name,
+                    format_args!(
+                        "could not tell `{}` what is placed on it ({e})",
+                        m.peer.member
+                    ),
+                );
+            }
             None => {}
         }
     }
