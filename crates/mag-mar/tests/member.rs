@@ -1728,12 +1728,24 @@ fn the_door_command_fails_at_once_when_no_coordinator_answers() {
     assert!(asked.took < Duration::from_secs(2), "{:?}", asked.took);
     assert!(asked.answer.is_none());
     // A socket there that no one answers, as a coordinator killed leaves it.
-    let left = std::os::unix::net::UnixListener::bind(pool.dir.join("door.sock")).unwrap();
+    let at = pool.dir.join("door.sock");
+    let left = std::os::unix::net::UnixListener::bind(&at).unwrap();
     drop(left);
+    // A program another test starts meanwhile holds a copy of it from its fork until it runs
+    // what it starts, and the socket takes connections until then: not yet the socket left.
+    let limit = Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(&at).is_ok() {
+        assert!(Instant::now() < limit, "the socket still takes connections");
+        thread::sleep(Duration::from_millis(10));
+    }
     let graph = graph_file(&pool, "tally", false);
     let asked = door(&start, &["submit", path(&graph)]);
     assert_eq!(asked.code, Some(5), "{}", asked.said);
-    assert!(asked.said.contains("no coordinator answers at the door"));
+    assert!(
+        asked.said.contains("no coordinator answers at the door"),
+        "{}",
+        asked.said
+    );
     assert!(asked.took < Duration::from_secs(2), "{:?}", asked.took);
     // No `MAG_START`.
     let out = Command::new(env!("CARGO_BIN_EXE_mag-mar"))
