@@ -19,12 +19,19 @@
 //! (pure Rust, so a static cross-build is unaffected). zune-jpeg is built without its
 //! SIMD paths, so the host and every board decode through the same scalar code and
 //! hand the model identical pixels.
+//!
+//! A model fed a region of a frame through a homography, as gaze estimation's data
+//! normalisation feeds it, gets OpenCV 4's `cv2.warpPerspective` of one 8-bit channel byte for
+//! byte ([`warp`]), normalised into a buffer the caller gives ([`gray_to_nchw`]).
 
 use std::io::Cursor;
 
 use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
+
+pub mod warp;
+pub use warp::{GrayView, Homography, warp_perspective};
 
 /// Pillow's `PRECISION_BITS` for 8-bit images.
 const PRECISION_BITS: u32 = 32 - 8 - 2;
@@ -268,6 +275,45 @@ pub fn to_nchw_as(
         }
     }
     Ok(out)
+}
+
+/// One channel of 8-bit pixels, gray or infrared ([`warp_perspective`]'s output, say), scaled
+/// to [0, 1] and normalised by `mean` and `std` into `out`, NCHW with N = 1, as `channels` says:
+/// [`Channels::Gray`] one plane, [`Channels::GrayAsRgb`] the same pixels in three, each by its
+/// own mean and std — the values [`to_nchw_as`] gives the same pixels. `mean` and `std` one per
+/// channel fed, `out.len()` the channels times the pixels. Allocates nothing, unless it
+/// refuses: its message is formatted.
+pub fn gray_to_nchw(
+    pixels: &[u8],
+    channels: Channels,
+    mean: &[f32],
+    std: &[f32],
+    out: &mut [f32],
+) -> Result<(), String> {
+    if channels == Channels::Rgb {
+        return Err("a model fed RGB is not fed one channel".into());
+    }
+    let n = channels.count();
+    if mean.len() != n || std.len() != n {
+        return Err(format!(
+            "{} means and {} standard deviations for {n} channels",
+            mean.len(),
+            std.len()
+        ));
+    }
+    if Some(out.len()) != pixels.len().checked_mul(n) {
+        return Err(format!(
+            "an output of {} values for {n} channels of {} pixels",
+            out.len(),
+            pixels.len()
+        ));
+    }
+    for (ch, plane) in out.chunks_exact_mut(pixels.len().max(1)).enumerate() {
+        for (o, &v) in plane.iter_mut().zip(pixels) {
+            *o = (f32::from(v) / 255.0 - mean[ch]) / std[ch];
+        }
+    }
+    Ok(())
 }
 
 /// [`image_input`] for a model fed `channels`: decode, take the luma for a gray model, resize,

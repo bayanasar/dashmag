@@ -1,6 +1,6 @@
 [package]
 name = "dash-image"
-description = "Image preprocessing for Dashmag models: JPEG decode, Pillow-exact bilinear resize, normalisation."
+description = "Image preprocessing for Dashmag models: JPEG decode, Pillow-exact bilinear resize, OpenCV-exact perspective warp, normalisation."
 readme = "README.md"
 keywords = ["image", "preprocessing", "jpeg", "resize", "machine-learning"]
 categories = ["multimedia::images", "science"]
