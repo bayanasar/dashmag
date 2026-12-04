@@ -219,11 +219,16 @@ pub fn read_start() -> Result<Start, MemberError> {
     Start::from_json(&text).map_err(|error| MemberError::Start { path, error })
 }
 
-/// What the start file's pool says this member's devices offer. Until a member measures its own
-/// devices, these are the offers it joins with.
+/// What the start file's pool says this member's devices offer: the offers it joins with. In a
+/// build with a backend feature, each device of that backend offers no more memory than the
+/// backend reports of the device this process runs on (`dash_mag::device_memory`), where it
+/// reports any: on CUDA and ROCm the card's total memory, on MLX Metal's recommended working set.
 pub fn offers(start: &Start) -> Vec<Offer> {
     let mine = |o: &&Offer| o.device.member == start.member;
-    start.pool.offers.iter().filter(mine).cloned().collect()
+    let offers = start.pool.offers.iter().filter(mine).cloned().collect();
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    let offers = crate::dash::capped(offers, dash_mag::device_memory());
+    offers
 }
 
 /// The host's notice that a member's lease ends: SIGTERM.
@@ -496,6 +501,18 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         Some(at) => say(&name, format_args!("answers at {at}")),
         None => say(&name, "dials only"),
     }
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    say(
+        &name,
+        format_args!(
+            "runs its units over tensors on {}, which reports {}",
+            dash_mag::describe(),
+            match dash_mag::device_memory() {
+                Some(bytes) => format!("{bytes} bytes"),
+                None => "no memory of its own".into(),
+            }
+        ),
+    );
 
     let Some(address) = coordinator else {
         let offers = offers

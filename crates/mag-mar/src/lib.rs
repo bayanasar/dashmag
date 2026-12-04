@@ -49,13 +49,27 @@
 //!
 //! And the units the program carries ([`mod@unit`]): the functions a part runs, by the name and
 //! version the graph gives, each made with its part's weights and run one item at a time. The
-//! built-in ones are `split` and `sum`. And the blobs a member keeps by hash ([`store`]), each
+//! built-in ones are `split` and `sum`; a program built with a backend feature, `flex`, `cuda`,
+//! `rocm` or `mlx`, passed through to `dash-mag`, carries `linear`, `relu` and `add` besides, over
+//! that backend's tensors, and offers that backend's devices with no more memory than the backend
+//! reports ([`member::offers`]). And the blobs a member keeps by hash ([`store`]), each
 //! checked against its SHA-256 before it is kept, which a member fetches from the member holding
 //! each on the job's channel. And running the parts placed on a member (the `work` module): one
 //! item at a time, what an edge carries sent on the job's channel to the member running the part
 //! it enters, and each result to the coordinator, which counts it once.
 
+// One backend a build, as `dash-mag` takes them: MLX on macOS and nowhere else.
+#[cfg(all(feature = "mlx", not(target_os = "macos")))]
+compile_error!("`mlx` is macOS's backend: build with `flex`, `cuda` or `rocm` here");
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "flex", feature = "cuda", feature = "rocm")
+))]
+compile_error!("on macOS `dash-mag` runs on MLX: build with `mlx`");
+
 pub mod coordinator;
+#[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+mod dash;
 pub mod door;
 mod fetch;
 mod frame;

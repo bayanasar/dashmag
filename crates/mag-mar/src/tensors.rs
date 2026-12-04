@@ -1,7 +1,8 @@
-//! The files a job's items are handed in as, and its results written out as, at the door: each a
-//! safetensors file of one tensor. In the store and on a link a tensor is its bytes alone,
-//! little-endian and row-major, kept by their hash; its dtype and shape go beside it, in the
-//! ledger (`mag_by::InputItems`, `mag_by::Change::Result`) and in the job's work.
+//! The files a job's items are handed in as, and its results written out as, at the door, and a
+//! part's weights are kept as: each a safetensors file of one tensor. In the store and on a link a
+//! tensor is its bytes alone, little-endian and row-major, kept by their hash; its dtype and shape
+//! go beside it, in the ledger (`mag_by::InputItems`, `mag_by::Change::Result`) and in the job's
+//! work.
 
 use mag_by::Dtype;
 use safetensors::{Dtype as Stored, SafeTensors, tensor::TensorView};
@@ -59,10 +60,7 @@ pub(crate) fn one(file: &[u8]) -> Result<(Dtype, Vec<u64>, &[u8]), String> {
         SafeTensors::deserialize(file).map_err(|e| format!("it is no safetensors file ({e})"))?;
     let names = tensors.names();
     let [name] = names.as_slice() else {
-        return Err(format!(
-            "it holds {} tensors, and an item is one",
-            names.len()
-        ));
+        return Err(format!("it holds {} tensors, not one", names.len()));
     };
     let view = tensors
         .tensor(name)

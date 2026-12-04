@@ -4,8 +4,9 @@
 //! A [`Registry`] maps each unit's name and version to a constructor, [`Make`], which takes the
 //! part's weights and returns the unit ready to run. A unit runs one step at a time
 //! ([`Unit::step`]): one item in, its outputs out, each a [`Value`]. A value is a tensor in host
-//! memory today; [`Value`] is non-exhaustive so that a tensor on a device can be one too, when
-//! units over `dash-mag` come, without a unit already written changing.
+//! memory today, the units over tensors' too, which move their inputs to the device and their
+//! outputs back at each step; [`Value`] is non-exhaustive so that a tensor kept on a device, from
+//! one part to the next on one member, can be one too, without a unit already written changing.
 //!
 //! The registry of this program holds the built-in units ([`Registry::builtin`]):
 //!
@@ -15,7 +16,19 @@
 //!   added in order in `f64`, and the sum rounded to `f32` once, so that it is the same on every
 //!   member.
 //!
-//! Neither holds weights, nor any state from one step to the next.
+//! Neither holds weights, nor any state from one step to the next. A program built with a backend
+//! feature (`flex`, `cuda`, `rocm` or `mlx`) carries the units over tensors besides, each written
+//! once over `dash-mag` and run on the device the build chose:
+//!
+//! - `linear`, version 1: `x·Wᵀ + b`, holding two weights, `W` of shape `[out, in]` and `b` of
+//!   shape `[out]`, each a safetensors file of one `f32` tensor. Its one input, `x`, is an `f32`
+//!   tensor of shape `[..., in]`, of rank 1 or more, and its output of shape `[..., out]`: the
+//!   product as the device's matmul rounds it, then `b` added, rounded once more.
+//! - `relu`, version 1: one `f32` tensor of any shape to its elements where above 0, else +0; NaN
+//!   stays NaN.
+//! - `add`, version 1: two `f32` tensors of one shape to their sum, element by element.
+//!
+//! None of them holds any state from one step to the next.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -49,7 +62,10 @@ pub struct Weight<'a> {
 }
 
 /// A function a part runs, made with the part's weights.
-pub trait Unit: Send {
+///
+/// A unit stays on the thread that made it, which runs each of its steps: a unit over tensors
+/// holds its weights on its device, as `dash-mag` tensors, which stay on the thread that made them.
+pub trait Unit {
     /// Runs one step: one item's inputs, in the order of the part's edges into it, to its
     /// outputs, in the order of its edges out.
     fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError>;
@@ -70,11 +86,14 @@ impl Registry {
         Registry::default()
     }
 
-    /// The built-in units, `split` and `sum`, each at version 1.
+    /// The built-in units, `split` and `sum`, each at version 1; and in a build with a backend
+    /// feature, the units over tensors, `linear`, `relu` and `add`, each at version 1.
     pub fn builtin() -> Registry {
         let mut registry = Registry::new();
         registry.register("split", 1, Split::make);
         registry.register("sum", 1, Sum::make);
+        #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+        crate::dash::register(&mut registry);
         registry
     }
 
@@ -138,6 +157,14 @@ pub enum UnitError {
         index: usize,
         why: String,
     },
+    /// A weight, by its place among the part's, is not one the unit holds.
+    Weight {
+        unit: &'static str,
+        index: usize,
+        why: String,
+    },
+    /// The device refused or failed what the unit asked of it.
+    Device { unit: &'static str, why: String },
 }
 
 impl fmt::Display for UnitError {
@@ -157,6 +184,10 @@ impl fmt::Display for UnitError {
             UnitError::Input { unit, index, why } => {
                 write!(f, "`{unit}`'s input {index}: {why}")
             }
+            UnitError::Weight { unit, index, why } => {
+                write!(f, "`{unit}`'s weight {index}: {why}")
+            }
+            UnitError::Device { unit, why } => write!(f, "`{unit}` on its device: {why}"),
         }
     }
 }
@@ -164,7 +195,7 @@ impl fmt::Display for UnitError {
 impl std::error::Error for UnitError {}
 
 /// Checks that a unit holding no weights was given none.
-fn no_weights(unit: &'static str, weights: &[Weight<'_>]) -> Result<(), UnitError> {
+pub(crate) fn no_weights(unit: &'static str, weights: &[Weight<'_>]) -> Result<(), UnitError> {
     match weights.len() {
         0 => Ok(()),
         given => Err(UnitError::Weights {
@@ -176,22 +207,28 @@ fn no_weights(unit: &'static str, weights: &[Weight<'_>]) -> Result<(), UnitErro
 }
 
 /// The one input of a unit that takes one `f32` tensor, and its elements' count.
-fn one_f32<'a>(
+pub(crate) fn one_f32<'a>(
     unit: &'static str,
     inputs: &'a [Value],
 ) -> Result<(&'a HostTensor, usize), UnitError> {
-    let [Value::Host(t)] = inputs else {
+    let [input] = inputs else {
         return Err(UnitError::Inputs {
             unit,
             takes: 1,
             given: inputs.len(),
         });
     };
-    let why = |why: String| UnitError::Input {
-        unit,
-        index: 0,
-        why,
-    };
+    f32_input(unit, 0, input)
+}
+
+/// Input `index` of a unit, an `f32` tensor, and its elements' count.
+pub(crate) fn f32_input<'a>(
+    unit: &'static str,
+    index: usize,
+    input: &'a Value,
+) -> Result<(&'a HostTensor, usize), UnitError> {
+    let Value::Host(t) = input;
+    let why = |why: String| UnitError::Input { unit, index, why };
     if t.dtype != Dtype::F32 {
         return Err(why(format!("its dtype is {:?}, not F32", t.dtype)));
     }
@@ -255,8 +292,10 @@ impl Unit for Sum {
         // From +0.0: `Iterator::sum` starts at -0.0, which an empty tensor would give.
         let sum = t
             .bytes
-            .chunks_exact(4)
-            .map(|e| f64::from(f32::from_le_bytes([e[0], e[1], e[2], e[3]])))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&e| f64::from(f32::from_le_bytes(e)))
             .fold(0.0, |sum, e| sum + e);
         Ok(vec![Value::Host(HostTensor {
             dtype: Dtype::F32,
@@ -288,7 +327,19 @@ mod tests {
     #[test]
     fn the_builtin_registry_carries_split_and_sum_at_version_1() {
         let registry = Registry::builtin();
-        assert_eq!(registry.carried(), [unit("split", 1), unit("sum", 1)]);
+        let mut carried = vec![unit("split", 1), unit("sum", 1)];
+        // With a backend, the units over tensors too, in order of name.
+        if cfg!(any(
+            feature = "flex",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "mlx"
+        )) {
+            carried = ["add", "linear", "relu", "split", "sum"]
+                .map(|name| unit(name, 1))
+                .to_vec();
+        }
+        assert_eq!(registry.carried(), carried);
         for missing in [unit("split", 2), unit("mean", 1)] {
             assert_eq!(
                 registry.make(&missing, &[]).err(),
@@ -421,7 +472,7 @@ mod tests {
         }
         let mut registry = Registry::builtin();
         registry.register("sum", 1, refuses);
-        assert_eq!(registry.carried().len(), 2);
+        assert_eq!(registry.carried(), Registry::builtin().carried());
         assert!(registry.make(&unit("sum", 1), &[]).is_err());
         assert!(registry.make(&unit("split", 1), &[]).is_ok());
     }

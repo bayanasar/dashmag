@@ -8,7 +8,8 @@ pool and writes the pool's ledger, takes up the ledger of a coordinator that sto
 the door, where a command run on its machine submits a job, ends one, asks the pool's status,
 writes a job's results out, or takes a device back by need, which the member holding it is told
 to give back. It carries the units a part runs, by
-name and version: `split` and `sum`, built in. It runs the parts placed on each member, one item
+name and version: `split` and `sum`, built in, and built for a backend, `linear`, `relu` and `add`
+over `dash-mag` besides. It runs the parts placed on each member, one item
 at a time, what an edge carries crossing between members on the job's channel, and the
 coordinator counts each result once; a job with every result in ends by itself, and one a part
 of which fails ends as failed, saying why.
@@ -19,17 +20,40 @@ A part's unit is a function built into the program, found by the name and versio
 gives. `mag_mar::unit::Registry` maps each to a constructor, which takes the part's weights (each
 a blob and the file holding it) and returns the unit; the unit runs one item at a time,
 `Unit::step`, its inputs in the order of the part's edges in and its outputs in the order of its
-edges out. A value is `mag_mar::unit::Value`, a tensor in host memory today and non-exhaustive,
-so that a tensor on a device can be one when units over `dash-mag` come, without a unit already
-written changing. The built-in ones hold no weights and no state between items:
+edges out, on the thread that made it. A value is `mag_mar::unit::Value`, a tensor in host memory
+today and non-exhaustive, so that a tensor kept on a device from one part to the next can be one,
+without a unit already written changing. The built-in ones hold no weights and no state between
+items:
 
 - `split`, version 1: one `f32` tensor of `n` elements, `n` even, to one of shape `[2, n/2]`, the
   same bytes as two rows.
 - `sum`, version 1: one `f32` tensor of any shape to its sum, of shape `[]`, the elements added
   in order in `f64` from `+0.0` and rounded to `f32` once.
 
-A unit not carried, a number of weights or inputs it does not take, or an input of another dtype
-or with bytes its shape does not hold, is a typed `UnitError` that says which.
+A program built with one of the backend features, `flex`, `cuda`, `rocm` or `mlx`, each passed
+through to `dash-mag` (`cuda` over `rocm` over `flex`, as `dash-mag` takes them; `mlx` on macOS,
+and only it there), carries three units over tensors besides, each a few lines over
+`dash_mag::Tensor` and so the same on every backend. Each moves its inputs to the device and its
+output back at every step, and holds no state between items:
+
+- `linear`, version 1: `x·Wᵀ + b`. It holds two weights, `W` of shape `[out, in]` and `b` of
+  shape `[out]`, each a safetensors file of one `f32` tensor, made tensors on the device once.
+  `x` is an `f32` tensor of shape `[..., in]`, of rank 1 or more, and the output of shape
+  `[..., out]`: the product as the device's matmul rounds it, then `b` added, rounded once more.
+- `relu`, version 1: one `f32` tensor of any shape to its elements where above 0, else `+0`; NaN
+  stays NaN.
+- `add`, version 1: two `f32` tensors of one shape to their sum, element by element.
+
+Such a program offers each device of its backend that its start file lists with no more memory
+than the backend reports of the device it runs on, `dash_mag::device_memory`: on CUDA and ROCm
+the card's total memory, as CubeCL reads it; on MLX the working set Metal recommends for the GPU;
+Flex reports none. A listed figure that is lower stands, as a host that keeps part of a card for
+itself lists it. On CUDA, `CUBECL_CUDA_TF32=0` keeps f32 products IEEE, as `dash-mag` asks;
+without it the first tensor is refused, and the unit with it.
+
+A unit not carried, a number of weights or inputs it does not take, an input of another dtype,
+with bytes its shape does not hold or of a shape the unit does not take, a weight it cannot read
+or of another shape, or what the device refused, is a typed `UnitError` that says which.
 
 ## The blobs it keeps
 
@@ -497,7 +521,17 @@ opens once one of the two has gone. The built-in units: `split` giving the same 
 and refusing an odd count, `sum` adding `2^24 + 1 + 1` to `2^24 + 2` (in `f32` each 1 would be lost)
 and an empty tensor to `+0.0` by its bits, each refusing no inputs, two, another dtype, too few
 bytes and too many, and any weight; a unit not carried, by name or by version; and one registered
-again replacing the one carried there. The store: the SHA-256 of `abc` and of nothing as FIPS 180-2
+again replacing the one carried there. Built with `flex` (`cargo test -p mag-mar --features
+flex`), the units over tensors on Flex: `linear` on a row, on rows and on rows of rank 3, each
+element as worked out by hand, and on no rows, refusing an input that does not end in `W`'s
+columns, another dtype and two inputs, and a `W` not of rank 2 or empty, a `b` not of `W`'s rows,
+a weight not `f32`, of two tensors, no safetensors file or not there; `relu` keeping what is above
+0 and making `-0`, a negative subnormal and `-inf` `+0` by their bits, and NaN NaN; `add` element
+by element, refusing shapes that would broadcast, another dtype at either input and a count of
+inputs other than two; neither of those two made with a weight; and the offers of the build's
+backend capped by what it reports, the others and a lower figure kept. Of 20 mutants planted by
+hand on the three units' arithmetic and checks, `dash-mag`'s `relu` among them, and on the cap,
+all 20 failed one of these tests. The store: the SHA-256 of `abc` and of nothing as FIPS 180-2
 gives them; a blob of three chunks and 17 bytes kept, found by its hash and read back, kept again as
 it was, and kept from a file; too few bytes, too many and other bytes refused, each leaving no file;
 and hashes of seven other forms (no prefix, `sha512:`, upper case, a digit short or over, a letter

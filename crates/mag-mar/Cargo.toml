@@ -33,6 +33,10 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pe
 # no crate.
 ring = "0.17.14"
 time = { version = "0.3.47", default-features = false, optional = true }
+# The units over tensors, `linear`, `relu` and `add`, on the device a backend feature below chooses.
+# Without its default device: those features choose it. Off, a member carries the built-in units
+# alone, and links no tensor library.
+dash-mag = { path = "../dash-mag", version = "0.0.1", default-features = false, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # SIGTERM, the host's notice that a member's lease ends: a handler that writes a byte to a pipe.
@@ -43,6 +47,14 @@ libc = "0.2.189"
 # Issuing certificates: what the host runs, for the `certs` command. Off, a member links no
 # certificate generator.
 issue = ["dep:rcgen", "dep:time"]
+# The backend a member runs its units over tensors on, passed through to dash-mag, one a build:
+# Flex, the CPU; `cuda` over `rocm` over Flex, as dash-mag takes them, each on Linux and the rest;
+# MLX on macOS, and nothing else there. A member built with one carries `linear`, `relu` and `add`
+# besides the built-in units, and offers its backend's devices with the memory the backend reports.
+flex = ["dash-mag/flex"]
+cuda = ["dash-mag/cuda"]
+rocm = ["dash-mag/rocm"]
+mlx = ["dep:dash-mag"]
 
 [dev-dependencies]
 mag-mar = { path = ".", features = ["issue"] }

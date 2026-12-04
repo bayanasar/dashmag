@@ -1,0 +1,599 @@
+//! The units over tensors, `linear`, `relu` and `add`, each at version 1 and each a few lines over
+//! `dash-mag`, so that they run the same on every backend a member is built for; and what the
+//! backend says of the device this process runs on, for the member's offers. In a build with a
+//! backend feature only: `flex`, `cuda`, `rocm` or `mlx`.
+//!
+//! Each unit takes and gives tensors in host memory, as every unit does ([`Value`]): at each step
+//! its inputs are made tensors on the device, and its output comes back. `linear`'s weights are
+//! made tensors on the device once, as the unit is made. What each computes is in the [crate's
+//! units](crate::unit).
+
+use dash_mag::{DType, Tensor};
+use mag_by::{Backend, Dtype, Offer};
+
+use crate::unit::{
+    HostTensor, Registry, Unit, UnitError, Value, Weight, f32_input, no_weights, one_f32,
+};
+
+/// The backend the units run on, as the build chose it: `cuda` over `rocm` over Flex, as
+/// `dash-mag` takes them, and MLX on macOS.
+#[cfg(not(target_os = "macos"))]
+pub(crate) const BACKEND: Backend = if cfg!(feature = "cuda") {
+    Backend::Cuda
+} else if cfg!(feature = "rocm") {
+    Backend::Rocm
+} else {
+    Backend::Flex
+};
+#[cfg(target_os = "macos")]
+pub(crate) const BACKEND: Backend = Backend::Mlx;
+
+/// Carries the units over tensors in `registry`.
+pub(crate) fn register(registry: &mut Registry) {
+    registry.register("linear", 1, Linear::make);
+    registry.register("relu", 1, Relu::make);
+    registry.register("add", 1, Add::make);
+}
+
+/// `offers`, each of a device of the build's backend offering no more memory than `reported`,
+/// what the backend reports of the device this process runs on, where it reports any. A host that
+/// keeps part of a card for itself lists less than the card holds, and that stands.
+pub(crate) fn capped(mut offers: Vec<Offer>, reported: Option<u64>) -> Vec<Offer> {
+    if let Some(reported) = reported {
+        for offer in offers.iter_mut().filter(|o| o.backend == BACKEND) {
+            offer.memory_bytes = offer.memory_bytes.min(reported);
+        }
+    }
+    offers
+}
+
+/// The shape of a host tensor, as `dash-mag` takes it. Its elements were counted in `usize`, so
+/// each dimension fits.
+fn dims(t: &HostTensor) -> Vec<usize> {
+    t.shape.iter().map(|&d| d as usize).collect()
+}
+
+/// Input `index`, `t`, as a tensor on the device: refused, as the input, where `dash-mag` refuses
+/// it, as for a rank above its 6.
+fn on_device(unit: &'static str, index: usize, t: &HostTensor) -> Result<Tensor, UnitError> {
+    Tensor::from_bytes(&t.bytes, &dims(t), DType::F32).map_err(|e| UnitError::Input {
+        unit,
+        index,
+        why: e.0,
+    })
+}
+
+/// A tensor on the device, back in host memory.
+fn on_host(unit: &'static str, t: &Tensor) -> Result<Value, UnitError> {
+    let bytes = t.to_bytes().map_err(device(unit))?;
+    Ok(Value::Host(HostTensor {
+        dtype: Dtype::F32,
+        shape: t.shape().iter().map(|&d| d as u64).collect(),
+        bytes,
+    }))
+}
+
+/// An `f32` tensor of `shape` with no elements: what a unit gives without asking the device.
+fn empty(shape: Vec<u64>) -> Value {
+    Value::Host(HostTensor {
+        dtype: Dtype::F32,
+        shape,
+        bytes: Vec::new(),
+    })
+}
+
+fn device(unit: &'static str) -> impl Fn(dash_mag::Error) -> UnitError {
+    move |e| UnitError::Device { unit, why: e.0 }
+}
+
+/// Weight `index`, the safetensors file of one `f32` tensor: its shape and its bytes.
+fn weight(
+    unit: &'static str,
+    index: usize,
+    weight: &Weight<'_>,
+) -> Result<(Vec<u64>, Vec<u8>), UnitError> {
+    let why = |why: String| UnitError::Weight { unit, index, why };
+    let file = std::fs::read(weight.path)
+        .map_err(|e| why(format!("the blob {} cannot be read: {e}", weight.blob.hash)))?;
+    let (dtype, shape, bytes) = crate::tensors::one(&file).map_err(why)?;
+    if dtype != Dtype::F32 {
+        return Err(why(format!("its dtype is {dtype:?}, not F32")));
+    }
+    Ok((shape, bytes.to_vec()))
+}
+
+/// `linear`, version 1: `W` transposed, `[in, out]`, and `b`, `[out]`, on the device.
+struct Linear {
+    wt: Tensor,
+    b: Tensor,
+    inputs: u64,
+    outputs: u64,
+}
+
+impl Linear {
+    fn make(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+        let [w, b] = weights else {
+            return Err(UnitError::Weights {
+                unit: "linear",
+                holds: 2,
+                given: weights.len(),
+            });
+        };
+        let (w_shape, w) = weight("linear", 0, w)?;
+        let (b_shape, b) = weight("linear", 1, b)?;
+        let &[outputs, inputs] = w_shape.as_slice() else {
+            return Err(UnitError::Weight {
+                unit: "linear",
+                index: 0,
+                why: format!("`W`'s shape {w_shape:?} is not [out, in]"),
+            });
+        };
+        if outputs == 0 || inputs == 0 {
+            return Err(UnitError::Weight {
+                unit: "linear",
+                index: 0,
+                why: format!("`W`'s shape {w_shape:?} holds no elements"),
+            });
+        }
+        if b_shape != [outputs] {
+            return Err(UnitError::Weight {
+                unit: "linear",
+                index: 1,
+                why: format!("`b`'s shape {b_shape:?} is not [{outputs}], `W`'s rows"),
+            });
+        }
+        let shape = [outputs as usize, inputs as usize];
+        let wt = Tensor::from_bytes(&w, &shape, DType::F32)
+            .and_then(|w| w.t())
+            .map_err(device("linear"))?;
+        let b = Tensor::from_bytes(&b, &shape[..1], DType::F32).map_err(device("linear"))?;
+        Ok(Box::new(Linear {
+            wt,
+            b,
+            inputs,
+            outputs,
+        }))
+    }
+}
+
+impl Unit for Linear {
+    fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
+        let (x, n) = one_f32("linear", inputs)?;
+        let batch = match x.shape.split_last() {
+            Some((&last, batch)) if last == self.inputs => batch,
+            _ => {
+                return Err(UnitError::Input {
+                    unit: "linear",
+                    index: 0,
+                    why: format!(
+                        "its shape {:?} does not end in {}, `W`'s columns",
+                        x.shape, self.inputs
+                    ),
+                });
+            }
+        };
+        let shape = [batch, &[self.outputs]].concat();
+        if n == 0 {
+            return Ok(vec![empty(shape)]);
+        }
+        let y = on_device("linear", 0, x)?
+            .matmul(&self.wt)
+            .and_then(|xw| xw.add(&self.b))
+            .map_err(device("linear"))?;
+        Ok(vec![on_host("linear", &y)?])
+    }
+}
+
+/// `relu`, version 1.
+struct Relu;
+
+impl Relu {
+    fn make(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+        no_weights("relu", weights)?;
+        Ok(Box::new(Relu))
+    }
+}
+
+impl Unit for Relu {
+    fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
+        let (x, n) = one_f32("relu", inputs)?;
+        if n == 0 {
+            return Ok(vec![empty(x.shape.clone())]);
+        }
+        let y = dash_mag::activation::relu(&on_device("relu", 0, x)?).map_err(device("relu"))?;
+        Ok(vec![on_host("relu", &y)?])
+    }
+}
+
+/// `add`, version 1.
+struct Add;
+
+impl Add {
+    fn make(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+        no_weights("add", weights)?;
+        Ok(Box::new(Add))
+    }
+}
+
+impl Unit for Add {
+    fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
+        let [a, b] = inputs else {
+            return Err(UnitError::Inputs {
+                unit: "add",
+                takes: 2,
+                given: inputs.len(),
+            });
+        };
+        let (a, n) = f32_input("add", 0, a)?;
+        let (b, _) = f32_input("add", 1, b)?;
+        if a.shape != b.shape {
+            return Err(UnitError::Input {
+                unit: "add",
+                index: 1,
+                why: format!("its shape {:?} is not input 0's, {:?}", b.shape, a.shape),
+            });
+        }
+        if n == 0 {
+            return Ok(vec![empty(a.shape.clone())]);
+        }
+        let y = on_device("add", 0, a)?
+            .add(&on_device("add", 1, b)?)
+            .map_err(device("add"))?;
+        Ok(vec![on_host("add", &y)?])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use mag_by::{Blob, DeviceId, Tolerance, Trust};
+
+    use super::*;
+
+    fn f32s(shape: &[u64], values: &[f32]) -> Value {
+        Value::Host(HostTensor {
+            dtype: Dtype::F32,
+            shape: shape.to_vec(),
+            bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        })
+    }
+
+    /// A value's shape and its elements' bits, so that +0 and -0 differ.
+    fn bits(value: &Value) -> (Vec<u64>, Vec<u32>) {
+        let Value::Host(t) = value;
+        assert_eq!(t.dtype, Dtype::F32);
+        let bits = t
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&e| u32::from_le_bytes(e))
+            .collect();
+        (t.shape.clone(), bits)
+    }
+
+    fn of(shape: &[u64], values: &[f32]) -> (Vec<u64>, Vec<u32>) {
+        bits(&f32s(shape, values))
+    }
+
+    fn unit(name: &str) -> mag_by::Unit {
+        mag_by::Unit {
+            name: name.into(),
+            version: 1,
+        }
+    }
+
+    fn make(name: &str, weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+        Registry::builtin().make(&unit(name), weights)
+    }
+
+    /// A directory of this test's own, for its weights' files.
+    fn dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mag-mar-dash-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// A weight's file in `dir`: one tensor of `dtype` and `shape`, of `data`.
+    fn file(dir: &Path, name: &str, dtype: Dtype, shape: &[u64], data: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        let file = crate::tensors::file(name, dtype, shape, data).unwrap();
+        std::fs::write(&path, file).unwrap();
+        path
+    }
+
+    fn f32_file(dir: &Path, name: &str, shape: &[u64], values: &[f32]) -> PathBuf {
+        let data: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        file(dir, name, Dtype::F32, shape, &data)
+    }
+
+    /// A blob the weights name: a unit reads its file, not its hash.
+    fn blob() -> Blob {
+        Blob {
+            hash: "sha256:00".into(),
+            bytes: 0,
+            keep: Trust::Site,
+        }
+    }
+
+    fn weights<'a>(blob: &'a Blob, paths: &'a [PathBuf]) -> Vec<Weight<'a>> {
+        paths.iter().map(|path| Weight { blob, path }).collect()
+    }
+
+    /// `W`, 2 by 3, and `b`.
+    fn linear(dir: &Path) -> [PathBuf; 2] {
+        [
+            f32_file(dir, "w", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            f32_file(dir, "b", &[2], &[0.5, -1.0]),
+        ]
+    }
+
+    #[test]
+    fn linear_computes_x_times_w_transposed_plus_b() {
+        let dir = dir("linear");
+        let (blob, paths) = (blob(), linear(&dir));
+        let mut linear = make("linear", &weights(&blob, &paths)).unwrap();
+        // [1, -1, 2]·[1, 2, 3] + 0.5 and [1, -1, 2]·[4, 5, 6] - 1.
+        let row = [1.0, -1.0, 2.0];
+        assert_eq!(
+            bits(&linear.step(&[f32s(&[3], &row)]).unwrap()[0]),
+            of(&[2], &[5.5, 10.0])
+        );
+        // Rows, each on its own, of any rank.
+        let rows = [1.0, -1.0, 2.0, 0.0, 1.0, 0.25];
+        let want = [5.5, 10.0, 3.25, 5.5];
+        assert_eq!(
+            bits(&linear.step(&[f32s(&[2, 3], &rows)]).unwrap()[0]),
+            of(&[2, 2], &want)
+        );
+        assert_eq!(
+            bits(&linear.step(&[f32s(&[2, 1, 3], &rows)]).unwrap()[0]),
+            of(&[2, 1, 2], &want)
+        );
+        // No rows: none out, of the shape they would have.
+        assert_eq!(
+            bits(&linear.step(&[f32s(&[0, 3], &[])]).unwrap()[0]),
+            of(&[0, 2], &[])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linear_refuses_an_input_that_does_not_end_in_ws_columns() {
+        let dir = dir("linear-input");
+        let (blob, paths) = (blob(), linear(&dir));
+        let mut linear = make("linear", &weights(&blob, &paths)).unwrap();
+        for shape in [&[][..], &[2], &[3, 2], &[1, 2]] {
+            let n = shape.iter().product::<u64>() as usize;
+            assert!(
+                matches!(
+                    linear.step(&[f32s(shape, &vec![1.0; n])]),
+                    Err(UnitError::Input {
+                        unit: "linear",
+                        index: 0,
+                        ..
+                    })
+                ),
+                "{shape:?}"
+            );
+        }
+        let i32s = Value::Host(HostTensor {
+            dtype: Dtype::I32,
+            shape: vec![3],
+            bytes: vec![0; 12],
+        });
+        assert!(matches!(
+            linear.step(&[i32s]),
+            Err(UnitError::Input { index: 0, .. })
+        ));
+        let two = [f32s(&[3], &[0.0; 3]), f32s(&[3], &[0.0; 3])];
+        assert_eq!(
+            linear.step(&two).err(),
+            Some(UnitError::Inputs {
+                unit: "linear",
+                takes: 1,
+                given: 2
+            })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn linear_holds_w_and_b_of_shapes_that_agree() {
+        let dir = dir("linear-weights");
+        let blob = blob();
+        let refused = |paths: &[PathBuf]| make("linear", &weights(&blob, paths)).err();
+        let [w, b] = linear(&dir);
+        for given in [
+            vec![],
+            vec![w.clone()],
+            vec![w.clone(), b.clone(), b.clone()],
+        ] {
+            assert_eq!(
+                refused(&given),
+                Some(UnitError::Weights {
+                    unit: "linear",
+                    holds: 2,
+                    given: given.len()
+                })
+            );
+        }
+        let weight = |error: Option<UnitError>| match error {
+            Some(UnitError::Weight { unit, index, why }) => (unit, index, why),
+            other => panic!("{other:?}"),
+        };
+        // `W` of rank 1 or 3, or empty.
+        for (name, shape) in [("w1", &[6][..]), ("w3", &[1, 2, 3]), ("w0", &[0, 3])] {
+            let n = shape.iter().product::<u64>() as usize;
+            let bad = f32_file(&dir, name, shape, &vec![1.0; n]);
+            let (_, index, why) = weight(refused(&[bad, b.clone()]));
+            assert_eq!(index, 0, "{why}");
+        }
+        // `b` not of `W`'s rows.
+        for (name, shape) in [("b3", &[3][..]), ("b12", &[1, 2]), ("b0", &[])] {
+            let n = shape.iter().product::<u64>() as usize;
+            let bad = f32_file(&dir, name, shape, &vec![1.0; n]);
+            let (_, index, why) = weight(refused(&[w.clone(), bad]));
+            assert_eq!(index, 1, "{why}");
+            assert!(why.contains("`W`'s rows"), "{why}");
+        }
+        // Not f32, not one tensor, not a safetensors file, not there.
+        let i32s = file(&dir, "i32", Dtype::I32, &[2], &[0; 8]);
+        let (_, _, why) = weight(refused(&[w.clone(), i32s]));
+        assert!(why.contains("not F32"), "{why}");
+        let view = |data| {
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![2], data).unwrap()
+        };
+        let data = [0u8; 8];
+        let both = safetensors::serialize([("w", view(&data)), ("b", view(&data))], None).unwrap();
+        std::fs::write(dir.join("two"), both).unwrap();
+        let (_, _, why) = weight(refused(&[w.clone(), dir.join("two")]));
+        assert!(why.contains("2 tensors"), "{why}");
+        std::fs::write(dir.join("text"), "W").unwrap();
+        let (_, _, why) = weight(refused(&[dir.join("text"), b.clone()]));
+        assert!(why.contains("no safetensors file"), "{why}");
+        let (_, index, why) = weight(refused(&[w.clone(), dir.join("gone")]));
+        assert_eq!(index, 1);
+        assert!(why.contains("sha256:00"), "{why}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relu_keeps_what_is_above_0_and_makes_the_rest_plus_0() {
+        let mut relu = make("relu", &[]).unwrap();
+        let x = [
+            -2.0,
+            -0.0,
+            0.0,
+            0.5,
+            3.0,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -1e-45,
+        ];
+        let want = [0.0, 0.0, 0.0, 0.5, 3.0, 0.0, f32::INFINITY, 0.0];
+        assert_eq!(
+            bits(&relu.step(&[f32s(&[2, 4], &x)]).unwrap()[0]),
+            of(&[2, 4], &want)
+        );
+        let (_, nan) = bits(&relu.step(&[f32s(&[1], &[f32::NAN])]).unwrap()[0]);
+        assert!(f32::from_bits(nan[0]).is_nan());
+        assert_eq!(
+            bits(&relu.step(&[f32s(&[0], &[])]).unwrap()[0]),
+            of(&[0], &[])
+        );
+        assert!(matches!(
+            relu.step(&[]),
+            Err(UnitError::Inputs { takes: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn add_adds_two_tensors_of_one_shape_element_by_element() {
+        let mut add = make("add", &[]).unwrap();
+        let a = f32s(&[2, 2], &[1.0, 2.5, -3.0, 0.0]);
+        let b = f32s(&[2, 2], &[0.5, -2.5, 4.0, -0.0]);
+        assert_eq!(
+            bits(&add.step(&[a.clone(), b.clone()]).unwrap()[0]),
+            of(&[2, 2], &[1.5, 0.0, 1.0, 0.0])
+        );
+        // No broadcasting: one shape.
+        for other in [
+            f32s(&[4], &[0.0; 4]),
+            f32s(&[2], &[0.0; 2]),
+            f32s(&[], &[0.0]),
+            f32s(&[2, 1], &[0.0; 2]),
+            f32s(&[1, 2], &[0.0; 2]),
+        ] {
+            assert!(matches!(
+                add.step(&[a.clone(), other]),
+                Err(UnitError::Input {
+                    unit: "add",
+                    index: 1,
+                    ..
+                })
+            ));
+        }
+        let i32s = Value::Host(HostTensor {
+            dtype: Dtype::I32,
+            shape: vec![2, 2],
+            bytes: vec![0; 16],
+        });
+        assert!(matches!(
+            add.step(&[i32s.clone(), b.clone()]),
+            Err(UnitError::Input { index: 0, .. })
+        ));
+        assert!(matches!(
+            add.step(&[a.clone(), i32s]),
+            Err(UnitError::Input { index: 1, .. })
+        ));
+        for given in [vec![], vec![a.clone()], vec![a.clone(), b.clone(), b]] {
+            assert_eq!(
+                add.step(&given).err(),
+                Some(UnitError::Inputs {
+                    unit: "add",
+                    takes: 2,
+                    given: given.len()
+                })
+            );
+        }
+        let none = f32s(&[0, 3], &[]);
+        assert_eq!(
+            bits(&add.step(&[none.clone(), none]).unwrap()[0]),
+            of(&[0, 3], &[])
+        );
+    }
+
+    #[test]
+    fn relu_and_add_hold_no_weights() {
+        let blob = blob();
+        let paths = [PathBuf::from("w")];
+        for name in ["relu", "add"] {
+            assert!(matches!(
+                make(name, &weights(&blob, &paths)).err(),
+                Some(UnitError::Weights {
+                    holds: 0,
+                    given: 1,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn offers_of_the_builds_backend_offer_no_more_than_it_reports() {
+        let other = if BACKEND == Backend::Flex {
+            Backend::Cuda
+        } else {
+            Backend::Flex
+        };
+        let offer = |index, backend, memory_bytes| Offer {
+            device: DeviceId {
+                member: "m".into(),
+                index,
+            },
+            backend,
+            memory_bytes,
+            tolerances: vec![Tolerance::F32],
+            dtypes: vec![Dtype::F32],
+            costs: vec![],
+        };
+        let offers = vec![
+            offer(0, BACKEND, 16 << 30),
+            offer(1, other, 32 << 30),
+            offer(2, BACKEND, 4 << 30),
+        ];
+        let memory = |offers: Vec<Offer>| offers.iter().map(|o| o.memory_bytes).collect::<Vec<_>>();
+        assert_eq!(
+            memory(capped(offers.clone(), Some(8 << 30))),
+            [8 << 30, 32 << 30, 4 << 30]
+        );
+        assert_eq!(
+            memory(capped(offers.clone(), None)),
+            [16 << 30, 32 << 30, 4 << 30]
+        );
+        assert_eq!(capped(offers.clone(), Some(16 << 30)), offers);
+    }
+}

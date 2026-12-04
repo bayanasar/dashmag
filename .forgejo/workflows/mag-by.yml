@@ -5,7 +5,8 @@ name: mag-by
 # feature) must never reach it; this checks that the default build still builds without std and
 # still has no dependencies, and runs the crate's tests, which hold the kept schemas and DOT to
 # what the code generates; that mag-mortar, without its files, depends on mag-by alone; and
-# mag-mar's link between two members over loopback, and its member program.
+# mag-mar's link between two members over loopback, and its member program, without a backend and
+# built for Flex.
 
 on:
   pull_request:
@@ -67,6 +68,11 @@ jobs:
       # joining a stand-in coordinator and ending on SIGTERM within its time.
       - name: The link between members, and the member program
         run: cargo test --locked -p mag-mar
+
+      # Built for a backend, Flex: the units over dash-mag, `linear`, `relu` and `add`, and the
+      # member program carrying them.
+      - name: The units over tensors, on Flex
+        run: cargo test --locked -p mag-mar --features flex
 
       # Alone, outside its tests: a feature a dev-dependency turns on does not reach a build of
       # mag-mar for a member, or for a crate that depends on it.
