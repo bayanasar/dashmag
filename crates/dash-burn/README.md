@@ -45,13 +45,18 @@ as on one. On x86-64 (2026-12-04):
 | MobileNetV3-Small, 224 x 224, one head of 1000 (a release build) | 14,720 | 53,230,720 |
 | MobileNetV3-Small, 64 x 64, heads of 3 and 2 (debug and release) | 14,768 | 4,851,130 |
 
+Under Windows 11 on the same machine (`x86_64-pc-windows-msvc`), a frame at 64 x 64 makes the same
+14,768 allocations and 485 bytes more, 4,851,615: gemm sizes a vector of flags for each matrix
+product by the cache sizes it reads from the system, which Windows reports differently. So
+`tests/allocations.rs` holds the count to this table, and the bytes only to the model's own pass.
+
 At 224 x 224, 396 allocations of 1 KiB or more hold 52,789,024 bytes, the values the operations
 make. The other 14,324, 441,696 bytes, are small, and come from the gateway's tensor rather than from
 Flex's arithmetic: of 399 stacks sampled, one allocation in 37 at 64 x 64, three in five are shapes
 and strides copied as dash-mag's tensor passes through Burn's (a handle cloned with its layout, a
 shape returned as a `Vec`, an operand expanded to broadcast), and one in 44 is an operation's name
-that dash-mag formats on every call for a refusal it does not make. `tests/allocations.rs` holds the
-figures; it does not build for `cuda`, `rocm` or macOS, where nothing has been counted.
+that dash-mag formats on every call for a refusal it does not make. `tests/allocations.rs` does not
+build for `cuda`, `rocm` or macOS, where nothing has been counted.
 
 Part of [Dashmag](https://github.com/bayanasar/dashmag) — a machine-learning library in Rust
 on Burn. See the repository for the full picture.

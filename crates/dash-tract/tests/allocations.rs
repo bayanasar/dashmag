@@ -231,30 +231,18 @@ fn per_frame(s: &mut dyn BoundSession, xs: &[Vec<f32>], frames: usize) -> Vec<(u
     counts
 }
 
-/// Allocations and bytes per frame of the test's graph at 64 x 64 on one thread, x86-64; with
-/// debug assertions, tract checks each operation's inputs and outputs against its facts, and one
-/// of those checks allocates 64 bytes.
-const BLOCK_64: (u64, u64) = if cfg!(debug_assertions) {
-    (58, 405_500)
-} else {
-    (57, 405_436)
-};
+/// Allocations per frame of the test's graph at 64 x 64 on one thread, x86-64, as the README gives
+/// them; with debug assertions tract allocates once more, in code only a debug build compiles.
+/// The count, not the bytes: how much tract packs for a matrix product follows the kernels it
+/// picks for the CPU, and the README gives the bytes one CPU measured.
+const BLOCK_64: u64 = if cfg!(debug_assertions) { 58 } else { 57 };
 
 /// The same for MobileNetV3-Small at 224 x 224 (`mnv3_legacy.onnx`).
-const MNV3_224: (u64, u64) = if cfg!(debug_assertions) {
-    (871, 13_208_264)
-} else {
-    (843, 13_206_472)
-};
+const MNV3_224: u64 = if cfg!(debug_assertions) { 871 } else { 843 };
 
-/// Holds a graph's frames on one thread to the same count each, to tract's own and, if the README
-/// gives one, to its figure; returns the count.
-fn holds(
-    name: &str,
-    bytes: Vec<u8>,
-    shapes: &[&[usize]],
-    documented: Option<(u64, u64)>,
-) -> (u64, u64) {
+/// Holds a graph's frames on one thread to the same allocations and bytes each, to tract's own and,
+/// if the README gives one, to its count; returns them.
+fn holds(name: &str, bytes: Vec<u8>, shapes: &[&[usize]], documented: Option<u64>) -> (u64, u64) {
     let xs: Vec<Vec<f32>> = (0..shapes.len() as u32)
         .map(|i| frame(shapes[i as usize].iter().product(), 5 + i))
         .collect();
@@ -277,7 +265,7 @@ fn holds(
         "{name}: the session adds nothing to tract's own run"
     );
     if let Some(documented) = documented.filter(|_| cfg!(target_arch = "x86_64")) {
-        assert_eq!(first, documented, "{name}: the README's figure");
+        assert_eq!(first.0, documented, "{name}: the README's count");
     }
     first
 }

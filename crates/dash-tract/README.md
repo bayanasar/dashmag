@@ -68,7 +68,9 @@ other 497, 59,928 bytes, tract's bookkeeping around them. A debug build allocate
 times in MobileNetV3-Small's frame and once in the block's, in code only a debug build compiles. On
 two threads a frame allocates the same, all of it on the calling thread and none on the pool's, from
 the first frame after the bind, and once every 63 hand-offs to the pool one block of rayon's queue
-for work entering a pool from outside it, 1,520 bytes. `tests/allocations.rs` holds all of these,
+for work entering a pool from outside it, 1,520 bytes. Under Windows 11 on the same machine
+(`x86_64-pc-windows-msvc`, a debug build) every figure is the same, bytes and all.
+`tests/allocations.rs` holds the counts on x86-64, and the bytes to tract's own run,
 MobileNetV3-Small's with `DASH_FIXTURES` set to the directory of `mnv3_legacy.onnx`.
 
 Part of [Dashmag](https://github.com/bayanasar/dashmag) — a machine-learning library in Rust

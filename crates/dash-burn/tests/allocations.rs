@@ -202,14 +202,17 @@ fn model_alone(
     })
 }
 
-/// Allocations and bytes per frame on one thread, x86-64: MobileNetV3-Small at 64 x 64 with heads
-/// of 3 and 2, and at 224 x 224 with one head of 1000.
-const MNV3_64: (u64, u64) = (14_768, 4_851_130);
-const MNV3_224: (u64, u64) = (14_720, 53_230_720);
+/// Allocations per frame on one thread, x86-64, as the README gives them: MobileNetV3-Small at
+/// 64 x 64 with heads of 3 and 2, and at 224 x 224 with one head of 1000. The count, not the
+/// bytes: gemm sizes a few flags of each product by the cache sizes it reads from the system,
+/// which the same CPU reports differently under Linux and Windows, and the README gives the bytes
+/// of both.
+const MNV3_64: u64 = 14_768;
+const MNV3_224: u64 = 14_720;
 
-/// Holds a model's frames on one thread to the same count each, to the model's own and to the
-/// documented figure; returns the count.
-fn holds(name: &str, heads: &[usize], shape: &[usize], documented: (u64, u64)) -> (u64, u64) {
+/// Holds a model's frames on one thread to the same allocations and bytes each, to the model's own
+/// and to the documented count; returns them.
+fn holds(name: &str, heads: &[usize], shape: &[usize], documented: u64) -> (u64, u64) {
     let spec = spec(heads);
     let bytes = Model::init(&spec, &mut Rng::new(6))
         .unwrap()
@@ -241,7 +244,7 @@ fn holds(name: &str, heads: &[usize], shape: &[usize], documented: (u64, u64)) -
         "{name}: the session adds nothing to the model's own forward pass"
     );
     if cfg!(target_arch = "x86_64") {
-        assert_eq!(first, documented, "{name}: the README's figure");
+        assert_eq!(first.0, documented, "{name}: the README's count");
     }
     first
 }
