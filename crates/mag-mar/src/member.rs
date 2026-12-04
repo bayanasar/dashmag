@@ -69,6 +69,7 @@ use std::time::{Duration, Instant};
 
 use mag_by::{Backend, CONTROL, Control, DeviceId, Offer, Start, StartFileError, Tolerance};
 
+use crate::unit::Registry;
 use crate::{Channel, Credentials, Link, LinkError, Receiver, Sender, TlsChannel, TlsLink};
 use crate::{TlsReceiver, TlsSender};
 
@@ -577,13 +578,19 @@ fn hear(mut receiving: TlsReceiver, events: mpsc::Sender<Event>) {
 }
 
 /// Runs the member `start` describes until the host ends its lease, joining with `offers`, as
-/// [`offers`] gives them.
+/// [`offers`] gives them, and carrying `units`: it says them as it joins, and makes each part
+/// placed on it from them.
 ///
 /// Returns once the member has given back; the program then exits 0. If that has not happened
 /// by the [`deadline`] the notice sets, the process exits 0 there, from the notice's own thread,
 /// and this never returns. Fails only before the notice can come: on credentials, binding,
 /// or a start file that does not hold together.
-pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ended, MemberError> {
+pub fn run(
+    start: &Start,
+    mut offers: Vec<Offer>,
+    notice: Notice,
+    units: Registry,
+) -> Result<Ended, MemberError> {
     let name = start.member.clone();
     let mut me = start
         .pool
@@ -594,7 +601,8 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         .clone();
     // The units this program carries, which it says as it joins, whatever its start file says:
     // the pool places on its devices only parts it can run.
-    me.units = Some(crate::unit::Registry::builtin().carried());
+    me.units = Some(units.carried());
+    let units = Arc::new(units);
     let give_back = Duration::try_from_secs_f64(me.give_back_seconds)
         .map_err(|_| MemberError::GiveBack(me.give_back_seconds))?;
     let coordinator = (start.coordinator != name)
@@ -644,7 +652,7 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
             .into_iter()
             .filter(|o| o.device.member == name)
             .collect();
-        return crate::coordinator::run(start, me, offers, link, notice, give_back);
+        return crate::coordinator::run(start, me, offers, link, notice, give_back, units);
     };
 
     let (events_tx, events) = mpsc::channel();
@@ -698,7 +706,7 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
             link: link.clone(),
             peers: start.peers.clone(),
             store,
-            registry: Arc::new(crate::unit::Registry::builtin()),
+            registry: units,
             placed: placed.clone(),
             mailboxes,
             deliver: deliver.clone(),

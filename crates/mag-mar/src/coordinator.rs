@@ -2348,8 +2348,9 @@ fn leaves(devices: &[DeviceId]) -> Vec<Change> {
 }
 
 /// Runs the coordinator on `link`, the coordinator's member being `me`, with `offers`, until its
-/// notice. The ledger is begun before anything else, and a ledger that cannot be begun is an
-/// error, as a start file that cannot be read is.
+/// notice, making the parts placed on its own devices from `units`. The ledger is begun before
+/// anything else, and a ledger that cannot be begun is an error, as a start file that cannot be
+/// read is.
 pub(crate) fn run(
     start: &mag_by::Start,
     me: Member,
@@ -2357,6 +2358,7 @@ pub(crate) fn run(
     link: TlsLink,
     notice: Notice,
     give_back: Duration,
+    units: Arc<Registry>,
 ) -> Result<Ended, MemberError> {
     let name = me.name.clone();
     let mut mine: Vec<DeviceId> = offers.iter().map(|o| o.device.clone()).collect();
@@ -2635,7 +2637,7 @@ pub(crate) fn run(
             link: link.clone(),
             peers: start.peers.clone(),
             store,
-            registry: Arc::new(Registry::builtin()),
+            registry: units,
             placed: own.clone(),
             mailboxes,
             deliver: deliver.clone(),

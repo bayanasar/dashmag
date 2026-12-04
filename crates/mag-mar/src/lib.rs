@@ -1,5 +1,6 @@
-//! The program every member of a mag pool runs: so far its link to the other members, and the
-//! program's skeleton, which joins the pool and gives its devices back on notice.
+//! The program every member of a mag pool runs ([`program`]), and its parts: the link to the
+//! other members, the member that joins the pool and runs the parts placed on it, the coordinator
+//! and its door, and the units a part runs.
 //!
 //! A host gives a pool its machines; on each, it starts this program with a start file
 //! (`mag_by::Start`). The members then link to each other, and this crate holds that link:
@@ -35,7 +36,7 @@
 //!   as the host makes them; the `certs` example is the command.
 //!
 //!
-//! And the program on the link, [`member::run`], which the crate's binary calls: it reads the
+//! And the program on the link, [`member::run`], which [`program`] calls: it reads the
 //! start file `MAG_START` names, binds the member's own address if it has one, dials the
 //! coordinator unless it is the coordinator, and joins over a control channel with its offers.
 //! On SIGTERM it says it leaves and exits 0 within its `give_back_seconds`, whatever any peer
@@ -52,11 +53,12 @@
 //! built-in ones are `split` and `sum`; a program built with a backend feature, `flex`, `cuda`,
 //! `rocm` or `mlx`, passed through to `dash-mag`, carries `linear`, `relu` and `add` besides, over
 //! that backend's tensors, and offers that backend's devices with no more memory than the backend
-//! reports ([`member::offers`]). And the blobs a member keeps by hash ([`store`]), each
-//! checked against its SHA-256 before it is kept, which a member fetches from the member holding
-//! each on the job's channel. And running the parts placed on a member (the `work` module): one
-//! item at a time, what an edge carries sent on the job's channel to the member running the part
-//! it enters, and each result to the coordinator, which counts it once.
+//! reports ([`member::offers`]). A program of your own carries units of yours besides: it is
+//! [`program`], given a registry with them ([`mod@unit`]). And the blobs a member keeps by hash
+//! ([`store`]), each checked against its SHA-256 before it is kept, which a member fetches from the
+//! member holding each on the job's channel. And running the parts placed on a member (the `work`
+//! module): one item at a time, what an edge carries sent on the job's channel to the member
+//! running the part it enters, and each result to the coordinator, which counts it once.
 
 // One backend a build, as `dash-mag` takes them: MLX on macOS and nowhere else.
 #[cfg(all(feature = "mlx", not(target_os = "macos")))]
@@ -86,6 +88,7 @@ mod work;
 
 use std::fmt;
 use std::io;
+use std::process::ExitCode;
 
 use mag_by::Tensor;
 use serde::Serialize;
@@ -96,6 +99,69 @@ pub use tls::{
     ANSWERING, Credentials, KEEPALIVE, Keepalive, OPENING, TlsChannel, TlsLink, TlsReceiver,
     TlsSender,
 };
+
+const USAGE: &str = concat!(
+    "usage: mag-mar, with MAG_START naming the member's start file\n",
+    "       mag-mar door submit GRAPH.json [--stamp STAMP.json] [--item INPUT FILE]... \
+     [--weight FILE]...\n",
+    "       mag-mar door end JOB | status | result JOB DIRECTORY | take-back KIND SECONDS"
+);
+
+/// The member program, carrying `units`: what a host starts on each member of a pool, with
+/// `MAG_START` naming its start file, and the door's command. `mag-mar`'s own binary is this with
+/// [`unit::Registry::builtin`]; a program of your own is this with your units registered besides,
+/// and is the same program in all else. Its arguments are the process's.
+///
+/// With no argument it joins the pool, and on SIGTERM gives its devices back and exits 0 within
+/// its `give_back_seconds`. What it does goes to standard error, a line at a time. Exit status: 0
+/// once its lease has ended; 2 when it cannot start: `MAG_START` unset, a start file that cannot
+/// be read or is refused, credentials refused, an address it cannot bind, an argument it does not
+/// take, in a build with a backend devices listed for it that it does not run on or a device its
+/// backend refuses, or, on the coordinator, a door another coordinator serves or whose path is
+/// too long, or a ledger it cannot begin or take up; 3 when the coordinator stopped because a
+/// line of its ledger could not be written.
+///
+/// `door ...`, run on the coordinator's machine, asks the coordinator at the door of the start
+/// file `MAG_START` names, and prints its answer as JSON ([`door::command`], whose exit status it
+/// is).
+pub fn program(units: unit::Registry) -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.split_first() {
+        None => {}
+        Some((first, rest)) if first == "door" => return ExitCode::from(door::command(rest)),
+        Some(_) => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    }
+    // First, so that SIGTERM never finds the program without its handler.
+    let notice = match member::Notice::sigterm() {
+        Ok(notice) => notice,
+        Err(e) => {
+            eprintln!("mag-mar: cannot take SIGTERM: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let failed = |e: member::MemberError| {
+        eprintln!("mag-mar: {e}");
+        match e {
+            member::MemberError::LedgerUnwritten { .. } => ExitCode::from(3),
+            _ => ExitCode::from(2),
+        }
+    };
+    let start = match member::read_start() {
+        Ok(start) => start,
+        Err(e) => return failed(e),
+    };
+    let offers = match member::offers(&start) {
+        Ok(offers) => offers,
+        Err(e) => return failed(e),
+    };
+    match member::run(&start, offers, notice, units) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => failed(e),
+    }
+}
 
 /// One end of the links between members: the replaceable interface. A member holds one, and
 /// opens or accepts a channel for each job it shares with another member.

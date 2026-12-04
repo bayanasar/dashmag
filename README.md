@@ -158,7 +158,7 @@ this table "is to" marks what is not built.
 
 | thing | whose | on a list of machines | under Slurm | in a home system |
 |---|---|---|---|---|
-| each part's function | yours to write, with dash's operations; the graph names it as a `Unit` (a name and a version), and the program each machine runs carries it, built in: `mag-mar` carries `split` and `sum`, and built for a backend, `linear`, `relu` and `add` over `dash-mag`. A member says the units it carries as it joins, and the pool places a part only on a member that carries its unit. A unit of your own goes in today only by adding it to `mag-mar`'s registry in its source (`unit::Registry::builtin`) and building the program again; a way to hand the program a unit, and how a unit's code reaches a machine, are not built, nor decided | the same | the same | the same |
+| each part's function | yours to write, with dash's operations; the graph names it as a `Unit` (a name and a version), and the program each machine runs carries it, built in: `mag-mar` carries `split` and `sum`, and built for a backend, `linear`, `relu` and `add` over `dash-mag`. A member says the units it carries as it joins, and the pool places a part only on a member that carries its unit. A unit of your own goes into a program of your own: `mag-mar`'s program over its library (`mag_mar::program`), given its units with yours registered besides, as [`examples/own_units.rs`](crates/mag-mar/examples/own_units.rs) is, and started in place of `mag-mar` on each member that is to run your parts; a new unit is a new build on those machines. Handing a running pool a unit's code is not built, nor decided | the same | the same | the same |
 | the job's graph | yours to write; `mag-by` reads and checks it (`Graph::from_json`, `Graph::check`, [`schemas/mag-graph.schema.json`](crates/mag-by/schemas/mag-graph.schema.json)) | the same | the same | the same |
 | which machines are in the pool | **the host's** | you write the pool file; the [list-of-machines recipe](examples/machine-list) has one for three machines, and says where each field comes from | the allocation, one Slurm job per machine; turning it into a pool description is not built | that system's |
 | the pool's description: its members, the level each is trusted at (`outside`, `site` or `owner`), how soon it gives a device back, and each device's backend, memory, tolerance classes, dtypes and costs; a member built for a backend is one device of it, so each other device of a machine is a member of its own | the format is `mag-by`'s (`Description`, the pool file, [`schemas/mag-pool.schema.json`](crates/mag-by/schemas/mag-pool.schema.json)) | yours, by hand | is to come from the allocation; not built | is to come from that system; not built |
@@ -251,8 +251,9 @@ Not built yet, as plainly as what is:
   member measures its own, and the loop does not try candidates on a job's own steps. Throughput
   has not been measured: the parts of the jobs that ran are too small to say anything of a real
   unit's.
-- **Your own unit.** No way to hand the program a unit of yours but adding it to `mag-mar`'s
-  source; how a unit's code reaches a machine is not decided.
+- **Your own unit, at run time.** A unit of yours is compiled into a program of your own, so a
+  new unit is a new build on each machine that is to run it; handing a running pool a unit's
+  code is not built, nor decided.
 - **Placing.** Dividing a chain between devices; copies of a part sharing a job's items; moving a
   running job with its parts' state (a part keeps none between items, so a job placed again runs
   its items without a result from their first part).

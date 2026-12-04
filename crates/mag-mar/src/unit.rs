@@ -29,6 +29,13 @@
 //! - `add`, version 1: two `f32` tensors of one shape to their sum, element by element.
 //!
 //! None of them holds any state from one step to the next.
+//!
+//! A program of your own carries units of yours besides these: a [`Registry`] made from
+//! [`Registry::builtin`], your units [registered](Registry::register) in it, handed to
+//! [`crate::program`], which is then the whole member program, as `mag-mar`'s own binary is with
+//! the built-in units alone. Every member that is to run a part of yours runs that program; the
+//! pool places a part only on a member whose program carries its unit. [`no_weights`],
+//! [`one_f32`] and [`f32_input`] check what a unit is given as the built-in units check it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -195,7 +202,7 @@ impl fmt::Display for UnitError {
 impl std::error::Error for UnitError {}
 
 /// Checks that a unit holding no weights was given none.
-pub(crate) fn no_weights(unit: &'static str, weights: &[Weight<'_>]) -> Result<(), UnitError> {
+pub fn no_weights(unit: &'static str, weights: &[Weight<'_>]) -> Result<(), UnitError> {
     match weights.len() {
         0 => Ok(()),
         given => Err(UnitError::Weights {
@@ -207,7 +214,7 @@ pub(crate) fn no_weights(unit: &'static str, weights: &[Weight<'_>]) -> Result<(
 }
 
 /// The one input of a unit that takes one `f32` tensor, and its elements' count.
-pub(crate) fn one_f32<'a>(
+pub fn one_f32<'a>(
     unit: &'static str,
     inputs: &'a [Value],
 ) -> Result<(&'a HostTensor, usize), UnitError> {
@@ -222,7 +229,7 @@ pub(crate) fn one_f32<'a>(
 }
 
 /// Input `index` of a unit, an `f32` tensor, and its elements' count.
-pub(crate) fn f32_input<'a>(
+pub fn f32_input<'a>(
     unit: &'static str,
     index: usize,
     input: &'a Value,

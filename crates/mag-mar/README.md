@@ -73,6 +73,30 @@ A unit not carried, a number of weights or inputs it does not take, an input of 
 with bytes its shape does not hold or of a shape the unit does not take, a weight it cannot read
 or of another shape, or what the device refused, is a typed `UnitError` that says which.
 
+### Units of your own
+
+A unit of yours is built into a program of your own, which is `mag-mar`'s program carrying your
+units besides its own: `mag_mar::program`, given a `Registry` made from `Registry::builtin()` with
+yours registered in it. It is the same program in all else, the door's command included, so
+members running it and members running `mag-mar` are one pool. Its `main` is a line:
+
+    fn main() -> std::process::ExitCode {
+        let mut units = mag_mar::unit::Registry::builtin();
+        units.register("square", 1, Square::make);
+        mag_mar::program(units)
+    }
+
+A unit implements `mag_mar::unit::Unit`, and is made by a `Make` from the part's weights;
+`unit::no_weights`, `unit::one_f32` and `unit::f32_input` check what it is given as the built-in
+units check it. [`examples/own_units.rs`](examples/own_units.rs) is such a program, with `square`,
+version 1, each element of one `f32` tensor squared. Start it in place of `mag-mar` on each member
+that is to run your parts, built with the backend feature of that member's device. Each member
+says the units its program carries as it joins, and the pool places a part only on a member that
+carries its unit: a job whose unit no member carries waits, each place removed for a unit its
+member does not carry, and is placed once a member that does joins. So a new unit, or a new
+version of one, is a new build on the machines that are to run it; a pool is not handed a unit's
+code while it runs.
+
 ## The blobs it keeps
 
 A job's inputs, a part's weights and its results are blobs, named by their content's hash as the
@@ -255,8 +279,9 @@ start file (`mag-by`'s `Start`):
   coordinator serves or whose path is too long, or a ledger it cannot begin or take up. It
   exits 3 when, as coordinator, it could not write a line of its ledger.
 
-The library entry is `mag_mar::member::run`; the binary takes SIGTERM as its notice
-(`member::Notice::sigterm`, on Unix), reads the start file and calls it.
+The library entry is `mag_mar::program`, which `mag-mar`'s binary calls with the built-in units
+and a program of your own with yours: it takes SIGTERM as its notice (`member::Notice::sigterm`,
+on Unix), reads the start file and calls `mag_mar::member::run` with the units.
 
 ## The coordinator
 
@@ -592,6 +617,12 @@ SHA-256 of `abc` and of nothing as FIPS 180-2 gives them; a blob of three chunks
 found by its hash and read back, kept again as it was, and kept from a file; too few bytes, too many
 and other bytes refused, each leaving no file; and hashes of seven other forms (no prefix,
 `sha512:`, upper case, a digit short or over, a letter past `f`, a path) neither kept nor found.
+A program of one's own (`tests/own_units.rs`, with the example's units, `square` among them), in
+a pool whose coordinator runs `mag-mar` itself: a job of `split`, `square` and `sum` waits, its
+place for `square` on the coordinator's device removed for a unit its member does not carry, until
+the program joins saying it carries `square`; then each item's result is the sum of its squares,
+bit for bit, and `square` ran on that member alone, once an item. The same program as the
+coordinator, alone, runs the job on its own device.
 Built without a backend, it runs the member program as a process of its own against a stand-in
 coordinator: the member joins with its offers and leaves on SIGTERM; it exits 0 within
 its give-back time when the coordinator stops answering, and when it is still opening its channel to
