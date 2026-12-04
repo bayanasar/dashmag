@@ -7,8 +7,10 @@
 //!   cargo run --release -p dash-burn --example bound_bench -- mobilenet_v3_small 224 --threads 2
 //!
 //! The architecture is one of `dash_models::ARCHITECTURES`. The face models (BlazeFace, Face Mesh)
-//! are not among them yet: they join once they are dash-models architectures, after the branch
-//! that adds them merges; until then tract times their ONNX exports.
+//! are not among them: dash-models has them as types of their own, not as architectures of
+//! `dash_models::Model`. They join when `Model` builds them from a `ModelSpec` naming them and
+//! their raw outputs, and this program writes that spec for them rather than a class head of 1000;
+//! until then tract times their ONNX exports.
 //!
 //! Flags: `--threads N`, the session's threads (1 by default); `--frames F`, the frames timed
 //! (1000); `--warmup W`, frames run first and not timed (50).

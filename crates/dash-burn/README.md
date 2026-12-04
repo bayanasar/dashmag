@@ -27,9 +27,10 @@ them. Flex's operations then split over that pool and no other, `n` threads comp
 calling thread hands each frame over and waits for it. With one thread the frame computes on that
 one pool thread, not on the caller's: Flex's operations called from outside a rayon pool would go to
 rayon's global pool. rayon's `use_current_thread` would make the calling thread the pool's and save
-that hand-over, but a pool built so is never freed, one for each session bound; the hand-over is
-kept until the latency table shows what it costs. The device's own threads are not the pool's:
-CubeCL's with `cuda` or `rocm`, MLX's on macOS.
+that hand-over, but a pool built so is never freed, one for each session bound; so the hand-over is
+kept. The latency table below does not time it apart: it is in every frame the table times, one
+thread's included. The device's own threads are not the pool's: CubeCL's with `cuda` or `rocm`,
+MLX's on macOS.
 
 `Session::run`, the plain session, is not the real-time path and keeps to rayon's global pool: it
 runs the model on a thread of its own, with Flex's operations on rayon's global pool, a thread per
@@ -64,10 +65,30 @@ architecture with one class head of 1000, its weights drawn from a seed, as a fr
 depend on them: `cargo run --release -p dash-burn --example bound_bench -- mobilenet_v3_small 224
 --threads 2`, with `--frames` (1000) and `--warmup` (50) beside it. A frame copies a source frame's
 floats into the input's buffer, runs, and reads every output, as dash-tract's example does; it
-measures nothing of a camera, decoding or pre-processing. MobileNetV3-Small is the one architecture
-today; the face models (BlazeFace, Face Mesh) join once they are dash-models architectures, after
-the branch that adds them merges, and until then dash-tract's example times their ONNX exports. No
-figure is recorded yet: the table waits for an idle machine.
+measures nothing of a camera, decoding or pre-processing.
+
+The table is in `PROGRESS.md` (Sealed), on an AMD Ryzen 9 9900X under WSL2 and natively on Windows
+(2026-12-04). p50 of MobileNetV3-Small at 224 on Flex:
+
+| | 1 thread | 2 threads | 4 threads |
+| --- | ---: | ---: | ---: |
+| under WSL2 | 7.96 ms | 7.06 ms | 7.64 ms |
+| natively on Windows | 9.60 ms | 9.14 ms | 8.08 ms |
+
+Unlike tract under WSL2, where every model it times is fastest on one thread, Flex gains from a
+second thread under both: two take 0.89 of one's time under WSL2 and 0.95 natively, four 0.96 and
+0.84. So a session on Flex is given two threads where the budget allows, and four natively. At one
+thread Flex takes 1.21 times its WSL2 time natively, which has not been looked into (its frame's
+14,700 or so allocations go to Windows' heap there).
+
+MobileNetV3-Small is the one architecture the table times on Flex. The face models (BlazeFace, Face
+Mesh) cannot be bound here yet: dash-models has them as types of their own
+(`dash_models::BlazeFace`, `dash_models::FaceMesh`), for inference on their published weights, and
+not as architectures of `dash_models::Model` (`ARCHITECTURES`), which is what a bound session builds
+from the artifact's `ModelSpec`. What is still to do, a next step of the dash line: `Model` gains
+them as architectures, built from a `ModelSpec` that names them and their raw outputs, and this
+example writes that spec for them rather than a class head of 1000. Until then dash-tract's example
+times their ONNX exports.
 
 Part of [Dashmag](https://github.com/bayanasar/dashmag) — a machine-learning library in Rust
 on Burn. See the repository for the full picture.

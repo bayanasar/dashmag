@@ -43,8 +43,12 @@ a frame of its own before the first that counts.
 
 The other way to use a pool, running the whole graph on one of its threads as dash-burn does, would
 spare the calling thread's hand-offs and the queue's block below, and cost a hand-over of each frame
-to that thread and back. The pool per product is kept until the latency table shows which costs
-less.
+to that thread and back. The pool per product is kept. The latency table below times this way alone,
+so it does not say which costs less; what it shows is how little a pool has to gain at these sizes:
+under WSL2 every model it times is fastest on one thread, where no pool runs, and natively on
+Windows four threads take 0.85 to 0.975 of one's time, and two are slower than one on two of the
+four models. The other way is worth timing where a pool pays, natively at four threads, and has not
+been.
 
 Allocations: tract makes each operation's output tensor afresh in every run, so a frame is not free
 of them. The session adds none to what tract's own `SimpleState::run` allocates running the plan,
@@ -79,10 +83,27 @@ p99 and the slowest frame at batch 1 on 1, 2 and 4 threads: `cargo run --release
 (50) beside it. A frame copies a source frame's floats into the input's buffer, runs, and reads
 every output, as an application's loop does once it holds the floats; it measures nothing of a
 camera, decoding or pre-processing. The face models' ONNX exports that `tools/record_face.py` writes
-on the branch that adds them run through it as MobileNetV3-Small's does: BlazeFace's front model at
-`1x3x128x128`, its back model at `1x3x256x256`, Face Mesh at `1x3x192x192`. It prints p50, p99 (the
-990th of 1000 frames sorted), the slowest, the mean, whether the bind warmed the session, and the
-frames over twice p50. No figure is recorded yet: the table waits for an idle machine.
+run through it as MobileNetV3-Small's does: BlazeFace's front model at `1x3x128x128`, its back model
+at `1x3x256x256`, Face Mesh at `1x3x192x192`. It prints p50, p99 (the 990th of 1000 frames sorted),
+the slowest, the mean, whether the bind warmed the session, and the frames over twice p50.
+
+The table is in `PROGRESS.md` (Sealed): p50, p99 and the slowest frame of MobileNetV3-Small, both
+BlazeFace models and Face Mesh at 1, 2 and 4 threads, on an AMD Ryzen 9 9900X under WSL2 and
+natively on Windows (2026-12-04). One thread's p50 natively, two threads' and four's as a share of
+it:
+
+| model | 1 thread, p50 | 2 threads | 4 threads |
+| --- | ---: | ---: | ---: |
+| MobileNetV3-Small, 224 | 3.20 ms | 1.14 | 0.975 |
+| BlazeFace front, 128 | 1.64 ms | 1.04 | 0.96 |
+| BlazeFace back, 256 | 13.08 ms | 0.98 | 0.85 |
+| Face Mesh, 192 | 4.25 ms | 0.99 | 0.94 |
+
+Under WSL2 the same models take 1.03 to 1.53 times one thread's time at two threads and 1.53 to
+2.63 at four, the process using more cores while slower: there waking a thread costs more than it
+saves, and an application gives tract one thread. Natively an application chooses by this table:
+four threads take 0.85 to 0.975 of one's time, and two are slower than one on MobileNetV3-Small and
+BlazeFace's front model.
 
 Part of [Dashmag](https://github.com/bayanasar/dashmag) — a machine-learning library in Rust
 on Burn. See the repository for the full picture.
