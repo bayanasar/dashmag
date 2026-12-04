@@ -3,12 +3,13 @@
 #
 #   docker build -f examples/machine-list/Dockerfile.member -t mag-member .
 #
-# `three-containers.sh` builds it and runs it.
+# `three-containers.sh` builds it and runs it. The member is built with `flex`: its units over
+# tensors, `linear`, `relu` and `add`, run on dash-mag's Flex, the CPU.
 
 FROM rust:1.97.1-slim-bookworm AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --locked --release -p mag-mar \
+RUN cargo build --locked --release -p mag-mar --features flex \
  && cargo build --locked --release -p mag-mar --features issue --example certs
 
 FROM debian:bookworm-slim

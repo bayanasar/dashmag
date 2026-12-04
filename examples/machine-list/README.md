@@ -13,8 +13,9 @@ which places it and writes it to the ledger, and take a device back by need, whi
 chooses and its member gives back. A coordinator killed and started again takes up its ledger,
 and the members join it again. The parts placed on each member run there, one item a step, and
 their results come back to the coordinator, which writes them out at the door. Three containers
-on CPU run two jobs so, one machine taken back while they run (below); the units they run are
-the two built into `mag-mar`, `split` and `sum`, since no unit of a real model is carried yet.
+on CPU run three jobs so, one machine taken back while they run (below): two of the units built
+into `mag-mar`, `split` and `sum`, and a small MLP of `linear` and `relu`, the units over
+`dash-mag` a member built for a backend carries, here Flex.
 
 ## The files
 
@@ -243,64 +244,88 @@ a member.
 ## Three containers on CPU
 
 One machine of the list per container, on one Docker network, each running `mag-mar` from one
-image ([`Dockerfile.member`](Dockerfile.member)). From the repository's root:
+image ([`Dockerfile.member`](Dockerfile.member)), built with `flex`: it carries the units over
+tensors, `linear`, `relu` and `add`, on dash-mag's Flex, besides `split` and `sum`. From the
+repository's root:
 
     examples/machine-list/three-containers.sh [DIR]
 
 It needs Docker, bash and python3, builds the image, makes the pool's certificates with `certs`
 in the image, and writes in DIR (a new directory under `/tmp` by default) a start file for each
-machine, a CPU device each (`flex`), and two graphs, `tally-a` and `tally-b`, each `split` then
-`sum` over 3000 items of 64 KiB, each a safetensors file of one `F32` tensor, with no pin
-([`three-containers.py`](three-containers.py) writes them and makes every check). The pool file
-in the start files gives each machine's costs as if timed: the laptop splits fastest, the server
-sums fastest, the workstation between. The server is held to a tenth of a CPU (`SERVER_CPUS`),
-since a part that takes microseconds an item on a fast machine has sent every result before it
-can be taken back. Then:
+machine, a CPU device each (`flex`), and three graphs, each with no pin
+([`three-containers.py`](three-containers.py) writes them and makes every check):
 
-1. It submits `tally-a` with its items at the coordinator's door, and `tally-b` while `tally-a`
-   runs.
-2. Once `tally-a` has a tenth of its results in, it sends SIGTERM to the member running its
-   `sum`.
-3. It waits for both jobs to be done, writes their results out with `door result`, each a
-   safetensors file of one tensor named `sum`, checks each against the sum worked out in Python,
-   bit for bit, and checks the ledger: one result for each
-   part and item, both jobs done, the member taken back's leave, and no step it ran after it.
+- `tally-a` and `tally-b`, each `split` then `sum` over 3000 items of 64 KiB, each a safetensors
+  file of one `F32` tensor;
+- `mlp`, a small MLP: `split`, then three layers of `linear` (32 to 16, 16 to 16, 16 to 4), the
+  first two each followed by `relu`, then `sum`, over 3000 items of 64 `F32`. Its six weights,
+  each layer's `W` and `b`, are random from a seed, each a safetensors file of one tensor, handed
+  in at the door with `--weight`. Its weights and items are small integers, so every product and
+  sum along the way is an integer below 2^24, which f32 holds exactly whatever the order of
+  adding: its results are worked out in Python bit for bit, as the sums are.
+
+The pool file in the start files gives each machine's costs as if timed: the laptop splits
+fastest, the server sums fastest, the workstation between. The server is held to a tenth of a CPU
+(`SERVER_CPUS`), since a part that takes microseconds an item on a fast machine has sent every
+result before it can be taken back. Then:
+
+1. It submits `tally-a` with its items at the coordinator's door, and `tally-b` and `mlp` while
+   `tally-a` runs. A job the pool has no device for now waits, and is placed when one is.
+2. Once a tally job has a tenth of its results in, it sends SIGTERM to the member running its
+   `sum`, if that is not the coordinator.
+3. It waits for the three jobs to be done, writes their results out with `door result`, each a
+   safetensors file of one tensor named `sum`, checks each against the result worked out in
+   Python, bit for bit, and checks the ledger: one result for each part and item, the three jobs
+   done, the member taken back's leave, and no step it ran after it.
 4. It stops the other two with SIGTERM, and removes the containers and the network. `KEEP=1`
    leaves the containers when a check fails, to read their logs.
 
 What it printed on 2026-12-03, on one x86 machine under WSL2 with Docker 26, shortened:
 
-    tally-a submitted with its 3000 items in 0.56 s
+    tally-a submitted with its 3000 items in 0.59 s
     tally-a: split on laptop/0, sum on server/0
-    tally-b submitted with its 3000 items in 0.58 s
-    tally-b: split on workstation/0, sum on workstation/0
-    tally-a: 412 of 3000 results in
-    tally-b: 3000 of 3000 results in
+    mlp submitted with its 3000 items in 0.54 s
+    mlp: waits for a device
+    tally-b submitted with its 3000 items in 0.81 s
+    tally-b: split on workstation/0, sum on server/0
+    tally-b: 458 of 3000 results in
     == taking server back with SIGTERM
-    server exited 0 after 0.31 s
-    mag-mar server: stopped its parts of 1 jobs at their step boundary
+    server exited 0 after 0.65 s
+    mag-mar server: stopped its parts of 3 jobs at their step boundary
     mag-mar server: left: the coordinator recorded it
     tally-a: 3000 results, each the sum worked out here, bit for bit
     tally-b: 3000 results, each the sum worked out here, bit for bit
-    ledger: 6000 results, each once
-    ledger: tally-a split: 3421 steps (laptop 3421; 421 run again)
-    ledger: tally-a sum: 3000 steps (server 462, workstation 2538)
-    ledger: tally-b split: 3000 steps (workstation 3000)
-    ledger: tally-b sum: 3000 steps (workstation 3000)
-    ledger: both jobs done; server ran steps, then left, and ran none after
+    mlp: 3000 results, each the MLP worked out here, bit for bit
+    ledger: 9000 results, each once
+    ledger: mlp layer1: 3000 steps (laptop 3000)
+    ledger: mlp layer2: 3000 steps (laptop 3000)
+    ledger: mlp layer3: 3000 steps (laptop 3000)
+    ledger: mlp relu1: 3000 steps (workstation 3000)
+    ledger: mlp relu2: 3000 steps (workstation 3000)
+    ledger: mlp split: 3000 steps (laptop 3000)
+    ledger: mlp sum: 3000 steps (workstation 3000)
+    ledger: tally-a split: 3000 steps (laptop 3000)
+    ledger: tally-a sum: 3000 steps (server 2, workstation 2998)
+    ledger: tally-b split: 3550 steps (laptop 2336, workstation 1214; 550 run again)
+    ledger: tally-b sum: 3000 steps (server 664, workstation 2336)
+    ledger: the three jobs done; server ran steps, then left, and ran none after
 
-- The two jobs are placed against each other. `tally-a`'s parts go where the costs say, `split`
-  on the laptop and `sum` on the server. `tally-b`, submitted 0.58 s later while `tally-a` runs,
-  finds those two devices taken, and both its parts go to the workstation's, the one left. It
-  was done before the server was taken back. A submission's items are synced together with its
-  line in the ledger, not one by one: before that, handing in 3000 items took about 10 s, and
-  `tally-b` came in only after the server was gone (the run of 2026-12-02).
+- Each member says as it starts what its units over tensors run on, `runs its units over
+  tensors on Burn, Device<Flex(Cpu)>, which reports no memory of its own` (the coordinator's
+  log): Flex reports none, so each offer keeps its start file's figure.
+- The three jobs are placed against each other. `tally-a`'s parts go where the costs say, `split`
+  on the laptop and `sum` on the server. `tally-b`, submitted while `tally-a` runs, has its
+  `split` on the workstation and its `sum` on the server too. `mlp` waited at first, and ran
+  only after the server had left: by the ledger, its `split` and three layers on the laptop, its
+  `relu`s and `sum` on the workstation. So each of its items crossed between the two machines
+  five times, from `layer1` on, on the job's channel, and came out as Python works it out.
 - The server gave its device back within its `give_back_seconds` (10), and exited 0. The pool
-  placed `tally-a`'s `sum` again on the workstation, which ran the 2538 items without a result.
-  The step in flight when the server was told to stop finished, and sent its result, so no
-  `sum` ran twice; had one run twice, it would be counted once.
-- The laptop ran `split` again on 421 items: those whose split it had sent to the server and
-  whose sum had not come back. A part holds no state between items, so an item without a result
-  runs again from its first part.
+  placed both `sum`s again on the workstation. The step in flight when the server was told to
+  stop finished, and sent its result, so no `sum` ran twice; had one run twice, it would be
+  counted once.
+- `split` of `tally-b` ran again on 550 items: those whose split was sent to the server and whose
+  sum had not come back. A part holds no state between items, so an item without a result runs
+  again from its first part. After the server left it ran on the workstation for 498 items, and
+  on the laptop for the other 2336.
 - Throughput is not measured here: the parts are too small to say anything of a real unit's,
   and the server is held back on purpose.

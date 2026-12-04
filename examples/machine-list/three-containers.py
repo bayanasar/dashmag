@@ -1,14 +1,16 @@
 """The files and the checks of `three-containers.sh`: what the script cannot say in bash.
 
     three-containers.py write DIR ITEMS ELEMENTS   start files, pool, graphs and items in DIR
-    three-containers.py placed SUBMITTED           prints where the job is placed
+    three-containers.py placed SUBMITTED GRAPH     prints where the job's parts are placed
     three-containers.py back STATUS                the member to take back, or nothing yet
     three-containers.py progress STATUS            prints each job's results in
     three-containers.py check DIR ITEMS MEMBER     the results and the ledger, or it fails
 """
 
+import hashlib
 import json
 import os
+import random
 import struct
 import sys
 from collections import Counter, defaultdict
@@ -18,10 +20,18 @@ JOBS = {"a": 7, "b": 11}
 # Seconds a step of each unit takes on each machine's CPU, as if timed: the laptop splits
 # fastest, the server sums fastest, so each job's two parts are placed on two machines.
 COSTS = {
-    "workstation": {"split": 0.002, "sum": 0.002},
-    "server": {"split": 0.004, "sum": 0.001},
-    "laptop": {"split": 0.001, "sum": 0.004},
+    "workstation": {"split": 0.002, "sum": 0.002, "linear": 0.002, "relu": 0.001},
+    "server": {"split": 0.004, "sum": 0.001, "linear": 0.003, "relu": 0.001},
+    "laptop": {"split": 0.001, "sum": 0.004, "linear": 0.001, "relu": 0.001},
 }
+# The MLP job, `mlp`: `split`, then three layers, each `linear` and the first two `relu` after
+# it, then `sum`, over items of MLP_ELEMENTS f32. Its weights are random from SEED, small
+# integers, and so are its items: every product and every sum along the way is an integer below
+# 2^24, which f32 holds exactly in any order of adding, so each result is worked out here bit for
+# bit.
+MLP_ELEMENTS = 64
+LAYERS = [(32, 16), (16, 16), (16, 4)]  # each layer's inputs and outputs
+SEED = 1
 
 
 def offer(member):
@@ -72,6 +82,95 @@ def tensor(blob):
 
 def expected(job, i, elements):
     return struct.pack("<f", sum(item(job, i, elements)))
+
+
+def mlp_item(i):
+    """Item `i` of `mlp`: integers from 0 to 7, random from SEED and `i`."""
+    rng = random.Random(SEED * 1_000_003 + i)
+    return [float(rng.randint(0, 7)) for _ in range(MLP_ELEMENTS)]
+
+
+def mlp_weights():
+    """Each layer's `W`, its rows, and `b`: integers from -1 to 1, and from -2 to 2."""
+    rng = random.Random(SEED)
+    layers = []
+    for inputs, outputs in LAYERS:
+        w = [[float(rng.randint(-1, 1)) for _ in range(inputs)] for _ in range(outputs)]
+        b = [float(rng.randint(-2, 2)) for _ in range(outputs)]
+        layers.append((w, b))
+    return layers
+
+
+def mlp_expected(i, layers):
+    """What `mlp` gives for item `i`: each step in integers, exact."""
+    half = MLP_ELEMENTS // 2
+    x = mlp_item(i)
+    rows = [x[:half], x[half:]]
+    for n, (w, b) in enumerate(layers):
+        rows = [[sum(a * c for a, c in zip(row, wr)) + bi for wr, bi in zip(w, b)] for row in rows]
+        if n < len(layers) - 1:
+            rows = [[max(v, 0.0) for v in row] for row in rows]
+    total = sum(v for row in rows for v in row)
+    assert abs(total) < 1 << 24 and total == int(total)
+    return struct.pack("<f", total)
+
+
+def f32_file(name, shape, values):
+    return safetensors(name, "F32", shape, struct.pack(f"<{len(values)}f", *values))
+
+
+def blob(data):
+    return {"hash": "sha256:" + hashlib.sha256(data).hexdigest(), "bytes": len(data), "keep": "site"}
+
+
+def write_mlp(dir, items):
+    """`mlp`'s graph, its weights, each a file of one tensor in `weights/`, and its items."""
+    os.makedirs(os.path.join(dir, "weights"), exist_ok=True)
+    parts = [("split", "split", [])]
+    for n, (w, b) in enumerate(mlp_weights(), start=1):
+        files = [(f"w{n}", f32_file("w", [len(w), len(w[0])], [v for r in w for v in r]))]
+        files.append((f"b{n}", f32_file("b", [len(b)], b)))
+        for name, data in files:
+            with open(os.path.join(dir, "weights", name), "wb") as f:
+                f.write(data)
+        parts.append((f"layer{n}", "linear", [blob(data) for _, data in files]))
+        if n < len(LAYERS):
+            parts.append((f"relu{n}", "relu", []))
+    parts.append(("sum", "sum", []))
+    # What each part gives: the split's two rows, each layer's two rows of its outputs.
+    rows = {"split": LAYERS[0][0]}
+    for n, (_, outputs) in enumerate(LAYERS, start=1):
+        rows[f"layer{n}"] = rows[f"relu{n}"] = outputs
+    bytes = MLP_ELEMENTS * 4
+    edges = [{"from": "numbers", "to": "split", "dtype": "f32", "bytes": bytes}]
+    for (a, _, _), (b, _, _) in zip(parts, parts[1:]):
+        edges.append({"from": a, "to": b, "dtype": "f32", "bytes": 2 * rows[a] * 4})
+    edges.append({"from": "sum", "dtype": "f32", "bytes": 4})
+    graph = {
+        "format": "mag-graph",
+        "version": 2,
+        "job": {"name": "mlp", "priority": 1},
+        "inputs": [{"name": "numbers", "bytes": bytes, "keep": "site"}],
+        "parts": [
+            {
+                "name": name,
+                "unit": {"name": unit, "version": 1},
+                "mark": "atomic",
+                "step": "item",
+                "memory_bytes": 1 << 24,
+                "weights": weights,
+                "tolerance": "exact",
+            }
+            for name, unit, weights in parts
+        ],
+        "chains": [],
+        "edges": edges,
+    }
+    with open(os.path.join(dir, "mlp.json"), "w") as f:
+        json.dump(graph, f, indent=2)
+    for i in range(items):
+        with open(os.path.join(dir, "items", f"mlp-{i:04}"), "wb") as f:
+            f.write(f32_file("numbers", [MLP_ELEMENTS], mlp_item(i)))
 
 
 def write(dir, items, elements):
@@ -139,6 +238,7 @@ def write(dir, items, elements):
             with open(os.path.join(dir, "items", f"{job}-{i:04}"), "wb") as f:
                 data = struct.pack(f"<{elements}f", *item(job, i, elements))
                 f.write(safetensors("numbers", "F32", [elements], data))
+    write_mlp(dir, items)
 
 
 def where(place):
@@ -162,10 +262,16 @@ def arrangements(status):
     return {j["arrangement"]["job"]: j["arrangement"]["places"] for j in status["pool"]["jobs"]}
 
 
-def placed(path):
+def placed(path, graph):
     arrangement = json.load(open(path))["submitted"]["arrangement"]
+    parts = [p["name"] for p in json.load(open(graph))["parts"]]
     places = arrangement["places"]
-    print(f"{arrangement['job']}: split on {where(places[0])}, sum on {where(places[1])}")
+    if all(at == "waiting" for at in places):
+        print(f"{arrangement['job']}: waits for a device")
+        return
+    on = lambda at: "waits" if at == "waiting" else f"on {where(at)}"
+    places = ", ".join(f"{p} {on(at)}" for p, at in zip(parts, places))
+    print(f"{arrangement['job']}: {places}")
 
 
 def running(status):
@@ -181,7 +287,7 @@ def back(path):
     status = json.load(open(path))["status"]
     jobs = running(status)
     for job, places in sorted(arrangements(status).items()):
-        if job not in jobs:
+        if job not in jobs or not job.startswith("tally-"):
             continue
         # The part that makes the results, `sum`: it has items left to run, which go on
         # elsewhere once its member is taken back.
@@ -208,6 +314,15 @@ def check(dir, items, member):
             want = ("sum", "F32", [], expected(job, i, elements))
             assert got == want, f"tally-{job} item {i}: {got!r}"
         print(f"tally-{job}: {items} results, each the sum worked out here, bit for bit")
+    layers = mlp_weights()
+    results = os.path.join(dir, "results-mlp")
+    files = sorted(os.listdir(results))
+    assert len(files) == items, f"mlp: {len(files)} result files, not {items}"
+    for i in range(items):
+        got = tensor(open(os.path.join(results, f"sum-{i}.safetensors"), "rb").read())
+        want = ("sum", "F32", [], mlp_expected(i, layers))
+        assert got == want, f"mlp item {i}: {got!r}, not {want!r}"
+    print(f"mlp: {items} results, each the MLP worked out here, bit for bit")
 
     lines = open(os.path.join(dir, "ledger.jsonl")).read().splitlines()
     entries = [json.loads(l) for l in lines[1:]]
@@ -230,7 +345,8 @@ def check(dir, items, member):
             left.append(change["device"]["member"])
             if change["device"]["member"] == member and gone is None:
                 gone = n
-    want = {(f"tally-{j}", "sum", i) for j in JOBS for i in range(items)}
+    jobs = [f"tally-{j}" for j in JOBS] + ["mlp"]
+    want = {(job, "sum", i) for job in jobs for i in range(items)}
     assert set(counted) == want, "the results in the ledger are not one for each item"
     assert all(n == 1 for n in counted.values()), "a result is in the ledger twice"
     print(f"ledger: {len(counted)} results, each once")
@@ -243,12 +359,12 @@ def check(dir, items, member):
             + (f"; {again} run again)" if again else ")")
         )
         assert ran >= items
-    assert sorted(done) == [f"tally-{j}" for j in JOBS], f"done: {done}"
+    assert sorted(done) == sorted(jobs), f"done: {done}"
     assert member in left, f"{member}'s leave is not in the ledger"
     took_part = any(member in by for by in steps.values())
     assert took_part, f"{member} ran no step before it was taken back"
     assert all(member not in by for by in after.values()), f"{member} ran a step after it left"
-    print(f"ledger: both jobs done; {member} ran steps, then left, and ran none after")
+    print(f"ledger: the three jobs done; {member} ran steps, then left, and ran none after")
     for (job, part), by in sorted(after.items()):
         print(
             f"ledger: after it left, {job} {part} ran on "
@@ -261,7 +377,7 @@ if __name__ == "__main__":
     if command == "write":
         write(args[0], int(args[1]), int(args[2]))
     elif command == "placed":
-        placed(args[0])
+        placed(args[0], args[1])
     elif command == "back":
         back(args[0])
     elif command == "progress":

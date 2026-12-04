@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Three containers on CPU, one for each machine of the list: two jobs submitted at the
-# coordinator's door and placed against each other, and one machine taken back with SIGTERM while
-# they run. Each job's results are checked bit for bit against the same sums worked out here, and
-# the ledger against one result for each part and item.
+# Three containers on CPU, one for each machine of the list: three jobs submitted at the
+# coordinator's door and placed against each other, two sums and a small MLP over dash-mag's
+# Flex, and one machine taken back with SIGTERM while they run. Each job's results are checked
+# bit for bit against the same results worked out here, and the ledger against one result for
+# each part and item.
 #
 #   examples/machine-list/three-containers.sh [DIR]
 #
@@ -63,30 +64,40 @@ done
 door() { docker exec -w /w -e MAG_START=/w/workstation.json mag-workstation mag-mar door "$@"; }
 
 say "waiting for the server and the laptop to join"
+# `grep` reads the whole log: `grep -q` would stop at the line, and `docker logs`, cut off,
+# would fail the pipe under `pipefail`.
+joined() { docker logs "mag-$1" 2>&1 | grep 'joined the pool' >/dev/null; }
 for m in server laptop; do
     for _ in $(seq 100); do
-        docker logs "mag-$m" 2>&1 | grep -q 'joined the pool' && break
+        joined "$m" && break
         sleep 0.2
     done
-    docker logs "mag-$m" 2>&1 | grep -q 'joined the pool' || { docker logs "mag-$m"; exit 1; }
+    joined "$m" || { docker logs "mag-$m"; exit 1; }
 done
 door status 2>&1 >/dev/null
 
+# Submits the job JOB, its graph JOB.json, with the items ITEMS-0000 on and the weights given
+# after them. A job the pool has no device for now waits (exit 3), and is placed when one is.
 submit() {
-    local job=$1 args=()
-    for i in $(seq -f '%04g' 0 $((ITEMS - 1))); do args+=(--item numbers "/w/items/$job-$i"); done
-    local started took
+    local job=$1 items=$2 args=()
+    shift 2
+    for i in $(seq -f '%04g' 0 $((ITEMS - 1))); do args+=(--item numbers "/w/items/$items-$i"); done
+    for w in "$@"; do args+=(--weight "/w/weights/$w"); done
+    local started took code=0
     started=$(date +%s.%N)
-    door submit "/w/tally-$job.json" "${args[@]}" >"$dir/submitted-$job.json"
+    door submit "/w/$job.json" "${args[@]}" >"$dir/submitted-$job.json" || code=$?
+    [ "$code" = 0 ] || [ "$code" = 3 ] || return "$code"
     took=$(python3 -c "import time; print(f'{time.time() - $started:.2f}')")
-    echo "tally-$job submitted with its $ITEMS items in $took s"
-    python3 -I "$here/three-containers.py" placed "$dir/submitted-$job.json"
+    echo "$job submitted with its $ITEMS items in $took s"
+    python3 -I "$here/three-containers.py" placed "$dir/submitted-$job.json" "$dir/$job.json"
 }
 
-say "submitting tally-a, then tally-b while tally-a runs"
-submit a
-submit b &
+say "submitting tally-a, then tally-b and mlp while tally-a runs"
+submit tally-a a
+submit tally-b b &
 second=$!
+submit mlp mlp w1 b1 w2 b2 w3 b3 &
+third=$!
 
 # The machine to take back: a member other than the coordinator with the `sum` of a job that has
 # a tenth of its results in, or more, and not all.
@@ -109,15 +120,19 @@ echo "$back exited $code after ${took} s"
 docker logs "mag-$back" 2>&1 | tail -3
 [ "$code" = 0 ]
 wait "$second"
+wait "$third"
 
-say "waiting for both jobs to be done"
+say "waiting for the three jobs to be done"
 for _ in $(seq 600); do
     said=$(door status 2>&1 >/dev/null)
-    case $said in *'`tally-a` done'*'`tally-b` done'*) break ;; esac
+    case $said in *'`tally-a` done'*) ;; *) sleep 0.1; continue ;; esac
+    case $said in *'`tally-b` done'*) ;; *) sleep 0.1; continue ;; esac
+    case $said in *'`mlp` done'*) break ;; esac
     sleep 0.1
 done
 echo "$said"
 for job in a b; do door result "tally-$job" "/w/results-$job" 2>&1 >/dev/null; done
+door result mlp /w/results-mlp 2>&1 >/dev/null
 
 say "checking the results and the ledger"
 python3 -I "$here/three-containers.py" check "$dir" "$ITEMS" "$back"
