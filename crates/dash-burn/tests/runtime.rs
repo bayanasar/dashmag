@@ -84,10 +84,10 @@ fn a_model_this_binary_does_not_have_is_refused_with_a_reason() {
         no_std: false,
     };
 
-    let unknown = artifact(Vec::new(), Some(spec("resnet18")));
+    let unknown = artifact(Vec::new(), Some(spec("resnet101")));
     assert!(reg.select(&unknown, &cpu).is_none());
     let why = &reg.explain(&unknown, &cpu)[0].1;
-    assert!(why.contains("\"resnet18\" is not compiled"), "{why}");
+    assert!(why.contains("\"resnet101\" is not compiled"), "{why}");
 
     let undescribed = artifact(Vec::new(), None);
     assert!(reg.select(&undescribed, &cpu).is_none());

@@ -40,16 +40,24 @@
 
 use dash_mag::activation::{hard_sigmoid, hard_swish, relu};
 use dash_mag::dropout::dropout;
-use dash_mag::norm::{BatchNormOptions, Running, batch_norm};
+use dash_mag::norm::{BatchNormOptions, Running};
 use dash_mag::ops::{Conv2dOptions, conv2d};
 use dash_mag::random::Rng;
 use dash_mag::{Error, Result, Tensor};
-use safetensors::tensor::{Dtype, TensorView};
 
+use crate::layers::{self, Mode, Visit, Walk, global_average_pool};
+pub use crate::layers::{BatchNorm, Linear, Training};
 use crate::tensors::{Draw, Init, Reader, Source};
 
 pub(crate) const BN_EPS: f64 = 1e-3;
 pub(crate) const BN_MOMENTUM: f64 = 0.01;
+
+/// Batch norm as torchvision's MobileNetV3 has it.
+fn bn_options() -> BatchNormOptions {
+    BatchNormOptions::default()
+        .with_eps(BN_EPS)
+        .with_momentum(BN_MOMENTUM)
+}
 /// Width of the shared layer between the pooled feature and the heads.
 pub const NECK: usize = 1024;
 /// Channels of the pooled feature the neck reads.
@@ -128,74 +136,6 @@ impl Act {
     }
 }
 
-/// How batch norm runs in a forward pass.
-enum Mode {
-    /// On the running statistics.
-    Eval,
-    /// On the batch's statistics, the new running statistics collected in the model's order.
-    Train(Vec<Running>),
-}
-
-/// What a walk over the model's tensors meets, with the name it has in torch's file.
-enum Slot<'a> {
-    /// A parameter.
-    Parameter(&'a mut Tensor),
-    /// A batch norm's running statistics, named by the batch norm's path.
-    Running(&'a mut Running),
-}
-
-type Visit<'f> = dyn FnMut(String, Slot<'_>) + 'f;
-
-/// Batch norm's parameters and running statistics.
-#[derive(Clone, Debug)]
-pub struct BatchNorm {
-    pub weight: Tensor,
-    pub bias: Tensor,
-    pub running: Running,
-}
-
-impl BatchNorm {
-    fn read(file: &mut impl Source, path: &str, channels: usize) -> Result<Self> {
-        let mut take = |name: &str, init| file.take(&format!("{path}.{name}"), &[channels], init);
-        Ok(Self {
-            weight: take("weight", Init::Ones)?,
-            bias: take("bias", Init::Zeros)?,
-            running: Running {
-                mean: take("running_mean", Init::Zeros)?,
-                var: take("running_var", Init::Ones)?,
-            },
-        })
-    }
-
-    fn forward(&self, x: &Tensor, mode: &mut Mode) -> Result<Tensor> {
-        let options = BatchNormOptions::default()
-            .with_eps(BN_EPS)
-            .with_momentum(BN_MOMENTUM);
-        let training = matches!(mode, Mode::Train(_));
-        let y = batch_norm(
-            x,
-            Some(&self.weight),
-            Some(&self.bias),
-            Some(&self.running),
-            training,
-            options,
-        )?;
-        if let Mode::Train(stats) = mode {
-            stats.push(
-                y.running
-                    .ok_or_else(|| Error("batch_norm gave no running statistics".into()))?,
-            );
-        }
-        Ok(y.out)
-    }
-
-    fn visit(&mut self, path: &str, f: &mut Visit) {
-        f(format!("{path}.weight"), Slot::Parameter(&mut self.weight));
-        f(format!("{path}.bias"), Slot::Parameter(&mut self.bias));
-        f(path.to_string(), Slot::Running(&mut self.running));
-    }
-}
-
 /// Convolution, batch norm, activation: torchvision's `Conv2dNormActivation`, its parameters at
 /// `.0.weight` and `.1.*`.
 #[derive(Clone, Debug)]
@@ -238,7 +178,7 @@ impl ConvBnAct {
 
     fn run(&self, x: &Tensor, mode: &mut Mode) -> Result<Tensor> {
         let y = conv2d(x, &self.weight, None, self.options)?;
-        self.act.apply(self.norm.forward(&y, mode)?)
+        self.act.apply(self.norm.run(&y, mode, bn_options())?)
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -248,24 +188,10 @@ impl ConvBnAct {
     fn visit(&mut self, path: &str, f: &mut Visit) {
         f(
             format!("{path}.0.weight"),
-            Slot::Parameter(&mut self.weight),
+            layers::Slot::Parameter(&mut self.weight),
         );
         self.norm.visit(&format!("{path}.1"), f);
     }
-}
-
-/// The mean over each channel's `H x W` values, `[N, C, H, W]` to `[N, C]`.
-///
-/// The values are an axis of their own before an axis of 1, `[N, C, H x W, 1]`, not the last
-/// axis: Flex then adds each channel's values one after another and divides by their count, as
-/// its `adaptive_avg_pool2d` does (the pool of the Burn module this model replaced), where over
-/// the last axis it would add them in SIMD lanes, in another order. Other devices reduce as they
-/// do either way.
-fn global_average_pool(x: &Tensor) -> Result<Tensor> {
-    let s = x.shape();
-    x.reshape(&[s[0] as isize, s[1] as isize, -1, 1])?
-        .mean_axis(2, false)?
-        .squeeze(-1)
 }
 
 /// Squeeze-and-excitation: pool, 1x1 convolution down, ReLU, 1x1 convolution up, hard sigmoid,
@@ -303,8 +229,11 @@ impl SqueezeExcitation {
 
     fn visit(&mut self, path: &str, f: &mut Visit) {
         for (name, (weight, bias)) in [("fc1", &mut self.fc1), ("fc2", &mut self.fc2)] {
-            f(format!("{path}.{name}.weight"), Slot::Parameter(weight));
-            f(format!("{path}.{name}.bias"), Slot::Parameter(bias));
+            f(
+                format!("{path}.{name}.weight"),
+                layers::Slot::Parameter(weight),
+            );
+            f(format!("{path}.{name}.bias"), layers::Slot::Parameter(bias));
         }
     }
 }
@@ -400,66 +329,6 @@ pub enum Feature {
     Block(InvertedResidual),
 }
 
-/// A linear layer, `x W + b`: torch's `weight` `[out, in]` held transposed, as Burn's `Linear`
-/// holds it.
-///
-/// Transposed once when read, on the host, rather than on each call: on Flex a product against
-/// a transposed view sums in another order than against the same values laid out `[in, out]`,
-/// and only the latter gave the bits of the Burn module this model replaced.
-#[derive(Clone, Debug)]
-pub struct Linear {
-    /// `[in, out]`.
-    pub weight_t: Tensor,
-    /// `[out]`.
-    pub bias: Tensor,
-}
-
-/// `values`, `[rows, cols]` row-major, laid out `[cols, rows]`.
-fn transposed(values: &[f32], rows: usize, cols: usize) -> Vec<f32> {
-    let mut out = vec![0f32; values.len()];
-    for (r, row) in values.chunks_exact(cols).enumerate() {
-        for (c, &v) in row.iter().enumerate() {
-            out[c * rows + r] = v;
-        }
-    }
-    out
-}
-
-impl Linear {
-    fn read(file: &mut impl Source, path: &str, inp: usize, out: usize) -> Result<Self> {
-        let init = Init::Uniform { fan_in: inp };
-        let weight = file
-            .take(&format!("{path}.weight"), &[out, inp], init)?
-            .to_f32()?;
-        Ok(Self {
-            weight_t: Tensor::from_f32(&transposed(&weight, out, inp), &[inp, out])?,
-            bias: file.take(&format!("{path}.bias"), &[out], init)?,
-        })
-    }
-
-    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        x.matmul(&self.weight_t)?.add(&self.bias)
-    }
-
-    /// The weight is named as torch names it, and held `[in, out]`.
-    fn visit(&mut self, path: &str, f: &mut Visit) {
-        f(
-            format!("{path}.weight"),
-            Slot::Parameter(&mut self.weight_t),
-        );
-        f(format!("{path}.bias"), Slot::Parameter(&mut self.bias));
-    }
-}
-
-/// What a forward pass in training gives.
-#[derive(Clone, Debug)]
-pub struct Training {
-    /// One `[N, width]` tensor of logits per head, in the order the heads were given.
-    pub logits: Vec<Tensor>,
-    /// Each batch norm's new running statistics, in the order of [`MobileNetV3Small::running`].
-    pub running: Vec<Running>,
-}
-
 /// MobileNetV3-Small with any number of linear heads on a shared neck.
 #[derive(Clone, Debug)]
 pub struct MobileNetV3Small {
@@ -526,110 +395,30 @@ impl MobileNetV3Small {
         })
     }
 
-    fn visit(&mut self, f: &mut Visit) {
-        for (i, feature) in self.features.iter_mut().enumerate() {
-            let at = format!("features.{i}");
-            match feature {
-                Feature::Conv(m) => m.visit(&at, f),
-                Feature::Block(m) => m.visit(&at, f),
-            }
-        }
-        self.neck.visit("neck.0", f);
-        for (k, head) in self.heads.iter_mut().enumerate() {
-            head.visit(&format!("heads.{k}"), f);
-        }
-    }
-
     /// Every parameter, the tensors training changes, with the name torch's file gives it, in a
     /// fixed order: the convolutions' weights, batch norm's scales and shifts, the squeeze layers'
     /// weights and biases, the neck's and the heads'. A linear weight is held `[in, out]`, the
     /// transpose of the tensor of that name in the file.
     pub fn parameters(&self) -> Vec<(String, Tensor)> {
-        let mut out = Vec::new();
-        self.clone().visit(&mut |name, slot| {
-            if let Slot::Parameter(t) = slot {
-                out.push((name, t.clone()));
-            }
-        });
-        out
+        layers::parameters(self)
     }
 
     /// The model with each parameter replaced by the tensor at its place in `values`, in the
     /// order of [`Self::parameters`]: inside [`dash_mag::vjp`], the primals. Refuses another number
     /// of tensors or another shape.
     pub fn with_parameters(&self, values: &[Tensor]) -> Result<Self> {
-        let mut model = self.clone();
-        let mut next = values.iter();
-        let mut wrong = None;
-        model.visit(&mut |name, slot| {
-            if let Slot::Parameter(t) = slot {
-                match next.next() {
-                    Some(v) if v.shape() == t.shape() => *t = v.clone(),
-                    Some(v) => {
-                        wrong.get_or_insert(format!(
-                            "{name} is {:?}, given {:?}",
-                            t.shape(),
-                            v.shape()
-                        ));
-                    }
-                    None => {
-                        wrong.get_or_insert(format!("no tensor for {name}"));
-                    }
-                }
-            }
-        });
-        if next.next().is_some() {
-            wrong.get_or_insert("more tensors than parameters".to_string());
-        }
-        match wrong {
-            Some(why) => Err(Error(format!("with_parameters: {why}"))),
-            None => Ok(model),
-        }
+        layers::with_parameters(self, values)
     }
 
     /// Each batch norm's running statistics, in the model's order.
     pub fn running(&self) -> Vec<Running> {
-        let mut out = Vec::new();
-        self.clone().visit(&mut |_, slot| {
-            if let Slot::Running(r) = slot {
-                out.push(r.clone());
-            }
-        });
-        out
+        layers::running(self)
     }
 
     /// Puts back each batch norm's running statistics, as [`Training::running`] gives them.
     /// Refuses another number of them or another shape.
     pub fn set_running(&mut self, stats: &[Running]) -> Result<()> {
-        let mut next = stats.iter();
-        let mut wrong = None;
-        let mut model = self.clone();
-        model.visit(&mut |name, slot| {
-            if let Slot::Running(r) = slot {
-                match next.next() {
-                    Some(s)
-                        if s.mean.shape() == r.mean.shape() && s.var.shape() == r.var.shape() =>
-                    {
-                        *r = s.clone();
-                    }
-                    _ => {
-                        wrong.get_or_insert(format!(
-                            "no running statistics of its shape for {name}"
-                        ));
-                    }
-                }
-            }
-        });
-        if next.next().is_some() {
-            wrong.get_or_insert("more running statistics than batch norms".to_string());
-        }
-        match wrong {
-            Some(why) => Err(Error(format!("set_running: {why}"))),
-            None => {
-                *self = model;
-                Ok(())
-            }
-        }
+        layers::set_running(self, stats)
     }
 
     fn pooled(&self, x: &Tensor, mode: &mut Mode) -> Result<Tensor> {
@@ -680,9 +469,7 @@ impl MobileNetV3Small {
             .iter()
             .map(|h| h.forward(&z))
             .collect::<Result<Vec<_>>>()?;
-        let Mode::Train(running) = mode else {
-            unreachable!("the mode is set to training above")
-        };
+        let running = mode.into_running();
         Ok(Training { logits, running })
     }
 
@@ -690,45 +477,22 @@ impl MobileNetV3Small {
     /// `[out, in]`: what [`Self::from_safetensors`] reads, and torch's `load_state_dict` (less the
     /// `num_batches_tracked` counters).
     pub fn to_safetensors(&self) -> Result<Vec<u8>> {
-        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
-        let mut failed = None;
-        let mut read = |name: String, t: &Tensor| match t.to_f32() {
-            Ok(v) => tensors.push((name, t.shape(), v)),
-            Err(e) => {
-                failed.get_or_insert(e);
-            }
-        };
-        self.clone().visit(&mut |name, slot| match slot {
-            Slot::Parameter(t) => read(name, t),
-            Slot::Running(r) => {
-                read(format!("{name}.running_mean"), &r.mean);
-                read(format!("{name}.running_var"), &r.var);
-            }
-        });
-        if let Some(e) = failed {
-            return Err(e);
-        }
-        // The linear weights back to torch's `[out, in]`.
-        for (_, shape, values) in &mut tensors {
-            if shape.len() == 2 {
-                let [inp, out] = [shape[0], shape[1]];
-                *values = transposed(values, inp, out);
-                *shape = vec![out, inp];
+        layers::to_safetensors(self)
+    }
+}
+
+impl Walk for MobileNetV3Small {
+    fn walk(&mut self, f: &mut Visit) {
+        for (i, feature) in self.features.iter_mut().enumerate() {
+            let at = format!("features.{i}");
+            match feature {
+                Feature::Conv(m) => m.visit(&at, f),
+                Feature::Block(m) => m.visit(&at, f),
             }
         }
-        let bytes: Vec<Vec<u8>> = tensors
-            .iter()
-            .map(|(_, _, v)| v.iter().flat_map(|x| x.to_le_bytes()).collect())
-            .collect();
-        let views = tensors
-            .iter()
-            .zip(&bytes)
-            .map(|((name, shape, _), b)| {
-                TensorView::new(Dtype::F32, shape.clone(), b)
-                    .map(|view| (name.clone(), view))
-                    .map_err(|e| Error(format!("{name}: {e}")))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        safetensors::serialize(views, None).map_err(|e| Error(e.to_string()))
+        self.neck.visit("neck.0", f);
+        for (k, head) in self.heads.iter_mut().enumerate() {
+            head.visit(&format!("heads.{k}"), f);
+        }
     }
 }

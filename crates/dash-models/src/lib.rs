@@ -24,9 +24,11 @@
 //! Which device the model runs on is dash-mag's choice, made at compile time by the crate that
 //! builds the binary: this crate names no device.
 
+pub mod layers;
 pub mod mobilenet_v3;
 #[cfg(feature = "pytorch")]
 pub mod pytorch;
+pub mod resnet;
 mod tensors;
 
 use dash_core::ModelSpec;
@@ -34,15 +36,19 @@ use dash_mag::random::Rng;
 use dash_mag::{Result, Tensor};
 
 pub use mobilenet_v3::MobileNetV3Small;
+pub use resnet::{Depth, ResNet};
 
 /// The architectures this crate builds, by the name a [`ModelSpec`] gives them.
-pub const ARCHITECTURES: &[&str] = &["mobilenet_v3_small"];
+pub const ARCHITECTURES: &[&str] = &["mobilenet_v3_small", "resnet18", "resnet34", "resnet50"];
 
 /// Any architecture this crate builds, chosen at run time from a [`ModelSpec`]: one output per
-/// entry of `spec.outputs`, as wide as its class list.
+/// entry of `spec.outputs`, as wide as [`dash_core::OutputSpec::width`] says.
+// One is built a process, and moved little.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum Model {
     MobileNetV3Small(MobileNetV3Small),
+    ResNet(ResNet),
 }
 
 fn unknown<T>(spec: &ModelSpec) -> Result<T> {
@@ -60,7 +66,14 @@ impl Model {
             "mobilenet_v3_small" => Ok(Model::MobileNetV3Small(
                 MobileNetV3Small::from_safetensors(&spec.widths(), bytes)?,
             )),
-            _ => unknown(spec),
+            arch => match Depth::from_arch(arch) {
+                Some(depth) => Ok(Model::ResNet(ResNet::from_safetensors(
+                    depth,
+                    &spec.widths(),
+                    bytes,
+                )?)),
+                None => unknown(spec),
+            },
         }
     }
 
@@ -71,13 +84,17 @@ impl Model {
                 &spec.widths(),
                 rng,
             )?)),
-            _ => unknown(spec),
+            arch => match Depth::from_arch(arch) {
+                Some(depth) => Ok(Model::ResNet(ResNet::init(depth, &spec.widths(), rng)?)),
+                None => unknown(spec),
+            },
         }
     }
 
     pub fn to_safetensors(&self) -> Result<Vec<u8>> {
         match self {
             Model::MobileNetV3Small(m) => m.to_safetensors(),
+            Model::ResNet(m) => m.to_safetensors(),
         }
     }
 
@@ -85,6 +102,7 @@ impl Model {
     pub fn forward(&self, x: &Tensor) -> Result<Vec<Tensor>> {
         match self {
             Model::MobileNetV3Small(m) => m.forward(x),
+            Model::ResNet(m) => m.forward(x),
         }
     }
 }
