@@ -30,6 +30,9 @@
 //!   stores them, for inference.
 //! - [`clip`]: gradients clipped by their global norm, as `torch.nn.utils.clip_grad_norm_`
 //!   clips them, which training steps take beside the operations.
+//! - [`regression`]: the losses of heads that output continuous values, elementwise (L1, MSE,
+//!   Huber) and binned (a cross-entropy over bins plus a regression term on the softmax's
+//!   expectation), masked per head, a training module as `clip` is.
 //!
 //! # Conventions
 //!
@@ -103,6 +106,7 @@ pub mod lora;
 pub mod loss;
 pub mod lowrank;
 pub mod quant;
+pub mod regression;
 pub mod sample;
 
 /// The float dtypes of the conventions, for what implementations share beside the operations

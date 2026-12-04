@@ -1,13 +1,17 @@
 //! Cross-entropy for several heads, each with its own class weights and masked targets: the loss of
-//! a classifier with several heads, as the convolutional family trains one.
+//! a classifier with several heads, as the convolutional family trains one; and in [`regression`],
+//! the losses of heads that output continuous values, beside class heads or alone.
 //!
 //! Written out, because its normalisation is the point: PyTorch's
 //! `CrossEntropyLoss(weight=w, ignore_index=-100)` divides the weighted sum by the sum of the
 //! weights of the targets present, not by their count. A head whose targets are all masked in a
-//! batch is left out, and the rest are averaged, `sum(parts) / len(parts)`. The targets and the
-//! weights are host values, read once per batch; the logits take their gradient through [`vjp`].
+//! batch is left out, and the rest are averaged, `sum(parts) / len(parts)` ([`mean_over_heads`],
+//! whatever kind each head is). The targets and the weights are host values, read once per batch;
+//! the logits take their gradient through [`vjp`].
 //!
 //! [`vjp`]: crate::vjp
+
+pub mod regression;
 
 use crate::tensor::Tensor;
 use crate::{Result, refuse};
@@ -123,18 +127,34 @@ pub fn loss(logits: &[Tensor], targets: &[Vec<i64>], weights: &[Vec<f32>]) -> Re
             weights.len()
         ));
     }
-    let mut parts = Vec::with_capacity(logits.len());
-    for ((l, t), w) in logits.iter().zip(targets).zip(weights) {
-        if let Some(part) = head_loss(l, t, w)? {
-            parts.push(part);
-        }
+    let parts = logits
+        .iter()
+        .zip(targets)
+        .zip(weights)
+        .map(|((l, t), w)| head_loss(l, t, w))
+        .collect::<Result<Vec<_>>>()?;
+    mean_over_heads(&parts)
+}
+
+/// The mean of heads' losses over the heads with a target in the batch, a scalar: `parts[h]` is
+/// head `h`'s scalar loss, or `None` where it has no target, as [`head_loss`] and
+/// [`regression`]'s losses give it. A head without a target is left out, adding 0 and no NaN; a
+/// loss that is not a scalar, and a batch with every head masked on every frame, which has no
+/// loss, are refused.
+pub fn mean_over_heads(parts: &[Option<Tensor>]) -> Result<Tensor> {
+    let present: Vec<&Tensor> = parts.iter().flatten().collect();
+    if let Some(part) = present.iter().find(|p| p.rank() != 0) {
+        return refuse(format!(
+            "mean_over_heads: a head's loss of {:?}, not a scalar",
+            part.shape()
+        ));
     }
-    let Some(first) = parts.first() else {
-        return refuse("loss: a batch with every head masked on every frame");
+    let Some(&first) = present.first() else {
+        return refuse("mean_over_heads: a batch with every head masked on every frame");
     };
     let mut sum = first.clone();
-    for part in &parts[1..] {
+    for part in &present[1..] {
         sum = sum.add(part)?;
     }
-    sum.div(&Tensor::scalar(parts.len() as f64, sum.dtype())?)
+    sum.div(&Tensor::scalar(present.len() as f64, sum.dtype())?)
 }

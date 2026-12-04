@@ -21,6 +21,7 @@ them; an implementation on another framework implements the same contract with t
 | `lora` | PEFT's default adapter name, and how an adapter read in PEFT's format is given to a model's layers |
 | `sample` | sampling the next token from a decoding step's logits: greedy, or drawn at a temperature with top-k, top-p and masked ids from a counter-based generator, with the token's log-probabilities |
 | `clip` | gradients clipped by their global norm, as `torch.nn.utils.clip_grad_norm_` clips them |
+| `regression` | the losses of heads that output continuous values: L1, MSE and Huber as torch's, and binned regression, a cross-entropy over bins plus a regression term on the softmax's expectation, masked per head |
 
 The conventions every operation follows (layout, masks, dtypes, options, and how a call outside
 an operation's contract is refused) are written out in the crate documentation (`src/lib.rs`).
