@@ -15,7 +15,9 @@ and the members join it again. The parts placed on each member run there, one it
 their results come back to the coordinator, which writes them out at the door. Three containers
 on CPU run three jobs so, one machine taken back while they run (below): two of the units built
 into `mag-mar`, `split` and `sum`, and a small MLP of `linear` and `relu`, the units over
-`dash-mag` a member built for a backend carries, here Flex.
+`dash-mag` a member built for a backend carries, here Flex. And three machines, one with a CUDA
+card, one with a ROCm card and a Mac with MLX, run a small MLP with each of its layers pinned to
+one of the three, the Mac taken back while it runs (below).
 
 ## The files
 
@@ -239,7 +241,7 @@ a member.
   and the other members' start files giving its address, is what you do when the coordinator's
   machine is gone; that has not been tried yet.
 - Three containers on CPU (below).
-- The same on three real machines with CUDA, ROCm and MLX.
+- Three machines with CUDA, ROCm and MLX (below).
 
 ## Three containers on CPU
 
@@ -329,3 +331,115 @@ What it printed on 2026-12-03, on one x86 machine under WSL2 with Docker 26, sho
   on the laptop for the other 2336.
 - Throughput is not measured here: the parts are too small to say anything of a real unit's,
   and the server is held back on purpose.
+
+## Three machines: CUDA, ROCm and MLX
+
+One machine with a CUDA card, the workstation, which coordinates; one with a ROCm card, the
+server; and a Mac with MLX, the laptop. Each runs `mag-mar` built for its own backend, which
+carries `linear`, `relu` and `add` over dash-mag on it:
+
+    cargo build --locked --release -p mag-mar --features cuda    # the workstation
+    cargo build --locked --release -p mag-mar --features rocm    # the server
+    cargo build --locked --release -p mag-mar --features mlx     # the laptop
+
+and the workstation a second build with `flex`, for the run on its CPU the numbers are checked
+against. On the machine you keep the pool from, from the repository's root:
+
+    cargo run --locked -q -p mag-mar --features issue --example certs -- \
+        new DIR/certs workstation server laptop
+    python3 examples/machine-list/three-machines.py write DIR 2000 ADDRESS:7340
+
+[`three-machines.py`](three-machines.py) writes in DIR a directory for each member, and `flex` for
+the run on the CPU: its start file, `start.json`, and its certificate and key under `certs/`,
+every path in the start file relative to that directory. ADDRESS is the workstation's address as
+the other two reach it. In DIR too it writes:
+
+- `mlp`, a small MLP: `split`, then three layers of `linear` (64 to 64, pinned to `cuda`; 64 to
+  64, pinned to `rocm`; 64 to 8, pinned to `mlx`), the first two each followed by `relu`, then
+  `sum`, over 2000 items of 128 `F32`, random from -1 to 1. Its six weights are random from a
+  seed, `W` from ±1/√in and `b` from ±0.1, each a safetensors file of one tensor under
+  `weights/`, handed in at the door with `--weight`. A pin to a backend puts a part on a device
+  of that backend only, so each layer runs on its own machine, and the pool places the other
+  parts.
+- `mlp-flex`, the same graph without the pins, for the run on the CPU.
+
+The pool offers each machine's card at 1 GiB, and each member offers no more than its backend
+reports. Copy `server` to the server and `laptop` to the laptop, and in each member's directory
+start it, the workstation first: `MAG_START=start.json mag-mar`, with `CUBECL_CUDA_TF32=0` on the
+workstation and `MLX_ENABLE_TF32=0` on the laptop, so that no f32 product runs in TF32. Then, at
+the workstation's door, from its directory:
+
+    items=(); for f in ../items/*; do items+=(--item numbers "$f"); done
+    MAG_START=start.json mag-mar door submit ../mlp.json "${items[@]}" \
+        --weight ../weights/w1 --weight ../weights/b1 --weight ../weights/w2 \
+        --weight ../weights/b2 --weight ../weights/w3 --weight ../weights/b3
+
+take the laptop back with SIGTERM while the job runs, start it again, and once `door status`
+says `` `mlp` done ``, write the results out with `door result mlp DIR/results-mlp`. Run
+`mlp-flex` the same way in `flex`, with the build on the CPU alone, into `DIR/results-mlp-flex`.
+Then `three-machines.py check DIR 2000 laptop` checks the results and the ledger.
+
+What it printed on 2026-12-03, the three machines on one WireGuard mesh, each at its address on
+it, the workstation and the server under WSL2: every member's port reached from the other two
+before the run, with nothing to open. The server ran beside other work on its card, whose memory
+in use rose some 70 MiB while it ran. Shortened, the first three lines from the members' logs:
+
+    mag-mar workstation: runs its units over tensors on Burn, Device<Cube(Cuda(Cuda(0)))>, which reports 17066033152 bytes
+    mag-mar server: runs its units over tensors on Burn, Device<Cube(Hip(AmdDevice(0)))>, which reports 34156285952 bytes
+    mag-mar laptop: runs its units over tensors on MLX 0.32.4, Metal, which reports 26800603136 bytes
+    mag-mar door: 3 members, 3 devices, 0 jobs; wants no device; would give back no member
+    mag-mar door: `mlp` is placed
+    mlp: split on laptop/0, layer1 on workstation/0, relu1 on server/0, layer2 on server/0, relu2 on laptop/0, layer3 on laptop/0, sum on server/0
+    mlp: 200 of 2000 results in
+    == taking the laptop back with SIGTERM
+    mag-mar laptop: has its notice: giving its devices back
+    mag-mar laptop: stopped its parts of 1 jobs at their step boundary
+    mag-mar laptop: left: the coordinator recorded it
+    mag-mar door: 3 members, 2 devices, 1 jobs; `mlp` 261 of 2000 results in; wants no device; would give back no member
+    == the laptop started again, on a new certificate from the same authority
+    mag-mar door: 3 members, 3 devices, 0 jobs; `mlp` done; wants no device; would give back no member
+    mag-mar door: the 2000 results of `mlp` are written
+    mlp: 2000 results, each within its bound of the Flex run's and of Python's in f64; 190 the Flex run's bit for bit; the largest difference 4.8e-05 of its bound, and from Python's 8.2e-05 of its own
+    ledger: 2000 results, each once
+    ledger: mlp layer1: 2001 steps (workstation 2001; 1 run again)
+    ledger: mlp layer2: 2001 steps (server 2001; 1 run again)
+    ledger: mlp layer3: 2000 steps (laptop 2000)
+    ledger: mlp relu1: 2001 steps (server 2001; 1 run again)
+    ledger: mlp relu2: 2000 steps (laptop 2000)
+    ledger: mlp split: 2001 steps (laptop 2001; 1 run again)
+    ledger: mlp sum: 2000 steps (server 2000)
+    ledger: each layer ran on its own machine's kind only
+    ledger: laptop left with 261 of 2000 results in, and joined again
+
+- Each layer ran on its own machine, and the pool put the other parts where it chose: an item
+  went from the laptop to the workstation, to the server, back to the laptop and to the server
+  again, each time over the job's channel between the two, and its result to the coordinator.
+- The laptop gave its device back, and exited 0. With no MLX device in the pool, `layer3` could
+  go nowhere, so the whole job waited, every part of it `waiting` in `door status`, and no result
+  came in until the laptop joined again, when the pool placed the job as before. The item in
+  flight when the laptop stopped, its `relu2` not yet run, had no result, so it ran again from
+  `split`: one step more of each of the first four parts, and still one result.
+- While the job waited the pool said it wants no device, not an MLX device: a gap in
+  `mag-mortar`, found here and not mended in this change. `Pool::wants` asks for a device the
+  size of the parts it would take, here `layer3`'s 16 MiB, and the loop, which past 500
+  candidates places part by part, does not place the job with a device that small: replayed from
+  this run's ledger, an MLX device of 16 or 32 MiB joining places nothing, and one of 1 GiB
+  places the job.
+- Throughput is not measured: the server ran beside other work, and the parts are small.
+
+**The bound.** Each result is checked against Python's, worked out in f64 from the same weights
+and items, and against the Flex run's, within a bound worked out for each item from its values
+(`bound` in [`three-machines.py`](three-machines.py)). dash-contract counts
+conv2d's error in roundings: in units of `2^-24` times the sum of the absolute values of its
+terms, a sum of `n` terms computed in f32 in any order, with or without fused multiply-adds, is
+within `n + 1` of them. Counted the same way, an output of `linear` is a sum of `in + 1` terms,
+`in` products and `b`, and `b` is added after the product, one rounding more: within `in + 2`
+roundings, here 66, of the sum of its terms' absolute values, each term's input taken at its
+value plus what it may be off by. An input off by `e` puts an output off by `|W|·e` more; `relu`
+moves no two values further apart; `sum` adds in f64 and rounds once to f32. Python's own
+roundings in f64 are counted in too, so a run is within the bound of Python's result, and two
+runs within twice it of each other. The bounds run from 0.0019 to 0.0026, for results from -0.53
+to 0.64: a worst case, far above what a run does. The largest difference between the two runs,
+2.2e-7, is 4.8e-5 of twice its bound. The bound is
+this recipe's, proposed here: it awaits the designer's ruling, and holds only where no f32
+product runs in TF32.
