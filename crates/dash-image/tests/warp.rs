@@ -65,7 +65,7 @@ fn cases() -> Vec<Case> {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 26);
+    assert_eq!(cases.len(), 28);
     cases
 }
 
@@ -102,10 +102,14 @@ fn recorded(case: &Case, opencv: u32) -> Vec<u8> {
 /// 32nds of a pixel on the axis-aligned path and the general one (rounded half to even),
 /// positions that are halfway in real arithmetic from entries no float64 holds (so that the order
 /// of OpenCV's sums and its blocks of columns decide the rounding: another order moves 28, 56
-/// and 1 of their pixels) on both paths, a
-/// homogeneous coordinate so small that the positions are infinite or NaN (all outside) and one
-/// of 0 (all at the source's first pixel), and sources one pixel wide and 3 x 2 read through a
-/// stride.
+/// and 1 of their pixels) on both paths, the same for the homogeneous coordinate `W` on outputs
+/// three blocks of columns wide, one with perspective along x alone (`M6` the only one of `M1`,
+/// `M3`, `M6` and `M7` not 0, which the axis-aligned path would read as no perspective) and one
+/// along both (`W` computed from the pixel's column rather than as the block's `W0` plus `M6`
+/// times the column past it moves 19 and 5 of their pixels, `W0`'s own sum in another order 5 of
+/// the second's), a homogeneous coordinate so small that the positions are infinite or NaN (all
+/// outside) and one of 0 (all at the source's first pixel), and sources one pixel wide and 3 x 2
+/// read through a stride.
 #[test]
 fn opencv_4_byte_for_byte() {
     let data = source();

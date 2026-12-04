@@ -127,6 +127,13 @@ def cases():
         ("near_tie_columns", whole, np.array([[1.1, 0.0, 3 + 1 / 64], [0.0, 0.1, 5 + 1 / 64], [0.0, 0.0, 1.0]]), True, 150, 40, 0),
         ("near_tie_columns_general", whole, np.array([[1.1, 0.0, 3 + 1 / 64], [1e-300, 0.1, 5 + 1 / 64], [0.0, 0.0, 1.0]]), True, 150, 40, 0),
         ("near_tie_sum", whole, np.array([[-0.1, 0.6, 19 + 1 / 64], [-0.7, 0.9, 20 + 1 / 64], [0.0, 0.0, 1.0]]), True, 150, 40, 0),
+        # The same for the homogeneous coordinate, on outputs of three blocks of columns: W of
+        # the block's first column plus M6 times the column past it, which another order rounds
+        # otherwise where a position is halfway in real arithmetic. The first has perspective
+        # along x alone (M6 the only one of M1, M3, M6 and M7 not 0); the second along both, so
+        # that W0's own sum is in it.
+        ("near_tie_w", whole, np.array([[0.9, 0.0, 5 + 1 / 64], [0.0, 0.8, 5 + 1 / 64], [0.01, 0.0, 1.0]]), True, 150, 40, 0),
+        ("near_tie_w0", whole, np.array([[0.8, 0.0, 20 + 1 / 64], [0.0, 1.2, 5 + 1 / 64], [0.01, 0.02, 1.0]]), True, 150, 40, 0),
         # A homogeneous coordinate so small that 32 over it is infinite: the positions are
         # infinite, or NaN where the numerator is 0, and every one outside the source.
         ("vanishing_w", whole, np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1e-308]]), True, 20, 10, 99),
