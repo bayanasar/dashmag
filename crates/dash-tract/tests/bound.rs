@@ -194,11 +194,17 @@ fn what_the_graph_declares_of_an_input_holds_against_the_artifact() {
     let err = refused(cast, &[1, 3]);
     assert!(err.contains("F32 [1, 3]") && err.contains("I64"), "{err}");
 
-    // Nor is a dimension it fixes, or its rank.
+    // Nor is a dimension it fixes, smaller or larger, or its rank. A larger one would bind
+    // otherwise: a ReLU takes any shape, and only this refusal holds the graph's.
     let fixed = || relu(DataType::Float, Some(&[Fixed(1), Fixed(4)]));
     let err = refused(fixed(), &[1, 3]);
     assert!(
         err.contains("F32 [1, 3]") && err.contains("1,4,F32"),
+        "{err}"
+    );
+    let err = refused(fixed(), &[1, 5]);
+    assert!(
+        err.contains("F32 [1, 5]") && err.contains("1,4,F32"),
         "{err}"
     );
     refused(fixed(), &[4]);
