@@ -25,10 +25,10 @@
 //! and 16 to 21% more for four, and over arrangements without threadgroup memory between tokens,
 //! all slower on this `[Dk, Dv]` state (`examples/gated_delta_recurrent_bench.rs`). mlx-lm's
 //! decoding kernel, which keeps its state as `[Dv, Dk]`, takes 1 to 2% less time for one token and
-//! 19 to 21% less for four: in that layout a lane's rows lie together and its sums over them are `simd_sum`s with no
-//! barrier, where here the sums over a column meet in threadgroup memory, four barriers a token.
-//! A gradient asked of the step is the reference's (MLX's operations, [`reference`](fn@reference)),
-//! and so is a step with heads wider than 256.
+//! 19 to 21% less for four: in that layout a lane's rows lie together and its sums over them are
+//! `simd_sum`s with no barrier, where here the sums over a column meet in threadgroup memory, four
+//! barriers a token. A gradient asked of the step is the reference's (MLX's operations,
+//! [`reference`](fn@reference)), and so is a step with heads wider than 256.
 
 use super::chunk::boundaries;
 use crate::kernel::{Launch, launch};

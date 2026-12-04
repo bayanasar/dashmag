@@ -1,9 +1,9 @@
 //! The fused linear cross-entropy at the workload's shapes: 3072 rows of 1024 against a bf16 head
 //! of 248,320 tokens, the mean loss; forward, forward and backward with the gradient to the hidden
 //! states alone (a frozen head), and with the head's gradient too. Against cross-entropy over the
-//! whole logits, the target's score below their log-sum-exp, as mlx-lm's trainer forms its loss (the
-//! head's bf16 product cast to f32), timed in the same process. The f32 products run in TF32 where MLX's
-//! default allows it; timed both ways:
+//! whole logits, the target's score below their log-sum-exp, as mlx-lm's trainer forms its loss
+//! (the head's bf16 product cast to f32), timed in the same process. The f32 products run in TF32
+//! where MLX's default allows it; timed both ways:
 //!
 //!   cargo run --release -p dash-mlx --example loss_bench
 //!   MLX_ENABLE_TF32=0 cargo run --release -p dash-mlx --example loss_bench

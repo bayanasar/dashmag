@@ -327,7 +327,8 @@ pub fn concatenate(arrays: &[impl AsRef<Array>], axis: i32) -> Result<Array> {
     op(|res, s| unsafe { sys::mlx_concatenate_axis(res, arrays.as_ptr(), axis, s) })
 }
 
-/// A 1D convolution of `a` `[.., length, channels]` with `weight` `[width, channels / groups, out]`.
+/// A 1D convolution of `a` `[.., length, channels]` with `weight`
+/// `[width, channels / groups, out]`.
 pub fn conv1d(
     a: impl AsRef<Array>,
     weight: impl AsRef<Array>,

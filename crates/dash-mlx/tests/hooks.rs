@@ -1,7 +1,8 @@
 //! The three MLX functions the operations build on, `checkpoint`, `custom_vjp` and `MetalKernel`,
-//! through this crate's layer over mlx-c, each held to plain MLX operations: `checkpoint` gives the function's own outputs and gradients
-//! and calls it again in the backward pass; `custom_vjp` runs the backward pass it is given, and
-//! reports its errors and panics; `MetalKernel` computes what the operations it replaces do.
+//! through this crate's layer over mlx-c, each held to plain MLX operations: `checkpoint` gives the
+//! function's own outputs and gradients and calls it again in the backward pass; `custom_vjp` runs
+//! the backward pass it is given, and reports its errors and panics; `MetalKernel` computes what
+//! the operations it replaces do.
 //!
 //!   cargo test -p dash-mlx --test hooks
 #![cfg(target_os = "macos")]

@@ -6,10 +6,10 @@
 //! of `sum(o * do)`; the same without gradients; decoding against attention with one query. The
 //! adapter asserts that the blocked backward runs where gradients are asked for.
 //!
-//! The bounds are the caller's. f32 takes dash-ops' under Burn's autotune ("a few roundings"), since
-//! MLX's matmuls and reductions sum in their own order; bf16 its kernels', but for the log-sum-exp
-//! of the mask records, computed in f32 from the same inputs in either dtype, which takes the f32
-//! bound.
+//! The bounds are the caller's. f32 takes dash-ops' under Burn's autotune ("a few roundings"),
+//! since MLX's matmuls and reductions sum in their own order; bf16 its kernels', but for the
+//! log-sum-exp of the mask records, computed in f32 from the same inputs in either dtype, which
+//! takes the f32 bound.
 //!
 //! What is dash-mlx's own stays here: a query before every key, decoding in bf16 and its gradients,
 //! two runs to the same bits, and several tiles against plain attention in float64.
@@ -304,10 +304,10 @@ fn plain(q: &Array, k: &Array, v: &Array, options: AttentionOptions) -> Result<V
     ])
 }
 
-/// The blocked passes against plain attention in float64 (MLX's operations on the CPU, differentiated
-/// by MLX) at sizes the records do not reach: several tiles of queries a block of keys, the last
-/// tiles partial, the band cutting through tiles; f32 with dash-ops' f32 bounds, the output, the
-/// log-sum-exp and the three gradients of `sum(o * do)`.
+/// The blocked passes against plain attention in float64 (MLX's operations on the CPU,
+/// differentiated by MLX) at sizes the records do not reach: several tiles of queries a block of
+/// keys, the last tiles partial, the band cutting through tiles; f32 with dash-ops' f32 bounds, the
+/// output, the log-sum-exp and the three gradients of `sum(o * do)`.
 #[test]
 fn tiles_match_plain_attention_at_scale() -> Result<()> {
     let _serial = serial();

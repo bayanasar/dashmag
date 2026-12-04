@@ -74,8 +74,8 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// An element type of an [`Array`]'s host data. Sealed, since [`Array::try_as_slice`] trusts `DTYPE`
-/// and `data` for the size of what it reads.
+/// An element type of an [`Array`]'s host data. Sealed, since [`Array::try_as_slice`] trusts
+/// `DTYPE` and `data` for the size of what it reads.
 pub trait ArrayElement: Copy + sealed::Sealed {
     /// Its dtype.
     const DTYPE: Dtype;
@@ -116,8 +116,9 @@ array_elements! {
     bf16 = Bfloat16, mlx_array_data_bfloat16;
 }
 
-/// An element type [`Array::from_slice`] takes: all but f64, which MLX computes on the CPU alone and
-/// which a float literal without a type would otherwise pick. [`Array::from_slice_f64`] names it.
+/// An element type [`Array::from_slice`] takes: all but f64, which MLX computes on the CPU alone
+/// and which a float literal without a type would otherwise pick. [`Array::from_slice_f64`] names
+/// it.
 pub trait FromSliceElement: ArrayElement {}
 
 macro_rules! from_slice_elements {

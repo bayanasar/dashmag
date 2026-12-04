@@ -401,8 +401,8 @@ impl Loss {
                     Some(rows) => rows.add(part)?,
                     None => part,
                 };
-                // Each waits for the other: whichever MLX evaluates first, a chunk's two products run
-                // before the next chunk's.
+                // Each waits for the other: whichever MLX evaluates first, a chunk's two products
+                // run before the next chunk's.
                 let rows = match weight_wanted {
                     true => {
                         sum = depends(&sum, &rows)?;

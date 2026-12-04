@@ -110,7 +110,8 @@ pub trait ModuleParameters {
     }
 }
 
-/// `prefix.name`, or `name` where the prefix is empty; [`module_parameters!`](crate::module_parameters)'s.
+/// `prefix.name`, or `name` where the prefix is empty;
+/// [`module_parameters!`](crate::module_parameters)'s.
 #[doc(hidden)]
 pub fn join(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {

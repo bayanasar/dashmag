@@ -42,9 +42,9 @@ thread_local! {
     static ON_CPU: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Runs `f` with this thread's operations on the CPU, as f64 needs: MLX's GPU refuses it. MLX's default
-/// device is one per process, so this is a setting here, of this thread alone. A Metal kernel stays
-/// on the GPU.
+/// Runs `f` with this thread's operations on the CPU, as f64 needs: MLX's GPU refuses it. MLX's
+/// default device is one per process, so this is a setting here, of this thread alone. A Metal
+/// kernel stays on the GPU.
 pub fn with_cpu<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

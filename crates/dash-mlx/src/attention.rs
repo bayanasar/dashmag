@@ -15,22 +15,22 @@
 //! - Both passes are blocked, 512 queries by 512 keys a tile, and take only the tiles some query
 //!   sees, so tiles wholly outside the causal triangle or the window cost nothing. Each tile's
 //!   products are MLX's matmuls in f32, the grouped query heads of a key-value head together so
-//!   that nothing is expanded (from bf16 inputs the products are exact, and with MLX's TF32 they run
-//!   on the neural accelerators of GPUs that have them); what lies between the products is one
+//!   that nothing is expanded (from bf16 inputs the products are exact, and with MLX's TF32 they
+//!   run on the neural accelerators of GPUs that have them); what lies between the products is one
 //!   Metal kernel a tile, the masks applied per element from the geometry, never materialised.
 //! - The forward pass runs each block of queries over the key blocks it sees with an online
 //!   softmax, the output accumulated in f32 and rounded once, and gives the log-sum-exp with it
 //!   (MLX's fused attention returns none, and in bf16 rounds the probabilities before the value
 //!   product: 4.78e-3 off the records where dash-ops' bound is 3.4e-3, measured).
-//! - The backward pass is FlashAttention-2's, `delta = rowsum(dO * O)`, then per tile `S = scale Q K^T`,
-//!   `P = exp(S - m) / s` from the forward pass's maximum and sum (from `lse` for a caller of
-//!   [`attention_backward`]), `dV += P^T dO`, `dP = dO V^T`, `dS = P (dP - delta)`, `dK += scale dS^T Q`
-//!   and `dQ += scale dS K`, the products MLX's matmuls in f32, the grouped query heads of a
-//!   key-value head together in each product so that nothing is expanded. No more than one tile's
-//!   scores are formed at a time; each block of queries' gradient is summed over the key blocks in
-//!   order and each block of keys' over the query blocks in order, so a run repeats bit for bit;
-//!   [`AttentionOptions::deterministic`] off runs the same backward pass, as dash-ops' reference
-//!   does.
+//! - The backward pass is FlashAttention-2's, `delta = rowsum(dO * O)`, then per tile
+//!   `S = scale Q K^T`, `P = exp(S - m) / s` from the forward pass's maximum and sum (from `lse`
+//!   for a caller of [`attention_backward`]), `dV += P^T dO`, `dP = dO V^T`, `dS = P (dP - delta)`,
+//!   `dK += scale dS^T Q` and `dQ += scale dS K`, the products MLX's matmuls in f32, the grouped
+//!   query heads of a key-value head together in each product so that nothing is expanded. No more
+//!   than one tile's scores are formed at a time; each block of queries' gradient is summed over
+//!   the key blocks in order and each block of keys' over the query blocks in order, so a run
+//!   repeats bit for bit; [`AttentionOptions::deterministic`] off runs the same backward pass, as
+//!   dash-ops' reference does.
 //! - MLX keeps each queued operation's temporaries until the GPU has run it, and queues as far as
 //!   its command buffers allow, so a pass holds many tiles' arrays at once: the smaller each
 //!   operation's arrays, the less (the backward pass in tiles rather than a key block against all
@@ -41,10 +41,11 @@
 //!   Smaller command buffers help (+1598 MiB with `MLX_MAX_OPS_PER_BUFFER=2`, and faster), but MLX
 //!   reads that setting once per process.
 //! - When the caller needs neither the log-sum-exp nor dash-ops' bf16 bound, and the mask is none,
-//!   causal or key padding, MLX's fused attention (`crate::mlx::fast::scaled_dot_product_attention`)
-//!   is the better call: its forward pass takes a quarter of the time and holds no tiles, its
-//!   backward pass about as long with a little less memory (measured, README). A window or packed
-//!   sequences it takes only as a materialised `Tq x Tk` mask.
+//!   causal or key padding, MLX's fused attention
+//!   (`crate::mlx::fast::scaled_dot_product_attention`) is the better call: its forward pass takes
+//!   a quarter of the time and holds no tiles, its backward pass about as long with a little less
+//!   memory (measured, README). A window or packed sequences it takes only as a materialised
+//!   `Tq x Tk` mask.
 //! - A gradient flowing into the log-sum-exp is taken too: `dS = P (dP - delta + dlse)`.
 //! - Packed sequences run one at a time, their offsets read to the host, each as a call on it
 //!   alone; queries and keys past the last offset take no part.

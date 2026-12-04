@@ -1,6 +1,6 @@
-//! MLX's function transforms over Rust closures: evaluation, the vector-Jacobian product, a function
-//! with its own backward pass, and a function whose intermediates are computed again in its
-//! backward pass.
+//! MLX's function transforms over Rust closures: evaluation, the vector-Jacobian product, a
+//! function with its own backward pass, and a function whose intermediates are computed again in
+//! its backward pass.
 //!
 //! A closure MLX calls must not unwind through C++, so each trampoline catches a panic and returns
 //! a failure; `check` then unwinds with the panic, or returns the closure's error, back in Rust.
