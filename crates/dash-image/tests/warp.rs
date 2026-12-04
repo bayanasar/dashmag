@@ -377,6 +377,31 @@ fn refusals() {
     assert!(warp_perspective(&src, &map, &mut out, 3, 2, 0).is_ok());
 }
 
+/// Each of `M1`, `M3`, `M6` and `M7` alone takes a map off the axis-aligned path, which reads
+/// `M0`, `M2`, `M4`, `M5` and `M8` only: a rotation or shear along either axis, or a perspective
+/// along either. Any of the other five, or a zero of either sign, leaves it on.
+#[test]
+fn each_of_rotation_shear_and_perspective_leaves_the_axis_aligned_path() {
+    let crop = [0.8, 0.0, 3.0, 0.0, 1.2, 5.0, 0.0, 0.0, 1.0];
+    for i in 0..9 {
+        let mut m = crop;
+        m[i] += 0.01;
+        let off = [1, 3, 6, 7].contains(&i);
+        assert_eq!(
+            Homography::from_inverse(m).unwrap().is_axis_aligned(),
+            !off,
+            "M{i} of {m:?}"
+        );
+        if off {
+            m[i] = -0.0;
+            assert!(
+                Homography::from_inverse(m).unwrap().is_axis_aligned(),
+                "M{i} -0"
+            );
+        }
+    }
+}
+
 /// The inverse is `cv::invert`'s, taken from a matrix and given back.
 #[test]
 fn the_map_is_the_matrix_inverted() {
