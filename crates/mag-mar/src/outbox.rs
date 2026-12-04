@@ -13,15 +13,26 @@
 //! submission's, is dropped, and said: its item runs again from its first part when the
 //! coordinator places the job again.
 //!
+//! Each tensor says the arrangement of the job's work its runner runs under (`mag_by::Work`'s
+//! `arrangement`). A receiver counts one of its own arrangement for a part at once only if its
+//! item is the one the job's runner there is on, or an earlier one, and one for a later item once
+//! the runner reaches it ([`crate::work`]); its counts are always of the first tensors sent. A
+//! runner hands on its items in order, so what an outbox holds uncounted is what its receiver
+//! holds ahead of its runner, and the outbox's bound is the receiver's too. Once the job's work
+//! here is under another arrangement, what the outbox holds is dropped: a receiver told it would
+//! count and drop it, and its runner here is replaced.
+//!
 //! A receiver says why it refuses a channel or a tensor before it closes the channel
 //! (`mag_by::Refused`). A refusal a word from the coordinator could lift is waited out as a channel
 //! ended is. One no word lifts, judged by the submission the runner runs, fails the part that made
-//! the tensor ([`crate::work::fail`]): the outbox drops all it holds and takes nothing more, and
-//! the coordinator ends the job as failed, rather than the tensor being sent for ever.
+//! the tensor refused, at its item ([`crate::work::fail`]): the receiver says how many it took on
+//! the channel before it, so the tensor named is that one, whatever it holds ahead of its runner
+//! before it. The outbox drops all it holds and takes nothing more, and the coordinator ends the
+//! job as failed, rather than the tensor being sent for ever.
 //!
 //! A count lost with its channel makes the receiver take a tensor twice: the coordinator counts a
-//! result once, and a member puts a tensor for a part in its job's mailbox again, where a runner
-//! that took the first takes no second.
+//! result once, and a member counts at once, and drops, a tensor for a part its runner has taken
+//! or holds already.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,25 +85,32 @@ struct State {
     ended: Option<String>,
     /// The runner hands it no more: once all it holds is taken or dropped, it closes.
     done: bool,
-    /// Why the receiver refused, for good, what was sent on the current channel, until the outbox
-    /// has seen to it.
-    refused: Option<String>,
+    /// Why the receiver refused, for good, a tensor sent on the current channel, and which one of
+    /// those it holds, by its place among them, until the outbox has seen to it.
+    refused: Option<(usize, String)>,
     /// The part that made what it held failed: it holds nothing, and is handed nothing more.
     failed: bool,
     /// Its thread has ended: all it was handed taken or dropped, and its channel closed.
     closed: bool,
 }
 
+/// Whether one more tensor, of `bytes` bytes, may be held uncounted beside `n` of `held` bytes:
+/// `n` is fewer than [`WINDOW`], and with it they are no more than [`WINDOW_BYTES`]; or `n` is 0.
+/// An outbox holds no more ([`State::has_room`]), and a receiver refuses a channel whose sender
+/// sends more ([`crate::placed`]).
+pub(crate) fn may_hold(n: usize, held: usize, bytes: usize) -> bool {
+    n == 0 || (n < WINDOW && held + bytes <= WINDOW_BYTES)
+}
+
 impl State {
-    /// Whether a tensor of `bytes` bytes may be handed to it now: it holds fewer than [`WINDOW`]
-    /// tensors, and with it no more than [`WINDOW_BYTES`] of their bytes; or it holds none.
+    /// Whether a tensor of `bytes` bytes may be handed to it now ([`may_hold`]).
     fn has_room(&self, bytes: usize) -> bool {
         let (n, held) = self
             .unsent
             .iter()
             .chain(&self.held)
             .fold((0, 0), |(n, held), h| (n + 1, held + h.bytes.len()));
-        n == 0 || (n < WINDOW && held + bytes <= WINDOW_BYTES)
+        may_hold(n, held, bytes)
     }
 }
 
@@ -114,11 +132,11 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    /// An outbox for what the runner of `job`'s submission `submission`, started on the placing
-    /// `places`, sends to the member `to`.
+    /// An outbox for what the runner of the arrangement `arrangement` of `job`'s submission
+    /// `submission`, started on the placing `places`, sends to the member `to`.
     pub(crate) fn new(
         context: &Context,
-        (job, submission): (&str, u64),
+        (job, submission, arrangement): (&str, u64, u64),
         places: &[Place],
         to: &str,
     ) -> Outbox {
@@ -133,7 +151,7 @@ impl Outbox {
             places.to_vec(),
             to.to_string(),
         );
-        thread::spawn(move || keep(&context, s, (&job, submission), &places, &to));
+        thread::spawn(move || keep(&context, s, (&job, submission, arrangement), &places, &to));
         Outbox { shared }
     }
 
@@ -211,19 +229,21 @@ impl Drop for Outbox {
 fn keep(
     context: &Context,
     shared: Arc<Shared>,
-    (job, submission): (&str, u64),
+    (job, submission, arrangement): (&str, u64, u64),
     places: &[Place],
     to: &str,
 ) {
     let me = context.name.as_str();
+    let under = (job, submission, arrangement);
     let mut sender: Option<TlsSender> = None;
     let mut waiting = Waiting::new(me);
     loop {
         let mut state = shared.lock();
-        if let Some(reason) = state.refused.take() {
-            // Set only while a tensor sent on the current channel is not counted ([`read_taken`]),
-            // and looked at here before the channel's end is: what was refused is the first.
-            let Some(refused) = state.held.front().cloned() else {
+        if let Some((at, reason)) = state.refused.take() {
+            // Set only while the tensor refused is held, sent on the current channel and not
+            // counted ([`read_taken`]), and looked at here before the channel's end is: that one
+            // is named, whatever the receiver holds ahead of its runner before it.
+            let Some(refused) = state.held.get(at).cloned() else {
                 // Not so: the channel, whose reader is gone, has ended.
                 state.ended = Some(reason);
                 continue;
@@ -267,7 +287,7 @@ fn keep(
                 state.unsent.push_front(h);
             }
             // What is no longer for `to` is dropped before it waits, not sent after.
-            drop_moved(context, &mut state, (job, submission), to);
+            drop_moved(context, &mut state, under, to);
             shared.changed.notify_all();
             let n = state.unsent.len();
             drop(state);
@@ -279,10 +299,10 @@ fn keep(
             }
             continue;
         }
-        drop_moved(context, &mut state, (job, submission), to);
+        drop_moved(context, &mut state, under, to);
         // Sent and not yet counted, and no longer for `to`: the channel is ended here, so that
         // what it held is dropped, rather than held while the receiver says nothing.
-        if let Some(why) = no_longer_for(context, &state, (job, submission), to) {
+        if let Some(why) = no_longer_for(context, &state, under, to) {
             state.ended = Some(why);
             continue;
         }
@@ -303,14 +323,7 @@ fn keep(
         let (verdict, address) = {
             let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
             (
-                verdict(
-                    &placed,
-                    me,
-                    &context.coordinator,
-                    (job, submission),
-                    to,
-                    &next,
-                ),
+                verdict(&placed, me, &context.coordinator, under, to, &next),
                 crate::fetch::address(&context.peers, &placed, to),
             )
         };
@@ -382,17 +395,19 @@ enum Verdict {
     Drop(String),
 }
 
-/// What `me`, sending to `to` what the runner of `job`'s submission `submission` made, does with
-/// `held` as `placed` says: drops it if the job's work here is another submission's, if its item
-/// is no longer pending (it has its result), if `me` no longer runs the part that made it (its
-/// receiver would refuse it as not from that part's member), or if its edge goes to another member
-/// or to none; holds it while `to` may not be sent it ([`Placed::may_send`]); and otherwise sends
-/// it.
+/// What `me`, sending to `to` what the runner of the arrangement `arrangement` of `job`'s
+/// submission `submission` made, does with `held` as `placed` says: drops it if the job's work
+/// here is another submission's, or another arrangement's (a receiver told it counts and drops
+/// the tensor, and one not told runs the arrangement this member's runner was replaced from), if
+/// its item is no longer pending (it has its result), if `me` no longer runs the part that made it
+/// (its receiver would refuse it as not from that part's member), or if its edge goes to another
+/// member or to none; holds it while `to` may not be sent it ([`Placed::may_send`]); and otherwise
+/// sends it.
 fn verdict(
     placed: &Placed,
     me: &str,
     coordinator: &str,
-    (job, submission): (&str, u64),
+    (job, submission, arrangement): (&str, u64, u64),
     to: &str,
     held: &Held,
 ) -> Verdict {
@@ -401,6 +416,12 @@ fn verdict(
             "the job's work here is no longer the submission it was made for".into(),
         );
     };
+    if work.arrangement != arrangement {
+        return Verdict::Drop(format!(
+            "the job's work here is now under its arrangement {}, and it was made under {}",
+            work.arrangement, arrangement
+        ));
+    }
     // The pending items are in order, as the coordinator says them.
     let step = held.tensor.step;
     if work.pending.binary_search(&step).is_err() {
@@ -475,32 +496,32 @@ impl<'a> Waiting<'a> {
 fn no_longer_for(
     context: &Context,
     state: &State,
-    (job, submission): (&str, u64),
+    under: (&str, u64, u64),
     to: &str,
 ) -> Option<String> {
     let me = context.name.as_str();
     let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
-    state.held.iter().find_map(|h| {
-        match verdict(&placed, me, &context.coordinator, (job, submission), to, h) {
+    state.held.iter().find_map(
+        |h| match verdict(&placed, me, &context.coordinator, under, to, h) {
             Verdict::Drop(why) => Some(format!("what it held is no longer for `{to}`: {why}")),
             Verdict::Send | Verdict::Hold(_) => None,
-        }
-    })
+        },
+    )
 }
 
 /// Drops, and says, each tensor not yet sent that [`verdict`] drops, as what is placed here says.
-fn drop_moved(context: &Context, state: &mut State, (job, submission): (&str, u64), to: &str) {
+fn drop_moved(context: &Context, state: &mut State, under: (&str, u64, u64), to: &str) {
     let me = context.name.as_str();
     let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
-    state.unsent.retain(|h| {
-        match verdict(&placed, me, &context.coordinator, (job, submission), to, h) {
+    state.unsent.retain(
+        |h| match verdict(&placed, me, &context.coordinator, under, to, h) {
             Verdict::Drop(why) => {
-                say_dropped(me, (job, to), h, &why);
+                say_dropped(me, (under.0, to), h, &why);
                 false
             }
             Verdict::Send | Verdict::Hold(_) => true,
-        }
-    });
+        },
+    );
 }
 
 /// What a receiver says on a job's channel opened to it.
@@ -568,18 +589,26 @@ fn read_taken(
                     ),
                 }
             }
-            // Of the first tensor sent on the channel and not counted: the receiver takes them in
-            // the order they were sent. With none, it is no refusal of what was sent.
+            // Of the tensor sent after the `taken` it took: one sent on the channel and not
+            // counted, since the receiver takes them in the order they were sent and counts the
+            // first of them. Of none of those, it is no refusal of what was sent.
             Ok(Said::Refused(refused)) if for_good(&refused, submission) => {
-                if state.held.is_empty() {
-                    format!(
-                        "it refused for good, with nothing sent on the channel not counted: {}",
+                let at = refused
+                    .taken
+                    .and_then(|taken| taken.checked_sub(state.taken))
+                    .and_then(|at| usize::try_from(at).ok())
+                    .filter(|&at| at < state.held.len());
+                match at {
+                    Some(at) => {
+                        state.refused = Some((at, refused.reason));
+                        shared.changed.notify_all();
+                        return;
+                    }
+                    None => format!(
+                        "it refused for good what is not a tensor sent on the channel and not \
+                         counted: {}",
                         refused.reason
-                    )
-                } else {
-                    state.refused = Some(refused.reason);
-                    shared.changed.notify_all();
-                    return;
+                    ),
                 }
             }
             Ok(Said::Refused(Refused {
@@ -649,6 +678,7 @@ mod tests {
             blobs: vec![],
             work: vec![Work {
                 submission: 1,
+                arrangement: 3,
                 graph,
                 items: vec![],
                 pending: vec![0, 1, 2],
@@ -664,6 +694,7 @@ mod tests {
                 from: "a".into(),
                 to: Some("b".into()),
                 step: 0,
+                arrangement: 3,
                 dtype: Dtype::F32,
                 shape: vec![1],
                 bytes: 4,
@@ -672,12 +703,20 @@ mod tests {
         }
     }
 
+    /// The verdict on [`from_a`], made by the runner of the arrangement 3 of `tally`'s submission
+    /// `submission`, for `to`.
     fn of(placed: &Placed, submission: u64, to: &str) -> Verdict {
+        under(placed, (submission, 3), to)
+    }
+
+    /// The verdict on [`from_a`], made by the runner of the arrangement `under.1` of `tally`'s
+    /// submission `under.0`, for `to`.
+    fn under(placed: &Placed, (submission, arrangement): (u64, u64), to: &str) -> Verdict {
         verdict(
             placed,
             "laptop",
             "workstation",
-            ("tally", submission),
+            ("tally", submission, arrangement),
             to,
             &from_a(),
         )
@@ -819,43 +858,96 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_for_good_is_taken_only_of_a_tensor_sent_on_the_channel_and_not_counted() {
-        let refusal = Refused {
+    fn a_refusal_for_good_names_the_tensor_sent_after_those_it_says_it_took() {
+        // Five sent on the channel, the first two counted: the refusal of the one after the
+        // four taken is of the third held, whatever the receiver holds ahead before it.
+        let refusal = |taken| Refused {
             reason: "it is F16 of 2 bytes, and the edge carries F32 of 4".into(),
             until_told: false,
             submission: Some(1),
+            taken,
         };
-        for sent in [true, false] {
+        for (taken, at) in [
+            (Some(4), Some(2)),
+            (Some(2), Some(0)),
+            // Of none held: one counted, one past what was sent, or no tensor at all.
+            (Some(1), None),
+            (Some(5), None),
+            (None, None),
+        ] {
             let (mut server, laptop) = ends();
             let (_sending, receiving) = laptop.split();
             let shared = Arc::new(Shared {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
             });
-            if sent {
-                shared.lock().held.push_back(Arc::new(from_a()));
+            {
+                let mut state = shared.lock();
+                state.taken = 2;
+                for _ in 0..3 {
+                    state.held.push_back(Arc::new(from_a()));
+                }
             }
             let reading = {
                 let shared = shared.clone();
                 thread::spawn(move || read_taken(&shared, 0, ("server", 1), receiving))
             };
+            let refusal = refusal(taken);
             server.send_word(&refusal).unwrap();
             reading.join().unwrap();
             let state = shared.lock();
-            if sent {
-                // The outbox fails the part that made it.
-                assert_eq!(state.refused.as_deref(), Some(refusal.reason.as_str()));
-                assert_eq!(state.ended, None);
-            } else {
-                // Nothing sent is not counted: the channel ends, and nothing fails.
-                assert_eq!(state.refused, None);
-                let ended = state.ended.as_deref().unwrap();
-                assert!(
-                    ended.contains("with nothing sent on the channel not counted"),
-                    "{ended}"
-                );
+            match at {
+                // The outbox fails the part that made that one.
+                Some(at) => {
+                    assert_eq!(
+                        state.refused,
+                        Some((at, refusal.reason.clone())),
+                        "{taken:?}"
+                    );
+                    assert_eq!(state.ended, None);
+                }
+                // No tensor sent is not counted is named: the channel ends, and nothing fails.
+                None => {
+                    assert_eq!(state.refused, None, "{taken:?}");
+                    let ended = state.ended.as_deref().unwrap();
+                    assert!(
+                        ended.contains("what is not a tensor sent on the channel and not counted"),
+                        "{ended}"
+                    );
+                }
             }
         }
+    }
+
+    #[test]
+    fn a_refusal_for_good_judged_by_another_submission_ends_the_channel_and_fails_nothing() {
+        // No word lifts it, but the receiver judged by submission 2, and the outbox's runner
+        // runs submission 1: the receiver was told of a submission the runner was not.
+        let refusal = Refused {
+            reason: "the job `tally` has no edge from `a` to `b`".into(),
+            until_told: false,
+            submission: Some(2),
+            taken: Some(0),
+        };
+        let (mut server, laptop) = ends();
+        let (_sending, receiving) = laptop.split();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State::default()),
+            changed: Condvar::new(),
+        });
+        shared.lock().held.push_back(Arc::new(from_a()));
+        let reading = {
+            let shared = shared.clone();
+            thread::spawn(move || read_taken(&shared, 0, ("server", 1), receiving))
+        };
+        server.send_word(&refusal).unwrap();
+        reading.join().unwrap();
+        // The channel ends, and what it held is sent again; the part does not fail.
+        let state = shared.lock();
+        assert_eq!(state.refused, None);
+        let ended = state.ended.as_deref().unwrap();
+        assert!(ended.contains("as another submission's work"), "{ended}");
+        assert!(ended.contains(&refusal.reason), "{ended}");
     }
 
     #[test]
@@ -864,6 +956,7 @@ mod tests {
             reason: "it is F32 of 4 bytes, and the edge carries F32 of 8".into(),
             until_told,
             submission,
+            taken: Some(0),
         };
         assert!(for_good(&refused(false, Some(1)), 1));
         // A word from the coordinator could lift it: sent again.
@@ -881,8 +974,12 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let now = placed([on("laptop"), on("server")], Trust::Site);
-        // Another submission's work now.
+        // Another submission's work now, or another arrangement's.
         assert!(drop(of(&now, 2, "server")).contains("no longer the submission"));
+        assert_eq!(
+            drop(under(&now, (1, 2), "server")),
+            "the job's work here is now under its arrangement 3, and it was made under 2"
+        );
         // Its edge goes to another member, or to none while its part waits.
         assert_eq!(drop(of(&now, 1, "workstation")), "it goes to `server` now");
         let waits = placed([on("laptop"), Place::Waiting], Trust::Site);

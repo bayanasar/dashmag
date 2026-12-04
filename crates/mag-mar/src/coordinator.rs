@@ -126,7 +126,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mag_by::{
     Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
     DoorRequest, Dtype, Failure, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer,
-    Place, Progress, Record, ResultFile, TakeBack, Trust, Work,
+    Progress, Record, ResultFile, TakeBack, Trust, Work,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
@@ -134,7 +134,7 @@ use crate::member::{Ended, MemberError, Notice, give_back_by, say};
 use crate::placed::{Arrived, Deliver, Placed};
 use crate::store::{Store, hash_file};
 use crate::unit::Registry;
-use crate::work::{Context, Mailboxes, Runners};
+use crate::work::{Context, Runners};
 use crate::{Channel, TlsSender};
 use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsLink, TlsReceiver};
 
@@ -985,8 +985,8 @@ struct Keeper {
 /// result still missing, worked out when its arrangement last changed.
 #[derive(Clone, Debug, Default)]
 struct Run {
-    /// The places its pending items were worked out at.
-    places: Option<Vec<Place>>,
+    /// The arrangement its pending items were worked out at ([`Pool::arranged`]).
+    arranged: Option<u64>,
     pending: Vec<u64>,
     results: BTreeMap<(String, u64), Kept>,
     /// How many results it has when done: one for each item and each part with a result.
@@ -1615,8 +1615,9 @@ impl Keeper {
     }
 
     /// Works out again the pending items of each job whose arrangement changed since they were
-    /// last worked out: the items with a result still missing. So a part placed again after its
-    /// member was taken back or stayed gone runs those again, and nothing else.
+    /// last worked out ([`Pool::arranged`]): the items with a result still missing. So a part
+    /// placed again after its member was taken back or stayed gone runs those again, and nothing
+    /// else.
     fn refresh(&mut self) {
         let described = self.pool.describe();
         self.runs.retain(|job, _| {
@@ -1631,11 +1632,14 @@ impl Keeper {
                 continue;
             };
             let Some(graph) = &data.graph else { continue };
+            let Some(arranged) = self.pool.arranged(job) else {
+                continue;
+            };
             let run = self.runs.entry(job.clone()).or_default();
-            if run.places.as_ref() == Some(&held.arrangement.places) {
+            if run.arranged == Some(arranged) {
                 continue;
             }
-            run.places = Some(held.arrangement.places.clone());
+            run.arranged = Some(arranged);
             let results = result_parts(graph);
             run.of = results.len() as u64 * item_count(data);
             run.pending = (0..item_count(data))
@@ -1737,6 +1741,7 @@ impl Keeper {
                     job.clone(),
                     Work {
                         submission: self.submissions.get(job).copied().unwrap_or_default(),
+                        arrangement: run.arranged.unwrap_or_default(),
                         graph: data.graph.clone()?,
                         items: data.inputs.clone(),
                         pending: run.pending.clone(),
@@ -1978,6 +1983,7 @@ impl Keeper {
             peer,
             tensor,
             bytes,
+            ..
         } = arrived;
         let (from, item) = (tensor.from, tensor.step);
         // Sent for an earlier submission of the name, and taken before this one was placed.
@@ -2607,14 +2613,16 @@ pub(crate) fn run(
     let link = Arc::new(link);
     // A result goes to this thread; what an edge carries to a part on its own devices, to the
     // part.
-    let mailboxes: Mailboxes = Arc::default();
+    let mailboxes = crate::work::Mailboxes::default();
     let deliver: Deliver = {
-        let (events, mailboxes) = (events_tx.clone(), mailboxes.clone());
+        let (events, mailboxes, own) = (events_tx.clone(), mailboxes.clone(), own.clone());
         Arc::new(move |arrived: Arrived| {
             if arrived.tensor.to.is_none() {
+                // Counted at once: it goes to the store, not to a mailbox.
                 let _ = events.send(Event::Result(arrived));
+                crate::work::Count::Now
             } else {
-                crate::work::post(&mailboxes, arrived);
+                crate::work::post(&mailboxes, &own, arrived)
             }
         })
     };
@@ -4126,11 +4134,14 @@ mod tests {
         let arrived = |submission| Arrived {
             job: "tally".into(),
             submission,
+            arrangement: 0,
+            first_pending: 0,
             peer: "laptop".into(),
             tensor: mag_by::Tensor {
                 from: "sum".into(),
                 to: None,
                 step: 0,
+                arrangement: 0,
                 dtype: Dtype::F32,
                 shape: vec![],
                 bytes: 4,

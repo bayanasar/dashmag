@@ -13,17 +13,35 @@
 //! refusing a step, its outputs not what its edges carry, or an item it reads unreadable, stops the
 //! runner, and the member says why ([`Control::Failed`]): the coordinator ends the job as failed.
 //!
-//! When the coordinator says a job's work or arrangement changed, its runner stops at its next
-//! step boundary and a new one starts on the items the coordinator now says are pending: what was
-//! sent to this member for the job meanwhile is kept for it, in the job's mailbox. A job no longer
-//! placed here loses its runner and its mailbox.
+//! What other members send this member's parts waits in a mailbox ([`Mailbox`]) until a part
+//! takes it: one for each arrangement of a job's work ([`Work::arrangement`]), which only that
+//! arrangement's runner takes from. A tensor for a part is judged by the arrangement it was made
+//! under ([`crate::placed::judge`]): one made under an earlier arrangement than this member's is
+//! counted at once and dropped, and one made under a later one, this member not told it yet, is
+//! refused until it is, the sender sending it again. Of its own arrangement, it is counted on its
+//! channel (`mag_by::Taken`) at once only if its item is the one the runner is on, or an earlier
+//! one; one for a later item is kept uncounted until the runner reaches that item. So what a
+//! member holds ahead of its runner is bounded by its senders' outboxes, each holding 16 tensors
+//! or 64 MiB, a larger tensor alone, a channel on which more is sent uncounted being refused for
+//! good ([`crate::placed`]), and nothing the item at hand needs is held back, however large.
+//!
+//! Within one arrangement a runner only goes forward: a tensor for an item it passed or already
+//! took, or one already held, was sent again after a count was lost, and is counted (as the one
+//! held is, if one is held) and dropped at once.
+//!
+//! When the coordinator says a job's arrangement changed, or its submission, its runner stops at
+//! its next step boundary, its mailbox is closed, so that what it kept uncounted is counted and
+//! dropped, and a new runner starts on the items the coordinator now says are pending, at the
+//! first of them, taking from the new arrangement's mailbox. What the members upstream sent for
+//! the new arrangement before this member was told was refused until it was, and is sent again.
+//! A job no longer placed here loses its runner and its mailbox the same way.
 //!
 //! Not built yet: copies of a part sharing the items (one copy, the first, works through them all),
 //! a part's state between items, and moving a part with its state.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -143,81 +161,244 @@ fn output_refused(value: &HostTensor, edge: &mag_by::Edge) -> Option<String> {
     None
 }
 
-/// What has come for a job's parts on this member and not been taken yet: each tensor by the part
-/// it comes from, the part it enters and its item.
-#[derive(Default)]
+/// A tensor in a mailbox, by the part it comes from, the part it enters and its item.
+type Key = (String, String, u64);
+
+/// What has come on this member for the parts of one arrangement of a job's work, and how far
+/// its runner is.
+///
+/// What has not been taken yet waits in `values`, each tensor by the part it comes from, the part
+/// it enters and its item. The item the runner is on is `reached`: its first pending item before
+/// it runs one, `u64::MAX` once it has run them all. A tensor put here is counted on its channel
+/// ([`Count`]) at once if its item is `reached` or an earlier one; one for a later item is kept,
+/// uncounted, until the runner reaches its item, so that what a member holds ahead of its runner
+/// is bounded by its senders' outboxes ([`crate::outbox`]), and nothing the item at hand needs is
+/// held back.
+///
+/// The runner only goes forward: a tensor for an item it has passed, one it has already taken at
+/// the item it is on, and one already held, is one sent again after a count was lost. It is
+/// counted at once, or, one held for a later item, as the one held is, and dropped
+/// ([`Mailbox::put`]).
 pub(crate) struct Mailbox {
-    /// Which submission of the job it holds tensors for ([`Work::submission`]).
-    submission: u64,
-    values: Mutex<BTreeMap<(String, String, u64), HostTensor>>,
+    held: Mutex<Held>,
     ready: Condvar,
+    /// The item its runner is on, read by the counters of the channels its tensors came on
+    /// without the lock ([`Count::due`]).
+    reached: AtomicU64,
+    /// Its arrangement is no longer this member's: what it kept uncounted is counted, to be
+    /// dropped.
+    closed: AtomicBool,
+    /// The counters waiting on `reached` or `closed`, woken when either changes.
+    waiting: Mutex<Vec<Weak<dyn Waiter>>>,
+}
+
+/// What a mailbox holds, under its lock.
+#[derive(Default)]
+struct Held {
+    /// Not yet taken.
+    values: BTreeMap<Key, HostTensor>,
+    /// What the runner has taken at the item it is on: by the part each comes from and enters.
+    taken_here: BTreeSet<(String, String)>,
+}
+
+/// How a tensor put in a mailbox is counted on the channel it came on (`mag_by::Taken`).
+pub(crate) enum Count {
+    /// At once.
+    Now,
+    /// Once the mailbox's runner has reached the item, or the mailbox is closed.
+    Ahead(Arc<Mailbox>, u64),
+}
+
+impl Count {
+    /// Whether it may be counted now.
+    pub(crate) fn due(&self) -> bool {
+        match self {
+            Count::Now => true,
+            Count::Ahead(mailbox, item) => {
+                mailbox.closed.load(Ordering::SeqCst)
+                    || mailbox.reached.load(Ordering::SeqCst) >= *item
+            }
+        }
+    }
+}
+
+/// What a mailbox wakes when its runner reaches an item, or it closes: a channel's counter.
+pub(crate) trait Waiter: Send + Sync {
+    fn wake(&self);
 }
 
 impl Mailbox {
-    fn put(&self, from: String, to: String, item: u64, value: HostTensor) {
-        let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
-        values.insert((from, to, item), value);
+    /// A mailbox whose runner, when it has one, is to begin at `reached`.
+    pub(crate) fn new(reached: u64) -> Mailbox {
+        Mailbox {
+            held: Mutex::default(),
+            ready: Condvar::new(),
+            reached: AtomicU64::new(reached),
+            closed: AtomicBool::new(false),
+            waiting: Mutex::default(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Puts what `from` sent `to` for `item`, and says how it is counted: at once if its item is
+    /// the one the runner is on or an earlier one, else once the runner reaches it. One the
+    /// runner has passed or already taken, or one already held, is sent again, and dropped:
+    /// counted at once, or, held for a later item, once the runner reaches it, as the one held
+    /// is, so that a sender's resends after a channel lost add nothing to what is held ahead.
+    fn put(self: &Arc<Self>, from: String, to: String, item: u64, value: HostTensor) -> Count {
+        let mut held = self.lock();
+        let reached = self.reached.load(Ordering::SeqCst);
+        let taken = item == reached && held.taken_here.contains(&(from.clone(), to.clone()));
+        let key = (from, to, item);
+        if item > reached && held.values.contains_key(&key) {
+            return Count::Ahead(self.clone(), item);
+        }
+        if item < reached || taken || held.values.contains_key(&key) {
+            return Count::Now;
+        }
+        held.values.insert(key, value);
         self.ready.notify_all();
+        if item == reached {
+            Count::Now
+        } else {
+            Count::Ahead(self.clone(), item)
+        }
     }
 
     /// Takes what `from` sent `to` for `item`, waiting for it until `stop`.
     fn take(&self, from: &str, to: &str, item: u64, stop: &AtomicBool) -> Option<HostTensor> {
         let key = (from.to_string(), to.to_string(), item);
-        let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = self.lock();
         loop {
-            // Stopped, it takes nothing: what waits here is for the runner that follows it.
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
-            if let Some(value) = values.remove(&key) {
+            if let Some(value) = held.values.remove(&key) {
+                held.taken_here.insert((key.0, key.1));
                 return Some(value);
             }
-            values = self
+            held = self
                 .ready
-                .wait_timeout(values, LOOK)
+                .wait_timeout(held, LOOK)
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
     }
+
+    /// The runner is on `item`, before it takes anything for it; `u64::MAX` once it has run all
+    /// its items. What was not taken of earlier items is dropped, as no runner takes it, and every
+    /// tensor kept uncounted for an item up to it is counted.
+    pub(crate) fn reach(&self, item: u64) {
+        {
+            let mut held = self.lock();
+            if self.reached.load(Ordering::SeqCst) != item {
+                self.reached.store(item, Ordering::SeqCst);
+                held.taken_here.clear();
+            }
+            held.values.retain(|key, _| key.2 >= item);
+        }
+        self.wake_waiting();
+    }
+
+    /// Its arrangement is no longer this member's: whatever it kept uncounted is counted.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.wake_waiting();
+    }
+
+    /// Wakes `waiter` whenever its runner reaches an item, or it closes, until it is dropped: once
+    /// each time, however often it was given, so that a channel's counter keeping many tensors for
+    /// it is one waiter.
+    pub(crate) fn wait_on(&self, waiter: Weak<dyn Waiter>) {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.retain(|w| w.strong_count() > 0);
+        if !waiting.iter().any(|w| w.ptr_eq(&waiter)) {
+            waiting.push(waiter);
+        }
+    }
+
+    fn wake_waiting(&self) {
+        let waiting: Vec<Arc<dyn Waiter>> = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for waiter in waiting {
+            waiter.wake();
+        }
+    }
 }
 
-/// Each job's mailbox on this member, by job and submission ([`Work::submission`]): what was sent
-/// for one submission of a name is never taken for another.
-pub(crate) type Mailboxes = Arc<Mutex<BTreeMap<(String, u64), Arc<Mailbox>>>>;
+/// Each mailbox on this member, by job, submission ([`Work::submission`]) and arrangement
+/// ([`Work::arrangement`]): what was sent for one arrangement of a job's work is never taken for
+/// another.
+pub(crate) type Mailboxes = Arc<Mutex<BTreeMap<(String, u64, u64), Arc<Mailbox>>>>;
 
-/// The mailbox of `job`'s submission `submission`, made if there is none.
-fn mailbox_for(mailboxes: &Mailboxes, job: &str, submission: u64) -> Arc<Mailbox> {
+/// The mailbox of the arrangement `arrangement` of `job`'s submission `submission`, made if
+/// there is none, its runner to begin at `first`.
+fn mailbox_for(
+    mailboxes: &Mailboxes,
+    (job, submission, arrangement): (&str, u64, u64),
+    first: u64,
+) -> Arc<Mailbox> {
     mailboxes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry((job.into(), submission))
-        .or_insert_with(|| {
-            Arc::new(Mailbox {
-                submission,
-                ..Mailbox::default()
-            })
-        })
+        .entry((job.into(), submission, arrangement))
+        .or_insert_with(|| Arc::new(Mailbox::new(first)))
         .clone()
 }
 
-/// Puts a tensor sent to a part on this member in its job's mailbox. A result it is not: a member
-/// takes none ([`Placed::may_receive`]), and the coordinator takes them apart.
-pub(crate) fn post(mailboxes: &Mailboxes, arrived: Arrived) {
+/// Puts a tensor sent to a part on this member in the mailbox of the arrangement it was taken
+/// for, and says how it is counted ([`Mailbox::put`]). A result it is not: a member takes none
+/// ([`Placed::may_receive`]), and the coordinator takes them apart. A mailbox is made only while
+/// its arrangement is this member's, as `placed` says, judged under the lock [`Runners::update`]
+/// removes mailboxes under: what is placed here is stored before an update, so one made after it
+/// removed the arrangement's would hold what comes with no runner, for ever. A tensor for an
+/// arrangement no longer this member's, its mailbox gone, is counted at once and dropped, as a
+/// closed mailbox's are: the arrangement here can only have become a later one.
+pub(crate) fn post(mailboxes: &Mailboxes, placed: &Mutex<Placed>, arrived: Arrived) -> Count {
     let Arrived {
         job,
         submission,
+        arrangement,
+        first_pending,
         tensor,
         bytes,
         ..
     } = arrived;
-    let Some(to) = tensor.to else { return };
-    let mailbox = mailbox_for(mailboxes, &job, submission);
+    let Some(to) = tensor.to else {
+        return Count::Now;
+    };
+    let mailbox = {
+        let mut mailboxes = mailboxes.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (job, submission, arrangement);
+        match mailboxes.get(&key) {
+            Some(mailbox) => mailbox.clone(),
+            None => {
+                let placed = placed.lock().unwrap_or_else(|e| e.into_inner());
+                if placed.submission(&key.0) != Some(submission)
+                    || placed.arranged(&key.0) != Some(arrangement)
+                {
+                    return Count::Now;
+                }
+                let mailbox = Arc::new(Mailbox::new(first_pending));
+                mailboxes.insert(key, mailbox.clone());
+                mailbox
+            }
+        }
+    };
     let value = HostTensor {
         dtype: tensor.dtype,
         shape: tensor.shape,
         bytes,
     };
-    mailbox.put(tensor.from, to, tensor.step, value);
+    mailbox.put(tensor.from, to, tensor.step, value)
 }
 
 /// What a runner needs of its member.
@@ -257,6 +438,18 @@ impl Running {
     }
 }
 
+/// Stops `runners`, each at its next step boundary, and waits until they have: every one is told
+/// to stop before any is waited for, so that none waits on another that takes long to reach its
+/// step boundary.
+fn stop_together(runners: Vec<Running>) {
+    for running in &runners {
+        running.stop.store(true, Ordering::Relaxed);
+    }
+    for running in runners {
+        running.stop();
+    }
+}
+
 impl Drop for Running {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -277,10 +470,14 @@ impl Runners {
         }
     }
 
-    /// Starts, stops and starts again the runners as `placed`, just said, says: a job whose work
-    /// or arrangement changed gets a new runner on its pending items, and a job no longer placed
-    /// here loses its runner and its mailbox. A runner replaced is stopped at its step boundary
-    /// and waited for before the next starts, so that two never take from one mailbox.
+    /// Starts, stops and starts again the runners as `placed`, just said, says: a job whose
+    /// submission or arrangement changed gets a new runner, on its pending items and its new
+    /// arrangement's mailbox, and a job no longer placed here loses its runner. A runner is not
+    /// replaced for what else the coordinator says again, its pending items among them: a
+    /// coordinator that takes up its ledger tells the same arrangement again. A runner replaced is
+    /// stopped at its step boundary and waited for before the next starts; a mailbox whose
+    /// arrangement is no longer this member's is closed, so that what it kept uncounted is
+    /// counted, and removed.
     pub(crate) fn update(&mut self, placed: &Placed) {
         let name = self.context.name.clone();
         let mut now: BTreeMap<String, (Work, Vec<Place>)> = BTreeMap::new();
@@ -298,34 +495,53 @@ impl Runners {
                 now.insert(job.clone(), (work.clone(), arrangement.places.clone()));
             }
         }
-        // A runner whose job is placed otherwise stops at its step boundary, and is waited for,
-        // before the one that follows it starts on the same mailbox: never two at once.
+        // Its runner is the arrangement's: one of another, or of a job no longer here, stops.
         let replaced: Vec<String> = self
             .running
             .iter()
             .filter(|(job, running)| {
-                !now.get(*job).is_some_and(|(work, places)| {
-                    *work == running.work && *places == running.places
+                !now.get(*job).is_some_and(|(work, _)| {
+                    work.submission == running.work.submission
+                        && work.arrangement == running.work.arrangement
                 })
             })
             .map(|(job, _)| job.clone())
             .collect();
-        for job in replaced {
-            if let Some(running) = self.running.remove(&job) {
-                running.stop();
-            }
-        }
+        let stopping: Vec<Running> = replaced
+            .into_iter()
+            .filter_map(|job| self.running.remove(&job))
+            .collect();
+        stop_together(stopping);
+        // A mailbox removed is closed: what it kept uncounted is counted, and dropped with it.
+        let mut removed = Vec::new();
         self.context
             .mailboxes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|(job, submission), _| placed.submission(job) == Some(*submission));
+            .retain(|(job, submission, arrangement), mailbox| {
+                let kept = placed.submission(job) == Some(*submission)
+                    && placed.arranged(job) == Some(*arrangement);
+                if !kept {
+                    removed.push(mailbox.clone());
+                }
+                kept
+            });
+        for mailbox in removed {
+            mailbox.close();
+        }
         for (job, (work, places)) in now {
             if self.running.contains_key(&job) {
                 continue;
             }
             let stop = Arc::new(AtomicBool::new(false));
-            let mailbox = mailbox_for(&self.context.mailboxes, &job, work.submission);
+            // It begins at its first pending item: what came for its arrangement before it began
+            // waits for it in the mailbox, counted as if it were on that item.
+            let first = work.pending.first().copied().unwrap_or(u64::MAX);
+            let mailbox = mailbox_for(
+                &self.context.mailboxes,
+                (&job, work.submission, work.arrangement),
+                first,
+            );
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let p = places.clone();
             let thread = Some(thread::spawn(move || run(&context, &w, &p, &mailbox, &s)));
@@ -343,8 +559,9 @@ impl Runners {
 
     /// Stops the runners of the jobs with a part this member runs on `device`, each at its next
     /// step boundary, and waits until they have: what it does before it gives `device` back.
-    /// They are not started again until the coordinator says the job's arrangement changed.
-    /// The jobs stopped.
+    /// They are not started again until the coordinator says the job's arrangement changed: the
+    /// coordinator writes the device's leave as it tells this member, so the job is placed again
+    /// under a new arrangement. The jobs stopped.
     pub(crate) fn stop_on(&mut self, device: &mag_by::DeviceId) -> Vec<String> {
         let on = |places: &[Place]| {
             places.iter().any(|place| match place {
@@ -359,16 +576,16 @@ impl Runners {
             .filter(|(_, r)| on(&r.places))
             .map(|(job, _)| job.clone())
             .collect();
-        for job in &jobs {
-            if let Some(running) = self.running.remove(job) {
-                running.stop();
-            }
-        }
+        let stopping: Vec<Running> = jobs
+            .iter()
+            .filter_map(|job| self.running.remove(job))
+            .collect();
+        stop_together(stopping);
         jobs
     }
 
     /// Stops every runner at its next step boundary, and waits until they have: what a member
-    /// does on its notice, before it says it leaves.
+    /// does on its notice, before it says it leaves. No runner follows them here.
     pub(crate) fn stop_all(&mut self) -> usize {
         let running = std::mem::take(&mut self.running);
         let n = running.len();
@@ -457,6 +674,12 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
     // ends, it first gives them a while to be taken ([`Outboxes`]).
     let mut outboxes = Outboxes::default();
     for &item in &work.pending {
+        // Stopped, it reaches no further: the item reached is the next runner's.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        // On it, before it takes anything for it: what was kept uncounted for it is counted.
+        mailbox.reach(item);
         // What this member's parts made for this item, by edge.
         let mut made: BTreeMap<usize, HostTensor> = BTreeMap::new();
         for &p in &mine {
@@ -543,16 +766,16 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                     from: part.name.clone(),
                     to: edge.to.clone(),
                     step: item,
+                    arrangement: work.arrangement,
                     dtype: value.dtype,
                     shape: value.shape,
                     bytes: edge.bytes,
                 };
-                let submission = mailbox.submission;
                 if !send(
                     context,
                     stop,
                     &mut outboxes.0,
-                    (job, submission, places),
+                    (job, (work.submission, work.arrangement), places),
                     k,
                     tensor,
                     value.bytes,
@@ -562,6 +785,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             }
         }
     }
+    // All its items run: whatever still comes for them is counted at once, and dropped.
+    mailbox.reach(u64::MAX);
     // What its parts made is taken, or given its while, before it says it ran them.
     drop(outboxes);
     say(
@@ -676,12 +901,13 @@ fn item_tensor(
 /// not, it looks again, until `stop`; false then. It looks once even when stopped: a step that
 /// ran, and was said to have run, hands on what it made if it can, rather than leave it to run
 /// again. False too once a receiver refused what the runner sent it for good: the runner, run on
-/// the placing `places`, has failed its part ([`Outbox::push`]).
+/// the placing `places`, has failed its part ([`Outbox::push`]). And false once the job's work
+/// here is another submission's or another arrangement's: what this runner made is not for it.
 fn send(
     context: &Context,
     stop: &AtomicBool,
     outboxes: &mut BTreeMap<String, Outbox>,
-    (job, submission, places): (&str, u64, &[Place]),
+    (job, (submission, arrangement), places): (&str, (u64, u64), &[Place]),
     edge: usize,
     tensor: Tensor,
     bytes: Vec<u8>,
@@ -689,22 +915,30 @@ fn send(
     let me = context.name.as_str();
     let mut said = String::new();
     loop {
-        let to = {
+        let (to, first_pending) = {
             let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
-            // The job's work now another submission's: what this runner made is not for it, nor
-            // may it be sent as that submission's edges allow.
-            if placed.submission(job) != Some(submission) {
+            // The job's work now another submission's, or another arrangement's: what this runner
+            // made is not for it, nor may it be sent as that work's edges allow.
+            if placed.submission(job) != Some(submission)
+                || placed.arranged(job) != Some(arrangement)
+            {
                 return false;
             }
-            placed
-                .may_send(me, &context.coordinator, job, edge)
-                .map(str::to_string)
+            (
+                placed
+                    .may_send(me, &context.coordinator, job, edge)
+                    .map(str::to_string),
+                placed.first_pending(job),
+            )
         };
         let why = match to {
             Ok(to) if to == me => {
-                (context.deliver)(Arrived {
+                // Handed on within the member: no channel counts it.
+                let _ = (context.deliver)(Arrived {
                     job: job.into(),
                     submission,
+                    arrangement,
+                    first_pending,
                     peer: me.into(),
                     tensor,
                     bytes,
@@ -714,7 +948,9 @@ fn send(
             Ok(to) => {
                 return outboxes
                     .entry(to.clone())
-                    .or_insert_with(|| Outbox::new(context, (job, submission), places, &to))
+                    .or_insert_with(|| {
+                        Outbox::new(context, (job, submission, arrangement), places, &to)
+                    })
                     .push(edge, tensor, bytes, stop);
             }
             Err(why) => why,
@@ -835,72 +1071,99 @@ mod tests {
         assert!(order(&ok, Some(&[3, 3])).is_ok());
     }
 
-    #[test]
-    fn a_tensor_for_another_submission_of_the_name_goes_to_its_own_mailbox() {
-        let mailboxes: Mailboxes = Arc::default();
-        let arrived = |submission, step: u64| Arrived {
+    /// What is placed on a member: the job of [`graph`], at `submission`.
+    /// What is placed on a member running `b` of `tally`: the arrangement `arrangement` of its
+    /// submission `submission`'s work, item 0 pending.
+    fn placed_at(submission: u64, arrangement: u64) -> Mutex<Placed> {
+        Mutex::new(Placed {
+            work: vec![Work {
+                submission,
+                arrangement,
+                graph: graph(&[("numbers", Some("a"))]),
+                items: vec![],
+                pending: vec![0],
+            }],
+            ..Placed::default()
+        })
+    }
+
+    /// What `a` made for `b` at `step` of `tally`, taken for the arrangement `arrangement` of its
+    /// submission `submission`'s work: its value is `step`.
+    fn arrived((submission, arrangement): (u64, u64), step: u64) -> Arrived {
+        Arrived {
             job: "tally".into(),
             submission,
+            arrangement,
+            first_pending: 0,
             peer: "laptop".into(),
             tensor: Tensor {
                 from: "a".into(),
                 to: Some("b".into()),
                 step,
+                arrangement,
                 dtype: Dtype::F32,
                 shape: vec![1],
                 bytes: 4,
             },
             bytes: (step as f32).to_le_bytes().to_vec(),
-        };
-        // The first submission's, then the second's, then the first's late.
-        post(&mailboxes, arrived(1, 0));
-        post(&mailboxes, arrived(4, 1));
-        post(&mailboxes, arrived(1, 2));
-        let (first, second) = (
-            mailbox_for(&mailboxes, "tally", 1),
-            mailbox_for(&mailboxes, "tally", 4),
-        );
-        let stopped = AtomicBool::new(true);
-        let go = AtomicBool::new(false);
-        assert!(second.take("a", "b", 0, &stopped).is_none());
-        assert!(second.take("a", "b", 2, &stopped).is_none());
-        assert_eq!(
-            second.take("a", "b", 1, &go).unwrap().bytes,
-            1f32.to_le_bytes()
-        );
-        assert!(first.take("a", "b", 1, &stopped).is_none());
-        for step in [0, 2] {
-            assert_eq!(
-                first.take("a", "b", step, &go).unwrap().bytes,
-                (step as f32).to_le_bytes()
-            );
         }
     }
 
     #[test]
-    fn a_tensor_waits_in_its_jobs_mailbox_until_its_part_takes_it() {
+    fn a_tensor_for_another_arrangement_or_submission_goes_to_its_own_mailbox() {
         let mailboxes: Mailboxes = Arc::default();
-        let tensor = |step| Tensor {
-            from: "a".into(),
-            to: Some("b".into()),
-            step,
-            dtype: Dtype::F32,
-            shape: vec![1],
-            bytes: 4,
-        };
-        for step in [1, 0] {
-            post(
-                &mailboxes,
-                Arrived {
-                    job: "tally".into(),
-                    submission: 0,
-                    peer: "laptop".into(),
-                    tensor: tensor(step),
-                    bytes: (step as f32).to_le_bytes().to_vec(),
-                },
-            );
+        // Arrangement 1 of submission 1, then arrangement 3 of it, then arrangement 1's late, its
+        // mailbox not yet removed; then submission 4's.
+        let _ = post(&mailboxes, &placed_at(1, 1), arrived((1, 1), 0));
+        let _ = post(&mailboxes, &placed_at(1, 3), arrived((1, 3), 1));
+        let _ = post(&mailboxes, &placed_at(1, 3), arrived((1, 1), 2));
+        let _ = post(&mailboxes, &placed_at(4, 5), arrived((4, 5), 3));
+        let mailbox = |under: (u64, u64)| mailbox_for(&mailboxes, ("tally", under.0, under.1), 0);
+        let (first, second, third) = (mailbox((1, 1)), mailbox((1, 3)), mailbox((4, 5)));
+        let stopped = AtomicBool::new(true);
+        let go = AtomicBool::new(false);
+        for (mailbox, has) in [(&first, [0, 2]), (&second, [1, 1]), (&third, [3, 3])] {
+            for step in 0..4 {
+                let value = mailbox.take(
+                    "a",
+                    "b",
+                    step,
+                    if has.contains(&step) { &go } else { &stopped },
+                );
+                assert_eq!(
+                    value.map(|v| v.bytes),
+                    has.contains(&step)
+                        .then(|| (step as f32).to_le_bytes().to_vec()),
+                    "{step}"
+                );
+            }
         }
-        let mailbox = mailboxes.lock().unwrap()[&("tally".to_string(), 0)].clone();
+    }
+
+    #[test]
+    fn a_tensor_for_an_arrangement_not_this_members_makes_no_mailbox_and_is_counted_at_once() {
+        let mailboxes: Mailboxes = Arc::default();
+        // Arrangement 3 here: the tensor taken for arrangement 1, judged before the member was
+        // told 3, finds no mailbox of 1, and makes none.
+        for under in [(1, 1), (0, 3)] {
+            let count = post(&mailboxes, &placed_at(1, 3), arrived(under, 1));
+            assert!(matches!(count, Count::Now));
+        }
+        assert!(mailboxes.lock().unwrap().is_empty());
+        // Of arrangement 3, item 1 is held for its runner, uncounted.
+        let count = post(&mailboxes, &placed_at(1, 3), arrived((1, 3), 1));
+        assert!(matches!(count, Count::Ahead(_, 1)));
+        assert_eq!(mailboxes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_tensor_waits_in_its_mailbox_until_its_part_takes_it() {
+        let mailboxes: Mailboxes = Arc::default();
+        let placed = placed_at(0, 0);
+        for step in [1, 0] {
+            post(&mailboxes, &placed, arrived((0, 0), step));
+        }
+        let mailbox = mailboxes.lock().unwrap()[&("tally".to_string(), 0, 0)].clone();
         let go = AtomicBool::new(false);
         assert_eq!(
             mailbox.take("a", "b", 0, &go).unwrap().bytes,
@@ -914,17 +1177,8 @@ mod tests {
         let stopped = AtomicBool::new(true);
         assert!(mailbox.take("a", "b", 1, &stopped).is_none());
         assert!(mailbox.take("c", "b", 0, &stopped).is_none());
-        // A runner stopped takes nothing, though it waits there: it is the next runner's.
-        post(
-            &mailboxes,
-            Arrived {
-                job: "tally".into(),
-                submission: 0,
-                peer: "laptop".into(),
-                tensor: tensor(2),
-                bytes: 2f32.to_le_bytes().to_vec(),
-            },
-        );
+        // A runner stopped takes nothing, though it waits there.
+        post(&mailboxes, &placed, arrived((0, 0), 2));
         assert!(mailbox.take("a", "b", 2, &stopped).is_none());
         assert_eq!(
             mailbox.take("a", "b", 2, &go).unwrap().bytes,
@@ -954,5 +1208,120 @@ mod tests {
             output_refused(&value(Dtype::F32, vec![], 8), &edge).unwrap(),
             "it made F32 of shape [] for a result, which is not 8 bytes"
         );
+    }
+
+    impl Mailbox {
+        /// The keys of what it holds not taken.
+        fn holds(&self) -> Vec<Key> {
+            self.lock().values.keys().cloned().collect()
+        }
+
+        /// How many it wakes as its runner goes on.
+        pub(crate) fn waiters(&self) -> usize {
+            let mut waiting = self.waiting.lock().unwrap();
+            waiting.retain(|w| w.strong_count() > 0);
+            waiting.len()
+        }
+    }
+
+    fn key(item: u64) -> Key {
+        ("a".into(), "b".into(), item)
+    }
+
+    fn put(mailbox: &Arc<Mailbox>, item: u64) -> Count {
+        put_value(mailbox, item, item as f32)
+    }
+
+    /// Puts what `a` sent `b` for `item`, its value `value`.
+    fn put_value(mailbox: &Arc<Mailbox>, item: u64, value: f32) -> Count {
+        let value = HostTensor {
+            dtype: Dtype::F32,
+            shape: vec![1],
+            bytes: value.to_le_bytes().to_vec(),
+        };
+        mailbox.put("a".into(), "b".into(), item, value)
+    }
+
+    /// Takes what `a` sent `b` for `item`, waiting for it at most 5 s.
+    fn take(mailbox: &Arc<Mailbox>, item: u64) -> Option<HostTensor> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(5));
+            s.store(true, Ordering::Relaxed);
+        });
+        mailbox.take("a", "b", item, &stop)
+    }
+
+    fn ahead(count: &Count) -> Option<u64> {
+        match count {
+            Count::Now => None,
+            Count::Ahead(_, item) => Some(*item),
+        }
+    }
+
+    #[test]
+    fn a_tensor_is_counted_at_once_up_to_the_item_its_runner_is_on_and_later_once_it_reaches_it() {
+        // No runner yet: the item it is on is the first pending, 2.
+        let mailbox = Arc::new(Mailbox::new(2));
+        // Item 2's and item 3's are kept for the runner; item 1's, an item it will not run, is
+        // counted at once and dropped. Counted at once but item 3's.
+        let (at, later, before) = (put(&mailbox, 2), put(&mailbox, 3), put(&mailbox, 1));
+        assert_eq!(ahead(&at), None);
+        assert_eq!(ahead(&before), None);
+        assert_eq!(ahead(&later), Some(3));
+        assert!(!later.due());
+        assert_eq!(mailbox.holds(), [key(2), key(3)]);
+        // The runner on item 2 takes it; on item 3, item 3's falls due and is taken.
+        mailbox.reach(2);
+        assert_eq!(take(&mailbox, 2).unwrap().bytes, 2f32.to_le_bytes());
+        assert!(!later.due());
+        mailbox.reach(3);
+        assert!(later.due());
+        assert_eq!(take(&mailbox, 3).unwrap().bytes, 3f32.to_le_bytes());
+        assert!(mailbox.holds().is_empty());
+    }
+
+    #[test]
+    fn a_tensor_sent_again_within_one_arrangement_is_counted_and_not_kept() {
+        let mailbox = Arc::new(Mailbox::new(0));
+        // Item 0's held at the item the runner is on, and sent again before it is taken: counted
+        // at once, and the one held is the one taken. Then item 1's and item 2's held ahead.
+        assert_eq!(ahead(&put(&mailbox, 0)), None);
+        mailbox.reach(0);
+        assert_eq!(ahead(&put_value(&mailbox, 0, 9.0)), None);
+        assert_eq!(take(&mailbox, 0).unwrap().bytes, 0f32.to_le_bytes());
+        assert_eq!(ahead(&put(&mailbox, 1)), Some(1));
+        assert_eq!(ahead(&put(&mailbox, 2)), Some(2));
+        // Sent again after a count lost: item 0's, taken at the item the runner is on, counted at
+        // once; item 1's and item 2's, held, counted as the ones held are, once the runner
+        // reaches them. None of them is kept: nothing of them is in the mailbox after the put
+        // that was not there before it.
+        assert_eq!(ahead(&put(&mailbox, 0)), None);
+        assert_eq!(ahead(&put_value(&mailbox, 1, 9.0)), Some(1));
+        assert_eq!(ahead(&put_value(&mailbox, 2, 9.0)), Some(2));
+        assert_eq!(mailbox.holds(), [key(1), key(2)]);
+        // On item 2, item 1 was passed untaken: dropped, as no runner takes it, and one sent for
+        // it again is counted at once and dropped too.
+        mailbox.reach(2);
+        assert_eq!(mailbox.holds(), [key(2)]);
+        assert_eq!(ahead(&put(&mailbox, 1)), None);
+        assert_eq!(mailbox.holds(), [key(2)]);
+        assert_eq!(take(&mailbox, 2).unwrap().bytes, 2f32.to_le_bytes());
+        assert_eq!(ahead(&put(&mailbox, 2)), None);
+        assert!(mailbox.holds().is_empty());
+        // All its items run: what still comes is counted at once, and dropped.
+        mailbox.reach(u64::MAX);
+        assert_eq!(ahead(&put(&mailbox, 7)), None);
+        assert!(mailbox.holds().is_empty());
+    }
+
+    #[test]
+    fn a_mailbox_closed_counts_what_it_kept_ahead() {
+        let mailbox = Arc::new(Mailbox::new(0));
+        let later = put(&mailbox, 4);
+        assert!(!later.due());
+        mailbox.close();
+        assert!(later.due());
     }
 }

@@ -40,19 +40,20 @@ fn an_opening_names_its_wire_version_and_its_job() {
 }
 
 #[test]
-fn a_tensor_names_its_edge_step_dtype_shape_and_bytes() {
+fn a_tensor_names_its_edge_step_arrangement_dtype_shape_and_bytes() {
     let into_part = Tensor {
         from: "b0".into(),
         to: Some("b1".into()),
         step: 7,
+        arrangement: 41,
         dtype: Dtype::Bf16,
         shape: vec![2, 3],
         bytes: 12,
     };
     round_trip(
         &into_part,
-        json!({ "from": "b0", "to": "b1", "step": 7, "dtype": "bf16", "shape": [2, 3],
-                "bytes": 12 }),
+        json!({ "from": "b0", "to": "b1", "step": 7, "arrangement": 41, "dtype": "bf16",
+                "shape": [2, 3], "bytes": 12 }),
     );
     // A result of the job has no `to`.
     let result = Tensor {
@@ -61,13 +62,21 @@ fn a_tensor_names_its_edge_step_dtype_shape_and_bytes() {
     };
     round_trip(
         &result,
-        json!({ "from": "b0", "step": 7, "dtype": "bf16", "shape": [2, 3], "bytes": 12 }),
+        json!({ "from": "b0", "step": 7, "arrangement": 41, "dtype": "bf16", "shape": [2, 3],
+                "bytes": 12 }),
     );
     for bad in [
-        json!({ "from": "b0", "to": null, "step": 7, "dtype": "bf16", "shape": [], "bytes": 0 }),
-        json!({ "from": "b0", "step": 7, "dtype": "bf16", "shape": [] }),
-        json!({ "from": "b0", "step": -1, "dtype": "bf16", "shape": [], "bytes": 0 }),
-        json!({ "from": "b0", "step": 0, "dtype": "bf16", "shape": [], "bytes": 0, "data": [] }),
+        json!({ "from": "b0", "to": null, "step": 7, "arrangement": 0, "dtype": "bf16",
+                "shape": [], "bytes": 0 }),
+        json!({ "from": "b0", "step": 7, "arrangement": 0, "dtype": "bf16", "shape": [] }),
+        json!({ "from": "b0", "step": -1, "arrangement": 0, "dtype": "bf16", "shape": [],
+                "bytes": 0 }),
+        json!({ "from": "b0", "step": 0, "arrangement": 0, "dtype": "bf16", "shape": [],
+                "bytes": 0, "data": [] }),
+        // Every tensor says the arrangement it was made under.
+        json!({ "from": "b0", "step": 0, "dtype": "bf16", "shape": [], "bytes": 0 }),
+        json!({ "from": "b0", "step": 0, "arrangement": -1, "dtype": "bf16", "shape": [],
+                "bytes": 0 }),
     ] {
         assert!(serde_json::from_value::<Tensor>(bad).is_err());
     }
@@ -246,6 +255,7 @@ fn a_receiver_says_why_it_refuses_and_whether_a_word_from_the_coordinator_could_
             reason: "the job has no part here".into(),
             until_told: true,
             submission: None,
+            taken: None,
         },
         json!({ "reason": "the job has no part here", "until_told": true }),
     );
@@ -254,14 +264,28 @@ fn a_receiver_says_why_it_refuses_and_whether_a_word_from_the_coordinator_could_
             reason: "its step is 9, and the job has 3 items".into(),
             until_told: false,
             submission: Some(4),
+            taken: None,
         },
         json!({ "reason": "its step is 9, and the job has 3 items", "until_told": false,
                 "submission": 4 }),
+    );
+    // Of a tensor, it says how many it took on the channel before it.
+    round_trip(
+        &Refused {
+            reason: "its step is 9, and the job has 3 items".into(),
+            until_told: false,
+            submission: Some(4),
+            taken: Some(5),
+        },
+        json!({ "reason": "its step is 9, and the job has 3 items", "until_told": false,
+                "submission": 4, "taken": 5 }),
     );
     for bad in [
         json!({ "reason": "no" }),
         json!({ "until_told": true }),
         json!({ "reason": "no", "until_told": true, "submission": null }),
+        json!({ "reason": "no", "until_told": true, "taken": null }),
+        json!({ "reason": "no", "until_told": true, "taken": -1 }),
         json!({ "reason": "no", "until_told": true, "tensors": 3 }),
     ] {
         assert!(
@@ -405,6 +429,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
     });
     let work = Work {
         submission: 4,
+        arrangement: 9,
         graph: serde_json::from_value::<Graph>(graph.clone()).unwrap(),
         items: vec![InputItems {
             input: "numbers".into(),
@@ -416,13 +441,14 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
     };
     let written = json!({
         "submission": 4,
+        "arrangement": 9,
         "graph": graph,
         "items": [{ "input": "numbers", "dtype": "f32", "shape": [2],
                     "items": ["sha256:01", "sha256:02", "sha256:03"] }],
         "pending": [1, 2]
     });
     round_trip(&work, written.clone());
-    for missing in ["submission", "graph", "items", "pending"] {
+    for missing in ["submission", "arrangement", "graph", "items", "pending"] {
         let mut bad = written.clone();
         bad.as_object_mut().unwrap().remove(missing);
         assert!(serde_json::from_value::<Work>(bad).is_err(), "{missing}");
@@ -430,12 +456,14 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
     // As a `Placed` says it: the pending items as runs, and its items the first time only.
     let told = WorkTold {
         submission: 4,
+        arrangement: 9,
         graph: work.graph.clone(),
         items: Some(work.items.clone()),
         pending: vec![[1, 3]],
     };
     let written = json!({
         "submission": 4,
+        "arrangement": 9,
         "graph": graph,
         "items": [{ "input": "numbers", "dtype": "f32", "shape": [2],
                     "items": ["sha256:01", "sha256:02", "sha256:03"] }],

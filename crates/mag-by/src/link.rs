@@ -61,6 +61,9 @@ pub struct Tensor {
     pub to: Option<String>,
     /// The step whose value it is, counted from 0.
     pub step: u64,
+    /// The arrangement of the job's work its sender's runner runs under ([`Work::arrangement`]):
+    /// a receiver judges by it which of its runners the tensor is for, if any ([`Taken`]).
+    pub arrangement: u64,
     pub dtype: Dtype,
     pub shape: Vec<u64>,
     /// How many bytes follow.
@@ -227,6 +230,14 @@ pub struct Work {
     /// ledger's entries. A job submitted again under a name is another submission, and what was
     /// sent for the one is not taken for the other.
     pub submission: u64,
+    /// Which arrangement of the submission's work this is: the place among the coordinator's
+    /// ledger's entries of the one that last changed where the job's parts are. The same on every
+    /// member told it, greater for each later arrangement of the submission, and the same again
+    /// when a coordinator that takes up its ledger tells it again. A runner runs under one
+    /// arrangement, and says it on every [`Tensor`] it sends: so a receiver tells a tensor sent
+    /// anew by a runner that started again from one sent again by the same runner after a count
+    /// was lost.
+    pub arrangement: u64,
     pub graph: Graph,
     /// Each input's items, by hash, in order: every input has as many.
     pub items: Vec<InputItems>,
@@ -246,6 +257,7 @@ pub struct Work {
 #[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
 pub struct WorkTold {
     pub submission: u64,
+    pub arrangement: u64,
     pub graph: Graph,
     #[cfg_attr(
         feature = "graph",
@@ -297,10 +309,26 @@ pub enum Fetch {
     NotGiven { hash: String, reason: String },
 }
 
-/// What the member a job's channel was opened to says after each [`Tensor`] it takes on it: how
-/// many it has taken on the channel so far. The member that sends holds each tensor until a count
-/// covers it, and sends it again on a new channel if this one ends first: a tensor refused, or
-/// lost with its channel, is not lost with it.
+/// What the member a job's channel was opened to says of the [`Tensor`]s it takes on it: how many
+/// it has counted on the channel so far, always the first of those sent.
+///
+/// A tensor for a part it judges by the arrangement it was sent under ([`Tensor::arrangement`])
+/// against its own for the job ([`Work::arrangement`]):
+/// - **its own:** the tensor is for its runner. Counted at once if its item (its `step`) is the
+///   one the runner is on, or an earlier one; one for a later item kept uncounted until the runner
+///   reaches it, so that what it holds ahead of its runner is bounded by what its senders hold
+///   uncounted. One for an item the runner passed or already took, or one it holds already, was
+///   sent again after a count was lost: counted, as the one held is if it holds one, and not kept.
+/// - **an earlier one:** its sender's runner is one the coordinator has replaced. Counted at once,
+///   and not kept.
+/// - **a later one, or none here:** this member is not told yet. It waits a while to be told, then
+///   refuses it until it is ([`Refused`]), and the sender sends it again.
+///
+/// A result it counts at once, whatever its arrangement. A channel on which more is sent
+/// uncounted than a sender holds, 16 tensors and 64 MiB of them unless one alone, it refuses for
+/// good. One count may cover more than one tensor. The member that sends holds each tensor until a
+/// count covers it, and sends it again on a new channel if this one ends first: a tensor refused,
+/// or lost with its channel, is not lost with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",
@@ -322,6 +350,10 @@ pub struct Taken {
 /// ([`Control::Failed`]), unless `submission`, the submission of the job's work the refusal was
 /// judged by, is not the sender's: a member told of a new submission later than the sender judges
 /// by the old one's graph, and that refusal is sent again too.
+///
+/// `taken` is how many tensors it took on the channel before the one it refuses, counted or held
+/// ahead uncounted, when what it refuses is a tensor: the part that made that one fails, at its
+/// item, and not the one that made the first tensor not counted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",
@@ -340,6 +372,15 @@ pub struct Refused {
         )
     )]
     pub submission: Option<u64>,
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub taken: Option<u64>,
 }
 
 /// A blob a part reads, as the coordinator says where it is: the job, the blob, the member that

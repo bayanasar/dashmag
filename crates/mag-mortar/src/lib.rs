@@ -254,6 +254,9 @@ struct Live {
     stamp: Stamp,
     keeps: Keeps,
     arrangement: Arrangement,
+    /// The place in the ledger of the entry that last changed `arrangement`'s places: see
+    /// [`Pool::arranged`].
+    arranged: u64,
     waited: f64,
     best_alone: f64,
 }
@@ -499,6 +502,19 @@ impl Pool {
             .iter()
             .find(|j| j.graph.job.name == job)
             .map(|j| &j.arrangement)
+    }
+
+    /// The place in the ledger of the entry that last changed where a job's parts are, its
+    /// submission's if none since, if the pool holds it: the number its host gives that
+    /// arrangement of the job's work. It only grows while the pool holds the job, a job submitted
+    /// again under a name starts above every number of the one before, and [`Pool::replay`] gives
+    /// the same, since it is kept from the changes alone. A step or a result changes it never, a
+    /// change that places the job where it was neither.
+    pub fn arranged(&self, job: &str) -> Option<u64> {
+        self.jobs
+            .iter()
+            .find(|j| j.graph.job.name == job)
+            .map(|j| j.arranged)
     }
 
     /// The pool as an author sees it: its members and offers, where each job is and how long each
@@ -767,6 +783,17 @@ impl Pool {
             return Err(ChangeError::Time);
         }
         let (holding, present) = (self.holders(), self.present());
+        // Where each job's parts were: a job placed otherwise by this change, or new, is
+        // arranged by its entry. A step or a result moves nothing.
+        let moves = !matches!(change, Change::Step { .. } | Change::Result { .. });
+        let before: Vec<(String, Vec<Place>)> = if moves {
+            self.jobs
+                .iter()
+                .map(|j| (j.graph.job.name.clone(), j.arrangement.places.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let record = match &change {
             Change::Submit { graph, stamp, .. } => self.arrive(graph.clone(), stamp.clone(), at)?,
             Change::End { job } => self.finish(job, at),
@@ -883,6 +910,18 @@ impl Pool {
             self.held.insert(m.clone(), self.now);
         }
         self.held.retain(|m, _| now_present.contains(m));
+        if moves {
+            let entry = self.ledger.entries.len() as u64;
+            for job in &mut self.jobs {
+                let was = before
+                    .iter()
+                    .find(|(name, _)| *name == job.graph.job.name)
+                    .map(|(_, places)| places);
+                if was != Some(&job.arrangement.places) {
+                    job.arranged = entry;
+                }
+            }
+        }
         self.ledger.entries.push(Entry { at, change, record });
         Ok(&self.ledger.entries.last().expect("just pushed").record)
     }
@@ -954,6 +993,7 @@ impl Pool {
                 places: vec![Place::Waiting; parts],
             },
             waited: 0.0,
+            arranged: 0,
             best_alone: 0.0,
         };
         live.best_alone = self.best_alone(&live);

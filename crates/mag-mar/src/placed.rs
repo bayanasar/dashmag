@@ -13,19 +13,22 @@
 //! On a channel taken ([`answer`]) the member that opened it asks for blobs this member holds for
 //! it, each given only as [`Placed::may_give`] allows, or sends what an edge of the job carries to
 //! a part placed here, or a result to the coordinator, each taken only as [`Placed::may_receive`]
-//! allows, and answers each tensor taken with the count taken so far (`mag_by::Taken`). Whatever
-//! is not allowed is refused: the member says why before it closes the channel (`mag_by::Refused`),
-//! and whether a word from the coordinator could lift it ([`NotReceived`]). The dialling end sends
-//! again what was not counted, unless no word lifts the refusal: then its part fails
-//! ([`crate::outbox`]).
+//! allows. A thread of the channel's own says how many tensors taken it has counted
+//! (`mag_by::Taken`): a result at once, and a tensor for a part at once if its item is the one the
+//! job's runner here is on, or an earlier one, else once the runner reaches it, as the job's
+//! mailbox says; the counts are always of the first tensors sent on the channel.
+//! Whatever is not allowed is refused: the member says why before it closes the channel
+//! (`mag_by::Refused`), and whether a word from the coordinator could lift it ([`NotReceived`]).
+//! The dialling end sends again what was not counted, unless no word lifts the refusal: then its
+//! part fails ([`crate::outbox`]).
 //!
 //! A member sends what an edge carries only to a member announced at the edge's level or above
 //! ([`Placed::may_send`]), as a holder gives a blob only to a reader announced at the blob's: both
 //! are [`Placed::trusted`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -35,10 +38,12 @@ use mag_by::{
 };
 
 use crate::member::say;
+use crate::outbox::{WINDOW, WINDOW_BYTES, may_hold};
 use crate::store::Store;
+use crate::work::{Count, LOOK, Waiter};
 use crate::{
     Channel, ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsChannel, TlsLink,
-    TlsReceiver,
+    TlsReceiver, TlsSender,
 };
 
 /// What is placed on one member: every job with a part on its devices or a blob it holds for
@@ -197,6 +202,7 @@ impl Placed {
                 .iter()
                 .map(|w| WorkTold {
                     submission: w.submission,
+                    arrangement: w.arrangement,
                     graph: w.graph.clone(),
                     items: (!told_before(w)).then(|| w.items.clone()),
                     pending: runs(&w.pending),
@@ -256,6 +262,7 @@ impl Placed {
                 }
                 Ok(Work {
                     submission: w.submission,
+                    arrangement: w.arrangement,
                     graph: w.graph,
                     items,
                     pending,
@@ -299,6 +306,20 @@ impl Placed {
     /// Which submission of `job` its work here is for ([`Work::submission`]), if it has work here.
     pub(crate) fn submission(&self, job: &str) -> Option<u64> {
         self.work(job).map(|w| w.submission)
+    }
+
+    /// Which arrangement of `job`'s work its work here is under ([`Work::arrangement`]), if it has
+    /// work here.
+    pub(crate) fn arranged(&self, job: &str) -> Option<u64> {
+        self.work(job).map(|w| w.arrangement)
+    }
+
+    /// The first of `job`'s pending items here, where a runner of it begins; `u64::MAX` if none
+    /// is pending, or it has no work here.
+    pub(crate) fn first_pending(&self, job: &str) -> u64 {
+        self.work(job)
+            .and_then(|w| w.pending.first().copied())
+            .unwrap_or(u64::MAX)
     }
 
     /// Whether `peer` may open a channel for `job` to this member: the job is placed here, the
@@ -617,7 +638,7 @@ impl fmt::Display for NotTaken {
 /// How long a member waits to be told what allows a tensor sent to it, before it refuses it: the
 /// coordinator tells each member in turn, so the member that sends may be told a change before the
 /// one it sends to.
-const SETTLE: Duration = Duration::from_secs(2);
+pub(crate) const SETTLE: Duration = Duration::from_secs(2);
 
 /// A tensor taken on a job's channel: what an edge carries from the part `peer` runs, its bytes
 /// read.
@@ -625,14 +646,79 @@ pub(crate) struct Arrived {
     pub job: String,
     /// Which submission of the job it was taken for ([`Work::submission`]).
     pub submission: u64,
+    /// Which arrangement of that submission's work it was taken for ([`Work::arrangement`]).
+    pub arrangement: u64,
+    /// The first of that submission's pending items, as what is placed here said when it was
+    /// taken ([`Placed::first_pending`]): where the job's runner here is, while it has none.
+    pub first_pending: u64,
     pub peer: String,
     pub tensor: Tensor,
     pub bytes: Vec<u8>,
 }
 
+/// What a member does with a tensor taken on a job's channel, as what is placed on it says when it
+/// comes ([`judge`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Judged {
+    /// It takes it, as [`Taking`] says.
+    Take(Taking),
+    /// It counts it at once and drops it: it was made under an earlier arrangement of the job's
+    /// work than this member's, by a runner the coordinator has replaced.
+    Earlier,
+    /// It refuses it, as [`NotReceived`] says.
+    Refuse(NotReceived),
+}
+
+/// What a tensor taken is taken for: the submission and the arrangement of the job's work here,
+/// and the first of its pending items, where its runner is while it has none.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Taking {
+    pub submission: u64,
+    pub arrangement: u64,
+    pub first_pending: u64,
+}
+
+/// How `me` takes `tensor`, which `peer` sent on `job`'s channel, as `placed` says ([`Judged`]). A
+/// tensor for a part is judged first by the arrangement it was made under against this member's
+/// for the job ([`Work::arrangement`]): an earlier one is counted and dropped; a later one, this
+/// member not told it yet, is refused until it is; its own is taken as [`Placed::may_receive`]
+/// allows. A result is taken as that allows, whatever its arrangement: the coordinator counts a
+/// result by its part and item, whichever runner made it.
+pub(crate) fn judge(
+    placed: &Placed,
+    me: &str,
+    peer: &str,
+    job: &str,
+    tensor: &Tensor,
+    results: bool,
+) -> Judged {
+    if tensor.to.is_some()
+        && let Some(own) = placed.arranged(job)
+    {
+        if tensor.arrangement < own {
+            return Judged::Earlier;
+        }
+        if tensor.arrangement > own {
+            return Judged::Refuse(NotReceived::until_told(format!(
+                "it was made under the arrangement {} of `{job}`, and this member is told {own}",
+                tensor.arrangement
+            )));
+        }
+    }
+    match placed.may_receive(me, peer, job, tensor, results) {
+        Ok(_) => Judged::Take(Taking {
+            submission: placed.submission(job).unwrap_or_default(),
+            arrangement: placed.arranged(job).unwrap_or_default(),
+            first_pending: placed.first_pending(job),
+        }),
+        Err(refused) => Judged::Refuse(refused),
+    }
+}
+
 /// What a member does with a tensor it takes: hands it to the part it enters, or, on the
-/// coordinator, takes it as a result.
-pub(crate) type Deliver = Arc<dyn Fn(Arrived) + Send + Sync>;
+/// coordinator, takes it as a result. How it is counted on its channel: a result at once, and a
+/// tensor for a part as its job's mailbox says ([`crate::work::post`]).
+pub(crate) type Deliver = Arc<dyn Fn(Arrived) -> Count + Send + Sync>;
 
 /// Takes or refuses a channel for a job that another member opened, as `placed` says. One taken
 /// is served on a thread of its own ([`serve_channel`]). One refused is told why, as a refusal a
@@ -698,6 +784,7 @@ pub(crate) fn answer(
                 reason: why.to_string(),
                 until_told: true,
                 submission,
+                taken: None,
             };
             let mut channel = channel;
             let _ = channel.send_word(&refused);
@@ -708,19 +795,21 @@ pub(crate) fn answer(
 
 /// Serves a job's channel another member opened, until it closes it: gives each blob it asks for
 /// as `placed` allows when it is asked ([`Placed::may_give`]), and takes each tensor it sends as
-/// `placed` allows when it comes ([`Placed::may_receive`]), handing it to `deliver` and then saying
-/// how many it has taken ([`Taken`]). Anything else, or anything not allowed, closes the channel:
-/// a tensor refused so is not counted, and its sender sends it again.
+/// `placed` allows when it comes ([`Placed::may_receive`]), handing it to `deliver`. How many it
+/// has counted is said by a thread of the channel's own ([`Taken`], [`Counter`]): a tensor at
+/// once, or, one its job's mailbox keeps ahead of the job's runner, once the runner reaches its
+/// item. Anything else, or anything not allowed, closes the channel, once what is due is counted:
+/// a tensor refused so is not counted, nor one kept ahead, and its sender sends it again.
 fn serve_channel(
     name: &str,
     placed: &Mutex<Placed>,
     store: Option<&Store>,
     deliver: &Deliver,
     results: bool,
-    mut channel: TlsChannel,
+    channel: TlsChannel,
 ) {
     let (peer, job) = (channel.peer().clone(), channel.job().to_string());
-    let ended = |e: LinkError| {
+    let ended = |e: String| {
         say(
             name,
             format_args!(
@@ -729,13 +818,20 @@ fn serve_channel(
             ),
         )
     };
-    // The tensors taken on this channel so far, said after each ([`Taken`]).
-    let mut taken = 0;
+    // Split at once: this thread reads, while the counter says counts on the sending half, as
+    // they fall due, whatever this thread waits for. A blob given, and a refusal, are said on the
+    // same half, under its lock.
+    let (sending, mut receiving) = channel.split();
+    let sending = Arc::new(Mutex::new(sending));
+    let counter = Counter::start(sending.clone(), LOOK);
+    // How many tensors it has taken on the channel, counted or not: a refusal says it.
+    let mut taken: u64 = 0;
     loop {
-        let incoming = match channel.recv() {
+        // Closed or lost: what is not counted yet ends with the channel, and is sent again.
+        let incoming = match receiving.recv() {
             Ok(incoming) => incoming,
             Err(LinkError::Closed) => return,
-            Err(e) => return ended(e),
+            Err(e) => return ended(e.to_string()),
         };
         // What it said that is not taken: as it is said here, why, as the sender is told, and
         // the submission of the job's work here it was judged by.
@@ -745,72 +841,123 @@ fn serve_channel(
                 .unwrap_or_else(|e| e.into_inner())
                 .submission(&job)
         };
-        let (what, refused, judged) = match serde_json::from_slice::<Fetch>(&incoming.header) {
+        let (what, refused, judged, before) = match serde_json::from_slice::<Fetch>(
+            &incoming.header,
+        ) {
             Ok(Fetch::Ask { hash }) if incoming.body == 0 => {
-                match give(name, placed, store, &peer, &job, hash, &mut channel) {
+                let mut sending = sending.lock().unwrap_or_else(|e| e.into_inner());
+                match give(name, placed, store, &peer, &job, hash, &mut sending) {
                     Ok(()) => continue,
-                    Err(e) => return ended(e),
+                    Err(e) => return ended(e.to_string()),
                 }
             }
             Ok(other) => (
                 format!("said {other:?}"),
                 NotReceived::for_good("it may only ask for blobs, or send tensors"),
                 now(),
+                None,
             ),
             Err(_) => match serde_json::from_slice::<Tensor>(&incoming.header) {
                 Ok(tensor) => {
-                    // Taken for the submission it was allowed by: if the job's work changes while
-                    // its bytes are read, it goes to the old submission's mailbox.
-                    let may = || {
+                    // Judged as it comes, and taken for the submission and arrangement it was
+                    // judged by: if the job's work here changes while its bytes are read, it goes
+                    // to the old arrangement's mailbox, which counts it at once ([`post`]).
+                    let judged = || {
                         let placed = placed.lock().unwrap_or_else(|e| e.into_inner());
-                        let submission = placed.submission(&job);
-                        placed
-                            .may_receive(name, &peer.member, &job, &tensor, results)
-                            .map(|_| submission.unwrap_or_default())
-                            .map_err(|refused| (refused, submission))
+                        let own = placed.submission(&job);
+                        (
+                            judge(&placed, name, &peer.member, &job, &tensor, results),
+                            own,
+                        )
                     };
                     // The coordinator tells the members of a change one after another: the
                     // sender may have been told before this member was.
                     let settled = Instant::now() + SETTLE;
-                    let mut allowed = may();
-                    while allowed.is_err() && Instant::now() < settled {
+                    let mut now_judged = judged();
+                    while matches!(now_judged.0, Judged::Refuse(_)) && Instant::now() < settled {
                         thread::sleep(Duration::from_millis(50));
-                        allowed = may();
+                        now_judged = judged();
                     }
-                    let allowed = allowed.and_then(|submission| {
-                        usize::try_from(incoming.body)
+                    let (verdict, own) = now_judged;
+                    // More uncounted than an outbox may hold: its sender keeps to no outbox, and
+                    // is refused before the body is read, so that a peer speaking the wire itself
+                    // cannot grow what this member holds ahead.
+                    let window = || {
+                        NotReceived::for_good(format!(
+                            "with it, it holds more uncounted on the channel than an outbox may: \
+                             {WINDOW} tensors, and {} MiB of them unless one alone",
+                            WINDOW_BYTES >> 20
+                        ))
+                    };
+                    let outcome = match verdict {
+                        Judged::Refuse(refused) => Err(refused),
+                        // Its body is dropped as it is read, and none of it held.
+                        Judged::Earlier if counter.admits(0) => Ok(None),
+                        Judged::Earlier => Err(window()),
+                        Judged::Take(taking) => usize::try_from(incoming.body)
                             .ok()
                             .filter(|_| incoming.body == tensor.bytes)
-                            .map(|length| (length, submission))
                             .ok_or_else(|| {
-                                let refused = NotReceived::for_good(format!(
+                                NotReceived::for_good(format!(
                                     "its body has {} bytes, and it says {}",
                                     incoming.body, tensor.bytes
-                                ));
-                                (refused, Some(submission))
+                                ))
                             })
-                    });
-                    match allowed {
-                        Ok((length, submission)) => {
-                            let mut bytes = vec![0; length];
-                            if let Err(e) = channel.read_body(&mut bytes) {
+                            .and_then(|length| {
+                                if counter.admits(length) {
+                                    Ok(Some((length, taking)))
+                                } else {
+                                    Err(window())
+                                }
+                            }),
+                    };
+                    match outcome {
+                        Ok(None) => {
+                            if let Err(e) = receiving.drop_body() {
+                                return ended(e.to_string());
+                            }
+                            say(
+                                name,
+                                format_args!(
+                                    "counts and drops what `{}` sent of `{}` for {} at item {}, \
+                                     on the job `{job}`'s channel: it was made under its \
+                                     arrangement {}, and this member's is a later one",
+                                    peer.member,
+                                    tensor.from,
+                                    to_name(tensor.to.as_deref()),
+                                    tensor.step,
+                                    tensor.arrangement
+                                ),
+                            );
+                            if let Err(e) = counter.push(Count::Now, 0) {
                                 return ended(e);
                             }
-                            deliver(Arrived {
+                            taken += 1;
+                            continue;
+                        }
+                        Ok(Some((length, taking))) => {
+                            let mut bytes = vec![0; length];
+                            if let Err(e) = receiving.read_body(&mut bytes) {
+                                return ended(e.to_string());
+                            }
+                            let count = deliver(Arrived {
                                 job: job.clone(),
-                                submission,
+                                submission: taking.submission,
+                                arrangement: taking.arrangement,
+                                first_pending: taking.first_pending,
                                 peer: peer.member.clone(),
                                 tensor,
                                 bytes,
                             });
-                            // Said once it is handed on: the sender holds it until then.
-                            taken += 1;
-                            if let Err(e) = channel.send_word(&Taken { tensors: taken }) {
+                            // Counted once it is handed on, and its count due: the sender holds
+                            // it until then.
+                            if let Err(e) = counter.push(count, length) {
                                 return ended(e);
                             }
+                            taken += 1;
                             continue;
                         }
-                        Err((refused, judged)) => (
+                        Err(refused) => (
                             format!(
                                 "sent what `{}` carries to {} at item {}, which is not taken",
                                 tensor.from,
@@ -818,7 +965,8 @@ fn serve_channel(
                                 tensor.step
                             ),
                             refused,
-                            judged,
+                            own,
+                            Some(taken),
                         ),
                     }
                 }
@@ -826,6 +974,7 @@ fn serve_channel(
                     "said what is neither an ask for a blob nor a tensor".into(),
                     NotReceived::for_good("it may only ask for blobs, or send tensors"),
                     now(),
+                    None,
                 ),
             },
         };
@@ -842,13 +991,177 @@ fn serve_channel(
             ),
         );
         // Why, before it closes: a refusal no word lifts, judged by the sender's submission,
-        // fails the sender's part.
+        // fails the sender's part. What is due is counted first, and the counter stopped: the
+        // refusal is the last word on the channel.
         let refused = Refused {
             reason: refused.reason,
             until_told: refused.until_told,
             submission: judged,
+            taken: before,
         };
-        return refuse(channel, &refused);
+        counter.finish();
+        // The counter, stopped, holds the sending half no more.
+        let Ok(sending) = Arc::try_unwrap(sending) else {
+            return;
+        };
+        let sending = sending.into_inner().unwrap_or_else(|e| e.into_inner());
+        return refuse(sending, receiving, &refused);
+    }
+}
+
+/// The counts said on a channel served ([`Taken`]), by a thread of its own. A count falls due as
+/// a runner reaches an item ([`crate::work::Mailbox::reach`]), when the thread serving the channel
+/// may be reading the sender, which may wait for that very count; and the runner itself writes to
+/// no channel, whose sending half may be giving a blob. So the counter says it.
+struct Counter {
+    state: Mutex<Counting>,
+    changed: Condvar,
+}
+
+/// What a counter holds.
+#[derive(Default)]
+struct Counting {
+    /// How each tensor handed on from the channel and not yet counted is counted, in the order
+    /// they came on it, with its bytes.
+    waiting: VecDeque<(Count, usize)>,
+    /// The bytes of those.
+    bytes: usize,
+    /// Whether it is to stop, and how.
+    stop: Option<Stop>,
+    /// Why a count could not be said: it says none after it.
+    failed: Option<String>,
+}
+
+/// How a counter stops.
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    /// Once it has said what is due: before a refusal.
+    WhenSaid,
+    /// At once: the channel has ended.
+    Now,
+}
+
+impl Counter {
+    fn lock(&self) -> MutexGuard<'_, Counting> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A counter saying counts on `sending`, on a thread of its own that looks whether something
+    /// fell due when woken, and at least every `look`.
+    fn start(sending: Arc<Mutex<TlsSender>>, look: Duration) -> Counted {
+        let counter = Arc::new(Counter {
+            state: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let c = counter.clone();
+        let thread = thread::spawn(move || count(&c, &sending, look));
+        Counted {
+            counter,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Waiter for Counter {
+    /// Under its lock: a counter that has just found nothing due, and is about to wait, is woken
+    /// all the same.
+    fn wake(&self) {
+        let _state = self.lock();
+        self.changed.notify_all();
+    }
+}
+
+/// Counts what a counter was handed from the first, while each is due ([`Count::due`]), and says
+/// on `sending` how many it has counted on the channel whenever that grows: so that the counts are
+/// always of the first tensors sent on it, and a sender, whose runner hands on its items in
+/// order, holds uncounted only the last it sent. Only the latest count is said: a sender takes a
+/// count that skips ([`crate::outbox`]). Until it is stopped, or a count cannot be said.
+fn count(counter: &Counter, sending: &Mutex<TlsSender>, look: Duration) {
+    let (mut counted, mut said) = (0, 0);
+    let mut state = counter.lock();
+    loop {
+        if state.stop == Some(Stop::Now) {
+            return;
+        }
+        while state.waiting.front().is_some_and(|(count, _)| count.due()) {
+            if let Some((_, bytes)) = state.waiting.pop_front() {
+                state.bytes -= bytes;
+            }
+            counted += 1;
+        }
+        if counted > said {
+            drop(state);
+            let sent = sending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .send_word(&Taken { tensors: counted });
+            state = counter.lock();
+            match sent {
+                Ok(()) => said = counted,
+                Err(e) => {
+                    state.failed = Some(e.to_string());
+                    return;
+                }
+            }
+            continue;
+        }
+        if state.stop == Some(Stop::WhenSaid) {
+            return;
+        }
+        state = counter
+            .changed
+            .wait_timeout(state, look)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+}
+
+/// A channel's counter, and its thread. Dropped, it stops at once.
+struct Counted {
+    counter: Arc<Counter>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Counted {
+    /// Hands it how the next tensor taken on the channel is counted; one kept ahead, it is woken
+    /// as its mailbox's runner goes on. Why not, if it could not say a count: the channel has
+    /// failed.
+    fn push(&self, count: Count, bytes: usize) -> Result<(), String> {
+        if let Count::Ahead(mailbox, _) = &count {
+            let waiter: Weak<Counter> = Arc::downgrade(&self.counter);
+            mailbox.wait_on(waiter);
+        }
+        let mut state = self.counter.lock();
+        if let Some(why) = &state.failed {
+            return Err(why.clone());
+        }
+        state.waiting.push_back((count, bytes));
+        state.bytes += bytes;
+        self.counter.changed.notify_all();
+        Ok(())
+    }
+
+    /// Whether the channel's sender may send one more tensor, of `bytes` bytes, beside those it
+    /// sent that are not yet counted: no more than an outbox holds uncounted ([`may_hold`]).
+    fn admits(&self, bytes: usize) -> bool {
+        let state = self.counter.lock();
+        may_hold(state.waiting.len(), state.bytes, bytes)
+    }
+
+    /// Says what is due, then stops, and waits until it has.
+    fn finish(mut self) {
+        self.counter.lock().stop = Some(Stop::WhenSaid);
+        self.counter.changed.notify_all();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.counter.lock().stop = Some(Stop::Now);
+        self.counter.changed.notify_all();
     }
 }
 
@@ -857,12 +1170,12 @@ fn serve_channel(
 /// channel closed with what was sent on it unread is reset, and the refusal can be lost with it.
 const LINGER: Duration = Duration::from_secs(2);
 
-/// Says `refused` on `channel`, a channel taken, and closes its way of it; then reads and drops
-/// what the other end still sends, the body of the tensor refused first, until it closes the
-/// channel, for no longer than [`LINGER`] at the next word, and no read waiting longer than
-/// [`LINGER`]. A sender that trickles a body holds it longer, as it would hold the channel served.
-fn refuse(channel: TlsChannel, refused: &Refused) {
-    let (mut sending, mut receiving): (_, TlsReceiver) = channel.split();
+/// Says `refused` on `sending`, the sending half of a channel taken, and closes it; then reads and
+/// drops on `receiving` what the other end still sends, the body of the tensor refused first,
+/// until it closes the channel, for no longer than [`LINGER`] at the next word, and no read
+/// waiting longer than [`LINGER`]. A sender that trickles a body holds it longer, as it would hold
+/// the channel served.
+fn refuse(mut sending: TlsSender, mut receiving: TlsReceiver, refused: &Refused) {
     let _ = sending.send_word(refused);
     let _ = sending.close();
     if receiving.wait_at_most(LINGER).is_err() {
@@ -876,8 +1189,8 @@ fn refuse(channel: TlsChannel, refused: &Refused) {
     }
 }
 
-/// Gives `peer` the blob `hash` for `job` on `channel` as `placed` allows now, or says why not.
-/// Fails only if the channel does.
+/// Gives `peer` the blob `hash` for `job` on `sending`, a channel's sending half, as `placed`
+/// allows now, or says why not. Fails only if the channel does.
 fn give(
     name: &str,
     placed: &Mutex<Placed>,
@@ -885,7 +1198,7 @@ fn give(
     peer: &Identity,
     job: &str,
     hash: String,
-    channel: &mut TlsChannel,
+    sending: &mut TlsSender,
 ) -> Result<(), LinkError> {
     let allowed = placed
         .lock()
@@ -907,7 +1220,7 @@ fn give(
                 bytes: bytes.len() as u64,
             };
             let header = serde_json::to_vec(&word).map_err(LinkError::Word)?;
-            channel.send(&header, &bytes)?;
+            sending.send(&header, &bytes)?;
             say(
                 name,
                 format_args!(
@@ -922,7 +1235,7 @@ fn give(
                 name,
                 format_args!("does not give `{}` {hash}: {reason}", peer.member),
             );
-            channel.send_word(&Fetch::NotGiven { hash, reason })
+            sending.send_word(&Fetch::NotGiven { hash, reason })
         }
     }
 }
@@ -1219,6 +1532,7 @@ mod tests {
         });
         Work {
             submission: 0,
+            arrangement: 0,
             graph: serde_json::from_value(graph).unwrap(),
             items: vec![mag_by::InputItems {
                 input: "numbers".into(),
@@ -1432,6 +1746,7 @@ mod tests {
             from: from.into(),
             to: to.map(Into::into),
             step,
+            arrangement: 0,
             dtype: mag_by::Dtype::F32,
             shape: vec![bytes / 4],
             bytes,
@@ -1610,5 +1925,199 @@ mod tests {
             refused.reason.contains("takes no job's results") && !refused.until_told,
             "{refused:?}"
         );
+    }
+
+    /// A channel's two ends, the server's and the laptop's, on certificates of one pool.
+    #[test]
+    fn a_tensor_for_a_part_is_judged_by_the_arrangement_it_was_made_under() {
+        let pool = pool(vec![
+            Place::On(device("laptop", 0)),
+            Place::On(device("server", 0)),
+        ]);
+        let mut tally = work();
+        (tally.submission, tally.arrangement, tally.pending) = (2, 7, vec![1, 2]);
+        let server = Placed::of("server", &pool, announce, reads, "workstation", |_| {
+            Some(tally.clone())
+        });
+        let made_under = |arrangement, to: Option<&str>| Tensor {
+            arrangement,
+            ..tensor("halves", to, 2, 16)
+        };
+        let judged = |t: &Tensor, results| judge(&server, "server", "laptop", "tally", t, results);
+        // Its own: taken for this member's submission and arrangement, its runner to begin at
+        // the first pending item.
+        assert_eq!(
+            judged(&made_under(7, Some("total")), false),
+            Judged::Take(Taking {
+                submission: 2,
+                arrangement: 7,
+                first_pending: 1
+            })
+        );
+        // An earlier one: counted and dropped, whatever else is said of it.
+        assert_eq!(
+            judged(&made_under(6, Some("total")), false),
+            Judged::Earlier
+        );
+        assert_eq!(
+            judged(&made_under(0, Some("halves")), false),
+            Judged::Earlier
+        );
+        // A later one: refused until this member is told it.
+        let Judged::Refuse(later) = judged(&made_under(8, Some("total")), false) else {
+            panic!("a later arrangement taken")
+        };
+        assert!(later.until_told);
+        assert_eq!(
+            later.reason,
+            "it was made under the arrangement 8 of `tally`, and this member is told 7"
+        );
+        // A job with no work here: refused until told, of any arrangement.
+        let none = Placed::default();
+        for arrangement in [0, 7, 9] {
+            let Judged::Refuse(no_work) = judge(
+                &none,
+                "server",
+                "laptop",
+                "tally",
+                &made_under(arrangement, Some("total")),
+                false,
+            ) else {
+                panic!("taken with no work here")
+            };
+            assert!(no_work.until_told, "{arrangement}");
+        }
+        // A result on the coordinator, whatever its arrangement: counted by its part and item,
+        // whichever runner made it.
+        let coordinator = Placed::of("workstation", &pool, announce, reads, "workstation", |_| {
+            Some(tally.clone())
+        });
+        for arrangement in [0, 7, 9] {
+            let result = Tensor {
+                arrangement,
+                ..tensor("total", None, 1, 4)
+            };
+            assert!(
+                matches!(
+                    judge(
+                        &coordinator,
+                        "workstation",
+                        "server",
+                        "tally",
+                        &result,
+                        true
+                    ),
+                    Judged::Take(_)
+                ),
+                "{arrangement}"
+            );
+        }
+    }
+
+    fn ends() -> (TlsChannel, TlsChannel) {
+        let pool = crate::issue::Authority::new(1).unwrap();
+        let credentials = |member: &str| {
+            let issued = pool.issue(member, 1).unwrap();
+            crate::Credentials::from_pem(
+                member,
+                pool.certificate(),
+                &issued.certificate,
+                &issued.key,
+            )
+            .unwrap()
+        };
+        let server = TlsLink::bind(credentials("server"), "127.0.0.1:0").unwrap();
+        let laptop = TlsLink::new(credentials("laptop")).unwrap();
+        let at = server.local_addr().unwrap().to_string();
+        let dialling = thread::spawn(move || laptop.open("server", &at, "j").unwrap());
+        let accepted = server.accept(&["laptop"]).unwrap();
+        (accepted, dialling.join().unwrap())
+    }
+
+    #[test]
+    fn a_count_kept_for_a_later_item_is_said_once_its_runner_reaches_it_and_counts_stay_a_prefix() {
+        use crate::work::Mailbox;
+        let (server, laptop) = ends();
+        let (sending, _receiving) = server.split();
+        // It looks again only when woken, within the test: a mailbox's runner wakes it.
+        let counter = Counter::start(Arc::new(Mutex::new(sending)), Duration::from_secs(600));
+        let (_sending, mut receiving) = laptop.split();
+        let (tx, counts) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(Taken { tensors }) = receiving.recv_word::<Taken>() {
+                if tx.send(tensors).is_err() {
+                    return;
+                }
+            }
+        });
+        let next = || counts.recv_timeout(Duration::from_secs(5));
+        let none = || counts.recv_timeout(Duration::from_millis(300)).is_err();
+        let mailbox = Arc::new(Mailbox::new(0));
+        counter.push(Count::Now, 0).unwrap();
+        assert_eq!(next(), Ok(1));
+        // Kept for item 2 while its runner is on item 0: the next, due at once, waits behind it,
+        // so that the counts are of the first tensors sent.
+        counter.push(Count::Ahead(mailbox.clone(), 2), 0).unwrap();
+        counter.push(Count::Now, 0).unwrap();
+        assert!(none());
+        mailbox.reach(1);
+        assert!(none());
+        // The runner on item 2: both counted, said in one count.
+        mailbox.reach(2);
+        assert_eq!(next(), Ok(3));
+        // Kept by a mailbox that is closed: counted.
+        let other = Arc::new(Mailbox::new(0));
+        counter.push(Count::Ahead(other.clone(), 5), 0).unwrap();
+        assert!(none());
+        other.close();
+        assert_eq!(next(), Ok(4));
+        // Finished, before a refusal: what is due is said first.
+        counter.push(Count::Ahead(other, 6), 0).unwrap();
+        counter.finish();
+        assert_eq!(next(), Ok(5));
+    }
+
+    #[test]
+    fn a_channel_holds_uncounted_no_more_than_an_outbox_may() {
+        use crate::work::Mailbox;
+        const MIB: usize = 1 << 20;
+        let (server, _laptop) = ends();
+        let (sending, _receiving) = server.split();
+        let sending = Arc::new(Mutex::new(sending));
+        let start = || Counter::start(sending.clone(), Duration::from_secs(600));
+        // Its runner held at item 0: what is kept for later items is not counted.
+        let held = Arc::new(Mailbox::new(0));
+        let counter = start();
+        for item in 1..=WINDOW as u64 {
+            assert!(counter.admits(4096), "{item}");
+            counter
+                .push(Count::Ahead(held.clone(), item), 4096)
+                .unwrap();
+        }
+        assert!(!counter.admits(4096));
+        // Woken once as its runner goes on, however many it keeps for it.
+        assert_eq!(held.waiters(), 1);
+        drop(counter);
+        // A tensor larger than an outbox holds with others, alone; then none beside it.
+        let counter = start();
+        assert!(counter.admits(70 * MIB));
+        counter
+            .push(Count::Ahead(held.clone(), 1), 70 * MIB)
+            .unwrap();
+        assert!(!counter.admits(1));
+        drop(counter);
+        // Two that together pass the bytes: the second is not; once the first is counted, it is.
+        let counter = start();
+        assert!(counter.admits(40 * MIB));
+        counter
+            .push(Count::Ahead(held.clone(), 1), 40 * MIB)
+            .unwrap();
+        assert!(!counter.admits(40 * MIB));
+        held.reach(1);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !counter.admits(40 * MIB) {
+            assert!(Instant::now() < limit, "not counted within 5 s");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }

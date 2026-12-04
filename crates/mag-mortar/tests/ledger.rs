@@ -483,3 +483,66 @@ fn a_time_earlier_than_the_pool_s_is_taken_and_moves_nothing_back() {
     let back = Pool::replay(pool.ledger()).unwrap();
     assert_eq!(state(&back), state(&pool));
 }
+
+#[test]
+fn a_jobs_arrangement_is_the_entry_that_last_placed_it_and_replays_the_same() {
+    let (pool, _) = scripted();
+    let ledger = pool.ledger();
+    // After each prefix of the run, as its replay gives it.
+    let arranged = |job: &str| -> Vec<Option<u64>> {
+        (0..=ledger.entries.len())
+            .map(|n| Pool::replay(&prefix(ledger, n)).unwrap().arranged(job))
+            .collect()
+    };
+    // `frames`: placed by its submission, entry 2; waiting once a's card leaves, entry 8; placed
+    // on a's second card, entry 10; ended, entry 20. The changes between them moved other jobs,
+    // or none, and not it.
+    let mut frames = vec![None; 3];
+    frames.extend([Some(2); 6]);
+    frames.extend([Some(8); 2]);
+    frames.extend([Some(10); 10]);
+    frames.extend([None; 2]);
+    assert_eq!(arranged("frames"), frames);
+    // `new`: waiting from its submission, entry 4, then placed on d's card as it joins, entry 6.
+    let new = arranged("new");
+    assert_eq!(new[5..7], [Some(4), Some(4)]);
+    assert_eq!(new[7..20], [Some(6); 13]);
+    // A step or a result, of it or of another job, changes no job's.
+    let mut pool = pool;
+    let before = ["frames again", "j0", "j2"].map(|j| pool.arranged(j));
+    for change in [
+        Change::Step {
+            job: "j0".into(),
+            part: "p".into(),
+            item: 0,
+            member: "a".into(),
+            seconds: 0.5,
+        },
+        Change::Result {
+            job: "j0".into(),
+            part: "p".into(),
+            item: 0,
+            member: "a".into(),
+            hash: "sha256:00".into(),
+            dtype: mag_by::Dtype::F32,
+            shape: vec![1],
+        },
+    ] {
+        pool.apply(change, 600.0).unwrap();
+    }
+    assert_eq!(
+        ["frames again", "j0", "j2"].map(|j| pool.arranged(j)),
+        before
+    );
+    // A job submitted again under a name is arranged after every entry before it.
+    pool.apply(end("j0"), 610.0).unwrap();
+    pool.apply(submit(one_part("j0", 3)), 620.0).unwrap();
+    assert_eq!(
+        pool.arranged("j0"),
+        Some(pool.ledger().entries.len() as u64 - 1)
+    );
+    assert_eq!(
+        Pool::replay(pool.ledger()).unwrap().arranged("j0"),
+        pool.arranged("j0")
+    );
+}

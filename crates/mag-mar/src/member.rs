@@ -684,10 +684,10 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         fetching: crate::fetch::Fetching::default(),
     });
     // What other members send this member's parts waits in each job's mailbox until they take it.
-    let mailboxes: crate::work::Mailboxes = Arc::default();
+    let mailboxes = crate::work::Mailboxes::default();
     let deliver: crate::placed::Deliver = {
-        let mailboxes = mailboxes.clone();
-        Arc::new(move |arrived| crate::work::post(&mailboxes, arrived))
+        let (mailboxes, placed) = (mailboxes.clone(), placed.clone());
+        Arc::new(move |arrived| crate::work::post(&mailboxes, &placed, arrived))
     };
     // The parts placed here: run if it keeps blobs, which their inputs and weights are.
     let mut runners = store.clone().map(|store| {

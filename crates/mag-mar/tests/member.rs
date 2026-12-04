@@ -4058,6 +4058,7 @@ fn a_member_takes_a_jobs_channel_only_from_a_member_placed_with_it_on_the_certif
         from: "split".into(),
         to: Some("sum".into()),
         step: 0,
+        arrangement: 0,
         dtype: mag_by::Dtype::F32,
         shape: vec![1024],
         bytes: 4096,
@@ -4322,6 +4323,7 @@ fn a_part_placed_again_runs_only_the_items_without_a_result_and_each_counts_once
         from: "sum".into(),
         to: None,
         step,
+        arrangement: 0,
         dtype: Dtype::F32,
         shape: vec![],
         bytes: 4,
@@ -4472,6 +4474,7 @@ fn a_tensor_its_receiver_refuses_is_held_and_sent_again_and_its_result_counts_on
             from: "sum".into(),
             to: None,
             step: item,
+            arrangement: 0,
             dtype: Dtype::F32,
             shape: vec![],
             bytes: 4,
@@ -4584,6 +4587,7 @@ fn a_receiver_that_refuses_a_tensor_for_good_ends_its_job_as_failed_and_the_door
         reason: reason.into(),
         until_told: false,
         submission: Some(t.submission),
+        taken: Some(0),
     };
     refuse_on(channel, &refusal);
     let why = format!("`server` refused what it made for `sum` at item 0: {reason}");
@@ -4637,6 +4641,7 @@ fn a_tensor_refused_until_its_receiver_is_told_otherwise_is_sent_again_and_its_r
             reason: reason.into(),
             until_told: true,
             submission: Some(t.submission),
+            taken: Some(0),
         };
         refuse_on(channel, &refusal);
         t.laptop.says_times(
@@ -4657,6 +4662,7 @@ fn a_tensor_refused_until_its_receiver_is_told_otherwise_is_sent_again_and_its_r
             from: "sum".into(),
             to: None,
             step: item,
+            arrangement: 0,
             dtype: Dtype::F32,
             shape: vec![],
             bytes: 4,
@@ -4736,6 +4742,7 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
         from: "sum".into(),
         to: None,
         step,
+        arrangement: 0,
         dtype: Dtype::F32,
         shape: vec![],
         bytes: 4,
@@ -4800,4 +4807,533 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
             .iter()
             .any(|e| e.change == Change::Done { job: "two".into() })
     );
+}
+
+// What a receiver holds ahead of its runner: tensors for a later item, counted once it is reached.
+
+/// The pool of [`description`], with a fourth member, the phone, at `site`, offering its CPU.
+fn with_phone() -> Description {
+    let mut pool = description();
+    pool.members.push(member("phone", Trust::Site, GIVE_BACK));
+    pool.offers.push(offer("phone", 0, 4 << 30));
+    pool
+}
+
+/// A job of four parts: `a` splits an item of the input `inputs[0]` and `b` one of `inputs[1]`,
+/// each input of the bytes given, `a` pinned to `on[0]` and `b` to `on[1]`; on the server, `x`
+/// sums what `b` made, then `y` what `a` made, each a result. So the server takes `b`'s first at
+/// each item: the reverse of the order a member running both `a` and `b` sends them in. The data
+/// is kept at `site`.
+fn crossed(pool: &Pool, job: &str, on: [&str; 2], inputs: [(&str, u64); 2]) -> PathBuf {
+    let part = |name: &str, unit: &str, member: &str| {
+        serde_json::json!({
+            "name": name,
+            "unit": { "name": unit, "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 1 << 20,
+            "weights": [],
+            "tolerance": "exact",
+            "pin": { "member": member }
+        })
+    };
+    let mut declared: Vec<serde_json::Value> = Vec::new();
+    for (name, bytes) in inputs {
+        if !declared.iter().any(|i| i["name"] == name) {
+            declared.push(serde_json::json!({ "name": name, "bytes": bytes, "keep": "site" }));
+        }
+    }
+    let edge = |from: &str, to: Option<&str>, bytes: u64| match to {
+        Some(to) => serde_json::json!({ "from": from, "to": to, "dtype": "f32", "bytes": bytes }),
+        None => serde_json::json!({ "from": from, "dtype": "f32", "bytes": bytes }),
+    };
+    let [(for_a, a_bytes), (for_b, b_bytes)] = inputs;
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": job, "priority": 1 },
+        "inputs": declared,
+        "parts": [
+            part("a", "split", on[0]),
+            part("b", "split", on[1]),
+            part("x", "sum", "server"),
+            part("y", "sum", "server"),
+        ],
+        "chains": [],
+        "edges": [
+            edge(for_a, Some("a"), a_bytes),
+            edge(for_b, Some("b"), b_bytes),
+            edge("b", Some("x"), b_bytes),
+            edge("a", Some("y"), a_bytes),
+            edge("x", None, 4),
+            edge("y", None, 4),
+        ]
+    });
+    let path = pool.dir.join(format!("{job}.json"));
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// `n` items of `bytes` bytes each in the pool's directory, `name-i`, item `i` all `i + 1` as
+/// `f32`: their paths.
+fn items_of(pool: &Pool, name: &str, n: usize, bytes: usize) -> Vec<PathBuf> {
+    (0..n)
+        .map(|i| {
+            let path = pool.dir.join(format!("{name}-{i}"));
+            let bytes: Vec<u8> = std::iter::repeat_n((i + 1) as f32, bytes / 4)
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            write_item(&path, &bytes);
+            path
+        })
+        .collect()
+}
+
+/// `door submit` of `graph` with the items of each input.
+fn submit_inputs(start: &Path, graph: &Path, inputs: &[(&str, &[PathBuf])]) -> Asked {
+    let mut args = vec!["submit", path(graph)];
+    for (input, items) in inputs {
+        for item in *items {
+            args.extend(["--item", input, path(item)]);
+        }
+    }
+    door(start, &args)
+}
+
+/// Opens the job `job`'s channel to `to`, where `placed` announces it answers, on `credentials`:
+/// its sending half, and each word the other end says on it, as JSON, as it comes.
+/// A stand-in's sending half on a job's channel, and the arrangement of the job's work it was
+/// told: what it sends is made under it.
+struct Sending {
+    channel: mag_mar::TlsSender,
+    arrangement: u64,
+}
+
+fn dial_announced(
+    credentials: Credentials,
+    placed: &mag_mar::placed::Placed,
+    to: &str,
+    job: &str,
+) -> (Sending, mpsc::Receiver<serde_json::Value>) {
+    let arrangement = placed
+        .work
+        .iter()
+        .find(|w| w.graph.job.name == job)
+        .unwrap_or_else(|| panic!("no work of `{job}` is placed: {placed:?}"))
+        .arrangement;
+    let address = placed
+        .peers
+        .iter()
+        .find(|p| p.member == to)
+        .and_then(|p| p.address.clone())
+        .unwrap_or_else(|| panic!("`{to}` is not announced with an address: {placed:?}"));
+    let channel = TlsLink::new(credentials)
+        .unwrap()
+        .open(to, &address, job)
+        .unwrap();
+    let (sending, mut receiving) = channel.split();
+    let (tx, words) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(word) = receiving.recv_word::<serde_json::Value>() {
+            if tx.send(word).is_err() {
+                return;
+            }
+        }
+    });
+    let sending = Sending {
+        channel: sending,
+        arrangement,
+    };
+    (sending, words)
+}
+
+/// Sends on `sending` what the part `from` made for `to` at `item`, as `split` makes it of an
+/// item of `bytes` bytes, under the arrangement `sending` was told.
+fn send_split(sending: &mut Sending, (from, to): (&str, &str), item: u64, bytes: u64) {
+    let tensor = mag_by::Tensor {
+        from: from.into(),
+        to: Some(to.into()),
+        step: item,
+        arrangement: sending.arrangement,
+        dtype: Dtype::F32,
+        shape: vec![2, bytes / 8],
+        bytes,
+    };
+    let body: Vec<u8> = std::iter::repeat_n((item + 1) as f32, bytes as usize / 4)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    sending.channel.send_tensor(&tensor, &body).unwrap();
+}
+
+/// Sends on a channel what the part `from` made for `to` at `item`, as [`send_split`] does, the
+/// channel's tensors sent in the order of their items from item 0, once fewer than 16 of those
+/// before it are uncounted, as an outbox does: a receiver refuses a channel on which more are. It
+/// waits for counts in what the other end says on the channel, the last heard in `counted`, within
+/// 20 s; the test fails if none comes.
+fn send_as_outbox(
+    (sending, words, counted): (&mut Sending, &mpsc::Receiver<serde_json::Value>, &mut u64),
+    (from, to): (&str, &str),
+    item: u64,
+) {
+    let limit = Instant::now() + Duration::from_secs(20);
+    while item - *counted >= 16 {
+        let left = limit.saturating_duration_since(Instant::now());
+        match words.recv_timeout(left) {
+            Ok(word) => *counted = count_in(&word).map_or(*counted, |n| n.max(*counted)),
+            Err(_) => panic!("item {item} not sent: {counted} counted within 20 s"),
+        }
+    }
+    send_split(sending, (from, to), item, 4096);
+}
+
+/// The count `word` says, if it is one.
+fn count_in(word: &serde_json::Value) -> Option<u64> {
+    serde_json::from_value::<Taken>(word.clone())
+        .ok()
+        .map(|t| t.tensors)
+}
+
+/// The counts heard in `words` until one reaches `n`, within 20 s; the test fails if none does.
+fn counts_to(words: &mpsc::Receiver<serde_json::Value>, n: u64) -> Vec<u64> {
+    let limit = Instant::now() + Duration::from_secs(20);
+    let mut counts = Vec::new();
+    while counts.last() < Some(&n) {
+        let left = limit.saturating_duration_since(Instant::now());
+        match words.recv_timeout(left) {
+            Ok(word) => counts.extend(count_in(&word)),
+            Err(_) => panic!("no count of {n} within 20 s; heard {counts:?}"),
+        }
+    }
+    counts
+}
+
+/// Asks on `sending` for a blob the other end gives no one, waits in `words` for its answer, then
+/// 1 s more: the counts heard meanwhile. Its answer comes once the thread serving the channel
+/// there has handled all that was sent before the ask, and a count due by then is said within the
+/// second.
+fn counts_once_handled(
+    sending: &mut Sending,
+    words: &mpsc::Receiver<serde_json::Value>,
+) -> Vec<u64> {
+    let hash = mag_mar::store::hash_of(b"given to no one");
+    sending.channel.send_word(&Fetch::Ask { hash }).unwrap();
+    let mut counts = Vec::new();
+    loop {
+        let word = words
+            .recv_timeout(Duration::from_secs(20))
+            .expect("no answer to the ask within 20 s");
+        if let Some(count) = count_in(&word) {
+            counts.push(count);
+            continue;
+        }
+        assert!(
+            matches!(
+                serde_json::from_value(word.clone()),
+                Ok(Fetch::NotGiven { .. })
+            ),
+            "{word}"
+        );
+        break;
+    }
+    let until = Instant::now() + Duration::from_secs(1);
+    while let Ok(word) = words.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        counts.extend(count_in(&word));
+    }
+    counts
+}
+
+/// The steps of `part` the ledger holds once it holds `n` of them, within 20 s, and 1 s has gone
+/// by since: so that a runner that goes on past them is seen to.
+fn steps_after(pool: &Pool, part: &str, n: usize) -> usize {
+    let steps = || {
+        read_ledger(pool)
+            .0
+            .entries
+            .iter()
+            .filter(|e| matches!(&e.change, Change::Step { part: p, .. } if p == part))
+            .count()
+    };
+    let limit = Instant::now() + Duration::from_secs(20);
+    while steps() < n {
+        assert!(
+            Instant::now() < limit,
+            "{} steps of `{part}` within 20 s, not {n}",
+            steps()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    thread::sleep(Duration::from_secs(1));
+    steps()
+}
+
+/// Each result in the ledger, by its part and item, in order.
+fn results_in(pool: &Pool) -> Vec<(String, u64)> {
+    let mut results: Vec<(String, u64)> = read_ledger(pool)
+        .0
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Result { part, item, .. } => Some((part.clone(), *item)),
+            _ => None,
+        })
+        .collect();
+    results.sort();
+    results
+}
+
+/// Each of `parts`' results for items `0..n`, in order.
+fn every_result(parts: &[&str], n: u64) -> Vec<(String, u64)> {
+    parts
+        .iter()
+        .flat_map(|p| (0..n).map(move |i| (p.to_string(), i)))
+        .collect()
+}
+
+#[test]
+fn a_receiver_counts_a_tensor_for_a_later_item_only_once_its_runner_reaches_it() {
+    let pool = Pool::new("ahead");
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, with_phone());
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), with_phone());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    // Stand-ins for the laptop, which runs `a`, and the phone, which runs `b`: the test speaks
+    // for both.
+    let (on_laptop, on_phone) = (pool.credentials("laptop"), pool.credentials("phone"));
+    let mut laptop = join_on(
+        on_laptop.clone(),
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let _phone = join_on(
+        on_phone.clone(),
+        &at,
+        &join_with("phone", Trust::Site, 4 << 30, None),
+    );
+    let items = numbered_items(&pool, 40);
+    let graph = crossed(&pool, "held", ["laptop", "phone"], [("numbers", 4096); 2]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    server.says("runs `x`, `y` of the job `held` on 40 items");
+
+    // What `a` made for `y` at items 0 to 16, as an outbox sends it: 16 at once, and the 17th once
+    // item 0's is counted. The server's runner is held at item 0, where `x` waits for what `b`
+    // made, which the phone has not sent: only item 0's is counted.
+    let (mut from_laptop, laptop_words) = dial_announced(on_laptop, &placed, "server", "held");
+    for item in 0..16 {
+        send_split(&mut from_laptop, ("a", "y"), item, 4096);
+    }
+    assert_eq!(counts_to(&laptop_words, 1), [1]);
+    send_split(&mut from_laptop, ("a", "y"), 16, 4096);
+    assert_eq!(
+        counts_once_handled(&mut from_laptop, &laptop_words),
+        Vec::<u64>::new()
+    );
+    // Item 0's of `b`: the runner goes on to item 1 and is held there. Item 1's of `a` is counted
+    // as it does, and no more.
+    let (mut from_phone, phone_words) = dial_announced(on_phone, &placed, "server", "held");
+    send_split(&mut from_phone, ("b", "x"), 0, 4096);
+    assert_eq!(counts_to(&phone_words, 1), [1]);
+    assert_eq!(counts_to(&laptop_words, 2), [2]);
+    assert_eq!(
+        counts_once_handled(&mut from_laptop, &laptop_words),
+        Vec::<u64>::new()
+    );
+    // The runner let go, the rest sent as outboxes send it: each channel's counts reach 40, and
+    // each item's results are counted once.
+    let (mut phone_counted, mut laptop_counted) = (1, 2);
+    for item in 1..40 {
+        let phone = (&mut from_phone, &phone_words, &mut phone_counted);
+        send_as_outbox(phone, ("b", "x"), item);
+        if item + 16 < 40 {
+            let laptop = (&mut from_laptop, &laptop_words, &mut laptop_counted);
+            send_as_outbox(laptop, ("a", "y"), item + 16);
+        }
+    }
+    assert_eq!(counts_to(&phone_words, 40).last(), Some(&40));
+    assert_eq!(counts_to(&laptop_words, 40).last(), Some(&40));
+    coordinating.says("`held` is done, its 80 results in");
+    assert!(!coordinating.said("already"), "{:#?}", coordinating.said);
+    assert_eq!(results_in(&pool), every_result(&["x", "y"], 40));
+}
+
+/// A coordinator, a server and a laptop as programs, and the phone as a stand-in the test speaks
+/// for, joined: the job `held`, [`crossed`] with `a` on the laptop and `b` on the phone, submitted
+/// with `n` items of `bytes` bytes of the input `big` for `a` and of 4096 bytes of `small` for
+/// `b`. The programs come first, so that they are stopped before the pool's directory is removed.
+struct HeldByPhone {
+    coordinating: Program,
+    laptop: Program,
+    _server: Program,
+    /// The phone's sending half on the job's channel to the server, opened, what the server says
+    /// on it, and the last count heard there.
+    from_phone: Sending,
+    phone_heard: mpsc::Receiver<serde_json::Value>,
+    phone_counted: u64,
+    /// The phone's control channel, held open: dropped, the phone is gone, and the job waits.
+    _phone: mag_mar::TlsChannel,
+    pool: Pool,
+}
+
+fn held_by_phone(name: &str, n: usize, bytes: usize) -> HeldByPhone {
+    let pool = Pool::new(name);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, with_phone());
+    with_state(&pool, &start);
+    let (coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), with_phone());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", None, Some(&at), with_phone());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    let on_phone = pool.credentials("phone");
+    let mut phone = join_on(
+        on_phone.clone(),
+        &at,
+        &join_with("phone", Trust::Site, 4 << 30, None),
+    );
+    let (big, small) = (
+        items_of(&pool, "big", n, bytes),
+        items_of(&pool, "small", n, 4096),
+    );
+    let graph = crossed(
+        &pool,
+        "held",
+        ["laptop", "phone"],
+        [("big", bytes as u64), ("small", 4096)],
+    );
+    let taken = submit_inputs(&start, &graph, &[("big", &big), ("small", &small)]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let placed = placed_of(phone.recv_word::<Control>().unwrap());
+    laptop.says(&format!("runs `a` of the job `held` on {n} items"));
+    server.says(&format!("runs `x`, `y` of the job `held` on {n} items"));
+    let (from_phone, heard) = dial_announced(on_phone, &placed, "server", "held");
+    HeldByPhone {
+        coordinating,
+        laptop,
+        _server: server,
+        from_phone,
+        phone_heard: heard,
+        phone_counted: 0,
+        _phone: phone,
+        pool,
+    }
+}
+
+#[test]
+fn a_sender_to_a_receiver_held_at_an_item_holds_16_tensors_uncounted_and_goes_on_as_it_does() {
+    let mut t = held_by_phone("ahead-16", 40, 4096);
+    // The server held at item 0, the laptop's runner makes items 0 to 17 of `a` and waits: item
+    // 0's counted, 16 held uncounted, and the 18th made and not yet handed to its outbox.
+    assert_eq!(steps_after(&t.pool, "a", 18), 18);
+    // Items 0 to 4 of `b`: the server's runner goes on to item 5, and the laptop's to item 22.
+    for item in 0..5 {
+        send_split(&mut t.from_phone, ("b", "x"), item, 4096);
+    }
+    assert_eq!(steps_after(&t.pool, "a", 23), 23);
+    // The rest, as an outbox sends it: both run through every item.
+    for item in 5..40 {
+        let phone = (&mut t.from_phone, &t.phone_heard, &mut t.phone_counted);
+        send_as_outbox(phone, ("b", "x"), item);
+    }
+    t.coordinating.says("`held` is done, its 80 results in");
+    t.laptop
+        .says("ran its parts of the job `held` through its 40 pending items");
+    assert_eq!(results_in(&t.pool), every_result(&["x", "y"], 40));
+}
+
+#[test]
+fn a_sender_to_a_receiver_held_at_an_item_holds_one_tensor_of_40_mib_uncounted() {
+    let mut t = held_by_phone("ahead-40-mib", 4, 40 << 20);
+    // Item 0's counted, item 1's held, item 2's made: 80 MiB would be more than an outbox holds.
+    assert_eq!(steps_after(&t.pool, "a", 3), 3);
+    for item in 0..4 {
+        send_split(&mut t.from_phone, ("b", "x"), item, 4096);
+    }
+    t.coordinating.says("`held` is done, its 8 results in");
+    t.laptop
+        .says("ran its parts of the job `held` through its 4 pending items");
+    assert_eq!(results_in(&t.pool), every_result(&["x", "y"], 4));
+}
+
+#[test]
+fn two_tensors_of_40_mib_one_item_needs_sent_in_the_reverse_of_the_order_it_takes_them_arrive() {
+    let pool = Pool::new("crossed-40-mib");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    // The laptop runs `a` and `b`, and sends what `a` made, for `y`, before what `b` made, for
+    // `x`; the server takes `x`'s first. Together they are more than the laptop's outbox holds:
+    // were neither counted before it is taken, each would wait for the other for ever.
+    let big = items_of(&pool, "big", 2, 40 << 20);
+    let graph = crossed(&pool, "pair", ["laptop", "laptop"], [("big", 40 << 20); 2]);
+    let began = Instant::now();
+    let taken = submit_inputs(&start, &graph, &[("big", &big)]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    laptop.says("runs `a`, `b` of the job `pair` on 2 items");
+    let limit = Duration::from_secs(60);
+    assert!(
+        coordinating.says_within("`pair` is done, its 4 results in", limit),
+        "not done within {limit:?}; it said {:#?}",
+        coordinating.said
+    );
+    println!("`pair` done {:?} after it was submitted", began.elapsed());
+    assert_eq!(results_in(&pool), every_result(&["x", "y"], 2));
+}
+
+#[test]
+fn a_tensor_sent_again_after_its_channel_was_lost_for_an_input_taken_is_counted_at_once() {
+    let pool = Pool::new("again-taken");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    // A stand-in laptop, which runs `split`: the test speaks for it.
+    let on_laptop = pool.credentials("laptop");
+    let mut laptop = join_on(
+        on_laptop.clone(),
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let items = numbered_items(&pool, 2);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    // Told after the laptop, the server takes no channel for the job until it is.
+    server.says("runs `sum` of the job `two` on 2 items");
+    // Item 0's, taken by the server's runner, which sends its result; the channel is lost before
+    // the laptop hears it counted.
+    let (mut first, _) = dial_announced(on_laptop.clone(), &placed, "server", "two");
+    send_split(&mut first, ("split", "sum"), 0, 4096);
+    coordinating.says("takes the result of `sum` for item 0 of `two` from `server`: 1 of 2");
+    drop(first);
+    // Sent again on a new channel: counted at once, though the runner takes it no more.
+    let (mut again, words) = dial_announced(on_laptop, &placed, "server", "two");
+    send_split(&mut again, ("split", "sum"), 0, 4096);
+    assert_eq!(counts_to(&words, 1), [1]);
+    send_split(&mut again, ("split", "sum"), 1, 4096);
+    assert_eq!(counts_to(&words, 2), [2]);
+    coordinating.says("`two` is done, its 2 results in");
+    server.says("ran its parts of the job `two` through its 2 pending items");
+    assert!(!coordinating.said("already"), "{:#?}", coordinating.said);
+    assert_eq!(results_in(&pool), every_result(&["sum"], 2));
 }

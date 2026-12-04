@@ -60,6 +60,7 @@ fn main() {
         from: "b0".into(),
         to: Some("b1".into()),
         step: 0,
+        arrangement: 0,
         dtype: Dtype::U8,
         shape: vec![bytes as u64],
         bytes: bytes as u64,
