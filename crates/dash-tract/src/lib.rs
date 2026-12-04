@@ -453,7 +453,7 @@ impl BoundSession for TractBound {
             .inputs
             .get_mut(i)
             .ok_or_else(|| Error::Shape(format!("input {i} of a session with {n}")))?;
-        // tract lets go of the inputs at the end of each run.
+        // tract holds the inputs during a run only: `run` makes it let go of them, failed or not.
         let tensor = Arc::get_mut(tensor)
             .ok_or_else(|| Error::Run(format!("dash-tract still holds input {i}")))?;
         tensor
@@ -465,8 +465,9 @@ impl BoundSession for TractBound {
 
     fn run(&mut self) -> DashResult<()> {
         let result = self.turn();
-        // As `SimpleState::run` ends a run, and after a failed one too: tract lets go of the
-        // inputs, so that the next frame writes them again.
+        // As `SimpleState::run` ends a run, and after a failed one too: tract lets go of an input
+        // once the last operation that reads it has run, so a run that fails before then leaves
+        // it held, and the next frame could not write it.
         self.state
             .reset_turn()
             .map_err(|e| Error::Run(e.to_string()))?;

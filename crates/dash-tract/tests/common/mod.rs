@@ -179,7 +179,9 @@ pub fn constant(output: &str, dims: &[usize], values: &[f32], indices: &[i64]) -
 }
 
 /// A graph whose zeros are not a valid input: a scalar `x`, cast to an index, plus 2, picks one of
-/// a table of two values, `[10, 20]`; `x` of -1 picks 20, and 0 picks past the table's end.
+/// a table of two values, `[10, 20]`, and `x` is added to what it picks; `x` of -1 gives 19, and 0
+/// picks past the table's end. As `x` is read again after the pick, tract still holds it when the
+/// pick fails.
 pub fn gather_onnx() -> Vec<u8> {
     graph_onnx(
         vec![input("x", DataType::Float, Some(&[]))],
@@ -188,7 +190,8 @@ pub fn gather_onnx() -> Vec<u8> {
             constant("two", &[], &[], &[2]),
             op("Cast", &["x"], "i", vec![int("to", DataType::Int64 as i64)]),
             op("Add", &["i", "two"], "j", vec![]),
-            op("Gather", &["table", "j"], "y", vec![int("axis", 0)]),
+            op("Gather", &["table", "j"], "picked", vec![int("axis", 0)]),
+            op("Add", &["picked", "x"], "y", vec![]),
         ],
         &["y"],
     )

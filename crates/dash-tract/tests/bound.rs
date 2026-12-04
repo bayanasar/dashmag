@@ -3,7 +3,8 @@
 //! one thread or a pool of the caller's size, and an artifact it cannot bind is refused: one whose
 //! declared inputs the graph contradicts (a dimension it names included, wherever the name comes),
 //! one whose buffers no allocation can hold, and one whose caller's hook panics. A graph that zeros
-//! are no valid input to binds all the same, not warmed.
+//! are no valid input to binds all the same, not warmed, and a frame that fails while tract holds
+//! an input leaves the next frame free to write it.
 
 mod common;
 
@@ -427,10 +428,12 @@ fn a_graph_zeros_are_no_input_to_binds_unwarmed_and_runs() {
             .bind(&small(gather_onnx(), &[&[]]), &threads)
             .unwrap();
         assert!(!s.warmed(), "zeros pick past the end of the table");
+        // The run at bind failed with tract holding the input, which the session let go of.
         s.input(0).unwrap()[0] = -1.0;
         s.run().unwrap();
-        assert_eq!(s.output(0).unwrap(), &[20.0]);
-        // A frame tract panics on is an error, and the session takes the next.
+        assert_eq!(s.output(0).unwrap(), &[19.0]);
+        // A frame tract panics on is an error, and the session takes the next: tract held the
+        // input when it panicked, and the next frame writes it all the same.
         s.input(0).unwrap()[0] = 0.0;
         let err = s.run().unwrap_err();
         assert!(
@@ -439,7 +442,7 @@ fn a_graph_zeros_are_no_input_to_binds_unwarmed_and_runs() {
         );
         s.input(0).unwrap()[0] = -2.0;
         s.run().unwrap();
-        assert_eq!(s.output(0).unwrap(), &[10.0]);
+        assert_eq!(s.output(0).unwrap(), &[8.0]);
     }
     // A graph zeros are an input to is warmed, on one thread and on a pool.
     assert!(bind(&Threads::default()).warmed());
