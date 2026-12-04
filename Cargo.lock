@@ -2393,6 +2393,7 @@ dependencies = [
  "dash-mag",
  "dash-models",
  "dash-tract",
+ "rayon",
 ]
 
 [[package]]
@@ -2524,6 +2525,9 @@ name = "dash-tract"
 version = "0.0.1"
 dependencies = [
  "dash-core",
+ "prost",
+ "rayon",
+ "tract-linalg",
  "tract-onnx",
 ]
 
@@ -6928,6 +6932,7 @@ dependencies = [
  "minijinja",
  "num-traits",
  "pastey 0.2.3",
+ "rayon",
  "tract-data",
  "walkdir",
 ]

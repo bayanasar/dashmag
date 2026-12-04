@@ -25,6 +25,8 @@ dash-models = { workspace = true }
 # Without its default device: this crate's features choose it. dash-mag is not published yet, so a
 # published dash-burn will need it published first.
 dash-mag = { path = "../dash-mag", version = "0.0.1", default-features = false }
+# A bound session's threads: a pool the session sizes and starts, on which Flex's operations split.
+rayon = "1"
 
 [dev-dependencies]
 dash-models = { workspace = true, features = ["pytorch"] }

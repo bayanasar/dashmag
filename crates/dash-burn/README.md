@@ -2,6 +2,57 @@
 
 The runtime for Dashmag's models that are code. The model is built from code (`dash-models`, over `dash-mag`'s tensor), its weights are loaded from safetensors, and it runs on the device `dash-mag` is built for, one a build: Flex (pure-Rust CPU) by default, CUDA or ROCm with that feature, MLX on macOS — behind the same `dash-core` trait as every other backend.
 
+## A bound session
+
+`Runtime::bind` builds the model once from the artifact's weights, at the input shape the artifact
+declares, into a `BurnBound` with one buffer for the input and one per output: a frame writes the
+input, runs and reads the outputs, and the frame is handed to the model's thread and back by
+swapping those buffers, so that nothing is set up again between frames.
+
+An input of more than `isize::MAX` bytes is refused at bind rather than left to overflow.
+
+The bind runs the model once on zeros, as dash-tract's does, and learns its outputs' shapes from
+that run, so a run that fails there fails the bind, and `warmed()` is always `true`. A model
+dash-models builds computes the same operations on every input of its shape (convolutions, batch
+norm in eval, activations, pooling, linear heads: no index read from an input, no branch on a
+value), so zeros are a valid input wherever any frame is. A model family that reads indices from
+its input would need its outputs' shapes from dash-models without a run, which it does not give.
+
+Threads are the caller's (`dash_core::Threads`). A model's tensors stay on the thread that made them
+(dash-mag's rule, for MLX's sake), so the model lives on a thread of the session's: the session
+starts a pool of `n` rayon threads when it is bound, each running the caller's hook first
+(`Threads::on_start`, where the caller sets the thread's priority or affinity; a hook that panics
+fails the bind with its message, and the pool is let go), and builds and runs the model on one of
+them. Flex's operations then split over that pool and no other, `n` threads computing at most; the
+calling thread hands each frame over and waits for it. With one thread the frame computes on that
+one pool thread, not on the caller's: Flex's operations called from outside a rayon pool would go to
+rayon's global pool. rayon's `use_current_thread` would make the calling thread the pool's and save
+that hand-over, but a pool built so is never freed, one for each session bound; the hand-over is
+kept until the latency table shows what it costs. The device's own threads are not the pool's:
+CubeCL's with `cuda` or `rocm`, MLX's on macOS.
+
+`Session::run`, the plain session, is not the real-time path and keeps to rayon's global pool: it
+runs the model on a thread of its own, with Flex's operations on rayon's global pool, a thread per
+CPU.
+
+Allocations on Flex: every operation's output is made afresh, so a frame is not free of them. The
+hand-over adds none to what the model's own forward pass allocates, and the count is the same in
+every frame from the first after the bind (`bind` runs one of its own, on zeros), and on two threads
+as on one. On x86-64 (2026-12-04):
+
+| model | allocations a frame | bytes a frame |
+| --- | ---: | ---: |
+| MobileNetV3-Small, 224 x 224, one head of 1000 (a release build) | 14,720 | 53,230,720 |
+| MobileNetV3-Small, 64 x 64, heads of 3 and 2 (debug and release) | 14,768 | 4,851,130 |
+
+At 224 x 224, 396 allocations of 1 KiB or more hold 52,789,024 bytes, the values the operations
+make. The other 14,324, 441,696 bytes, are small, and come from the gateway's tensor rather than from
+Flex's arithmetic: of 399 stacks sampled, one allocation in 37 at 64 x 64, three in five are shapes
+and strides copied as dash-mag's tensor passes through Burn's (a handle cloned with its layout, a
+shape returned as a `Vec`, an operand expanded to broadcast), and one in 44 is an operation's name
+that dash-mag formats on every call for a refusal it does not make. `tests/allocations.rs` holds the
+figures; it does not build for `cuda`, `rocm` or macOS, where nothing has been counted.
+
 Part of [Dashmag](https://github.com/bayanasar/dashmag) — a machine-learning library in Rust
 on Burn. See the repository for the full picture.
 

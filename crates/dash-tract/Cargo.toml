@@ -12,4 +12,12 @@ rust-version.workspace = true
 
 [dependencies]
 dash-core = { workspace = true }
+# A bound session's threads: a pool of rayon's that the session sizes and starts, given to tract as
+# its executor through tract-linalg's `multithread-mm`, which tract-onnx does not turn on.
+rayon = "1"
+tract-linalg = { version = "0.23", features = ["multithread-mm"] }
 tract-onnx = "0.23"
+
+[dev-dependencies]
+# The tests write their ONNX graphs from tract-onnx's own protobuf types.
+prost = "0.14"

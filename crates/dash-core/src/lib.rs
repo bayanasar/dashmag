@@ -10,12 +10,19 @@
 //! interchangeable; it is how we surface that they are not, so the [`Registry`]
 //! can negotiate rather than assume. [`Capability::admits`] is where that
 //! negotiation actually happens, and it reads every field it advertises.
+//!
+//! A model is run through a [`Session`], tensors in and new tensors out, or, in a loop that runs
+//! it once a frame, through a [`BoundSession`]: its buffers bound once, on threads the caller
+//! bounds ([`Threads`]).
 
+pub mod bound;
 #[cfg(feature = "model-json")]
 pub mod model_json;
 
 use std::borrow::Cow;
 use std::fmt;
+
+pub use bound::{BoundSession, Threads};
 
 /// Result type for all fallible `dash-core` operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -182,9 +189,32 @@ impl TensorSpec {
             shape: shape.to_vec(),
         }
     }
-    /// Element count implied by the shape.
+    /// Element count implied by the shape. The product is not checked: for a shape no buffer can
+    /// hold it overflows, a panic in a debug build and a wrong count in a release one. A bound
+    /// buffer is sized by [`checked_numel`](Self::checked_numel), which refuses such a shape.
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
+    }
+
+    /// The element count, for a buffer of this tensor: refused, as [`Error::Shape`], when the
+    /// dimensions that are not 0, multiplied together and by the size of one value, come to more
+    /// than one allocation can be (`isize::MAX` bytes). So no product of the dimensions overflows,
+    /// in any order a backend takes one (a count, a stride), and a shape with a 0 in it, which
+    /// holds no values, is held to that as well.
+    pub fn checked_numel(&self) -> Result<usize> {
+        let held = self
+            .shape
+            .iter()
+            .filter(|&&d| d != 0)
+            .try_fold(self.dtype.size(), |bytes, &d| bytes.checked_mul(d))
+            .is_some_and(|bytes| bytes <= isize::MAX as usize);
+        if !held {
+            return Err(Error::Shape(format!(
+                "{:?} {:?} is more than one buffer can hold (isize::MAX bytes)",
+                self.dtype, self.shape
+            )));
+        }
+        Ok(self.shape.iter().product())
     }
 }
 
@@ -602,7 +632,8 @@ pub fn argmax(v: &[f32]) -> Result<(usize, f32)> {
     Ok((best, best_v))
 }
 
-/// A loaded, ready-to-run model. Cheap to call repeatedly.
+/// A loaded, ready-to-run model. Cheap to call repeatedly; each call takes tensors and returns new
+/// ones. A loop that runs a model once a frame binds it instead ([`Runtime::bind`]).
 pub trait Session: Send + Sync {
     fn run(&self, inputs: &[Tensor]) -> Result<Vec<Tensor>>;
 }
@@ -617,6 +648,15 @@ pub trait Runtime: Send + Sync {
         art.backend == self.kind() && self.capability().admits(&art.meta).is_ok()
     }
     fn load(&self, art: &Artifact) -> Result<Box<dyn Session>>;
+    /// Loads `art` bound to its buffers at the input shapes it declares, to compute on at most
+    /// `threads` threads ([`BoundSession`]). A backend without one refuses.
+    fn bind(&self, art: &Artifact, threads: &Threads) -> Result<Box<dyn BoundSession>> {
+        let _ = (art, threads);
+        Err(Error::Unsupported(format!(
+            "{:?} has no bound session",
+            self.kind()
+        )))
+    }
 }
 
 /// Description of the deployment target dispatch ranks backends against.
@@ -708,6 +748,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     /// A trivial backend that echoes its inputs, for exercising the trait shape
     /// and the registry without pulling a real runtime.
@@ -754,6 +795,97 @@ mod tests {
             bytes: Vec::new(),
             meta: ArtifactMeta::default(),
         }
+    }
+
+    #[test]
+    fn threads_are_at_least_one_and_call_their_hook() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        assert!(Threads::new(0).is_err());
+        assert_eq!(Threads::default().count(), 1);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let hook = Arc::clone(&seen);
+        let threads = Threads::new(3).unwrap().on_start(move |i| {
+            hook.fetch_add(i + 1, Ordering::SeqCst);
+        });
+        assert_eq!(threads.count(), 3);
+        for i in 0..3 {
+            threads.started(i).unwrap();
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 6);
+        // Without a hook a start is nothing.
+        Threads::default().started(0).unwrap();
+    }
+
+    #[test]
+    fn a_hook_that_panics_is_an_error_with_its_message() {
+        let threads = Threads::new(2).unwrap().on_start(|i| {
+            if i == 1 {
+                panic!("no priority for thread {i}");
+            }
+        });
+        threads.started(0).unwrap();
+        let err = threads.started(1).expect_err("the panic is returned");
+        assert!(
+            matches!(&err, Error::Load(m) if m.contains("thread 1") && m.contains("no priority for thread 1")),
+            "{err}"
+        );
+        // A panic with no message of a string's.
+        let threads = Threads::default().on_start(|_| std::panic::panic_any(7u8));
+        assert!(matches!(threads.started(0), Err(Error::Load(_))));
+    }
+
+    #[test]
+    fn a_buffer_larger_than_an_allocation_is_refused() {
+        let spec = |shape: &[usize]| TensorSpec::new(DType::F32, shape);
+        assert_eq!(spec(&[1, 3, 4, 4]).checked_numel().unwrap(), 48);
+        assert_eq!(spec(&[]).checked_numel().unwrap(), 1, "a scalar");
+        let most = isize::MAX as usize;
+        let bytes = |shape: &[usize]| TensorSpec::new(DType::U8, shape).checked_numel();
+        // No values, and the other dimensions held all the same: a backend's strides multiply
+        // those after the 0, its count those before it.
+        assert_eq!(spec(&[2, 0, 3]).checked_numel().unwrap(), 0);
+        assert_eq!(bytes(&[0, most]).unwrap(), 0);
+        assert_eq!(bytes(&[most, 0]).unwrap(), 0);
+        assert!(bytes(&[0, most, 2]).is_err());
+        assert!(bytes(&[most, 2, 0]).is_err());
+        assert!(spec(&[0, most / 4 + 1]).checked_numel().is_err());
+        assert!(spec(&[usize::MAX, 2, 0]).checked_numel().is_err());
+        // The count overflows.
+        let err = spec(&[1, 3, usize::MAX / 2]).checked_numel().unwrap_err();
+        assert!(
+            matches!(&err, Error::Shape(m) if m.contains("isize::MAX")),
+            "{err}"
+        );
+        // The count does not, its bytes do.
+        assert!(matches!(
+            spec(&[2, most / 8 + 1]).checked_numel(),
+            Err(Error::Shape(_))
+        ));
+        // Exactly isize::MAX bytes is one allocation's most, a byte more is not.
+        assert_eq!(
+            TensorSpec::new(DType::U8, &[most]).checked_numel().unwrap(),
+            most
+        );
+        assert!(
+            TensorSpec::new(DType::U8, &[most + 1])
+                .checked_numel()
+                .is_err()
+        );
+        assert!(spec(&[most / 4 + 1]).checked_numel().is_err());
+        assert_eq!(spec(&[most / 4]).checked_numel().unwrap(), most / 4);
+    }
+
+    #[test]
+    fn a_backend_without_a_bound_session_refuses_one() {
+        let rt = EchoRuntime {
+            cap: cap(AccelClass::Cpu, true),
+            kind: BackendKind::Tract,
+        };
+        let err = rt
+            .bind(&art(BackendKind::Tract), &Threads::default())
+            .err()
+            .expect("the default refuses");
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
     }
 
     #[test]
