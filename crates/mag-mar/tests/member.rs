@@ -4467,7 +4467,8 @@ fn a_tensor_its_receiver_refuses_is_held_and_sent_again_and_its_result_counts_on
 /// A coordinator and a laptop member, and a stand-in server which the test speaks for, joined
 /// with a port of its own: the job `two` submitted with `n` numbered items, its `split` placed on
 /// the laptop and its `sum` on the server. The programs come first, so that they are stopped
-/// before the pool's directory is removed.
+/// before the pool's directory is removed. `name` names that directory, which no other test of
+/// this binary, running in the same process, may share.
 struct WithStandIn {
     coordinating: Program,
     laptop: Program,
@@ -4552,7 +4553,7 @@ fn next_step(channel: &mut mag_mar::TlsChannel) -> u64 {
 
 #[test]
 fn a_receiver_that_refuses_a_tensor_for_good_ends_its_job_as_failed_and_the_door_says_why() {
-    let mut t = with_stand_in("refused-for-good", 2);
+    let mut t = with_stand_in("tensor-refused-for-good", 2);
     // Item 0's, refused for a reason no word from the coordinator lifts, judged by the job's
     // submission: the laptop's part fails, rather than send it for ever.
     let reason = "it is F32 of 4096 bytes, and the edge carries F16 of 2048";
