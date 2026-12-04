@@ -24,13 +24,15 @@
 //! Which device the model runs on is dash-mag's choice, made at compile time by the crate that
 //! builds the binary: this crate names no device.
 //!
-//! MediaPipe's face detector ([`BlazeFace`]) is here for inference alone, on its published weights:
-//! an image in, the network's raw tensors out. Its weights come from TFLite with batch norm folded
-//! in, and nothing in it is trained here; what an application does with its outputs, decoding
-//! boxes against anchors and suppressing overlaps, is the application's.
+//! MediaPipe's face detector ([`BlazeFace`]) and face landmark model ([`FaceMesh`]) are here for
+//! inference alone, on their published weights: an image in, the network's raw tensors out. Their
+//! weights come from TFLite with batch norm folded in, and nothing in them is trained here; what an
+//! application does with their outputs, decoding boxes against anchors, suppressing overlaps,
+//! cutting faces out and mapping points back, is the application's.
 
 pub mod blaze;
 pub mod blazeface;
+pub mod face_mesh;
 pub mod layers;
 pub mod mobilenet_v3;
 #[cfg(feature = "pytorch")]
@@ -43,6 +45,7 @@ use dash_mag::random::Rng;
 use dash_mag::{Result, Tensor};
 
 pub use blazeface::BlazeFace;
+pub use face_mesh::FaceMesh;
 pub use mobilenet_v3::MobileNetV3Small;
 pub use resnet::{Depth, ResNet};
 

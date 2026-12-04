@@ -1,13 +1,14 @@
-//! MediaPipe's face detector, BlazeFace, over dash-mag's tensor: the port's tensors by name and
-//! shape, strict loading, the raw outputs laid out as TFLite lays them; and the port's published
-//! weights, read with no model built, give the port's answers on public portraits, and the answers
-//! tract gives on torch's ONNX export of the port.
+//! MediaPipe's face detector, BlazeFace, and its face landmark model, Face Mesh, over dash-mag's
+//! tensor: the port's tensors by name and shape, strict loading, the raw outputs laid out as TFLite
+//! lays them; and the port's published weights, read with no model built, give the port's answers
+//! on public portraits and the faces it cuts from them, and the answers tract gives on torch's ONNX
+//! export of the port.
 //!
 //! The weight tests are ignored by default; they need the PyTorch port of MediaPipe's models at the
 //! commit recorded (its `.pth` files, which no Python is needed to fetch —
 //!   C=65f2549ba35cd61dfd29f402f6c21882a32fabb1
 //!   curl -LO https://raw.githubusercontent.com/zmurez/MediaPipePyTorch/$C/blazeface.pth
-//!   (and blazefaceback.pth)
+//!   (and blazefaceback.pth, blazeface_landmark.pth)
 //! — at `DASH_MEDIAPIPE`, default `mediapipe/` in `DASH_FIXTURES`, itself by default the
 //! repository's `fixtures/`), the port's answers and exports from `tools/record_face.py` at
 //! `DASH_FACE_FIXTURES` (default `face/` in `DASH_FIXTURES`), and the `pytorch` feature:
@@ -21,12 +22,12 @@
 //! are f32 paths of the same arithmetic summing in other orders, each allowed about what torch's
 //! is, so that two of them may differ by twice that. About: on Flex on an AMD Ryzen 9 9900X the
 //! model's own distance from the f64 answer reached 1.32 times torch's (the back detector's scores
-//! on the batch in [-1, 1]), and every difference from torch and from tract was within 0.52 of the
-//! bound (the back detector's regressions against torch). Nothing matches bit for bit across two
-//! sides, each convolution summing in its own order; within the model the outputs' layout is
-//! exact, and is held bit for bit. The bound is the arithmetic's, not a device's, so it is the same
-//! wherever the model runs (Flex, or with `--features dash-mag/cuda` and `CUBECL_CUDA_TF32=0` that
-//! card, or MLX on macOS); only Flex has run it.
+//! on the batch in [-1, 1]), and every difference from torch and from tract was within 0.71 of the
+//! bound (against tract, on the mesh's points). Nothing matches bit for bit across two sides, each
+//! convolution summing in its own order; within the model the outputs' layout is exact, and is
+//! held bit for bit. The bound is the arithmetic's, not a device's, so it is the same wherever the
+//! model runs (Flex, or with `--features dash-mag/cuda` and `CUBECL_CUDA_TF32=0` that card, or MLX
+//! on macOS); only Flex has run it.
 
 use std::collections::BTreeMap;
 
@@ -34,6 +35,7 @@ use dash_mag::random::Rng;
 use dash_mag::{DType, Tensor};
 use dash_models::blaze::{Layer, run};
 use dash_models::blazeface::{ANCHORS, BlazeFace, COORDS, Variant};
+use dash_models::face_mesh::{FaceMesh, POINTS, SIZE};
 
 /// Every tensor of a safetensors file by name: its shape and values.
 fn tensors(bytes: &[u8]) -> BTreeMap<String, (Vec<usize>, Vec<f32>)> {
@@ -104,13 +106,21 @@ fn a_seed_gives_the_same_drawn_weights_on_every_side() {
             .unwrap()
             .to_safetensors()
             .unwrap()),
+        of(FaceMesh::init(&mut Rng::new(42))
+            .unwrap()
+            .to_safetensors()
+            .unwrap()),
     ];
     println!("drawn {got:x?} on {}", dash_mag::describe());
     assert_eq!(got, DRAWN_SEED_42);
 }
 
-/// Recorded on Flex (x86-64), 2026-12-04: the front and back detectors.
-const DRAWN_SEED_42: [u64; 2] = [0x14a9_98f9_d52f_f103, 0xa18d_549c_0f28_6b6e];
+/// Recorded on Flex (x86-64), 2026-12-04: the front and back detectors, and the mesh.
+const DRAWN_SEED_42: [u64; 3] = [
+    0x14a9_98f9_d52f_f103,
+    0xa18d_549c_0f28_6b6e,
+    0x00e1_ef8d_676c_1d70,
+];
 
 /// The port's state dict of each detector: how many tensors and how many values, counted from its
 /// `blazeface.pth` and `blazefaceback.pth`.
@@ -342,6 +352,111 @@ fn loading_is_strict() {
     assert!(BlazeFace::from_safetensors(Variant::Back, &serialize(&all)).is_err());
 }
 
+/// A drawn mesh writes the port's tensors, by their names, shapes and counts (113 tensors and
+/// 604,685 values in its `blazeface_landmark.pth`), and reads them back as the same model.
+#[test]
+fn a_drawn_mesh_writes_the_ports_tensors_and_reads_them_back() {
+    let model = FaceMesh::init(&mut Rng::new(11)).unwrap();
+    let bytes = model.to_safetensors().unwrap();
+    let file = tensors(&bytes);
+    assert_eq!(file.len(), 113);
+    assert_eq!(file.values().map(|(_, v)| v.len()).sum::<usize>(), 604_685);
+    for (name, shape) in [
+        ("backbone1.0.weight", &[16, 3, 3, 3][..]),
+        ("backbone1.1.weight", &[16]),
+        ("backbone1.4.convs.1.weight", &[32, 16, 1, 1]),
+        ("backbone1.4.act.weight", &[32]),
+        ("backbone1.15.convs.0.weight", &[128, 1, 3, 3]),
+        ("backbone2a.0.convs.0.weight", &[128, 1, 3, 3]),
+        ("backbone2a.3.weight", &[32, 128, 1, 1]),
+        ("backbone2a.4.weight", &[32]),
+        ("backbone2a.6.weight", &[3 * POINTS, 32, 3, 3]),
+        ("backbone2b.1.weight", &[32, 128, 1, 1]),
+        ("backbone2b.4.weight", &[1, 32, 3, 3]),
+        ("backbone2b.4.bias", &[1]),
+    ] {
+        assert_eq!(file[name].0, shape, "{name}");
+    }
+    assert!(!file.contains_key("backbone1.16.convs.0.weight"));
+    assert!(!file.contains_key("backbone2b.5.weight"));
+    // PReLU's slopes start at torch's 0.25.
+    assert!(file["backbone2b.2.weight"].1.iter().all(|&v| v == 0.25));
+
+    let again = FaceMesh::from_safetensors(&bytes).unwrap();
+    assert!(tensors(&again.to_safetensors().unwrap()) == file);
+}
+
+/// The points are the first branch's 1404 values in order, three to a point, and the score the
+/// second's one, bit for bit, at a batch of two; any size but 192 x 192, or other than three
+/// channels, is refused.
+#[test]
+fn the_mesh_gives_its_branches_values_at_192_alone() {
+    let drawn = FaceMesh::init(&mut Rng::new(12)).unwrap();
+    let model =
+        FaceMesh::from_safetensors(&redrawn(&tensors(&drawn.to_safetensors().unwrap()), 13))
+            .unwrap();
+    let x = Rng::new(14)
+        .uniform_tensor(&[2, 3, SIZE, SIZE], 0.0, 1.0)
+        .unwrap();
+    let [points, score] = model.forward(&x).unwrap();
+    assert_eq!(points.shape(), [2, POINTS, 3]);
+    assert_eq!(score.shape(), [2, 1]);
+    let map = run(&model.backbone, &x).unwrap();
+    assert_eq!(map.shape(), [2, 128, 6, 6]);
+    let branch = |layers: &[Layer], width: usize| {
+        let t = run(layers, &map).unwrap();
+        assert_eq!(t.shape(), [2, width, 1, 1]);
+        t.to_f32().unwrap()
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert!(bits(&points.to_f32().unwrap()) == bits(&branch(&model.points, 3 * POINTS)));
+    assert!(bits(&score.to_f32().unwrap()) == bits(&branch(&model.score, 1)));
+
+    for shape in [
+        vec![1, 3, 256, 256],
+        vec![1, 3, 192, 191],
+        vec![1, 1, 192, 192],
+        vec![3, 192, 192],
+    ] {
+        let x = Tensor::zeros(&shape, DType::F32).unwrap();
+        let e = model.forward(&x).unwrap_err().0;
+        assert!(e.contains("[N, 3, 192, 192]"), "{shape:?}: {e}");
+    }
+}
+
+/// The mesh loads as strictly as the detector: a missing slope, a slope where the port has none,
+/// and a last convolution of another width are refused, each named.
+#[test]
+fn the_mesh_loads_strictly() {
+    let all = tensors(
+        &FaceMesh::init(&mut Rng::new(15))
+            .unwrap()
+            .to_safetensors()
+            .unwrap(),
+    );
+    let load =
+        |t: &BTreeMap<String, (Vec<usize>, Vec<f32>)>| FaceMesh::from_safetensors(&serialize(t));
+    assert!(load(&all).is_ok());
+
+    let mut missing = all.clone();
+    missing.remove("backbone2a.5.act.weight");
+    let e = load(&missing).unwrap_err().0;
+    assert!(e.contains("backbone2a.5.act.weight"), "{e}");
+
+    let mut extra = all.clone();
+    extra.insert("backbone2b.5.weight".into(), (vec![1], vec![0.25]));
+    let e = load(&extra).unwrap_err().0;
+    assert!(e.contains("backbone2b.5.weight"), "{e}");
+
+    let mut reshaped = all.clone();
+    reshaped.insert(
+        "backbone2a.6.weight".into(),
+        (vec![1434, 32, 3, 3], vec![0.0; 1434 * 32 * 9]),
+    );
+    let e = load(&reshaped).unwrap_err().0;
+    assert!(e.contains("backbone2a.6.weight"), "{e}");
+}
+
 #[cfg(feature = "pytorch")]
 mod mediapipe {
     use super::*;
@@ -354,6 +469,8 @@ mod mediapipe {
 
     /// The images, in the order of the batch `tools/record_face.py` records.
     const IMAGES: [&str; 3] = ["apollo_11_crew", "sally_ride_1984", "mae_jemison"];
+    /// The faces the port finds in them, in order.
+    const FACES: usize = 5;
 
     fn fixtures_dir() -> PathBuf {
         env::var("DASH_FIXTURES")
@@ -470,8 +587,33 @@ mod mediapipe {
         }
     }
 
+    fn mesh() -> Subject {
+        let stem = "blazeface_landmark";
+        let shape = [FACES, 3, SIZE, SIZE];
+        let x = read_f32(&format!("{stem}.faces.input.f32"));
+        let pm1 = read_f32(&format!("{stem}.faces_pm1.input.f32"));
+        let mut cases = vec![
+            ("faces".to_string(), x.clone(), shape),
+            ("faces_pm1".to_string(), pm1, shape),
+        ];
+        let singles: Vec<String> = (0..FACES).map(|k| format!("face{k}")).collect();
+        for (k, name) in singles.iter().enumerate() {
+            let one = crop(&x, shape, k..k + 1, 0..SIZE, 0..SIZE);
+            cases.push((name.clone(), one, [1, 3, SIZE, SIZE]));
+        }
+        let model = FaceMesh::from_safetensors(&weights(stem)).expect("weights did not load whole");
+        Subject {
+            stem,
+            outputs: ["landmarks", "flag"],
+            cases,
+            tract: singles,
+            exported: [vec![1, POINTS, 3], vec![1, 1]],
+            answer: Box::new(move |x| model.forward(x).unwrap()),
+        }
+    }
+
     fn subjects() -> Vec<Subject> {
-        vec![detector(Variant::Front), detector(Variant::Back)]
+        vec![detector(Variant::Front), detector(Variant::Back), mesh()]
     }
 
     /// The largest difference between two sets of values; a difference that is not finite, a NaN
