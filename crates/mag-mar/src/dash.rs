@@ -44,7 +44,7 @@ pub(crate) fn register(registry: &mut Registry) {
 /// run its parts on this one, while the pool placed them by that device's tolerances and memory.
 ///
 /// It chooses the device by its index (`dash_mag::use_device`) before anything touches it, and
-/// makes one tensor on it, so that a device the backend refuses (an index Flex or MLX has not,
+/// makes one tensor on it, so that a device the backend refuses (an index the backend has not,
 /// on CUDA a card that would run f32 products in TF32 with `CUBECL_CUDA_TF32` unset) stops the
 /// member as it starts, with the backend's reason, and not the first part placed there. A device
 /// that runs f32 products in TF32 all the same (on CUDA with `CUBECL_CUDA_TF32=1`, on MLX unless

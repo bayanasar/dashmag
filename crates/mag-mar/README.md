@@ -552,7 +552,7 @@ inputs other than two; neither of those two made with a weight; and an offer cap
 backend reports, a lower figure kept. And the program as it starts, built for a backend
 (`tests/backend.rs`): on the one device listed for it, saying which, its offer in the coordinator's
 ledger no more than the backend reports; a second device listed, a device of another backend, on
-Flex and MLX an index the backend has not, on CUDA a card that would run f32 products in TF32
+an index the backend has not (1 on Flex and MLX, 63 on CUDA and ROCm), on CUDA a card that would run f32 products in TF32
 with `CUBECL_CUDA_TF32` unset, and on CUDA and MLX a device in TF32 with the switch at `1` listed
 with `f32` or with `exact`, each refused with exit 2 and its reason before it binds an address or
 begins a ledger; a device in TF32 listed with `bf16` alone started, saying TF32, and with the

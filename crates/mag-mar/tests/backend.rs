@@ -350,16 +350,20 @@ fn a_device_of_another_backend_is_refused_as_it_starts() {
     );
 }
 
-/// Flex and MLX have one device, 0, and refuse to choose another. (CUDA and ROCm see the cards
-/// the machine has, which these tests do not know.)
-#[cfg(not(any(feature = "cuda", feature = "rocm")))]
+/// Flex and MLX have one device, 0, and refuse to choose another; CUDA and ROCm refuse an index
+/// past the cards the process sees, and none here has 64.
 #[test]
 fn a_device_its_backend_does_not_have_is_refused_as_it_starts() {
+    let index = if cfg!(any(feature = "cuda", feature = "rocm")) {
+        63
+    } else {
+        1
+    };
     let files = Files::new("index");
-    let program = Program::start(&files.start(&[(1, BACKEND)]), Some("0"));
+    let program = Program::start(&files.start(&[(index, BACKEND)]), Some("0"));
     program.refuses(
         &files,
-        "workstation/1 is refused by its backend: use_device: ",
+        &format!("workstation/{index} is refused by its backend: use_device: "),
     );
 }
 
