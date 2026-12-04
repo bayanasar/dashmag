@@ -63,13 +63,13 @@ A device that runs f32 products in TF32 all the same (`dash_mag::f32_products_in
 as it starts if it is listed with `exact` or `f32`, which TF32 does not meet: the program exits 2,
 saying both and the two ways out, to list neither or to start it with the switch at `0`. Listed
 with neither, it starts, and says that it runs f32 products in TF32; what other tolerance such a
-device meets is the host's to list, as every tolerance is. Its offer then gives no more memory than the backend reports of
-the device, `dash_mag::device_memory`: on CUDA and ROCm the card's total memory, as CubeCL reads
-it; on MLX the working set Metal recommends for the GPU; Flex reports none. A listed figure that
-is lower stands, as a host that keeps part of a card for itself lists it. With no device listed,
-it touches none and runs no unit over tensors. A program built without a backend offers every
-device listed for it, and says it carries `split` and `sum` only, so the pool places no other
-unit there.
+device meets is the host's to list, as every tolerance is. Its offer then gives no more memory than
+the backend reports of the device, `dash_mag::device_memory`: on CUDA and ROCm the card's total
+memory, as CubeCL reads it; on MLX the working set Metal recommends for the GPU; Flex reports none.
+A listed figure that is lower stands, as a host that keeps part of a card for itself lists it. With
+no device listed, it touches none and runs no unit over tensors. A program built without a backend
+offers every device listed for it, and says it carries `split` and `sum` only, so the pool places no
+other unit there.
 
 A unit not carried, a number of weights or inputs it does not take, an input of another dtype,
 with bytes its shape does not hold or of a shape the unit does not take, a weight it cannot read
@@ -552,17 +552,17 @@ inputs other than two; neither of those two made with a weight; and an offer cap
 backend reports, a lower figure kept. And the program as it starts, built for a backend
 (`tests/backend.rs`): on the one device listed for it, saying which, its offer in the coordinator's
 ledger no more than the backend reports; a second device listed, a device of another backend, on
-an index the backend has not (1 on Flex and MLX, 63 on CUDA and ROCm), on CUDA a card that would run f32 products in TF32
-with `CUBECL_CUDA_TF32` unset, and on CUDA and MLX a device in TF32 with the switch at `1` listed
-with `f32` or with `exact`, each refused with exit 2 and its reason before it binds an address or
-begins a ledger; a device in TF32 listed with `bf16` alone started, saying TF32, and with the
-switch at `0` saying nothing of it; with no device listed, none touched, started with `CUBECL_CUDA_TF32` unset
-so that on CUDA a card touched would be refused; and a job of units over tensors handed in at the
-door, `split`, `linear`, `relu`, `linear` and `sum` over five items with their weights, all small
-integers so that every product and sum is exact in `f32`, run on the member's one device to its
-results, each the value worked out in integers, bit for bit, and in the ledger once. The job fails
-with a part's weights given to its unit in another order, and with `linear`'s output sent with its
-input's shape. Of 27 mutants planted by hand, 17 on the three
+an index the backend has not (1 on Flex and MLX, 63 on CUDA and ROCm), on CUDA a card that would run
+f32 products in TF32 with `CUBECL_CUDA_TF32` unset, and on CUDA and MLX a device in TF32 with the
+switch at `1` listed with `f32` or with `exact`, each refused with exit 2 and its reason before it
+binds an address or begins a ledger; a device in TF32 listed with `bf16` alone started, saying TF32,
+and with the switch at `0` saying nothing of it; with no device listed, none touched, started with
+`CUBECL_CUDA_TF32` unset so that on CUDA a card touched would be refused; and a job of units over
+tensors handed in at the door, `split`, `linear`, `relu`, `linear` and `sum` over five items with
+their weights, all small integers so that every product and sum is exact in `f32`, run on the
+member's one device to its results, each the value worked out in integers, bit for bit, and in the
+ledger once. The job fails with a part's weights given to its unit in another order, and with
+`linear`'s output sent with its input's shape. Of 27 mutants planted by hand, 17 on the three
 units' arithmetic and checks, `dash-mag`'s `relu` among them, and 10 on the cap and the start, all
 27 failed one of these tests: 25 on Flex, and on CUDA the two Flex cannot see, the start making no
 tensor and the offer left uncapped, since CUDA refuses a card that would run in TF32 with the
