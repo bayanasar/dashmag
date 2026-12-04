@@ -226,7 +226,8 @@ fn identity_and_whole_translations_are_the_crop() {
 }
 
 /// A scale by a whole factor down reads every `k`th pixel of the crop, and a scale of 1 is the
-/// crop itself.
+/// crop itself; with a factor along x and another along y, every `kx`th column of every `ky`th
+/// row.
 #[test]
 fn whole_scales_are_the_crop_sampled() {
     let data = source();
@@ -258,6 +259,43 @@ fn whole_scales_are_the_crop_sampled() {
                 assert_eq!(run(&data, &map, w, h, 0), want, "1/{k} at ({x}, {y})");
             }
         }
+    }
+    // Two scales that differ, as an eye region cut to 60 x 36 has them: every `kx`th column and
+    // every `ky`th row of the crop, so that neither scale can stand for the other.
+    let (w, h) = (60, 36);
+    for (kx, ky, x, y) in [(2usize, 1usize, 3usize, 50usize), (1, 2, 7, 11)] {
+        let want: Vec<u8> = (0..h)
+            .flat_map(|v| (0..w).map(move |u| (u, v)))
+            .map(|(u, v)| data[(y + ky * v) * W + x + kx * u])
+            .collect();
+        let (sx, sy) = (1.0 / kx as f64, 1.0 / ky as f64);
+        let forward = [
+            sx,
+            0.0,
+            -(x as f64) * sx,
+            0.0,
+            sy,
+            -(y as f64) * sy,
+            0.0,
+            0.0,
+            1.0,
+        ];
+        let cropped =
+            Homography::crop(x as f64, y as f64, (kx * w) as f64, (ky * h) as f64, w, h).unwrap();
+        for map in [Homography::new(forward).unwrap(), cropped] {
+            assert!(map.is_axis_aligned());
+            assert_eq!(
+                run(&data, &map, w, h, 0),
+                want,
+                "1/{kx} by 1/{ky} at ({x}, {y})"
+            );
+        }
+        assert_eq!(
+            cropped.inverse(),
+            [
+                kx as f64, 0.0, x as f64, 0.0, ky as f64, y as f64, 0.0, 0.0, 1.0
+            ]
+        );
     }
 }
 
