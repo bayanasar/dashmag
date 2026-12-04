@@ -222,6 +222,12 @@ fn patient() -> Description {
 /// that range under load, and no other test here is given it. (Before ports were kept, two tests
 /// running at once could each find one port free in turn, and the second coordinator found it
 /// taken: `Address already in use`, once in 30 runs of the suite in the CI image.)
+///
+/// A port is found free by binding a socket to it that does not listen, with `SO_REUSEADDR`, as
+/// the program's listener has: that bind fails while anything listens there, and on Linux does
+/// not keep the program from binding it after. A listener, as the probe was, did: a program
+/// another test starts holds a copy of it from its fork until it runs what it starts, and the
+/// coordinator, started meanwhile, found its port taken, once in 30 runs again.
 fn steady_address() -> String {
     use std::collections::BTreeSet;
     use std::sync::Mutex;
@@ -247,7 +253,15 @@ fn steady_address() -> String {
     let port = (0..u64::from(SPAN))
         .map(|i| low - SPAN + ((seed + i) % u64::from(SPAN)) as u16)
         .filter(|port| !given.contains(port))
-        .find(|&port| TcpListener::bind(("127.0.0.1", port)).is_ok())
+        .find(|&port| {
+            let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+            socket.is_ok_and(|socket| {
+                socket.set_reuse_address(true).is_ok()
+                    && socket
+                        .bind(&SocketAddr::from(([127, 0, 0, 1], port)).into())
+                        .is_ok()
+            })
+        })
         .expect("no free port below the ephemeral ones");
     given.insert(port);
     format!("127.0.0.1:{port}")
