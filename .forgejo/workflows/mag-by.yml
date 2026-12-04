@@ -69,8 +69,9 @@ jobs:
       - name: The link between members, and the member program
         run: cargo test --locked -p mag-mar
 
-      # Built for a backend, Flex: the units over dash-mag, `linear`, `relu` and `add`, and the
-      # member program carrying them.
+      # Built for a backend, Flex: the units over dash-mag, `linear`, `relu` and `add`, the link
+      # again, and the member program as it starts, on the one device listed for it, refusing any
+      # other list. The member program's other tests need a build without a backend, above.
       - name: The units over tensors, on Flex
         run: cargo test --locked -p mag-mar --features flex
 

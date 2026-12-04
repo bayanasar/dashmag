@@ -3,8 +3,15 @@
 //! its control channel and records what it says, or fails to answer as a test needs; then against
 //! the program itself as coordinator, whose ledger the tests read and replay; and last, the
 //! coordinator's door, asked by `mag-mar door` as a process of its own.
+//!
+//! In a build without a backend feature, whose members offer every device listed for them: the
+//! pool here gives the server two. A member built for a backend runs on one device of it, and
+//! refuses this pool as it starts; how it starts is `tests/backend.rs`.
 
-#![cfg(unix)]
+#![cfg(all(
+    unix,
+    not(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))
+))]
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

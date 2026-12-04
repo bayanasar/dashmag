@@ -67,7 +67,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mag_by::{CONTROL, Control, Offer, Start, StartFileError};
+use mag_by::{Backend, CONTROL, Control, DeviceId, Offer, Start, StartFileError};
 
 use crate::{Channel, Credentials, Link, LinkError, Receiver, Sender, TlsChannel, TlsLink};
 use crate::{TlsReceiver, TlsSender};
@@ -149,7 +149,76 @@ pub enum MemberError {
         path: String,
         error: crate::door::DoorError,
     },
+    /// A member built for a backend does not run on the devices its start file lists for it.
+    Device(DeviceError),
 }
+
+/// Why a member built for a backend (`flex`, `cuda`, `rocm` or `mlx`) does not run on the devices
+/// its start file lists for it, at most one, of that backend ([`offers`]). A build without one
+/// takes what is listed.
+#[derive(Debug)]
+pub enum DeviceError {
+    /// More than one device is listed for the member: they, and the build's backend.
+    Several {
+        devices: Vec<DeviceId>,
+        build: Backend,
+    },
+    /// The device listed is of another backend than the build's: it, its backend and the build's.
+    Backend {
+        device: DeviceId,
+        backend: Backend,
+        build: Backend,
+    },
+    /// The backend refused the device, choosing it or making a tensor on it: the device, and the
+    /// backend's reason.
+    Refused { device: DeviceId, why: String },
+}
+
+/// A backend's name, as the pool file writes it.
+fn backend_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Cuda => "cuda",
+        Backend::Rocm => "rocm",
+        Backend::Mlx => "mlx",
+        Backend::Flex => "flex",
+    }
+}
+
+impl fmt::Display for DeviceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DeviceError::Several { devices, build } => {
+                let names: Vec<String> = devices.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "{} devices are listed for this member ({}): built for {}, it runs on one \
+                     device, so a machine's second card is a second member, which sees its own \
+                     card by CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES",
+                    devices.len(),
+                    names.join(", "),
+                    backend_name(*build)
+                )
+            }
+            DeviceError::Backend {
+                device,
+                backend,
+                build,
+            } => write!(
+                f,
+                "{device} is listed as a {} device, and this member is built for {}: its parts \
+                 would run on {1}, while the pool placed them by that device's tolerances and \
+                 memory",
+                backend_name(*backend),
+                backend_name(*build)
+            ),
+            DeviceError::Refused { device, why } => {
+                write!(f, "{device} is refused by its backend: {why}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DeviceError {}
 
 impl fmt::Display for MemberError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -189,6 +258,7 @@ impl fmt::Display for MemberError {
                     "the store of blobs {path} cannot be made or read: {error}"
                 )
             }
+            MemberError::Device(e) => write!(f, "{e}"),
         }
     }
 }
@@ -219,16 +289,24 @@ pub fn read_start() -> Result<Start, MemberError> {
     Start::from_json(&text).map_err(|error| MemberError::Start { path, error })
 }
 
-/// What the start file's pool says this member's devices offer: the offers it joins with. In a
-/// build with a backend feature, each device of that backend offers no more memory than the
-/// backend reports of the device this process runs on (`dash_mag::device_memory`), where it
-/// reports any: on CUDA and ROCm the card's total memory, on MLX Metal's recommended working set.
-pub fn offers(start: &Start) -> Vec<Offer> {
+/// What the start file's pool says this member's devices offer: the offers it joins with, as it
+/// starts and before it touches a device.
+///
+/// A build without a backend feature offers every device listed for the member. A build with one
+/// (`flex`, `cuda`, `rocm` or `mlx`) runs on one device, and offers at most one: a second device
+/// listed, or a device of another backend, is refused ([`DeviceError`]). It chooses the device by
+/// its index (`dash_mag::use_device`), so that the index in the start file is the card it runs
+/// on among those the process sees (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`), and makes one
+/// tensor on it, refused here where the backend refuses the device, as CUDA does while it would
+/// run f32 products in TF32. The offer then offers no more memory than the backend reports of the
+/// device (`dash_mag::device_memory`), where it reports any: on CUDA and ROCm the card's total
+/// memory, on MLX Metal's recommended working set.
+pub fn offers(start: &Start) -> Result<Vec<Offer>, MemberError> {
     let mine = |o: &&Offer| o.device.member == start.member;
     let offers = start.pool.offers.iter().filter(mine).cloned().collect();
     #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
-    let offers = crate::dash::capped(offers, dash_mag::device_memory());
-    offers
+    let offers = crate::dash::take(offers).map_err(MemberError::Device)?;
+    Ok(offers)
 }
 
 /// The host's notice that a member's lease ends: SIGTERM.
@@ -461,7 +539,8 @@ fn hear(mut receiving: TlsReceiver, events: mpsc::Sender<Event>) {
     });
 }
 
-/// Runs the member `start` describes until the host ends its lease, joining with `offers`.
+/// Runs the member `start` describes until the host ends its lease, joining with `offers`, as
+/// [`offers`] gives them.
 ///
 /// Returns once the member has given back; the program then exits 0. If that has not happened
 /// by the [`deadline`] the notice sets, the process exits 0 there, from the notice's own thread,
@@ -502,17 +581,21 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         None => say(&name, "dials only"),
     }
     #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
-    say(
-        &name,
-        format_args!(
-            "runs its units over tensors on {}, which reports {}",
-            dash_mag::describe(),
-            match dash_mag::device_memory() {
-                Some(bytes) => format!("{bytes} bytes"),
-                None => "no memory of its own".into(),
-            }
+    match offers.iter().find(|o| o.device.member == name) {
+        Some(offer) => say(
+            &name,
+            format_args!(
+                "runs its units over tensors on {}, its device {}, which reports {}",
+                dash_mag::describe(),
+                offer.device,
+                match dash_mag::device_memory() {
+                    Some(bytes) => format!("{bytes} bytes"),
+                    None => "no memory of its own".into(),
+                }
+            ),
         ),
-    );
+        None => say(&name, "offers no device, so runs no unit over tensors"),
+    }
 
     let Some(address) = coordinator else {
         let offers = offers

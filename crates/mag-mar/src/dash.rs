@@ -1,7 +1,7 @@
 //! The units over tensors, `linear`, `relu` and `add`, each at version 1 and each a few lines over
-//! `dash-mag`, so that they run the same on every backend a member is built for; and what the
-//! backend says of the device this process runs on, for the member's offers. In a build with a
-//! backend feature only: `flex`, `cuda`, `rocm` or `mlx`.
+//! `dash-mag`, so that they run the same on every backend a member is built for; and the one
+//! device the member runs them on, which its offer is of. In a build with a backend feature only:
+//! `flex`, `cuda`, `rocm` or `mlx`.
 //!
 //! Each unit takes and gives tensors in host memory, as every unit does ([`Value`]): at each step
 //! its inputs are made tensors on the device, and its output comes back. `linear`'s weights are
@@ -10,6 +10,8 @@
 
 use dash_mag::{DType, Tensor};
 use mag_by::{Backend, Dtype, Offer};
+
+use crate::member::DeviceError;
 
 use crate::unit::{
     HostTensor, Registry, Unit, UnitError, Value, Weight, f32_input, no_weights, one_f32,
@@ -35,12 +37,50 @@ pub(crate) fn register(registry: &mut Registry) {
     registry.register("add", 1, Add::make);
 }
 
-/// `offers`, each of a device of the build's backend offering no more memory than `reported`,
-/// what the backend reports of the device this process runs on, where it reports any. A host that
-/// keeps part of a card for itself lists less than the card holds, and that stands.
+/// The member's offers, of the devices its start file lists for it (`listed`): at most one, of the
+/// build's backend, the device this process then runs on. `dash-mag` runs one process on one
+/// device, so a machine's second card is a second member; and a device of another backend would
+/// run its parts on this one, while the pool placed them by that device's tolerances and memory.
+///
+/// It chooses the device by its index (`dash_mag::use_device`) before anything touches it, and
+/// makes one tensor on it, so that a device the backend refuses (an index Flex or MLX has not,
+/// CUDA running f32 products in TF32) stops the member as it starts, with the backend's reason,
+/// and not the first part placed there. The offer then offers no more memory than the backend
+/// reports of the device ([`capped`]). With no device listed, none is touched.
+pub(crate) fn take(listed: Vec<Offer>) -> Result<Vec<Offer>, DeviceError> {
+    let offer = match listed.as_slice() {
+        [] => return Ok(listed),
+        [offer] => offer,
+        _ => {
+            return Err(DeviceError::Several {
+                devices: listed.iter().map(|o| o.device.clone()).collect(),
+                build: BACKEND,
+            });
+        }
+    };
+    if offer.backend != BACKEND {
+        return Err(DeviceError::Backend {
+            device: offer.device.clone(),
+            backend: offer.backend,
+            build: BACKEND,
+        });
+    }
+    let refused = |e: dash_mag::Error| DeviceError::Refused {
+        device: offer.device.clone(),
+        why: e.0,
+    };
+    let index = usize::try_from(offer.device.index).expect("a u32 fits in a usize");
+    dash_mag::use_device(index).map_err(refused)?;
+    Tensor::from_bytes(&[0; 4], &[1], DType::F32).map_err(refused)?;
+    Ok(capped(listed, dash_mag::device_memory()))
+}
+
+/// `offers`, each offering no more memory than `reported`, what the backend reports of the device
+/// this process runs on, where it reports any. A host that keeps part of a card for itself lists
+/// less than the card holds, and that stands.
 pub(crate) fn capped(mut offers: Vec<Offer>, reported: Option<u64>) -> Vec<Offer> {
     if let Some(reported) = reported {
-        for offer in offers.iter_mut().filter(|o| o.backend == BACKEND) {
+        for offer in &mut offers {
             offer.memory_bytes = offer.memory_bytes.min(reported);
         }
     }
@@ -563,37 +603,26 @@ mod tests {
     }
 
     #[test]
-    fn offers_of_the_builds_backend_offer_no_more_than_it_reports() {
-        let other = if BACKEND == Backend::Flex {
-            Backend::Cuda
-        } else {
-            Backend::Flex
+    fn an_offer_offers_no_more_than_its_backend_reports() {
+        let offer = |memory_bytes| {
+            vec![Offer {
+                device: DeviceId {
+                    member: "m".into(),
+                    index: 0,
+                },
+                backend: BACKEND,
+                memory_bytes,
+                tolerances: vec![Tolerance::F32],
+                dtypes: vec![Dtype::F32],
+                costs: vec![],
+            }]
         };
-        let offer = |index, backend, memory_bytes| Offer {
-            device: DeviceId {
-                member: "m".into(),
-                index,
-            },
-            backend,
-            memory_bytes,
-            tolerances: vec![Tolerance::F32],
-            dtypes: vec![Dtype::F32],
-            costs: vec![],
-        };
-        let offers = vec![
-            offer(0, BACKEND, 16 << 30),
-            offer(1, other, 32 << 30),
-            offer(2, BACKEND, 4 << 30),
-        ];
-        let memory = |offers: Vec<Offer>| offers.iter().map(|o| o.memory_bytes).collect::<Vec<_>>();
-        assert_eq!(
-            memory(capped(offers.clone(), Some(8 << 30))),
-            [8 << 30, 32 << 30, 4 << 30]
-        );
-        assert_eq!(
-            memory(capped(offers.clone(), None)),
-            [16 << 30, 32 << 30, 4 << 30]
-        );
-        assert_eq!(capped(offers.clone(), Some(16 << 30)), offers);
+        let memory = |offers: Vec<Offer>| offers[0].memory_bytes;
+        // Listed above what the backend reports: the backend's figure.
+        assert_eq!(memory(capped(offer(16 << 30), Some(8 << 30))), 8 << 30);
+        // Below it, or equal, or with no figure reported: as listed.
+        assert_eq!(memory(capped(offer(4 << 30), Some(8 << 30))), 4 << 30);
+        assert_eq!(capped(offer(8 << 30), Some(8 << 30)), offer(8 << 30));
+        assert_eq!(capped(offer(16 << 30), None), offer(16 << 30));
     }
 }

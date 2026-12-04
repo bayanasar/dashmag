@@ -4,9 +4,10 @@
 //!
 //! Exit status: 0 once its lease has ended; 2 when it cannot start: `MAG_START` unset, a start
 //! file that cannot be read or is refused, credentials refused, an address it cannot bind, an
-//! argument it does not take, or, on the coordinator, a door another coordinator serves or whose
-//! path is too long, or a ledger it cannot begin or take up; 3 when the coordinator stopped because
-//! a line of its ledger could not be written.
+//! argument it does not take, in a build with a backend devices listed for it that it does not run
+//! on or a device its backend refuses, or, on the coordinator, a door another coordinator serves or
+//! whose path is too long, or a ledger it cannot begin or take up; 3 when the coordinator stopped
+//! because a line of its ledger could not be written.
 //!
 //! `mag-mar door submit GRAPH.json [--stamp STAMP.json] | end JOB | status | take-back KIND
 //! SECONDS`, run on the coordinator's machine, asks the coordinator at the door of the start file
@@ -54,7 +55,10 @@ fn main() -> ExitCode {
         Ok(start) => start,
         Err(e) => return failed(e),
     };
-    let offers = member::offers(&start);
+    let offers = match member::offers(&start) {
+        Ok(offers) => offers,
+        Err(e) => return failed(e),
+    };
     match member::run(&start, offers, notice) {
         Ok(_) => ExitCode::SUCCESS,
         Err(e) => failed(e),

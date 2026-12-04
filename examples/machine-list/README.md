@@ -79,7 +79,7 @@ a member. For each device on it that you give the pool, write an offer.
 | member `name` | a name for the machine, used in every device's name, in the plan and in the machine's certificate | a DNS name in lower case: letters `a` to `z`, digits and `-`, in labels joined by `.`, the last not all digits; the pool file refuses any other. A role (`workstation`) keeps your hostnames out of files you share. |
 | member `trust` | how far you trust the machine: `owner`, `site` or `outside`. Data kept at a level never goes to a machine trusted less. | yours. Your own machines are `owner`. A machine on your site that is not yours is `site`. A rented one is `outside`. |
 | member `give_back_seconds` | how soon the machine gives its devices back when you take it back | yours: how long you will wait. The member program holds to it: on SIGTERM it exits 0 within it, whatever the other machines do. |
-| offer `device` | the member and an index, one per device | number each machine's devices from 0. Here the card is 0 and the CPU is 1. |
+| offer `device` | the member and an index, one per device | number each machine's devices from 0. Here the card is 0 and the CPU is 1, as a plan may have them. A member program built for a backend runs on one device of it, so a pool you run lists one device a member: a machine's second card, or its CPU beside its card, is a member of its own (Three machines, below). |
 | offer `backend` | `cuda`, `rocm`, `mlx` or `flex` (the CPU) | the build of dash you run on that device |
 | offer `memory_bytes` | the memory the device gives the pool: what is free of anything else holding it, in bytes | for a card, its total less what other programs keep (`nvidia-smi --query-gpu=memory.total,memory.used --format=csv`, `rocm-smi --showmeminfo vram`). On a Mac the card and the CPU share one memory (`sysctl -n hw.memsize` gives the total), so give the pool only what you can spare, and offer the CPU and MLX together no more than that. |
 | offer `tolerances` | the numerics classes the device's measured bounds meet: `exact` (the reference's bits), `f32`, `bf16`, `int8` | dash's tests on that device, for the operations your parts use. Write `exact` only where you have seen the reference's bits. No command reports this yet: measuring it is the member program's, and not built. |
@@ -336,7 +336,10 @@ What it printed on 2026-12-03, on one x86 machine under WSL2 with Docker 26, sho
 
 One machine with a CUDA card, the workstation, which coordinates; one with a ROCm card, the
 server; and a Mac with MLX, the laptop. Each runs `mag-mar` built for its own backend, which
-carries `linear`, `relu` and `add` over dash-mag on it:
+carries `linear`, `relu` and `add` over dash-mag on it, and runs on one device of it, the one its
+start file lists for it; it refuses to start on any other list. So a member is a card: a machine
+with two cards runs two members, each with its own start file and certificate, and each seeing
+its own card by `CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES`. The builds:
 
     cargo build --locked --release -p mag-mar --features cuda    # the workstation
     cargo build --locked --release -p mag-mar --features rocm    # the server

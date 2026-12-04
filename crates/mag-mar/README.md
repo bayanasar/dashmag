@@ -44,12 +44,23 @@ output back at every step, and holds no state between items:
   stays NaN.
 - `add`, version 1: two `f32` tensors of one shape to their sum, element by element.
 
-Such a program offers each device of its backend that its start file lists with no more memory
-than the backend reports of the device it runs on, `dash_mag::device_memory`: on CUDA and ROCm
-the card's total memory, as CubeCL reads it; on MLX the working set Metal recommends for the GPU;
-Flex reports none. A listed figure that is lower stands, as a host that keeps part of a card for
-itself lists it. On CUDA, `CUBECL_CUDA_TF32=0` keeps f32 products IEEE, as `dash-mag` asks;
-without it the first tensor is refused, and the unit with it.
+Such a program runs on one device, of its backend, and offers that one: its start file lists at
+most one device for it, of the build's backend. A second device listed, or a device of another
+backend, is refused as it starts, with exit 2 and why. `dash-mag` runs one process on one device,
+so a machine's second card is a second member, a program of its own that sees its card by
+`CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES`; and a device of another backend would run its
+parts on this one, while the pool placed them by that device's tolerances and memory. Before
+anything touches the device, the program chooses it by the listed index (`dash_mag::use_device`),
+so that the index is the card it runs on of those the process sees, and makes one tensor on it. A
+device the backend refuses stops it there, with the backend's reason, and not the first part
+placed on it: on CUDA, `CUBECL_CUDA_TF32=0` keeps f32 products IEEE, as `dash-mag` asks, and
+without it the device is refused. Its offer then gives no more memory than the backend reports of
+the device, `dash_mag::device_memory`: on CUDA and ROCm the card's total memory, as CubeCL reads
+it; on MLX the working set Metal recommends for the GPU; Flex reports none. A listed figure that
+is lower stands, as a host that keeps part of a card for itself lists it. With no device listed,
+it touches none and runs no unit over tensors. A program built without a backend offers every
+device listed for it, and says it carries `split` and `sum` only, so the pool places no other
+unit there.
 
 A unit not carried, a number of weights or inputs it does not take, an input of another dtype,
 with bytes its shape does not hold or of a shape the unit does not take, a weight it cannot read
@@ -528,15 +539,22 @@ columns, another dtype and two inputs, and a `W` not of rank 2 or empty, a `b` n
 a weight not `f32`, of two tensors, no safetensors file or not there; `relu` keeping what is above
 0 and making `-0`, a negative subnormal and `-inf` `+0` by their bits, and NaN NaN; `add` element
 by element, refusing shapes that would broadcast, another dtype at either input and a count of
-inputs other than two; neither of those two made with a weight; and the offers of the build's
-backend capped by what it reports, the others and a lower figure kept. Of 20 mutants planted by
-hand on the three units' arithmetic and checks, `dash-mag`'s `relu` among them, and on the cap,
-all 20 failed one of these tests. The store: the SHA-256 of `abc` and of nothing as FIPS 180-2
-gives them; a blob of three chunks and 17 bytes kept, found by its hash and read back, kept again as
-it was, and kept from a file; too few bytes, too many and other bytes refused, each leaving no file;
-and hashes of seven other forms (no prefix, `sha512:`, upper case, a digit short or over, a letter
-past `f`, a path) neither kept nor found. It runs the member program as a process of its own against
-a stand-in coordinator: the member joins with its offers and leaves on SIGTERM; it exits 0 within
+inputs other than two; neither of those two made with a weight; and an offer capped by what the
+backend reports, a lower figure kept. And the program as it starts, built for a backend
+(`tests/backend.rs`): on the one device listed for it, saying which, its offer in the coordinator's
+ledger no more than the backend reports; a second device listed, a device of another backend, on
+Flex and MLX an index the backend has not, and on CUDA a card left to run f32 products in TF32,
+each refused with exit 2 and its reason before it binds an address or begins a ledger; and with no
+device listed, none touched. Of 27 mutants planted by hand, 17 on the three units' arithmetic and
+checks, `dash-mag`'s `relu` among them, and 10 on the cap and the start, all 27 failed one of these
+tests: 25 on Flex, and on CUDA the two Flex cannot see, the start making no tensor and the offer
+left uncapped, since CUDA refuses a card left to TF32 and reports the card's memory. The store: the
+SHA-256 of `abc` and of nothing as FIPS 180-2 gives them; a blob of three chunks and 17 bytes kept,
+found by its hash and read back, kept again as it was, and kept from a file; too few bytes, too many
+and other bytes refused, each leaving no file; and hashes of seven other forms (no prefix,
+`sha512:`, upper case, a digit short or over, a letter past `f`, a path) neither kept nor found.
+Built without a backend, it runs the member program as a process of its own against a stand-in
+coordinator: the member joins with its offers and leaves on SIGTERM; it exits 0 within
 its give-back time when the coordinator stops answering, and when it is still opening its channel to
 one that never answers; a start file without `listen` dials only. And it runs the program as
 coordinator, with members as processes of their own: two members' joins in its ledger, one entry per
