@@ -108,37 +108,58 @@ says so when its parts read some.
 
 The coordinator tells each member running a part of a job the job's work (`mag_by::Work`): its
 graph, each input's items by hash, and the items pending, those with a result still missing when
-the job's arrangement last changed. Each part runs on the member of its device, or of its first
+the job's arrangement last changed, and that arrangement's number (`Work::arrangement`): the place
+in the ledger of the entry that last changed where the job's parts are, so the same on every
+member told it, greater for each later arrangement of the submission, and the same again from a
+coordinator that took up the ledger. Each part runs on the member of its device, or of its first
 copy's: copies sharing the items are not built.
 
 A member runs its parts of a job one item at a time, in the order of the job's edges: each part
 after every part with an edge into it. A part's inputs, in the order of its edges in, are the item
-of each input it reads, from the member's store once fetched, and what the parts before it made
-for the same item; its outputs, in the order of its edges out, go to the part each enters, within
-the member or on the job's channel to the member running it (`mag_by::Tensor`, its `step` the
-item), and a result to the coordinator. An input's item is a tensor of the edge's dtype with one
-dimension. A member sends what an edge carries only to a member announced at the edge's level or
-above, by the same check as a holder giving a blob; it waits while it may not, and tries again.
-It takes what is sent to it only from the member running the part it comes from, for a part it
-runs, at an item of the job, of the edge's dtype and size. Anything else it refuses, once it has
-waited 2 s to be told what would allow it, since the coordinator tells the members in turn: it
-says why on the channel before it closes it (`mag_by::Refused`), with the submission it judged
-by, and whether a word from the coordinator could lift it (`until_told`), as one could for a job
-not placed here, a part not run here, or a sender not running the part it names. After each
-tensor it takes it says how many it has taken on the channel (`mag_by::Taken`), and the sender
-holds each tensor until a count covers it. A channel that ends first, refused until told, or
-lost, is opened again after a wait that doubles from 250 ms to 2 s, and what it held is sent
-again in its order, for as long as what is placed on the sender sends that edge to that member;
-a tensor whose edge goes elsewhere now is dropped, and said, and its item runs again when the
-job is placed again. A refusal no word lifts, judged by the submission the sender runs, fails
-the part that made the tensor at its item (`Control::Failed`, below), and what the sender holds
-for that member is dropped, rather than sent for ever; one judged by another submission, by a
-receiver told of the sender's later, is sent again. A sender holding 16 tensors, or 64 MiB of
-them, for one member waits before its part makes more; a tensor larger than 64 MiB is held
-alone. A runner that ends, done, replaced or stopped on its notice, gives what it holds up to
-1 s to be taken first. A count lost with its channel has a tensor taken twice: a result is
-counted once, and a part takes an item's tensor once. What comes before its part needs it waits
-in the job's mailbox. Each step it says how long the part took (`mag_by::Control::Stepped`).
+of each input it reads, from the member's store once fetched, and what the parts before it made for
+the same item; its outputs, in the order of its edges out, go to the part each enters, within the
+member or on the job's channel to the member running it (`mag_by::Tensor`, its `step` the item and
+its `arrangement` the number its runner runs under), and a result to the coordinator. An input's
+item is a tensor of the edge's dtype with one dimension. A member sends what an edge carries only to
+a member announced at the edge's level or above, by the same check as a holder giving a blob; it
+waits while it may not, and tries again. It takes what is sent to it only from the member running
+the part it comes from, for a part it runs, at an item of the job, of the edge's dtype and size. A
+tensor for a part it judges first by its arrangement against the one it is told for the job: made
+under an earlier one, it is counted at once and dropped, its sender's runner being one the
+coordinator has replaced; made under a later one, this member is not told it yet, and refuses it
+until it is told, as below. Anything else it refuses, once it has waited 2 s to be told what would
+allow it, since the coordinator tells the members in turn: it says why on the channel before it
+closes it (`mag_by::Refused`), with the submission it judged by, how many tensors it took on the
+channel before the one it refuses (`taken`), and whether a word from the coordinator could lift it
+(`until_told`), as one could for a job not placed here, a part not run here, a sender not running
+the part it names, or a later arrangement. It says how many tensors it has counted on the channel
+(`mag_by::Taken`), and the sender holds each tensor until a count covers it. A result, and a tensor
+for the item the job's runner on the receiver is on or an earlier one, it counts as it takes it; a
+tensor for a later item waits uncounted in the mailbox of the job's arrangement, and is counted once
+the runner reaches that item. The counts are always of the first tensors sent on the channel. A
+channel that ends first, refused until told, or lost, is opened again after a wait that doubles from
+250 ms to 2 s, and what it held is sent again in its order, for as long as what is placed on the
+sender sends that edge to that member; a tensor whose edge goes elsewhere now is dropped, and said,
+and its item runs again when the job is placed again. A refusal no word lifts, judged by the
+submission the sender runs, fails the part that made the tensor refused, the one sent after the
+`taken` it names, at its item (`Control::Failed`, below). What the sender holds for that member is
+dropped, rather than sent for ever; a refusal judged by another submission, by a receiver told of
+the sender's later, is sent again. A sender holding 16 tensors, or 64 MiB of them, for one member
+waits before its part makes more; a tensor larger than 64 MiB is held alone. So what a receiver
+holds ahead of its runner is bounded by its senders' outboxes, 16 tensors or 64 MiB from each: a
+channel on which more is sent uncounted than an outbox holds is refused for good. Nothing the item
+at hand needs is held back, however large: two tensors of one item larger together than 64 MiB both
+arrive, in whatever order they are sent. The bound holds across a change of the job's arrangement
+too: a mailbox is one arrangement's, by job, submission and arrangement, and a member told a new
+arrangement closes the old one's, which counts what it kept uncounted and drops it. A runner that
+ends, done, replaced or stopped on its notice, gives what it holds up to 1 s to be taken first. A
+count lost with its channel has a tensor sent again: a result is counted once, and, since within one
+arrangement a runner only goes forward, a tensor for an item its runner passed or took, or one held
+for it already, is counted at once (or with the one held) and dropped. A member told a change late
+loses nothing: what its senders made under the new arrangement is refused until it is told, and sent
+again, and its old runner takes none of it. A runner starts again at the first pending item,
+whatever the one before it reached. Each step it says how long the part took
+(`mag_by::Control::Stepped`).
 
 The coordinator keeps each result by hash in its store and counts it once, by the part that made
 it and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted.

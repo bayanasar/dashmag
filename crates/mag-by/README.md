@@ -87,8 +87,13 @@ the files kept in [`tests/v1`](tests/v1) show:
   since its certificate carries it as one. The pool file and the start file refuse any other.
 - The words of a link between two members, at `WIRE_VERSION` 2: `Open`, which each end says
   once on a channel for one job, and `Tensor`, the value of one edge at one step, whose bytes
-  follow it on the channel. A member's control channel to the coordinator is opened for no job,
-  `CONTROL`, the empty name, which no job may have; on it the member says `Control::Join`, with
+  follow it on the channel; it says the arrangement of its job it was made under, the number the
+  coordinator tells with the job's work (`Work::arrangement`: the place in the ledger of the entry
+  that last changed where the job's parts are), so that a receiver tells one made by a runner the
+  coordinator replaced from one made by the runner now. A receiver that refuses one says how many
+  tensors it took on the channel before it (`Refused::taken`). A member's control channel to the
+  coordinator is opened for no job, `CONTROL`, the empty name, which no job may have; on it the
+  member says `Control::Join`, with
   itself as its start file describes it, its devices' offers and the port it answers other
   members at (none for a member that only dials), when its lease begins, and
   `Control::Leave` when it ends. The coordinator says `Control::Joined` once the join is in its
