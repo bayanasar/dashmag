@@ -41,6 +41,15 @@ const OTHER: Backend = if matches!(BACKEND, Backend::Flex) {
     Backend::Flex
 };
 
+/// The switch that keeps f32 products out of TF32 on the build's backend, `0` keeping them in f32:
+/// MLX's on macOS, and CUDA's (with dash-mag's patch of cubecl-cuda) elsewhere, where Flex and ROCm
+/// read none.
+const TF32_SWITCH: &str = if cfg!(target_os = "macos") {
+    "MLX_ENABLE_TF32"
+} else {
+    "CUBECL_CUDA_TF32"
+};
+
 /// More memory than any device holds: what the backend reports of a card is less.
 const PLENTY: u64 = 1 << 50;
 
@@ -63,8 +72,13 @@ impl Files {
     }
 
     /// The start file of `workstation`, the coordinator of a pool of its own, which lists
-    /// `devices` for it, each an index and a backend. Its path.
+    /// `devices` for it, each an index and a backend, with the tolerance `f32`. Its path.
     fn start(&self, devices: &[(u32, Backend)]) -> PathBuf {
+        self.start_with(devices, &[Tolerance::F32])
+    }
+
+    /// [`Files::start`], each device listed with `tolerances`.
+    fn start_with(&self, devices: &[(u32, Backend)], tolerances: &[Tolerance]) -> PathBuf {
         let authority = Authority::new(1).unwrap();
         let issued = authority.issue("workstation", 1).unwrap();
         let (cert, key) = (self.dir.join("cert.pem"), self.dir.join("cert.key"));
@@ -82,7 +96,7 @@ impl Files {
                 },
                 backend,
                 memory_bytes: PLENTY,
-                tolerances: vec![Tolerance::F32],
+                tolerances: tolerances.to_vec(),
                 dtypes: vec![Dtype::F32],
                 costs: vec![],
             })
@@ -166,8 +180,8 @@ impl Program {
         let mut command = Command::new(env!("CARGO_BIN_EXE_mag-mar"));
         command.env("MAG_START", start);
         match tf32 {
-            Some(value) => command.env("CUBECL_CUDA_TF32", value),
-            None => command.env_remove("CUBECL_CUDA_TF32"),
+            Some(value) => command.env(TF32_SWITCH, value),
+            None => command.env_remove(TF32_SWITCH),
         };
         let mut child = command
             .stdin(Stdio::null())
@@ -361,6 +375,59 @@ fn a_card_that_would_run_f32_products_in_tf32_is_refused_as_it_starts() {
         &files,
         "workstation/0 is refused by its backend: this device would run f32 matmuls in TF32",
     );
+}
+
+/// With TF32 taken as wanted (`1`, on CUDA `CUBECL_CUDA_TF32` and on MLX `MLX_ENABLE_TF32`, whose
+/// default it is), a device that runs f32 products in TF32 and is listed with `f32` or `exact`,
+/// which TF32 does not meet, is refused as it starts, saying the two ways out. On CUDA a card of
+/// compute capability 8.0 or later; on MLX any GPU, as dash-mag cannot tell which have TF32.
+#[cfg(any(feature = "cuda", target_os = "macos"))]
+#[test]
+fn a_device_in_tf32_listed_with_f32_or_exact_is_refused_as_it_starts() {
+    let way_out = if cfg!(target_os = "macos") {
+        "with MLX_ENABLE_TF32=0"
+    } else {
+        "with CUBECL_CUDA_TF32=0, under dash-mag's patch of cubecl-cuda"
+    };
+    for (test, tolerances, named) in [
+        ("tf32-f32", vec![Tolerance::F32], "f32"),
+        (
+            "tf32-exact",
+            vec![Tolerance::Exact, Tolerance::Bf16],
+            "exact",
+        ),
+        (
+            "tf32-both",
+            vec![Tolerance::Exact, Tolerance::Bf16, Tolerance::F32],
+            "exact and f32",
+        ),
+    ] {
+        let files = Files::new(test);
+        let start = files.start_with(&[(0, BACKEND)], &tolerances);
+        Program::start(&start, Some("1")).refuses(
+            &files,
+            &format!(
+                "workstation/0 runs f32 products in TF32, and is listed with {named}, which TF32 \
+                 does not meet: list neither for it, or start the member {way_out}"
+            ),
+        );
+    }
+}
+
+/// Listed with neither `f32` nor `exact`, a device in TF32 is taken, and the member says, as it
+/// starts, that it runs f32 products in TF32; with the switch at `0`, it says nothing of TF32.
+#[cfg(any(feature = "cuda", target_os = "macos"))]
+#[test]
+fn a_device_in_tf32_listed_with_neither_starts_and_says_so() {
+    for (switch, says) in [("1", true), ("0", false)] {
+        let files = Files::new(&format!("tf32-bf16-{switch}"));
+        let start = files.start_with(&[(0, BACKEND)], &[Tolerance::Bf16]);
+        let mut program = Program::start(&start, Some(switch));
+        let line = program.says("runs its units over tensors on ");
+        assert_eq!(line.contains("runs f32 products in TF32"), says, "{line}");
+        program.says("serves the door");
+        assert!(program.terminate().success(), "{:#?}", program.said);
+    }
 }
 
 /// What `mag-mar door ARGS` did, run with `MAG_START` naming `start`: its exit status, and what it

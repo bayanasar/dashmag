@@ -56,10 +56,14 @@ so that the index is the card it runs on of those the process sees, and makes on
 device the backend refuses stops it there, with the backend's reason, and not the first part
 placed on it. On CUDA that is a card that would run f32 products in TF32, and `CUBECL_CUDA_TF32`
 decides: unset, such a card is refused; `0` keeps the products IEEE, as `dash-mag` asks; `1` runs
-them in TF32, which `dash-mag` takes as wanted, so a member whose device is listed with `f32` must
-not be started with it, and nothing checks that yet. On ROCm such a card is refused, no switch
-turning TF32 off; on MLX `MLX_ENABLE_TF32=0` keeps the products IEEE, and nothing checks that it
-is set. Its offer then gives no more memory than the backend reports of
+them in TF32, which `dash-mag` takes as wanted. On ROCm such a card is refused, no switch turning
+TF32 off. On MLX `MLX_ENABLE_TF32=0` keeps the products IEEE; unset or `1`, MLX runs them in TF32
+on a GPU that has the units for it (an Apple M6 does), and `dash-mag` answers as if this one does.
+A device that runs f32 products in TF32 all the same (`dash_mag::f32_products_in_tf32`) is refused
+as it starts if it is listed with `exact` or `f32`, which TF32 does not meet: the program exits 2,
+saying both and the two ways out, to list neither or to start it with the switch at `0`. Listed
+with neither, it starts, and says that it runs f32 products in TF32; what other tolerance such a
+device meets is the host's to list, as every tolerance is. Its offer then gives no more memory than the backend reports of
 the device, `dash_mag::device_memory`: on CUDA and ROCm the card's total memory, as CubeCL reads
 it; on MLX the working set Metal recommends for the GPU; Flex reports none. A listed figure that
 is lower stands, as a host that keeps part of a card for itself lists it. With no device listed,
@@ -548,9 +552,11 @@ inputs other than two; neither of those two made with a weight; and an offer cap
 backend reports, a lower figure kept. And the program as it starts, built for a backend
 (`tests/backend.rs`): on the one device listed for it, saying which, its offer in the coordinator's
 ledger no more than the backend reports; a second device listed, a device of another backend, on
-Flex and MLX an index the backend has not, and on CUDA a card that would run f32 products in TF32
-with `CUBECL_CUDA_TF32` unset, each refused with exit 2 and its reason before it binds an address
-or begins a ledger; with no device listed, none touched, started with `CUBECL_CUDA_TF32` unset
+Flex and MLX an index the backend has not, on CUDA a card that would run f32 products in TF32
+with `CUBECL_CUDA_TF32` unset, and on CUDA and MLX a device in TF32 with the switch at `1` listed
+with `f32` or with `exact`, each refused with exit 2 and its reason before it binds an address or
+begins a ledger; a device in TF32 listed with `bf16` alone started, saying TF32, and with the
+switch at `0` saying nothing of it; with no device listed, none touched, started with `CUBECL_CUDA_TF32` unset
 so that on CUDA a card touched would be refused; and a job of units over tensors handed in at the
 door, `split`, `linear`, `relu`, `linear` and `sum` over five items with their weights, all small
 integers so that every product and sum is exact in `f32`, run on the member's one device to its

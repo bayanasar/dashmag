@@ -458,7 +458,9 @@ unit, but it is some 10^4 times what a run is off by, and does not catch a loss 
 as TF32's at these sizes. What keeps TF32 out is how each member is started. On CUDA,
 `CUBECL_CUDA_TF32` decides: unset, a member refuses to start on a card that would run f32 products
 in TF32; `0` keeps them IEEE, as the recipe starts the workstation; `1` runs them in TF32, which
-`dash-mag` takes as wanted, so a member whose card is listed with `f32`, as here, must not be
-started with it, and nothing checks that yet. On ROCm a member refuses such a card, no switch
-turning TF32 off. On the laptop the recipe sets `MLX_ENABLE_TF32=0`, as `dash-mag` asks, and
-nothing checks that it is set.
+`dash-mag` takes as wanted, and a member whose card is listed with `f32`, as here, or `exact`
+then refuses to start, saying so. On ROCm a member refuses such a card, no switch turning TF32
+off. On the laptop the recipe sets `MLX_ENABLE_TF32=0`, as `dash-mag` asks: unset or `1`, MLX runs
+f32 products in TF32 on a GPU that has the units for it, an Apple M6 among them, and a member
+listed with `f32` refuses to start there too. A host that wants TF32 lists `bf16` alone for the
+device, and the member says as it starts that it runs f32 products in TF32.

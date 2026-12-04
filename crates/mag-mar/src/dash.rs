@@ -9,7 +9,7 @@
 //! units](crate::unit).
 
 use dash_mag::{DType, Tensor};
-use mag_by::{Backend, Dtype, Offer};
+use mag_by::{Backend, Dtype, Offer, Tolerance};
 
 use crate::member::DeviceError;
 
@@ -46,10 +46,12 @@ pub(crate) fn register(registry: &mut Registry) {
 /// It chooses the device by its index (`dash_mag::use_device`) before anything touches it, and
 /// makes one tensor on it, so that a device the backend refuses (an index Flex or MLX has not,
 /// on CUDA a card that would run f32 products in TF32 with `CUBECL_CUDA_TF32` unset) stops the
-/// member as it starts, with the backend's reason, and not the first part placed there. With
-/// `CUBECL_CUDA_TF32=1` CUDA accepts TF32, and nothing here refuses it. The offer then offers no
-/// more memory than the backend reports of the device ([`capped`]). With no device listed, none is
-/// touched.
+/// member as it starts, with the backend's reason, and not the first part placed there. A device
+/// that runs f32 products in TF32 all the same (on CUDA with `CUBECL_CUDA_TF32=1`, on MLX unless
+/// `MLX_ENABLE_TF32=0`; `dash_mag::f32_products_in_tf32`) is refused if it is listed with `exact`
+/// or `f32`, which TF32 does not meet, and taken with any other tolerance, the host's to list. The
+/// offer then offers no more memory than the backend reports of the device ([`capped`]). With no
+/// device listed, none is touched.
 pub(crate) fn take(listed: Vec<Offer>) -> Result<Vec<Offer>, DeviceError> {
     let offer = match listed.as_slice() {
         [] => return Ok(listed),
@@ -75,6 +77,18 @@ pub(crate) fn take(listed: Vec<Offer>) -> Result<Vec<Offer>, DeviceError> {
     let index = usize::try_from(offer.device.index).expect("a u32 fits in a usize");
     dash_mag::use_device(index).map_err(refused)?;
     Tensor::from_bytes(&[0; 4], &[1], DType::F32).map_err(refused)?;
+    if dash_mag::f32_products_in_tf32() {
+        let unmet: Vec<Tolerance> = (offer.tolerances.iter().copied())
+            .filter(|t| matches!(t, Tolerance::Exact | Tolerance::F32))
+            .collect();
+        if !unmet.is_empty() {
+            return Err(DeviceError::Tf32 {
+                device: offer.device.clone(),
+                tolerances: unmet,
+                build: BACKEND,
+            });
+        }
+    }
     Ok(capped(listed, dash_mag::device_memory()))
 }
 

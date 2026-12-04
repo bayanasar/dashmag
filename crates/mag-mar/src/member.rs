@@ -67,7 +67,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mag_by::{Backend, CONTROL, Control, DeviceId, Offer, Start, StartFileError};
+use mag_by::{Backend, CONTROL, Control, DeviceId, Offer, Start, StartFileError, Tolerance};
 
 use crate::{Channel, Credentials, Link, LinkError, Receiver, Sender, TlsChannel, TlsLink};
 use crate::{TlsReceiver, TlsSender};
@@ -172,6 +172,23 @@ pub enum DeviceError {
     /// The backend refused the device, choosing it or making a tensor on it: the device, and the
     /// backend's reason.
     Refused { device: DeviceId, why: String },
+    /// The device runs f32 products in TF32, and is listed with tolerances TF32 does not meet,
+    /// `exact` or `f32`: the device, those tolerances, and the build's backend.
+    Tf32 {
+        device: DeviceId,
+        tolerances: Vec<Tolerance>,
+        build: Backend,
+    },
+}
+
+/// A tolerance's name, as the pool file writes it.
+fn tolerance_name(tolerance: Tolerance) -> &'static str {
+    match tolerance {
+        Tolerance::Exact => "exact",
+        Tolerance::F32 => "f32",
+        Tolerance::Bf16 => "bf16",
+        Tolerance::Int8 => "int8",
+    }
 }
 
 /// A backend's name, as the pool file writes it.
@@ -214,6 +231,23 @@ impl fmt::Display for DeviceError {
             ),
             DeviceError::Refused { device, why } => {
                 write!(f, "{device} is refused by its backend: {why}")
+            }
+            DeviceError::Tf32 {
+                device,
+                tolerances,
+                build,
+            } => {
+                let names: Vec<&str> = tolerances.iter().map(|&t| tolerance_name(t)).collect();
+                write!(
+                    f,
+                    "{device} runs f32 products in TF32, and is listed with {}, which TF32 does \
+                     not meet: list neither for it, or start the member {}",
+                    names.join(" and "),
+                    match build {
+                        Backend::Mlx => "with MLX_ENABLE_TF32=0",
+                        _ => "with CUBECL_CUDA_TF32=0, under dash-mag's patch of cubecl-cuda",
+                    }
+                )
             }
         }
     }
@@ -588,12 +622,17 @@ pub fn run(start: &Start, mut offers: Vec<Offer>, notice: Notice) -> Result<Ende
         Some(offer) => say(
             &name,
             format_args!(
-                "runs its units over tensors on {}, its device {}, which reports {}",
+                "runs its units over tensors on {}, its device {}, which reports {}{}",
                 dash_mag::describe(),
                 offer.device,
                 match dash_mag::device_memory() {
                     Some(bytes) => format!("{bytes} bytes"),
                     None => "no memory of its own".into(),
+                },
+                if dash_mag::f32_products_in_tf32() {
+                    ", and runs f32 products in TF32"
+                } else {
+                    ""
                 }
             ),
         ),
