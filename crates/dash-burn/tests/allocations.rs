@@ -7,7 +7,9 @@
 //! the count is the same in every frame from the first, that the session adds nothing to what
 //! the model's own forward pass allocates, and, on x86-64, that the count is the one
 //! `crates/dash-burn/README.md` gives. MobileNetV3-Small at 224 x 224 is held the same way in a
-//! release build, where it runs in well under a second.
+//! release build, where it runs in well under a second. And the model goes with the session: by
+//! the time dropping the session returns, the model's thread has freed at least the bytes of the
+//! model's weights.
 //!
 //! Threads: with two, each thread the session starts runs the caller's hook, at bind and never
 //! in a frame; the process (on Linux) has exactly those threads more; from the first frame after
@@ -47,6 +49,9 @@ static BYTES: AtomicU64 = AtomicU64::new(0);
 static ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// Allocations on the caller's thread.
 static ON_CALLER: AtomicU64 = AtomicU64::new(0);
+/// Bytes freed on the session's threads, counted while `FREEING` is set.
+static FREEING: AtomicBool = AtomicBool::new(false);
+static FREED: AtomicU64 = AtomicU64::new(0);
 
 struct Counting;
 
@@ -80,6 +85,9 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.realloc(ptr, layout, new_size) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        if FREEING.load(Ordering::Relaxed) && ROLE.try_with(Cell::get) == Ok(SESSION) {
+            FREED.fetch_add(layout.size() as u64, Ordering::Relaxed);
+        }
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -99,6 +107,21 @@ fn counted(f: impl FnOnce()) -> (u64, u64, u64, u64) {
     let [a, b, elsewhere, caller] =
         [&ALLOCATIONS, &BYTES, &ELSEWHERE, &ON_CALLER].map(|c| c.load(Ordering::SeqCst));
     (a, b, elsewhere, caller)
+}
+
+/// Bytes freed on the session's threads while `f` runs.
+fn freed_on_session(f: impl FnOnce()) -> u64 {
+    FREED.store(0, Ordering::SeqCst);
+    FREEING.store(true, Ordering::SeqCst);
+    f();
+    FREEING.store(false, Ordering::SeqCst);
+    FREED.load(Ordering::SeqCst)
+}
+
+/// The bytes of values a safetensors file holds: all of it but its length and header.
+fn values_of(safetensors: &[u8]) -> u64 {
+    let header = u64::from_le_bytes(safetensors[..8].try_into().unwrap());
+    safetensors.len() as u64 - 8 - header
 }
 
 /// The threads of this process, where the system says (Linux).
@@ -237,7 +260,18 @@ fn holds(name: &str, heads: &[usize], shape: &[usize], documented: u64) -> (u64,
         counts.iter().all(|&c| c == first),
         "{name}: every frame allocates the same: {counts:?}"
     );
-    drop(s);
+    // The model goes with the session: dropping it stops the model's thread and waits for it, so
+    // the model's thread has freed the weights before `drop` returns.
+    let freed = freed_on_session(|| drop(s));
+    let weights = values_of(&bytes);
+    println!(
+        "{name}: {freed} bytes freed on the model's thread in the drop, the weights {weights}"
+    );
+    assert!(
+        freed >= weights,
+        "{name}: {freed} bytes freed on the model's thread before the session's drop returned, \
+         short of the weights' {weights}"
+    );
     let alone = model_alone(&spec, &bytes, shape, &x, 20);
     assert_eq!(
         first, alone,
