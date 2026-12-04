@@ -86,6 +86,8 @@ pub(crate) enum Init {
     Ones,
     /// Batch norm's shift and running mean.
     Zeros,
+    /// Every value this one: PReLU's slopes, 0.25 in torch.
+    Full(f64),
 }
 
 /// Where a model's tensors come from as it is built: a file, or a generator.
@@ -112,6 +114,7 @@ impl Source for Draw<'_> {
             }
             Init::Ones => Tensor::ones(shape, DType::F32),
             Init::Zeros => Tensor::zeros(shape, DType::F32),
+            Init::Full(value) => Tensor::full(shape, value, DType::F32),
         }
     }
 }
