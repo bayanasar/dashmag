@@ -152,7 +152,7 @@ impl std::error::Error for AskError {}
 const STAGED: &str = ".new/s";
 
 /// The longest door path, in bytes as written, that the coordinator serves: the longest path a
-/// socket's address holds on this platform, less [`STAGED`], since the socket is bound there
+/// socket's address holds on this platform, less `STAGED`, since the socket is bound there
 /// first. 101 on Linux and 97 on macOS. A relative path counts its own bytes: the address holds it
 /// as written, and the directory it is taken from is not in it.
 #[cfg(unix)]
@@ -379,8 +379,8 @@ mod unix {
     }
 
     /// Asks the coordinator at the door at `path`, and returns its answer. Fails at once when no
-    /// coordinator answers there, and waits at most [`ANSWER_WAIT`] for the answer, beyond the
-    /// deadline of a take-back.
+    /// coordinator answers there, and waits at most [`ANSWER_WAIT`](super::ANSWER_WAIT) for the
+    /// answer, beyond the deadline of a take-back.
     pub fn ask(path: &str, request: &DoorRequest) -> Result<DoorAnswer, AskError> {
         let mut stream = UnixStream::connect(path).map_err(AskError::NoCoordinator)?;
         let mut line = serde_json::to_vec(request).expect("a request always serialises");

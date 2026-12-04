@@ -10,7 +10,7 @@
 //! ([`Placed::may_open`]): a channel for a job not placed here, from a member that holds none of
 //! its parts, or on another certificate of that member, is refused, whatever the dialling end says.
 //!
-//! On a channel taken ([`answer`]) the member that opened it asks for blobs this member holds for
+//! On a channel taken (`answer`) the member that opened it asks for blobs this member holds for
 //! it, each given only as [`Placed::may_give`] allows, or sends what an edge of the job carries to
 //! a part placed here, or a result to the coordinator, each taken only as [`Placed::may_receive`]
 //! allows. A thread of the channel's own says how many tensors taken it has counted
@@ -20,7 +20,7 @@
 //! Whatever is not allowed is refused: the member says why before it closes the channel
 //! (`mag_by::Refused`), and whether a word from the coordinator could lift it ([`NotReceived`]).
 //! The dialling end sends again what was not counted, unless no word lifts the refusal: then its
-//! part fails ([`crate::outbox`]).
+//! part fails (the `outbox` module).
 //!
 //! A member sends what an edge carries only to a member announced at the edge's level or above
 //! ([`Placed::may_send`]), as a holder gives a blob only to a reader announced at the blob's: both

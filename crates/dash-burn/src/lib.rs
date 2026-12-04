@@ -1,7 +1,7 @@
 //! `dash-burn` — the [`Runtime`] for models that are code.
 //!
 //! Every other backend is handed a graph (an ONNX file, a compiled module, a vendor engine) and
-//! runs it. This one is handed weights: the artifact's [`ArtifactMeta::model`] names an
+//! runs it. This one is handed weights: the artifact's [`dash_core::ArtifactMeta::model`] names an
 //! architecture compiled into this binary (`dash-models`), the runtime builds it from the
 //! safetensors, and runs it — the same type a trainer steps, over dash-mag's tensor. A model it
 //! does not have is refused through [`Capability::admits`], so [`dash_core::Registry::explain`] can

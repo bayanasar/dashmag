@@ -5,8 +5,8 @@
 //! machines, as safetensors in torch's names and layouts (NCHW activations, OIHW convolution
 //! weights, linear weights `[out, in]`), the file a torch `state_dict` saved to safetensors is.
 //! The same type is trained and run, so there is no exported format to prove equal to the model it
-//! came from. A published PyTorch checkpoint is read directly, with no model built ([`pytorch`],
-//! with the `pytorch` feature).
+//! came from. A published PyTorch checkpoint is read directly, with no model built (the
+//! `pytorch` module, with the `pytorch` feature).
 //!
 //! Loading is strict: every tensor the architecture names must be in the file with its shape, and
 //! every tensor in the file must be one it names, but for torch's `num_batches_tracked` counters.
