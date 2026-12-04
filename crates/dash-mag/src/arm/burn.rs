@@ -573,6 +573,19 @@ impl Arm for Burn {
         }
     }
 
+    /// CubeCL's answer on CUDA and ROCm, read through a client on the card, so that asking fixes
+    /// the device as the first array does; Flex runs every f32 product in f32.
+    fn f32_products_in_tf32() -> bool {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        {
+            dash_ops::f32_products_in_tf32(device())
+        }
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        {
+            false
+        }
+    }
+
     /// CUDA's and ROCm's devices by their index among those the process sees
     /// (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex has one, 0. An index past the cards
     /// there are fails when the first array is made, as Burn fails it.

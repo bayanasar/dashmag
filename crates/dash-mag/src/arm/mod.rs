@@ -163,6 +163,10 @@ pub(crate) trait Arm {
     fn device_memory() -> Option<u64> {
         None
     }
+    /// Whether the device runs f32 products in TF32; by default it does not.
+    fn f32_products_in_tf32() -> bool {
+        false
+    }
     /// How much the side may keep cached for reuse, where it has such a limit.
     fn set_cache_limit(_: usize) {}
 

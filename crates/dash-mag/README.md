@@ -75,6 +75,12 @@ and ROCm the card's total memory, as CubeCL reads it, not what other processes l
 MLX the working set Metal recommends for the GPU; on Flex none, its memory being the host's. On CUDA
 and ROCm it reads the figure through a client on the card, so asking fixes the device as the first
 tensor does: device 0 if none was chosen, and another refused after.
+`dash_mag::f32_products_in_tf32()` says whether the device runs f32 products in TF32, for a caller
+that holds results to f32's bounds: on CUDA and ROCm what the matmul kernels ask the card, which
+with `CUBECL_CUDA_TF32` unset means every tensor is refused, and with `1` that TF32 is taken; on
+MLX what `MLX_ENABLE_TF32` says, read as MLX reads it, since MLX runs them in TF32 on a GPU that
+has the units for it (an Apple M6 does) unless the variable is 0, and mlx-c does not say which
+GPUs have them; on Flex no. On CUDA and ROCm asking fixes the device too.
 
 ## On MLX
 

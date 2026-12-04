@@ -296,6 +296,16 @@ impl Arm for Mlx {
         let _ = memory::reset_peak_memory();
     }
 
+    /// What MLX's switch says, `MLX_ENABLE_TF32` read as MLX reads it ([`switched_on`]): MLX runs
+    /// f32 matrix products in TF32 on a GPU that has the units for it unless the variable is 0,
+    /// and mlx-c does not say whether this GPU has them, so with the switch on the answer is yes.
+    /// MLX reads the variable once a process, so this reads it once too, at the first asking: a
+    /// variable changed after that changes neither.
+    fn f32_products_in_tf32() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| switched_on(std::env::var_os("MLX_ENABLE_TF32").as_deref()))
+    }
+
     /// Metal's recommended working set for the GPU: of a machine's unified memory, what Metal
     /// says the GPU can hold without its performance suffering.
     fn device_memory() -> Option<u64> {
@@ -692,5 +702,41 @@ impl Arm for Mlx {
             dash_mlx::quantized::quantized_linear
         };
         Ok(linear(x, qweight, scales, bias.as_ref())?)
+    }
+}
+
+/// Whether MLX takes a switch of its environment as on: unset, on by default; set, as C's `atoi`
+/// reads it (leading blanks, a sign and the digits after it, anything else 0), on unless that is
+/// 0. MLX reads `MLX_ENABLE_TF32` so (`get_var` in its `utils.h`).
+fn switched_on(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let text = value.to_string_lossy();
+    let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    digits
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .any(|d| d != '0')
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use super::switched_on;
+
+    /// As MLX 0.32.4 took each value of `MLX_ENABLE_TF32` on an Apple M6: a 512 × 512 f32 product
+    /// off f64's by 8.4e-2 with it on, 5.3e-5 with it off.
+    #[test]
+    fn a_switch_is_read_as_mlx_reads_it() {
+        assert!(switched_on(None));
+        for on in ["1", "1x", "2", " 7", "-1", "+3"] {
+            assert!(switched_on(Some(OsStr::new(on))), "{on:?}");
+        }
+        for off in ["0", "false", " 0", "00", "-0", "", "x1"] {
+            assert!(!switched_on(Some(OsStr::new(off))), "{off:?}");
+        }
     }
 }

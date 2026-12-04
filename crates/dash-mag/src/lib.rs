@@ -119,12 +119,28 @@ pub fn device_memory() -> Option<u64> {
     <arm::Selected as arm::Arm>::device_memory()
 }
 
-/// Chooses the device this process runs on, by its index, before the first [`Tensor`] and the
-/// first [`device_memory`]: on CUDA and ROCm, among the cards the process sees
-/// (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex and MLX have one device, 0. Without a
-/// call it is device 0. Choosing again the device in use is nothing; choosing another once a
-/// tensor is made, or on CUDA and ROCm once the memory is asked for, is refused, as is an index
-/// the side has not (on CUDA and ROCm the first tensor fails instead, as Burn fails it).
+/// Whether the device this process runs on runs f32 products, matmuls and convolutions, in TF32,
+/// with 10 bits of mantissa, far past the bounds this crate's results are held to. On CUDA a card
+/// of compute capability 8.0 or later does, unless `CUBECL_CUDA_TF32=0` under this workspace's
+/// patch of cubecl-cuda: with the variable unset such a card refuses every tensor, and with `1`
+/// it takes them and runs them so. On ROCm, what CubeCL says of the card, which refuses every
+/// tensor if it would. On MLX, what `MLX_ENABLE_TF32` says, read as MLX reads it: MLX runs them
+/// in TF32 on a GPU that has the units for it (an Apple M6 does) unless the variable is 0, and
+/// mlx-c does not say which GPUs have them, so unset, the answer is yes; as MLX does, it reads the
+/// variable once a process. Flex runs them in f32.
+///
+/// Asking fixes the device, as [`device_memory`] does: choose the device first.
+pub fn f32_products_in_tf32() -> bool {
+    <arm::Selected as arm::Arm>::f32_products_in_tf32()
+}
+
+/// Chooses the device this process runs on, by its index, before the first [`Tensor`], the first
+/// [`device_memory`] and the first [`f32_products_in_tf32`]: on CUDA and ROCm, among the cards the
+/// process sees (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex and MLX have one device, 0.
+/// Without a call it is device 0. Choosing again the device in use is nothing; choosing another
+/// once a tensor is made, or on CUDA and ROCm once the memory or TF32 is asked about, is refused,
+/// as is an index the side has not (on CUDA and ROCm the first tensor fails instead, as Burn fails
+/// it).
 ///
 /// One process runs on one device: a machine's other cards are other processes, each choosing its
 /// own.
