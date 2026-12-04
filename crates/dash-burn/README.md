@@ -58,6 +58,17 @@ shape returned as a `Vec`, an operand expanded to broadcast), and one in 44 is a
 that dash-mag formats on every call for a refusal it does not make. `tests/allocations.rs` does not
 build for `cuda`, `rocm` or macOS, where nothing has been counted.
 
+Latency: `examples/bound_bench.rs` times one frame through a bound session on the build's device,
+for the table of p50, p99 and the slowest frame at batch 1 on 1, 2 and 4 threads: a dash-models
+architecture with one class head of 1000, its weights drawn from a seed, as a frame's time does not
+depend on them: `cargo run --release -p dash-burn --example bound_bench -- mobilenet_v3_small 224
+--threads 2`, with `--frames` (1000) and `--warmup` (50) beside it. A frame copies a source frame's
+floats into the input's buffer, runs, and reads every output, as dash-tract's example does; it
+measures nothing of a camera, decoding or pre-processing. MobileNetV3-Small is the one architecture
+today; the face models (BlazeFace, Face Mesh) join once they are dash-models architectures, after
+the branch that adds them merges, and until then dash-tract's example times their ONNX exports. No
+figure is recorded yet: the table waits for an idle machine.
+
 Part of [Dashmag](https://github.com/bayanasar/dashmag) — a machine-learning library in Rust
 on Burn. See the repository for the full picture.
 

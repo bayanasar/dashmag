@@ -73,6 +73,17 @@ for work entering a pool from outside it, 1,520 bytes. Under Windows 11 on the s
 `tests/allocations.rs` holds the counts on x86-64, and the bytes to tract's own run,
 MobileNetV3-Small's with `DASH_FIXTURES` set to the directory of `mnv3_legacy.onnx`.
 
+Latency: `examples/bound_bench.rs` times one frame through a bound session, for the table of p50,
+p99 and the slowest frame at batch 1 on 1, 2 and 4 threads: `cargo run --release -p dash-tract
+--example bound_bench -- MODEL.onnx 1x3x224x224 --threads 2`, with `--frames` (1000) and `--warmup`
+(50) beside it. A frame copies a source frame's floats into the input's buffer, runs, and reads
+every output, as an application's loop does once it holds the floats; it measures nothing of a
+camera, decoding or pre-processing. The face models' ONNX exports that `tools/record_face.py` writes
+on the branch that adds them run through it as MobileNetV3-Small's does: BlazeFace's front model at
+`1x3x128x128`, its back model at `1x3x256x256`, Face Mesh at `1x3x192x192`. It prints p50, p99 (the
+990th of 1000 frames sorted), the slowest, the mean, whether the bind warmed the session, and the
+frames over twice p50. No figure is recorded yet: the table waits for an idle machine.
+
 Part of [Dashmag](https://github.com/bayanasar/dashmag) — a machine-learning library in Rust
 on Burn. See the repository for the full picture.
 
