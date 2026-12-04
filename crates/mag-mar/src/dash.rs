@@ -39,7 +39,8 @@ pub(crate) fn register(registry: &mut Registry) {
 
 /// The member's offers, of the devices its start file lists for it (`listed`): at most one, of the
 /// build's backend, the device this process then runs on. `dash-mag` runs one process on one
-/// device, so a machine's second card is a second member; and a device of another backend would
+/// device, so each other device of a machine is a member of its own (its CPU one built with
+/// `flex`, a second card one that sees that card); and a device of another backend would
 /// run its parts on this one, while the pool placed them by that device's tolerances and memory.
 ///
 /// It chooses the device by its index (`dash_mag::use_device`) before anything touches it, and

@@ -192,8 +192,9 @@ impl fmt::Display for DeviceError {
                 write!(
                     f,
                     "{} devices are listed for this member ({}): built for {}, it runs on one \
-                     device, so a machine's second card is a second member, which sees its own \
-                     card by CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES",
+                     device, so each other device of the machine is a member of its own: a CPU \
+                     a member built with flex, a second card a member that sees its own card by \
+                     CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES",
                     devices.len(),
                     names.join(", "),
                     backend_name(*build)

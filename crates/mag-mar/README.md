@@ -47,8 +47,9 @@ output back at every step, and holds no state between items:
 Such a program runs on one device, of its backend, and offers that one: its start file lists at
 most one device for it, of the build's backend. A second device listed, or a device of another
 backend, is refused as it starts, with exit 2 and why. `dash-mag` runs one process on one device,
-so a machine's second card is a second member, a program of its own that sees its card by
-`CUDA_VISIBLE_DEVICES` or `HIP_VISIBLE_DEVICES`; and a device of another backend would run its
+so each other device of a machine is a member of its own: its CPU a program built with `flex`,
+a second card a program that sees its own card by `CUDA_VISIBLE_DEVICES` or
+`HIP_VISIBLE_DEVICES`; and a device of another backend would run its
 parts on this one, while the pool placed them by that device's tolerances and memory. Before
 anything touches the device, the program chooses it by the listed index (`dash_mag::use_device`),
 so that the index is the card it runs on of those the process sees, and makes one tensor on it. A

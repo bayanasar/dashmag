@@ -314,7 +314,9 @@ fn a_second_device_listed_for_the_member_is_refused_as_it_starts() {
         &files,
         &format!(
             "2 devices are listed for this member (workstation/0, workstation/1): built for {}, \
-             it runs on one device, so a machine's second card is a second member",
+             it runs on one device, so each other device of the machine is a member of its own: \
+             a CPU a member built with flex, a second card a member that sees its own card by \
+             CUDA_VISIBLE_DEVICES or HIP_VISIBLE_DEVICES",
             name(BACKEND)
         ),
     );
