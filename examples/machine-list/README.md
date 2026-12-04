@@ -432,17 +432,23 @@ in use rose some 70 MiB while it ran. Shortened, the first three lines from the 
 
 **The bound.** Each result is checked against Python's, worked out in f64 from the same weights
 and items, and against the Flex run's, within a bound worked out for each item from its values
-(`bound` in [`three-machines.py`](three-machines.py)). dash-contract counts
-conv2d's error in roundings: in units of `2^-24` times the sum of the absolute values of its
-terms, a sum of `n` terms computed in f32 in any order, with or without fused multiply-adds, is
-within `n + 1` of them. Counted the same way, an output of `linear` is a sum of `in + 1` terms,
-`in` products and `b`, and `b` is added after the product, one rounding more: within `in + 2`
-roundings, here 66, of the sum of its terms' absolute values, each term's input taken at its
-value plus what it may be off by. An input off by `e` puts an output off by `|W|·e` more; `relu`
-moves no two values further apart; `sum` adds in f64 and rounds once to f32. Python's own
-roundings in f64 are counted in too, so a run is within the bound of Python's result, and two
-runs within twice it of each other. The bounds run from 0.0019 to 0.0026, for results from -0.53
-to 0.64: a worst case, far above what a run does. The largest difference between the two runs,
-2.2e-7, is 4.8e-5 of twice its bound. The bound is
-this recipe's, proposed here: it awaits the designer's ruling, and holds only where no f32
-product runs in TF32.
+(`bound` in [`three-machines.py`](three-machines.py)): the count of each operation's roundings,
+carried through the layers. As dash-conformance holds conv2d, a sum of `n` terms computed in f32
+in any order, with or without fused multiply-adds, is within `γ(n + 1)` times the sum of its
+terms' absolute values, where `γ(k) = k·u / (1 - k·u)` and `u = 2^-24`. An output of `linear` is
+a sum of `in + 1` terms, `in` products and `b`, and `b` is added after the product, one rounding
+more: within `γ(in + 2)`, here `γ(66)`, of the sum of its terms' absolute values, each term's
+input taken at its value plus what it may be off by. An input off by `e` puts an output off by
+`|W|·e` more; `relu` moves no two values further apart; `sum` adds in f64 and rounds once to f32.
+Python's own roundings in f64 are counted in too, so a run is within the bound of Python's
+result, and two runs within twice it of each other; and the bound, computed in f64 itself, is
+multiplied by `1 + 2^-40`, above its own roundings. The bounds run from 0.0019 to 0.0026, for
+results from -0.53 to 0.64. The largest difference between the two runs, 2.2e-7, is 4.8e-5 of
+twice its bound. If dash-contract comes to hold a bound for a matmul, the recipe takes it from
+there.
+
+So the bound catches wrong arithmetic, a transposed `W`, a `b` left out, other weights or another
+unit, but it is some 10^4 times what a run is off by, and does not catch a loss of precision such
+as TF32's at these sizes. The members keep TF32 out: on CUDA a member refuses to start on a card
+that would run f32 products in TF32 (`CUBECL_CUDA_TF32=0` keeps them IEEE), and so on ROCm, where
+no switch turns it off; on the laptop the recipe sets `MLX_ENABLE_TF32=0`, as `dash-mag` asks.

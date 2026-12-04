@@ -40,9 +40,9 @@ SEED = 1
 U32, U64 = 2.0**-24, 2.0**-53
 
 
-def gamma(n, u=U32):
-    """`n` roundings, each at most `u` relative: at most `n u / (1 - n u)` together."""
-    return n * u / (1 - n * u)
+def gamma(k, u=U32):
+    """`k` roundings, each at most `u` relative: together at most `γ(k) = k·u / (1 - k·u)`."""
+    return k * u / (1 - k * u)
 
 
 def f32(v):
@@ -210,20 +210,25 @@ def bound(i, layers):
     Each element `e` below bounds the run's distance from the exact value and the f64
     reference's together, so the run is within `e` of the reference.
 
-    - `linear`: each output is `x·Wᵀ + b`, a sum of `in + 1` terms: `in` products and `b`.
-      Counted as dash-contract counts conv2d's error, in roundings of `2^-24` times the sum of
-      the terms' absolute values, a sum of `n` terms computed in f32 in any order, with or
-      without fused multiply-adds, is within `n + 1` of them; `linear` adds `b` after the
-      product, one rounding more, so `in + 2`. On inputs off by `e`, an output is off by
-      `|W|·e` more, and its terms' absolute values are at most `(|x| + e)·|W|`. The reference
-      rounds each product to f64, then the sum, once: `2^-53` of the products' absolute values
-      and of the sum, more.
+    - `linear`: each output is `x·Wᵀ + b`, a sum of `in + 1` terms: `in` products and `b`. As
+      dash-conformance holds conv2d, a sum of `n` terms computed in f32 in any order, with or
+      without fused multiply-adds, is within `γ(n + 1)` times the sum of the terms' absolute
+      values, `γ(k) = k·u / (1 - k·u)` and `u = 2^-24` ([`gamma`]), for every `k` with
+      `k·u < 1`; `linear` adds `b` after the product, one rounding more, so `γ(in + 2)`. On
+      inputs off by `e`, an output is off by `|W|·e` more, and its terms' absolute values are
+      at most `(|x| + e)·|W|`. The reference rounds each product to f64, then the sum, once:
+      `2^-53` of the products' absolute values and of the sum, more.
     - `relu` moves no two values further apart, and is exact in both.
-    - `sum` adds in f64, `n - 1` roundings of `2^-53` of the values' absolute values, and rounds
-      once to f32: `2^-24` of the sum, or `2^-149` below the normal range. The reference's sum
-      is correctly rounded: `2^-53` of it.
+    - `sum` adds in f64, within `γ(n - 1)` at `u = 2^-53` of the values' absolute values, and
+      rounds once to f32: `2^-24` of the sum, or `2^-149` below the normal range. The
+      reference's sum is correctly rounded: `2^-53` of it.
 
-    The bound is computed in f64, its own roundings some `10^-13` of it.
+    The bound is itself computed in f64, and its own roundings, some `10^-13` of it, are covered
+    by multiplying it by `1 + 2^-40`.
+
+    It catches wrong arithmetic: a transposed `W`, a `b` left out, other weights or another unit.
+    It is some `10^4` times what a run is off by, so it does not catch a loss of precision such
+    as TF32's at these sizes: the members keep TF32 out, not the bound.
     """
     half = ELEMENTS // 2
     x = item(i)
@@ -246,7 +251,7 @@ def bound(i, layers):
     es = [e for _, r in rows for e in r]
     s = math.fsum(ys)
     added = sum(es) + gamma(len(ys) - 1, U64) * sum(abs(y) + e for y, e in zip(ys, es))
-    return s, added + U32 * (abs(s) + added) + 2.0**-149 + U64 * abs(s)
+    return s, (added + U32 * (abs(s) + added) + 2.0**-149 + U64 * abs(s)) * (1 + 2.0**-40)
 
 
 def results(dir, job, part, items):
