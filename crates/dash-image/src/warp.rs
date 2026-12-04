@@ -7,8 +7,9 @@
 //! same pixels, so both take them from here.
 //!
 //! The warp is OpenCV 4's `cv2.warpPerspective(src, m, (width, height), flags=INTER_LINEAR,
-//! borderMode=BORDER_CONSTANT, borderValue=border)` byte for byte, as OpenCV 4.13 computes it on
-//! x86-64:
+//! borderMode=BORDER_CONSTANT, borderValue=border)` byte for byte, as OpenCV 4.14.0 computes it on
+//! x86-64 (the version `tests/warp.rs` holds it to; the arithmetic below was read from 4.13's and
+//! 4.14's source, which compute this warp alike):
 //!
 //! - the matrix inverted as `cv::invert` inverts a 3x3 in float64, its cofactors times the
 //!   reciprocal of its determinant (or taken as it is, given as the output-to-source map, as

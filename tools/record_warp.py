@@ -25,9 +25,10 @@ writes into crates/dash-image/tests/fixtures/warp/:
                               row-major
     opencv<N>.json            the OpenCV version that wrote them
 
-OpenCV 4 (4.13 here) blends at 1/32 of a pixel in 15-bit fixed point; OpenCV 5 (5.1) at the
-position computed in float32 and in float32 arithmetic. dash-image follows the first;
-`tests/warp.rs` says how near it is to the second.
+OpenCV 4 (recorded under 4.14.0) blends at 1/32 of a pixel in 15-bit fixed point; OpenCV 5
+(5.1.0) at the position computed in float32 and in float32 arithmetic. dash-image follows the
+first, read from OpenCV 4.13's and 4.14's source, which compute this warp alike; `tests/warp.rs`
+says how near it is to the second.
 
 The source and the matrices are made here from fixed numbers and a fixed seed, so a rerun
 writes the same `source_128x96.u8` and `cases.json`; the script refuses to overwrite them with
