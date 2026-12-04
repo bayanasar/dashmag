@@ -690,15 +690,18 @@ pub(crate) fn answer(
                 return;
             }
             // Everything it refuses a channel on is what is placed on it: told otherwise, it
-            // takes it. Said on a thread of its own, so that no peer holds the next channel.
-            thread::spawn(move || {
-                let refused = Refused {
-                    reason: why.to_string(),
-                    until_told: true,
-                    submission,
-                };
-                refuse(channel, &refused);
-            });
+            // takes it. Said as the channel is dropped, with nothing read after it and no thread
+            // held for it: a word few bytes long goes into a socket nothing was written to. Lost
+            // with the channel, as when what the sender wrote meanwhile is left unread, it is
+            // what the sender takes it as anyway, a channel ended to be opened again.
+            let refused = Refused {
+                reason: why.to_string(),
+                until_told: true,
+                submission,
+            };
+            let mut channel = channel;
+            let _ = channel.send_word(&refused);
+            let _ = channel.close();
         }
     }
 }
@@ -854,13 +857,17 @@ fn serve_channel(
 /// channel closed with what was sent on it unread is reset, and the refusal can be lost with it.
 const LINGER: Duration = Duration::from_secs(2);
 
-/// Says `refused` on `channel` and closes its way of it; then reads and drops what the other end
-/// still sends, the body of the tensor refused first, until it closes the channel, and stops at
-/// the next word after [`LINGER`]. A channel open and quiet holds it as one served does.
+/// Says `refused` on `channel`, a channel taken, and closes its way of it; then reads and drops
+/// what the other end still sends, the body of the tensor refused first, until it closes the
+/// channel, for no longer than [`LINGER`] at the next word, and no read waiting longer than
+/// [`LINGER`]. A sender that trickles a body holds it longer, as it would hold the channel served.
 fn refuse(channel: TlsChannel, refused: &Refused) {
     let (mut sending, mut receiving): (_, TlsReceiver) = channel.split();
     let _ = sending.send_word(refused);
     let _ = sending.close();
+    if receiving.wait_at_most(LINGER).is_err() {
+        return;
+    }
     let until = Instant::now() + LINGER;
     while receiving.drop_body().is_ok() && Instant::now() < until {
         if receiving.recv().is_err() {

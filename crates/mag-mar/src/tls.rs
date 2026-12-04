@@ -1306,6 +1306,13 @@ impl TlsReceiver {
         }
         Ok(())
     }
+
+    /// Bounds each read on the channel from now on to `limit`: one that waits longer fails. For a
+    /// channel this end has done with but still reads, which no limit on silence may bound
+    /// ([`TlsLink::with_silence`]).
+    pub(crate) fn wait_at_most(&self, limit: Duration) -> io::Result<()> {
+        self.inbound.tcp.set_read_timeout(Some(limit))
+    }
 }
 
 /// How much of a body [`TlsReceiver::drop_body`] reads at a time.
@@ -1485,6 +1492,21 @@ mod tests {
         // Nothing left of a body: nothing read.
         receiving.drop_body().unwrap();
         drop(writing.join().unwrap());
+    }
+
+    #[test]
+    fn a_read_bounded_by_wait_at_most_fails_once_nothing_has_come_for_that_long() {
+        // The other end open and quiet: without the bound, the read would wait for ever.
+        let (answered, _dialled) = ends(|link| link);
+        let (_, mut receiving) = answered.split();
+        receiving.wait_at_most(Duration::from_millis(100)).unwrap();
+        let started = Instant::now();
+        assert!(receiving.recv().is_err());
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(100) && took < Duration::from_secs(5),
+            "{took:?}"
+        );
     }
 
     #[test]

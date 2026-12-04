@@ -46,9 +46,10 @@ pub(crate) const WINDOW: usize = 16;
 /// a member's memory where a socket held a few MiB. A tensor larger than this is held alone.
 pub(crate) const WINDOW_BYTES: usize = 64 << 20;
 
-/// How long a runner that ends waits for its outboxes to have what they hold taken: long enough
-/// for a receiver that answers to count the last of it, short enough that a receiver gone does
-/// not hold a member's notice or a runner replaced for long.
+/// How long a runner that ends waits for its outboxes to have what they hold taken, and their
+/// channels closed ([`close_all`]): long enough for a receiver that answers to count the last of
+/// it, short enough that a receiver gone does not hold a member's notice or a runner replaced for
+/// long.
 pub(crate) const FLUSH: Duration = Duration::from_secs(1);
 
 /// A tensor handed to an outbox: what the edge `edge` carries, and its bytes.
@@ -78,6 +79,8 @@ struct State {
     refused: Option<String>,
     /// The part that made what it held failed: it holds nothing, and is handed nothing more.
     failed: bool,
+    /// Its thread has ended: all it was handed taken or dropped, and its channel closed.
+    closed: bool,
 }
 
 impl State {
@@ -173,17 +176,20 @@ impl Outbox {
     }
 }
 
-impl Outbox {
-    /// Waits until all it was handed is taken or dropped, or until `until`.
-    pub(crate) fn flush(&self, until: Instant) {
-        let mut state = self.shared.lock();
-        while !(state.unsent.is_empty() && state.held.is_empty()) {
+/// Hands each of `outboxes` nothing more, and waits until each has had all it was handed taken or
+/// dropped and has closed its channel, or until `until`: so that the receiver finds the channel
+/// closed, not cut by the sender's process ending. One not done by then goes on.
+pub(crate) fn close_all(outboxes: impl IntoIterator<Item = Outbox>, until: Instant) {
+    // Each dropped as it is taken, so that all of them finish at once.
+    let all: Vec<Arc<Shared>> = outboxes.into_iter().map(|o| o.shared.clone()).collect();
+    for shared in all {
+        let mut state = shared.lock();
+        while !state.closed {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return;
             }
-            state = self
-                .shared
+            state = shared
                 .changed
                 .wait_timeout(state, left.min(LOOK))
                 .unwrap_or_else(|e| e.into_inner())
@@ -283,6 +289,8 @@ fn keep(
                 if let Some(sender) = sender {
                     let _ = sender.close();
                 }
+                shared.lock().closed = true;
+                shared.changed.notify_all();
                 return;
             }
             let _ = shared.changed.wait_timeout(state, LOOK);

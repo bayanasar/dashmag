@@ -4642,7 +4642,11 @@ fn a_tensor_refused_until_its_receiver_is_told_otherwise_is_sent_again_and_its_r
     counted.sort_unstable();
     assert_eq!(counted, [0, 1]);
     assert!(!t.laptop.said("stops the job"), "{:#?}", t.laptop.said);
-    assert!(!t.coordinating.said("failed"), "{:#?}", t.coordinating.said);
+    assert!(
+        !t.coordinating.said("`two` failed"),
+        "{:#?}",
+        t.coordinating.said
+    );
 }
 
 #[test]

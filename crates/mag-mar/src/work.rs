@@ -31,7 +31,7 @@ use mag_by::{Control, Dtype, Graph, Peer, Place, Tensor, Work};
 
 use crate::TlsLink;
 use crate::member::say;
-use crate::outbox::{FLUSH, Outbox};
+use crate::outbox::{FLUSH, Outbox, close_all};
 use crate::placed::{Arrived, Deliver, Placed, to_name};
 use crate::store::Store;
 use crate::unit::{HostTensor, Registry, Unit, Value, Weight};
@@ -607,18 +607,19 @@ pub(crate) fn fail(
 }
 
 /// A runner's outboxes, by the member each sends to. Dropped, however the runner ends, it waits
-/// until each has had what it holds taken or dropped, for at most [`FLUSH`]: so that a member
-/// stopped on its notice, or giving a device back, has had what its last steps made taken before
-/// it says it leaves or gave it back, where it can be. An outbox not emptied by then goes on.
+/// until each has had what it holds taken or dropped and has closed its channel, for at most
+/// [`FLUSH`] ([`close_all`]): so that a member stopped on its notice, or giving a device back, has
+/// had what its last steps made taken before it says it leaves or gave it back, where it can be.
+/// An outbox not emptied by then goes on.
 #[derive(Default)]
 struct Outboxes(BTreeMap<String, Outbox>);
 
 impl Drop for Outboxes {
     fn drop(&mut self) {
-        let until = Instant::now() + FLUSH;
-        for outbox in self.0.values() {
-            outbox.flush(until);
-        }
+        close_all(
+            std::mem::take(&mut self.0).into_values(),
+            Instant::now() + FLUSH,
+        );
     }
 }
 
