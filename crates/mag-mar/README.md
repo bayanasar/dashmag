@@ -549,11 +549,14 @@ backend reports, a lower figure kept. And the program as it starts, built for a 
 ledger no more than the backend reports; a second device listed, a device of another backend, on
 Flex and MLX an index the backend has not, and on CUDA a card that would run f32 products in TF32
 with `CUBECL_CUDA_TF32` unset, each refused with exit 2 and its reason before it binds an address
-or begins a ledger; and with no device listed, none touched. Of 27 mutants planted by hand, 17 on
-the three units' arithmetic and checks, `dash-mag`'s `relu` among them, and 10 on the cap and the
-start, all 27 failed one of these tests: 25 on Flex, and on CUDA the two Flex cannot see, the
-start making no tensor and the offer left uncapped, since CUDA refuses a card that would run in
-TF32 with the switch unset and reports the card's memory. The store: the
+or begins a ledger; and with no device listed, none touched, started with `CUBECL_CUDA_TF32` unset
+so that on CUDA a card touched would be refused. Of 27 mutants planted by hand, 17 on the three
+units' arithmetic and checks, `dash-mag`'s `relu` among them, and 10 on the cap and the start, all
+27 failed one of these tests: 25 on Flex, and on CUDA the two Flex cannot see, the start making no
+tensor and the offer left uncapped, since CUDA refuses a card that would run in TF32 with the
+switch unset and reports the card's memory. Two more on the start pass every test on Flex: a
+tensor made with no device listed, which Flex cannot refuse, and the start's tensor made before
+the device is chosen, which only a machine with two cards can show. The store: the
 SHA-256 of `abc` and of nothing as FIPS 180-2 gives them; a blob of three chunks and 17 bytes kept,
 found by its hash and read back, kept again as it was, and kept from a file; too few bytes, too many
 and other bytes refused, each leaving no file; and hashes of seven other forms (no prefix,

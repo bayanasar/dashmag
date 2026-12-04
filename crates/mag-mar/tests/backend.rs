@@ -331,11 +331,13 @@ fn a_card_that_would_run_f32_products_in_tf32_is_refused_as_it_starts() {
     );
 }
 
-/// A member with no device listed for it touches none, and says so.
+/// A member with no device listed for it touches none, and says so. It starts with
+/// `CUBECL_CUDA_TF32` unset, so that on a CUDA card that would run f32 products in TF32 a device
+/// touched anyway is refused and the member exits.
 #[test]
 fn a_member_with_no_device_listed_runs_no_unit_over_tensors() {
     let files = Files::new("none");
-    let mut program = Program::start(&files.start(&[]), Some("0"));
+    let mut program = Program::start(&files.start(&[]), None);
     program.says("offers no device, so runs no unit over tensors");
     program.says("serves the door");
     assert!(program.terminate().success(), "{:#?}", program.said);
