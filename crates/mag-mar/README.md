@@ -1,18 +1,16 @@
 # mag-mar
 
-The program every member of a mag pool is to run. So far it is the link between members, and
-the program's skeleton: it reads `MAG_START`, joins the pool at the coordinator, and gives its
-devices back on SIGTERM within its time; when its coordinator stops, it runs on and joins again
-once one answers. On the member that coordinates, it takes the members' joins and leaves into the
-pool and writes the pool's ledger, takes up the ledger of a coordinator that stopped, and serves
-the door, where a command run on its machine submits a job, ends one, asks the pool's status,
-writes a job's results out, or takes a device back by need, which the member holding it is told
-to give back. It carries the units a part runs, by
-name and version: `split` and `sum`, built in, and built for a backend, `linear`, `relu` and `add`
-over `dash-mag` besides. It runs the parts placed on each member, one item
-at a time, what an edge carries crossing between members on the job's channel, and the
-coordinator counts each result once; a job with every result in ends by itself, and one a part
-of which fails ends as failed, saying why.
+The program every member of a mag pool runs. It reads `MAG_START`, joins the pool at the
+coordinator, and gives its devices back on SIGTERM within its time; when its coordinator stops, it
+runs on and joins again once one answers. On the member that coordinates, it takes the members'
+joins and leaves into the pool and writes the pool's ledger, takes up the ledger of a coordinator
+that stopped, and serves the door, where a command run on its machine submits a job, ends one, asks
+the pool's status, writes a job's results out, or takes a device back by need, which the member
+holding it is told to give back. It carries the units a part runs, by name and version: `split` and
+`sum`, built in, and built for a backend, `linear`, `relu` and `add` over `dash-mag` besides. It
+runs the parts placed on each member, one item at a time, what an edge carries crossing between
+members on the job's channel, and the coordinator counts each result once; a job with every result
+in ends by itself, and one a part of which fails ends as failed, saying why.
 
 ## The units it carries
 
@@ -711,6 +709,4 @@ sending (2026-11-25, three runs).
 - A member other than the coordinator holding blobs for others: the coordinator holds all the
   data handed in, and is the only holder.
 - Copies of a part sharing a job's items: one copy, the first, works through them all.
-- Which units a member carries, as part of its offer, so that a part is placed only where its unit
-  is carried.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.

@@ -8,9 +8,10 @@ they are meant to do for Rust what PyTorch does for Python.
 
 Dashmag is two families of crates. dash is the operations, the same on every platform: the
 `dash-` crates are the library, on the hardware of one machine. mag is the pathway from one
-algorithm to whatever devices are there, on every platform: the `mag-` crates, just begun, are to
-make one pool of the machines a person has and place work across them. Three crates make it
-([below](#mag-one-pool-from-the-machines-you-have)). dash + mag = Dashmag.
+algorithm to whatever devices are there, on every platform: the `mag-` crates, young, make one
+pool of the machines a person has and run work across them, so far small jobs of the units built
+into its program. Three crates make it ([below](#mag-one-pool-from-the-machines-you-have)).
+dash + mag = Dashmag.
 
 The compute layer is the operations Burn does not have, in forward, backward and decoding-step
 forms with kernels for Burn's backends; layers, such as LoRA; autodiff utilities, such as
@@ -41,8 +42,8 @@ operations, such as attention against a key-value cache and the gated delta rule
 | [`dash-mlx`](crates/dash-mlx) | dash-ops' operations on MLX, with their contracts, for Apple silicon: attention, conv1d, 2-D convolution (MLX's own, from torch's layout), the gated delta rule, chosen-token log-probabilities, the fused linear cross-entropy, the low-rank product, recompute and sampling, with Metal kernels where MLX's operations fall short | conv1d, the gated delta rule, the log-probability and attention pass dash-conformance's tests; the others are held to dash-ops' tests by ports of them; 2-D convolution held to torch's on an Apple M5; not published |
 | [`dash-mag`](crates/dash-mag) | the one crate an application names, the gateway to dash and, as they are built, to the `mag-` crates (it does not reach `mag-by` yet): a tensor, its array operations, a vector-Jacobian product, the operations' entry points, LoRA's layer and PEFT's adapter files (`dash_mag::peft`, host data only), rotary embeddings, AdamW and clipping, a multi-head classifier's loss and the losses of heads that output continuous values (L1, MSE, Huber and binned regression), batch normalisation, `relu`, `hard_sigmoid` and `hard_swish`, `OneCycleLR`, macro-F1 and calibration, over `dash-ops` or `dash-mlx`, the side chosen at compile time, and the device by its index before the first tensor. | on Burn and on MLX: every entry point the same bits as `dash-ops` or `dash-mlx`, one training step from one source held to one recording; LoRA's layer and AdamW held to PEFT's and torch's recordings; PEFT's files written back byte for byte; AdamW under `OneCycleLR` and clipping held to torch's on Flex; 2-D convolution and batch normalisation held to torch's on Flex, CUDA, ROCm and MLX; the regression heads' losses held to torch's on Flex and CUDA |
 | [`mag-by`](crates/mag-by) | the words the `mag-` crates share: the graph of a job's parts, its checks with typed refusals, the level of trust each part's data is kept at, and the pool's words (offers, arrangements, records, a pool's description and its ledger, the host's stamp on a job, taking a machine back, and a member's start file); with the `graph` feature, the files in JSON (the graph, the pool, the ledger's lines and the start file; version 1 files still read) with their JSON Schemas, and DOT for a person to look at; `no_std` with no dependencies unless `graph` is on | its tests hold the checks, the levels of trust, each file's refusals and the kept schemas and DOT to the code; CI builds the default for a `no_std` target with an empty dependency tree |
-| [`mag-mortar`](crates/mag-mortar) | the placement library of a pool: the loop, which on each event lists the ways to place the waiting jobs, removes those that break a constraint (memory, tolerance, dtypes, a pin, a job's need, the devices the host's stamp allows, the guard on the levels of trust), scores the rest from the devices' measured costs and the jobs' priorities, commits the best and records every candidate; `describe` and `plan` for an author; what the pool asks of its host, which the host polls (`asks`: the kind of device it most wants while jobs wait, and the members idle past the host's idle time, never the coordinator); the pool's state as a ledger its host saves and replays; `mag plan`, a command over files. It does no I/O, and runs on offers given as data | its tests hold each constraint, the guard, priorities and the record, the plan against the submit, the replay of every prefix of a run, and the command's kept output; no member, network or probe yet |
-| [`mag-mar`](crates/mag-mar) | the program every member of a pool is to run; so far its link to the other members: one channel per job, over TCP with TLS 1.3, both ends holding certificates from the pool's own authority and refused unless signed by it and naming the member expected; `mag-by`'s words in each message's header, and a tensor's bytes streamed in its body; a channel split into halves so both ends send at once; dialling and opening bounded by one deadline, TCP keepalive on open channels, and a limit on silence when set; the rate measured on each link; `certs`, the command that makes the authority and the members' certificates | its tests run two members over loopback, each refusal, two jobs' channels, a 64 MiB tensor byte for byte, and both ends sending 64 MiB at once; a 4 GiB tensor measured over loopback; no member program, coordinator or door yet |
+| [`mag-mortar`](crates/mag-mortar) | the placement library of a pool: the loop, which on each event lists the ways to place the waiting jobs, removes those that break a constraint (memory, tolerance, dtypes, a pin, a job's need, the devices the host's stamp allows, the guard on the levels of trust), scores the rest from the devices' measured costs and the jobs' priorities, commits the best and records every candidate; `describe` and `plan` for an author; what the pool asks of its host, which the host polls (`asks`: the kind of device it most wants while jobs wait, and the members idle past the host's idle time, never the coordinator); the pool's state as a ledger its host saves and replays; `mag plan`, a command over files. It does no I/O, and runs on offers given as data; `mag-mar`'s coordinator runs it | its tests hold each constraint, the guard, priorities and the record, a part only on a member that carries its unit, the plan against the submit, the replay of every prefix of a run, and the command's kept output; trying candidates on a job's own steps is not built |
+| [`mag-mar`](crates/mag-mar) | the program every member of a pool runs, the same on each: it joins the pool at the coordinator, offers its one device, runs the parts placed on it one item at a time, sends what an edge carries to the member of the next part, and gives its device back on SIGTERM; on the member the host names, the coordinator, which runs `mag-mortar`'s loop, writes the pool's ledger and takes it up again after a stop, and serves the door, where a command submits a job with its data, ends one, asks the pool's status, takes a device back by need and writes a job's results out; the units it carries, `split` and `sum`, and built for a backend, `linear`, `relu` and `add` over `dash-mag`; the link between members, one channel per job over TCP with TLS 1.3, both ends holding certificates from the pool's own authority; `certs`, the command that makes the authority and the members' certificates | its tests run members, the coordinator and the door over loopback, in CI: two members running a job's parts, each result counted once, a member leaving mid-job and its part placed again once a member joins, running only the items without a result, a coordinator killed and started on its ledger, and a job of `linear` and `relu` handed in at the door on Flex, its results bit for bit; by hand, three containers on CPU (last on 2026-12-04), and one job across a CUDA, a ROCm and an MLX machine (once, 2026-12-03) |
 | [`dash-image`](crates/dash-image) | image preprocessing: JPEG decode, Pillow's luma for a gray model, Pillow-exact bilinear resize, normalisation | byte-exact with Pillow's resize and luma |
 | [`dash-core`](https://crates.io/crates/dash-core) | the inference trait: tensors, capability negotiation, dispatch across runtimes; its heads class heads or heads of continuous values; with the `model-json` feature, `model.json`, a model's description as its trainer writes it and `dash --meta` reads it, and the training set and predictions files beside it | each file read, written and read again to the bit; predictions of class heads byte for byte as before |
 | [`dash-burn`](crates/dash-burn) | the models that are code behind that trait: a `dash-models` architecture built from its weights and run on `dash-mag`'s device, one a build: Flex (pure-Rust CPU), CUDA or ROCm, or MLX on macOS | runs on x86-64 (Flex), on CUDA and on MLX |
@@ -83,8 +84,8 @@ such in the source rather than presented as finished.
 People who train and run models at home or in a small lab usually have several unequal
 machines: a workstation with one GPU, a second box with another vendor's card, a laptop with its
 own accelerator, now and then a rented cloud GPU for a night. Each is too small for some job, and
-most of them are idle most of the time. mag is to make them one pool. A cluster under Slurm is
-the same problem with more machines.
+most of them are idle most of the time. mag makes them one pool. A cluster under Slurm is the
+same problem with more machines.
 
 The work is divided as it is between Slurm and an MPI library:
 
@@ -105,30 +106,70 @@ The work is divided as it is between Slurm and an MPI library:
 
 mag does not decide which machines it gets, does not wake them, and does not take them back:
 that is the host's, as it is Slurm's and not MPI's. `mag-mortar` is the placement library the
-coordinator runs; `mag-mar` is to be the program on every machine. mag keeps no server of its
-own, and is the same code under every host.
+coordinator runs; `mag-mar` is the program on every machine, the coordinator's too. mag keeps
+no server of its own, and is the same code under every host.
+
+### What runs today
+
+A pool of a few machines, listed by hand, runs jobs whose parts are the units built into
+`mag-mar`. With Docker, bash and python3, from the repository's root,
+
+    examples/machine-list/three-containers.sh
+
+builds the program, starts it in three containers on CPU, one of them the coordinator, and
+submits three jobs at its door: two of `split` then `sum`, and a small MLP of `linear` and `relu`,
+3000 items each. It sends one member SIGTERM while they run, and checks every result against
+the one Python works out, bit for bit, and the pool's ledger: each result once. On your own
+machines you write the pool file and a start file for each, make the pool's certificates with
+`mag-mar`'s `certs`, start `MAG_START=start.json mag-mar` on each, and at the coordinator's door
+submit a job with its data, follow it and write its results out:
+
+    MAG_START=start.json mag-mar door submit mlp.json --item numbers item-0 --weight w1 ...
+    MAG_START=start.json mag-mar door status
+    MAG_START=start.json mag-mar door result mlp results
+
+The [list-of-machines recipe](examples/machine-list) gives every command and file, and what each
+printed. Each member runs the parts the pool places on its device, one item at a time, and sends
+what an edge carries to the member of the next part on the job's own channel, over TLS 1.3 with
+certificates from the pool's own authority; the coordinator counts each result once. A member
+sent SIGTERM stops its parts at their next step, gives its device back within its
+`give_back_seconds` and exits 0; the pool places the job again on what is left, or holds it until
+a device it needs joins, and the items without a result run again from their first part.
+
+What has run, and how:
+
+- **In CI, on every pull request:** `mag-mar`'s tests, which run members, the coordinator and
+  the door over loopback, and a job of `split`, `linear`, `relu` and `sum` handed in at the door
+  with its items and weights, on Flex, its results bit for bit what the test works out
+  (`crates/mag-mar/tests/backend.rs`).
+- **By hand, three containers on CPU** (recipe 1c, `three-containers.sh` above), last on
+  2026-12-04.
+- **By hand, three machines, once** (recipe 1d, on 2026-12-03): one with a CUDA card, one with a
+  ROCm card and a Mac with MLX, a small MLP with each of its three layers pinned to one of them,
+  the Mac taken back while it ran and started again. Each of the 2000 results was within a bound
+  worked out for it of the same graph run on a CPU, and in the ledger once.
 
 ### What mag covers, and what it leaves to the host
 
 The placement algorithm is not yours to write: it is `mag-mortar`'s. Which machines are in the
 pool is not mag's: it is the host's. What you write is each part's function, with dash's
-operations, and the graph; on a list of machines, the pool file as well. What runs today is the
-planning, not the running. In this table "is to" marks what is not built.
+operations, and the graph; on a list of machines, the pool file and the start files as well. In
+this table "is to" marks what is not built.
 
 | thing | whose | on a list of machines | under Slurm | in a home system |
 |---|---|---|---|---|
-| each part's function | yours to write, with dash's operations; the graph names it as a `Unit` (a name and a version), and it is to be built into the program each machine runs; how a unit's code reaches a machine is not built, nor decided | the same | the same | the same |
+| each part's function | yours to write, with dash's operations; the graph names it as a `Unit` (a name and a version), and the program each machine runs carries it, built in: `mag-mar` carries `split` and `sum`, and built for a backend, `linear`, `relu` and `add` over `dash-mag`. A member says the units it carries as it joins, and the pool places a part only on a member that carries its unit. A unit of your own goes in today only by adding it to `mag-mar`'s registry in its source (`unit::Registry::builtin`) and building the program again; a way to hand the program a unit, and how a unit's code reaches a machine, are not built, nor decided | the same | the same | the same |
 | the job's graph | yours to write; `mag-by` reads and checks it (`Graph::from_json`, `Graph::check`, [`schemas/mag-graph.schema.json`](crates/mag-by/schemas/mag-graph.schema.json)) | the same | the same | the same |
 | which machines are in the pool | **the host's** | you write the pool file; the [list-of-machines recipe](examples/machine-list) has one for three machines, and says where each field comes from | the allocation, one Slurm job per machine; turning it into a pool description is not built | that system's |
-| the pool's description: its members, the level each is trusted at (`outside`, `site` or `owner`), how soon it gives a device back, and each device's backend, memory, tolerance classes, dtypes and costs | the format is `mag-by`'s (`Description`, the pool file, [`schemas/mag-pool.schema.json`](crates/mag-by/schemas/mag-pool.schema.json)) | yours, by hand | is to come from the allocation; not built | is to come from that system; not built |
+| the pool's description: its members, the level each is trusted at (`outside`, `site` or `owner`), how soon it gives a device back, and each device's backend, memory, tolerance classes, dtypes and costs; a member built for a backend is one device of it, so each other device of a machine is a member of its own | the format is `mag-by`'s (`Description`, the pool file, [`schemas/mag-pool.schema.json`](crates/mag-by/schemas/mag-pool.schema.json)) | yours, by hand | is to come from the allocation; not built | is to come from that system; not built |
 | the costs in an offer: seconds per step of each part's unit on each device | the format is `mag-by`'s (`Cost`) | you time one step of each unit on each device yourself, at the batch its memory allows, after warm-up and on an idle device, and write it with a band, how far a later measurement may fall from it; a cost you leave out is taken as the slowest any other device measured for that unit, or 1 s if none did, flagged `estimate` with a band of 100% | is to be measured by `mag-mar`; not built | is to be measured by `mag-mar`; not built |
 | the placement loop: list the arrangements, remove those that break a constraint, score, commit, record | `mag-mortar`'s `Pool`, public; probing candidates, the time of edges, dividing a chain and moving a running job are not built | `mag plan` shows its decision on your two files | the same library | the same library |
-| the queue of jobs and the priority between them | **the pool's**: `mag-mortar`'s, every job submitted to the pool placed against the others; a job is submitted to a running pool, and ended, at the coordinator's door (`mag-mar door`), and written to its ledger; its parts are to run on the members, not built | the pool's: you submit and end each job at the door, on the coordinator's machine | the pool's; Slurm queues only the machines' allocations; the door's command is to run as a step in the coordinator's job, not tried | the pool's; that system's agent is to ask at the door |
+| the queue of jobs and the priority between them | **the pool's**: `mag-mortar`'s, every job submitted to the pool placed against the others; a job is submitted to a running pool, and ended, at the coordinator's door (`mag-mar door`), and written to its ledger; its parts run on the members it places them on | the pool's: you submit and end each job at the door, on the coordinator's machine | the pool's; Slurm queues only the machines' allocations; the door's command is to run as a step in the coordinator's job, not tried | the pool's; that system's agent is to ask at the door |
 | which machines a job may use | the host's, given to mag as data: the pool it is handed, a member's `trust`, the level an input or weights are kept at (`keep`), the devices and priority ceiling of a job's stamp, a part's `pin` | the pool file is your policy: list only the machines you allow, and trust a rented one at `outside` | Slurm's accounts and partitions decide the allocation | that system's own authorization decides the pool before mag sees it |
-| starting the program on each machine | **the host's**; the program is `mag-mar`'s, not built | you, by hand or over ssh | `sbatch` | that system's |
-| taking a machine back | **the host's**: by name, it sends the member's program SIGTERM, and the member gives its devices back within its `give_back_seconds` and the coordinator writes their leave to the ledger; by need, at the coordinator's door (`mag-mar door take-back`), the pool chooses the device of the kind it loses least by, writes its leave, and its member gives it back; the pool places the jobs on it again, and stopping parts that run on it is not built, since no part runs yet | you, with `kill -TERM` or at the door | Slurm's preemption, with a grace time; by need, at the door, not tried | that system's |
+| starting the program on each machine | **the host's**; the program is `mag-mar` | you, by hand or over ssh | `sbatch`, not tried | that system's |
+| taking a machine back | **the host's**: by name, it sends the member's program SIGTERM, and the member gives its devices back within its `give_back_seconds` and the coordinator writes their leave to the ledger; by need, at the coordinator's door (`mag-mar door take-back`), the pool chooses the device of the kind it loses least by, writes its leave, and its member gives it back; the member stops its parts at their next step, and the pool places their jobs again, each item without a result running again from its first part, since a part keeps no state between items | you, with `kill -TERM` or at the door | Slurm's preemption, with a grace time, not tried; by need, at the door, not tried | that system's |
 | coordinating: running the loop over time and keeping its ledger | one of the pool's machines, named by the host; `mag-mortar` does no I/O and hands its state over (`Pool::apply`, `Pool::ledger`, `Ledger::line`, `Pool::replay`, `Pool::follow`); `mag-mar`'s coordinator writes each entry before it acknowledges it, and one started on the ledger of one that stopped takes it up, its members joining again | the same | the same | the same |
-| carrying a placement out on the machines | `mag-mar`'s; not built | the same | the same | the same |
+| carrying a placement out on the machines | `mag-mar`'s: each member runs the parts placed on its device, one item at a time, and sends what an edge carries to the member of the next part; the coordinator holds the data handed in at the door, counts each result once and writes the results out at the door. Copies of a part sharing a job's items, and a member other than the coordinator holding data for others, are not built | the same | the same, not tried | the same |
 | finding machines, waking a sleeping one, keeping it awake | **the host's** | yours: they must be on | the cluster's | that system's |
 
 It is designed for:
@@ -140,13 +181,18 @@ It is designed for:
 - a long-running service in the pool that yields a card when a more urgent job arrives, and
   spreads back afterwards; and placing again when the host takes a machine back;
 - data that must not leave: data is kept at a level of trust (`outside < site < owner`), and what
-  is computed from it is never to be placed on a machine trusted below that level, unless a part of
-  the graph releases it to a lower one.
+  is computed from it is never placed on a machine trusted below that level, unless a part of the
+  graph releases it to a lower one.
 
-**What exists today is the description and the loop that places it, not the pool.**
-[`mag-by`](crates/mag-by) reads a graph file, refuses one that is wrong with a reason that names
-what is wrong, works out the level of trust each part's data is kept at, and writes the graph as
-Graphviz DOT:
+Of these, what has run is jobs placed against each other, and placed again when the host takes
+a machine back (recipes 1c and 1d). The loop's tests hold it to the rest as it plans them, but
+none has run as a job: a part's copies are placed, and the first works through all the items;
+dividing a chain is not built. When a job runs, the coordinator, which holds the data handed in
+at the door, gives it only to a member it named that data's reader, trusted at its level.
+
+**Planning, before anything runs.** [`mag-by`](crates/mag-by) reads a graph file, refuses one
+that is wrong with a reason that names what is wrong, works out the level of trust each part's
+data is kept at, and writes the graph as Graphviz DOT:
 
 ![The example graph: a labelling job, its frames kept at owner](crates/mag-by/graphs/example.svg)
 
@@ -194,16 +240,30 @@ is pinned to CUDA, and the chain's two blocks stay together. The whole output is
 [`plans/example.txt`](crates/mag-mortar/plans/example.txt); `--json` prints the loop's record.
 The command plans and keeps nothing.
 
-A pool keeps its state as a ledger of what it was told, with the record made each time. It writes
-nothing itself: the coordinator is to append each entry as a line, and a pool comes back by
-replaying them, each record checked against the one logged.
+A pool keeps its state as a ledger of what it was told, with the record made each time.
+`mag-mortar` writes nothing itself: `mag-mar`'s coordinator appends each entry as a line, synced
+before it answers, and a coordinator started again on it replays them, each record checked against
+the one logged, and goes on; its members join it again.
 
-[`mag-mar`](crates/mag-mar) has its link: two members open a channel for a job over TCP with
-TLS 1.3, each holding a certificate from the pool's own authority, and send `mag-by`'s words and
-tensors on it, both ends at once. Not built yet: the program each machine is to run, offering its devices to the
-pool, running the parts placed on it, and on the coordinator serving the pool; the recipes for a
-list of machines and for Slurm; running anything; members on other machines; and trying
-candidates on the job's own steps. Nothing here runs work yet.
+Not built yet, as plainly as what is:
+
+- **Measuring.** A device's costs and tolerance classes are the pool file's, written by hand; no
+  member measures its own, and the loop does not try candidates on a job's own steps. Throughput
+  has not been measured: the parts of the jobs that ran are too small to say anything of a real
+  unit's.
+- **Your own unit.** No way to hand the program a unit of yours but adding it to `mag-mar`'s
+  source; how a unit's code reaches a machine is not decided.
+- **Placing.** Dividing a chain between devices; copies of a part sharing a job's items; moving a
+  running job with its parts' state (a part keeps none between items, so a job placed again runs
+  its items without a result from their first part).
+- **Data.** A member other than the coordinator holding a job's data for others; fetching a blob
+  in pieces, so a weight larger than a member's memory cannot be; a tensor kept on its device from
+  one part to the next (each unit over tensors moves its inputs to the device and its output back
+  at every step).
+- **Hosts.** The recipes for Slurm and Kubernetes; the door taking back a single device by name,
+  which SIGTERM cannot say.
+
+[`mag-mar`'s README](crates/mag-mar/README.md#not-built-yet) lists the rest of the program's.
 
 The graph file is at version 2 (version 1 files still read) and will change. If your job cannot be
 said in it, that is what we most want to hear: please open an issue.
