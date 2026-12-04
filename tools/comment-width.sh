@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Fails when a comment line (`//`, `///`, `//!`) in a Rust file is wider than 100 columns, counted
-# in characters, not bytes. rustfmt leaves comments alone, so nothing else catches a comment
-# edited and not rewrapped. A comment line that is only a URL, or a row of a table (`| ... |`), is
-# exempt, and so is `patches/`, upstream code carried nearly unchanged. Prints the file, line and
-# width of each line it refuses.
+# in characters, not bytes. It does not read a comment that follows code on the same line, nor
+# `/* */`. rustfmt leaves comments alone, so nothing else catches a comment edited and not
+# rewrapped. A comment line that is only a URL, or a row of a table (`| ... |`), is exempt, and so
+# is `patches/`, upstream code carried nearly unchanged. Prints the file, line and width of each
+# line it refuses.
 #
 #   tools/comment-width.sh BASE [HEAD]   the comment lines HEAD adds or changes since it left BASE
 #   tools/comment-width.sh               every comment line in the tracked files
 #
-# CI runs the first form on every pull request, against its base. The whole tree is not yet
-# clean: older lines are rewrapped crate by crate, and then CI is to run the second form.
+# CI runs the second form, on every pull request and on main.
 set -u
 export LC_ALL=C.UTF-8
 limit=100
