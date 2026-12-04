@@ -15,7 +15,8 @@
 //! lse[i]     = log sum_{j in U} exp z[i, j]
 //! logprob[i] = z[i, t] - lse[i]
 //! entropy[i] = -sum_{j in U} p[i, j] log p[i, j],     p[i, j] = exp(z[i, j] - lse[i])
-//! loss[i]    = (1 - eps) (lse[i] - z[i, t]) + eps (lse[i] - mean_{j in U} z[i, j]) + lambda lse[i]^2
+//! loss[i]    = (1 - eps) (lse[i] - z[i, t]) + eps (lse[i] - mean_{j in U} z[i, j])
+//!              + lambda lse[i]^2
 //! ```
 //!
 //! - `eps` is [`CrossEntropyOptions::label_smoothing`], torch's: the target distribution is

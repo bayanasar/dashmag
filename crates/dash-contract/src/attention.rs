@@ -172,8 +172,8 @@ pub enum AttentionMask<Mask, Offsets> {
     /// `[B, Tk]`, `true` where a key is left out.
     KeyPadding(Mask),
     /// Packed variable-length sequences, `B = 1`: the cumulative offsets of the queries and of
-    /// the keys, `[S + 1]` each, sequence `s` holding queries `cu_seqlens_q[s]..cu_seqlens_q[s + 1]`
-    /// and keys `cu_seqlens_k[s]..cu_seqlens_k[s + 1]`.
+    /// the keys, `[S + 1]` each, sequence `s` holding queries
+    /// `cu_seqlens_q[s]..cu_seqlens_q[s + 1]` and keys `cu_seqlens_k[s]..cu_seqlens_k[s + 1]`.
     Packed {
         /// The queries' offsets, `[S + 1]`.
         cu_seqlens_q: Offsets,

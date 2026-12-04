@@ -54,8 +54,8 @@
 //! f32 holds exactly in any of the three dtypes, so that a sequence continued from a state reads
 //! the values the whole sequence would, and models can keep every state of every layer in one
 //! dtype. A state costs `W x C x 4` bytes per sequence (72 KiB at `W = 3`, `C = 6144`).
-//! transformers' cache keeps it as `[B, C, W]` in the model's dtype: `state.transpose(1, 2).float()`
-//! converts it.
+//! transformers' cache keeps it as `[B, C, W]` in the model's dtype:
+//! `state.transpose(1, 2).float()` converts it.
 //!
 //! # Decoding
 //!
