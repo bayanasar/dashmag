@@ -356,6 +356,76 @@ fn training_runs_on_the_batch_and_differentiates() {
     assert!(zero.is_empty(), "no gradient reaches {zero:?}");
 }
 
+/// Training's running statistics come back in the order of `running`, a block's `downsample`
+/// after its main path, and are put back by name: in a block that strides, `bn1`, `bn2` and
+/// `downsample.1` have one shape, so only their values tell them apart. With
+/// `layer2.0.downsample.0`'s weight zeroed, that batch norm sees zeros and nothing else does: its
+/// new running mean is 0 and its variance 0.9 (from the drawn 0 and 1, at a momentum of 0.1).
+#[test]
+fn a_blocks_downsample_statistics_come_after_its_main_path() {
+    let model = ResNet::init(Depth::R18, &[3], &mut Rng::new(10)).unwrap();
+    let params = model.parameters();
+    let zeroed = "layer2.0.downsample.0.weight";
+    let values: Vec<Tensor> = params
+        .iter()
+        .map(|(name, t)| {
+            if name == zeroed {
+                Tensor::zeros(&t.shape(), DType::F32).unwrap()
+            } else {
+                t.clone()
+            }
+        })
+        .collect();
+    assert!(params.iter().any(|(name, _)| name == zeroed));
+    let mut model = model.with_parameters(&values).unwrap();
+
+    // The batch norms in the order of `parameters`: each has a weight of rank 1.
+    let norms: Vec<&str> = params
+        .iter()
+        .filter(|(name, t)| name.ends_with(".weight") && t.rank() == 1)
+        .map(|(name, _)| name.trim_end_matches(".weight"))
+        .collect();
+    assert_eq!(norms.len(), model.running().len());
+    let at = |path: &str| norms.iter().position(|&n| n == path).unwrap();
+    let (downsample, bn1) = (at("layer2.0.downsample.1"), at("layer2.0.bn1"));
+
+    let x = Rng::new(11)
+        .uniform_tensor(&[2, 3, 64, 48], -1.0, 1.0)
+        .unwrap();
+    let out = model.forward_train(&x).unwrap();
+    let saw_zeros = |mean: &[f32], var: &[f32]| {
+        mean.iter().all(|&m| m == 0.0) && var.iter().all(|&v| (v - 0.9).abs() < 1e-6)
+    };
+    let stats = |k: usize| {
+        let r = &out.running[k];
+        (r.mean.to_f32().unwrap(), r.var.to_f32().unwrap())
+    };
+    let (mean, var) = stats(downsample);
+    assert!(saw_zeros(&mean, &var), "{mean:?} {var:?}");
+    let (mean, var) = stats(bn1);
+    assert!(
+        !saw_zeros(&mean, &var),
+        "layer2.0.bn1 took the downsample's statistics"
+    );
+
+    // Put back, they are where their names say.
+    model.set_running(&out.running).unwrap();
+    let file = tensors(&model.to_safetensors().unwrap());
+    let named = |path: &str| {
+        let get = |what: &str| file[&format!("{path}.{what}")].1.clone();
+        (get("running_mean"), get("running_var"))
+    };
+    let (mean, var) = named("layer2.0.downsample.1");
+    assert!(saw_zeros(&mean, &var), "{mean:?} {var:?}");
+    for path in ["layer2.0.bn1", "layer2.0.bn2"] {
+        let (mean, var) = named(path);
+        assert!(
+            !saw_zeros(&mean, &var),
+            "{path} holds the downsample's statistics"
+        );
+    }
+}
+
 #[cfg(feature = "pytorch")]
 mod torchvision {
     use super::*;

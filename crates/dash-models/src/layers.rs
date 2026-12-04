@@ -168,10 +168,9 @@ pub(crate) fn global_average_pool(x: &Tensor) -> Result<Tensor> {
         .squeeze(-1)
 }
 
-/// Max pooling over `[N, C, H, W]`, a `kernel x kernel` window moved by `stride`, `padding` on
-/// each side of the spatial axes that no window's maximum takes (torch's `MaxPool2d` with
-/// `ceil_mode=False` and dilation 1): `H` goes to `(H + 2 padding - kernel) / stride + 1`, rounded
-/// down, and `W` likewise.
+/// Max pooling over `[N, C, H, W]`, a `kernel x kernel` window moved by `stride`, with `padding`
+/// on each side of the spatial axes (torch's `MaxPool2d` with `ceil_mode=False` and dilation 1):
+/// `H` goes to `(H + 2 padding - kernel) / stride + 1`, rounded down, and `W` likewise.
 ///
 /// Made of the gateway's pad, slice, reshape, comparisons and select. The input is padded with
 /// -inf; for each offset `(i, j)` in the window, in row-major order, the elements every window
@@ -179,7 +178,10 @@ pub(crate) fn global_average_pool(x: &Tensor) -> Result<Tensor> {
 /// offset, reshaped to `[out, stride]`, of which the first column); and each window keeps the
 /// first of its greatest values, replaced only by a greater one or by a NaN, as torch's kernel
 /// does. So the values are torch's on every side, a maximum being exact, and the gradient goes
-/// where torch's goes: all of it to the first of tied maxima, in row-major order.
+/// where torch's goes, all of it to the first of tied maxima in row-major order, but for one
+/// window: one that starts in the padding, at the top or left edge, and whose every input is
+/// -inf. torch sends that window's gradient to its first input; here its first candidate, the
+/// padding, keeps it, and it reaches no input. A ReLU's output is never -inf.
 pub(crate) fn max_pool2d(
     x: &Tensor,
     kernel: usize,
@@ -327,6 +329,10 @@ pub(crate) fn set_running(model: &mut impl Walk, stats: &[Running]) -> Result<()
 /// Every tensor as safetensors bytes in torch's names and layouts, the linear weights `[out, in]`:
 /// what the model's `from_safetensors` reads, and torch's `load_state_dict` (less the
 /// `num_batches_tracked` counters).
+///
+/// Every tensor of rank 2 is taken for a [`Linear`]'s weight, held `[in, out]`, and written
+/// transposed. That holds for every model here, whose only tensors of rank 2 are those weights;
+/// a model with another would be written wrong, and needs a slot of its own for it first.
 pub(crate) fn to_safetensors(model: &impl Walk) -> Result<Vec<u8>> {
     let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
     let mut failed = None;

@@ -25,7 +25,8 @@
 //! - ReLU: [`dash_mag::activation::relu`];
 //! - the stem's max pooling, 3x3, stride 2, padding 1: the gateway's pad, slice, reshape,
 //!   comparisons and select, each window keeping its first greatest value in row-major order, so
-//!   its values are torch's exactly and its gradient goes where torch's goes;
+//!   its values are torch's exactly and its gradient goes where torch's goes (the two part only
+//!   on a window at the edge whose every input is -inf, and the pooling's input is a ReLU's);
 //! - global average pooling before the heads: [`Tensor::mean_axis`] over the spatial axes
 //!   flattened into one;
 //! - the heads: `x Wᵀ + b`, with torch's `W` `[out, in]` transposed when read.
