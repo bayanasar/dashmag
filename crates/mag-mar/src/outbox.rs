@@ -221,9 +221,13 @@ fn keep(
     loop {
         let mut state = shared.lock();
         if let Some(reason) = state.refused.take() {
-            // The receiver takes tensors in the order they were sent, so what it refused is the
-            // first not counted.
-            let refused = state.held.front().or(state.unsent.front()).cloned();
+            // Set only while a tensor sent on the current channel is not counted ([`read_taken`]),
+            // and looked at here before the channel's end is: what was refused is the first.
+            let Some(refused) = state.held.front().cloned() else {
+                // Not so: the channel, whose reader is gone, has ended.
+                state.ended = Some(reason);
+                continue;
+            };
             state.unsent.clear();
             state.held.clear();
             state.failed = true;
@@ -232,20 +236,19 @@ fn keep(
             shared.changed.notify_all();
             drop(state);
             sender = None;
-            if let Some(h) = refused {
-                fail(
-                    context,
-                    (job, submission),
-                    places,
-                    &h.tensor.from,
-                    Some(h.tensor.step),
-                    format!(
-                        "`{to}` refused what it made for {} at item {}: {reason}",
-                        to_name(h.tensor.to.as_deref()),
-                        h.tensor.step
-                    ),
-                );
-            }
+            let tensor = &refused.tensor;
+            fail(
+                context,
+                (job, submission),
+                places,
+                &tensor.from,
+                Some(tensor.step),
+                format!(
+                    "`{to}` refused what it made for {} at item {}: {reason}",
+                    to_name(tensor.to.as_deref()),
+                    tensor.step
+                ),
+            );
             continue;
         }
         // A channel ended: what it held and was not counted goes first again, in its order, after
@@ -533,8 +536,8 @@ fn for_good(refused: &Refused, submission: u64) -> bool {
 /// Reads the receiver's counts on the channel `channel`, dropping from what is held each tensor a
 /// count covers, until the channel ends, the receiver refuses, or it says what is not a count of
 /// what was sent: then the outbox is told why, unless it has opened another channel since. A
-/// refusal no word lifts, for the submission `submission`, is told as one: the outbox fails the
-/// part.
+/// refusal no word lifts, for the submission `submission`, of a tensor sent on the channel and not
+/// counted, is told as one: the outbox fails the part.
 fn read_taken(
     shared: &Shared,
     channel: u64,
@@ -544,17 +547,8 @@ fn read_taken(
     loop {
         let word = hear(&mut receiver);
         let mut state = shared.lock();
-        // A refusal no word lifts stands though the outbox has seen this channel end since, and
-        // opened another: what was refused is the first it sends on that one too.
-        if let Ok(Said::Refused(refused)) = &word
-            && for_good(refused, submission)
-        {
-            if state.refused.is_none() && !state.failed {
-                state.refused = Some(refused.reason.clone());
-            }
-            shared.changed.notify_all();
-            return;
-        }
+        // A channel the outbox has seen end, and replaced: what it held goes again on the new
+        // one, where a refusal no word lifts is said again of the same tensor.
         if state.channel != channel {
             return;
         }
@@ -572,6 +566,20 @@ fn read_taken(
                         "it said it took {tensors} tensors, after {}, of {sent} sent",
                         state.taken
                     ),
+                }
+            }
+            // Of the first tensor sent on the channel and not counted: the receiver takes them in
+            // the order they were sent. With none, it is no refusal of what was sent.
+            Ok(Said::Refused(refused)) if for_good(&refused, submission) => {
+                if state.held.is_empty() {
+                    format!(
+                        "it refused for good, with nothing sent on the channel not counted: {}",
+                        refused.reason
+                    )
+                } else {
+                    state.refused = Some(refused.reason);
+                    shared.changed.notify_all();
+                    return;
                 }
             }
             Ok(Said::Refused(Refused {
@@ -787,6 +795,67 @@ mod tests {
             Ok(false)
         );
         assert!(outbox.shared.lock().unsent.is_empty());
+    }
+
+    /// A channel's two ends, the server's and the laptop's, on certificates of one pool.
+    fn ends() -> (crate::TlsChannel, crate::TlsChannel) {
+        let pool = crate::issue::Authority::new(1).unwrap();
+        let credentials = |member: &str| {
+            let issued = pool.issue(member, 1).unwrap();
+            crate::Credentials::from_pem(
+                member,
+                pool.certificate(),
+                &issued.certificate,
+                &issued.key,
+            )
+            .unwrap()
+        };
+        let server = crate::TlsLink::bind(credentials("server"), "127.0.0.1:0").unwrap();
+        let laptop = crate::TlsLink::new(credentials("laptop")).unwrap();
+        let at = server.local_addr().unwrap().to_string();
+        let dialling = thread::spawn(move || laptop.open("server", &at, "j").unwrap());
+        let accepted = server.accept(&["laptop"]).unwrap();
+        (accepted, dialling.join().unwrap())
+    }
+
+    #[test]
+    fn a_refusal_for_good_is_taken_only_of_a_tensor_sent_on_the_channel_and_not_counted() {
+        let refusal = Refused {
+            reason: "it is F16 of 2 bytes, and the edge carries F32 of 4".into(),
+            until_told: false,
+            submission: Some(1),
+        };
+        for sent in [true, false] {
+            let (mut server, laptop) = ends();
+            let (_sending, receiving) = laptop.split();
+            let shared = Arc::new(Shared {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+            });
+            if sent {
+                shared.lock().held.push_back(Arc::new(from_a()));
+            }
+            let reading = {
+                let shared = shared.clone();
+                thread::spawn(move || read_taken(&shared, 0, ("server", 1), receiving))
+            };
+            server.send_word(&refusal).unwrap();
+            reading.join().unwrap();
+            let state = shared.lock();
+            if sent {
+                // The outbox fails the part that made it.
+                assert_eq!(state.refused.as_deref(), Some(refusal.reason.as_str()));
+                assert_eq!(state.ended, None);
+            } else {
+                // Nothing sent is not counted: the channel ends, and nothing fails.
+                assert_eq!(state.refused, None);
+                let ended = state.ended.as_deref().unwrap();
+                assert!(
+                    ended.contains("with nothing sent on the channel not counted"),
+                    "{ended}"
+                );
+            }
+        }
     }
 
     #[test]
