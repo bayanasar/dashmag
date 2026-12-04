@@ -282,17 +282,17 @@ result before it can be taken back. Then:
 4. It stops the other two with SIGTERM, and removes the containers and the network. `KEEP=1`
    leaves the containers when a check fails, to read their logs.
 
-What it printed on 2026-12-03, on one x86 machine under WSL2 with Docker 26, shortened:
+What it printed on 2026-12-04 (UTC), on one x86 machine under WSL2 with Docker 26, shortened:
 
-    tally-a submitted with its 3000 items in 0.59 s
+    tally-a submitted with its 3000 items in 1.12 s
     tally-a: split on laptop/0, sum on server/0
-    mlp submitted with its 3000 items in 0.54 s
+    mlp submitted with its 3000 items in 0.81 s
     mlp: waits for a device
-    tally-b submitted with its 3000 items in 0.81 s
+    tally-b submitted with its 3000 items in 0.97 s
     tally-b: split on workstation/0, sum on server/0
-    tally-b: 458 of 3000 results in
+    tally-b: 383 of 3000 results in
     == taking server back with SIGTERM
-    server exited 0 after 0.65 s
+    server exited 0 after 0.52 s
     mag-mar server: stopped its parts of 3 jobs at their step boundary
     mag-mar server: left: the coordinator recorded it
     tally-a: 3000 results, each the sum worked out here, bit for bit
@@ -308,13 +308,16 @@ What it printed on 2026-12-03, on one x86 machine under WSL2 with Docker 26, sho
     ledger: mlp sum: 3000 steps (workstation 3000)
     ledger: tally-a split: 3000 steps (laptop 3000)
     ledger: tally-a sum: 3000 steps (server 2, workstation 2998)
-    ledger: tally-b split: 3550 steps (laptop 2336, workstation 1214; 550 run again)
-    ledger: tally-b sum: 3000 steps (server 664, workstation 2336)
+    ledger: tally-b split: 3533 steps (laptop 2495, workstation 1038; 533 run again)
+    ledger: tally-b sum: 3000 steps (server 505, workstation 2495)
     ledger: the three jobs done; server ran steps, then left, and ran none after
+    ledger: after it left, tally-b split ran on laptop (2495), workstation (438)
 
-- Each member says as it starts what its units over tensors run on, `runs its units over
-  tensors on Burn, Device<Flex(Cpu)>, which reports no memory of its own` (the coordinator's
-  log): Flex reports none, so each offer keeps its start file's figure.
+- Each member says as it starts what its units over tensors run on and which device it runs on,
+  `runs its units over tensors on Burn, Device<Flex(Cpu)>, its device workstation/0, which
+  reports no memory of its own` (the coordinator's log): each is built with `flex` and listed with
+  one `flex` device, so the start checks pass, and Flex reports no memory, so each offer keeps its
+  start file's figure.
 - The three jobs are placed against each other. `tally-a`'s parts go where the costs say, `split`
   on the laptop and `sum` on the server. `tally-b`, submitted while `tally-a` runs, has its
   `split` on the workstation and its `sum` on the server too. `mlp` waited at first, and ran
@@ -325,10 +328,10 @@ What it printed on 2026-12-03, on one x86 machine under WSL2 with Docker 26, sho
   placed both `sum`s again on the workstation. The step in flight when the server was told to
   stop finished, and sent its result, so no `sum` ran twice; had one run twice, it would be
   counted once.
-- `split` of `tally-b` ran again on 550 items: those whose split was sent to the server and whose
+- `split` of `tally-b` ran again on 533 items: those whose split was sent to the server and whose
   sum had not come back. A part holds no state between items, so an item without a result runs
-  again from its first part. After the server left it ran on the workstation for 498 items, and
-  on the laptop for the other 2336.
+  again from its first part. After the server left it ran on the workstation for 438 items, and
+  on the laptop for the other 2495.
 - Throughput is not measured here: the parts are too small to say anything of a real unit's,
   and the server is held back on purpose.
 
@@ -385,7 +388,10 @@ Then `three-machines.py check DIR 2000 laptop` checks the results and the ledger
 What it printed on 2026-12-03, the three machines on one WireGuard mesh, each at its address on
 it, the workstation and the server under WSL2: every member's port reached from the other two
 before the run, with nothing to open. The server ran beside other work on its card, whose memory
-in use rose some 70 MiB while it ran. Shortened, the first three lines from the members' logs:
+in use rose some 70 MiB while it ran. That run came before the members' start checks: a member
+now also names its device as it starts (`its device workstation/0`), refuses a second device or
+one of another backend, and makes a tensor on its device before it serves. Shortened, the first
+three lines from the members' logs, as they were then:
 
     mag-mar workstation: runs its units over tensors on Burn, Device<Cube(Cuda(Cuda(0)))>, which reports 17066033152 bytes
     mag-mar server: runs its units over tensors on Burn, Device<Cube(Hip(AmdDevice(0)))>, which reports 34156285952 bytes
