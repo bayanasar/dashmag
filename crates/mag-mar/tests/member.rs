@@ -4476,7 +4476,9 @@ fn with_stand_in(name: &str, n: usize) -> WithStandIn {
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
     with_state(&pool, &start);
     let (coordinating, at) = coordinator_from(Program::command(Some(&start)));
-    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    // Patient: given notice, it ends with its leave recorded, not at its deadline, whatever the
+    // load on the machine.
+    let laptop_start = pool.start_in("laptop", None, Some(&at), patient());
     with_state(&pool, &laptop_start);
     let mut laptop = Program::start(Some(&laptop_start));
     laptop.says("joined the pool");
