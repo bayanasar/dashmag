@@ -501,6 +501,229 @@ fn a_group_is_asked_for_rather_than_the_whole_job_when_the_pool_has_room_for_the
     assert_eq!(pool.wants(0.0), Some(kind(8, true)));
 }
 
+const MIB: u64 = 1 << 20;
+
+/// A part of `mib` MiB, pinned to `backend` if one is given.
+fn part_of(name: &str, mib: u64, backend: Option<Backend>) -> mag_by::Part {
+    let mut p = part(name, "u", Mark::Atomic, 0);
+    p.memory_bytes = mib * MIB;
+    p.pin = backend.map(Pin::Backend);
+    p
+}
+
+/// A job of `parts`, each feeding the next.
+fn chain_of(name: &str, priority: u32, parts: Vec<mag_by::Part>) -> mag_by::Graph {
+    let edges = parts
+        .windows(2)
+        .map(|w| edge(&w[0].name, Some(&w[1].name)))
+        .collect();
+    job(name, priority, vec![], parts, edges)
+}
+
+/// A pool of one CUDA device of each of `mibs` MiB, offering no costs, of members named from `b`
+/// on, every other letter, so that a device can join before, between and after them.
+fn pool_of(mibs: &[u64]) -> Pool {
+    let names = ["b", "d", "f"];
+    Pool::new(
+        names[..mibs.len()]
+            .iter()
+            .map(|&m| member(m, Owner))
+            .collect(),
+        names
+            .iter()
+            .zip(mibs)
+            .map(|(&m, &mib)| {
+                let mut o = offer(device(m, 0), Backend::Cuda, 0, &[]);
+                o.memory_bytes = mib * MIB;
+                o
+            })
+            .collect(),
+    )
+}
+
+/// The pool once a device of `kind` but of `mib` MiB joins at `at`, of a member `name` trusted no
+/// further than the kind asks. The loop places part by part, past `EXHAUSTIVE`.
+fn joined(pool: &Pool, kind: &DeviceKind, name: &str, mib: u64, at: f64) -> Pool {
+    let joining = mag_by::Offer {
+        device: device(name, 0),
+        backend: kind.backend.expect("the kinds here name a backend"),
+        memory_bytes: mib * MIB,
+        tolerances: kind.tolerances.clone(),
+        dtypes: kind.dtypes.clone(),
+        costs: vec![],
+    };
+    let mut pool = pool.clone();
+    let trust = kind.trust.unwrap_or(Outside);
+    let greedy = pool
+        .join(Some(member(name, trust)), joining, at)
+        .unwrap()
+        .greedy;
+    assert!(greedy);
+    pool
+}
+
+/// How many parts of `jobs` are on member `name`'s devices.
+fn parts_on(pool: &Pool, jobs: &[&str], name: &str) -> usize {
+    jobs.iter()
+        .flat_map(|j| pool.arrangement(j).unwrap().places.iter())
+        .filter(|p| matches!(p, Place::On(d) if d.member == name))
+        .count()
+}
+
+#[test]
+fn past_the_bound_the_kind_asked_for_places_the_job_part_by_part_wherever_its_id_sorts() {
+    // An MLP of seven parts of 16 MiB, its layers pinned to CUDA, ROCm and MLX, on a CUDA and a
+    // ROCm device of 1 GiB that offer no costs: no device is MLX, and it waits. With one device
+    // more the loop has 3^7 placements, past `EXHAUSTIVE`, so it places part by part, each where
+    // it adds least to the busiest device's time, and of equal times, every cost being the same
+    // estimate, on the first device in order. A device of `layer3`'s 16 MiB is given another
+    // part first, and has no room left for `layer3`.
+    let mut pool = Pool::new(
+        vec![member("b", Owner), member("d", Owner)],
+        vec![
+            offer(device("b", 0), Backend::Cuda, 1, &[]),
+            offer(device("d", 0), Backend::Rocm, 1, &[]),
+        ],
+    );
+    let mlp = chain_of(
+        "mlp",
+        1,
+        vec![
+            part_of("split", 16, None),
+            part_of("layer1", 16, Some(Backend::Cuda)),
+            part_of("relu1", 16, None),
+            part_of("layer2", 16, Some(Backend::Rocm)),
+            part_of("relu2", 16, None),
+            part_of("layer3", 16, Some(Backend::Mlx)),
+            part_of("sum", 16, None),
+        ],
+    );
+    pool.submit(mlp, Stamp::default(), 0.0).unwrap();
+    assert!(waits(&pool, "mlp"));
+
+    let wanted = pool.wants(1.0).unwrap();
+    assert_eq!(
+        wanted,
+        DeviceKind {
+            backend: Some(Backend::Mlx),
+            memory_bytes: Some(64 * MIB),
+            ..kind(0, true)
+        }
+    );
+    let placed = |name: &str, mib: u64| !waits(&joined(&pool, &wanted, name, mib, 2.0), "mlp");
+    // Exactly the kind, its id first, between and last among the pool's devices.
+    for name in ["a", "c", "e"] {
+        assert!(placed(name, 64), "{name}");
+    }
+    // Half that places it last in order, where the trial's device was put before; first, it is
+    // given `split` and then `relu2`, and places nothing.
+    assert!(placed("e", 32) && !placed("a", 32));
+    assert!(!placed("a", 16) && !placed("e", 16));
+}
+
+#[test]
+fn a_device_last_in_order_can_be_given_more_than_one_first_so_every_place_is_tried() {
+    // A part of 16 MiB pinned to CUDA, one of 16 MiB, two of 32 MiB, then one of 16 MiB pinned
+    // to MLX, on CUDA devices of 16, 32 and 16 MiB that offer no costs; past `EXHAUSTIVE` once a
+    // device joins. The parts of 32 MiB fit only on the pool's device of 32 MiB and the one that
+    // joins. First in order, a device of 64 MiB is given the second part and one of 32 MiB, and
+    // has room for the part on MLX. Last, it is given both parts of 32 MiB, the pool's device of
+    // 32 MiB taking the second part first, and has none. So the kind grows past 64 MiB, to the
+    // memory of every waiting part, 112 MiB, not to 128. The whole job's kind is no help: its
+    // first pin, CUDA, is its backend.
+    let mut pool = pool_of(&[16, 32, 16]);
+    let j = chain_of(
+        "j",
+        1,
+        vec![
+            part_of("s1", 16, Some(Backend::Cuda)),
+            part_of("s2", 16, None),
+            part_of("l1", 32, None),
+            part_of("l2", 32, None),
+            part_of("on-mlx", 16, Some(Backend::Mlx)),
+        ],
+    );
+    pool.submit(j, Stamp::default(), 0.0).unwrap();
+    assert!(waits(&pool, "j"));
+
+    let wanted = pool.wants(1.0).unwrap();
+    assert_eq!(
+        wanted,
+        DeviceKind {
+            backend: Some(Backend::Mlx),
+            memory_bytes: Some(112 * MIB),
+            ..kind(0, true)
+        }
+    );
+    let placed = |name: &str, mib: u64| !waits(&joined(&pool, &wanted, name, mib, 2.0), "j");
+    for name in ["a", "c", "e", "g"] {
+        assert!(placed(name, 112), "{name}");
+        assert_eq!(placed(name, 64), name <= "c", "{name}");
+    }
+
+    // A job waiting for a device that has left, which the loop places nowhere, still counts
+    // in the most a kind grows to: every waiting part's memory, now 128 MiB.
+    let gone = Stamp {
+        devices: Some(vec![device("gone", 0)]),
+        ..Stamp::default()
+    };
+    let stuck = chain_of("stuck", 1, vec![part_of("p", 16, None)]);
+    pool.submit(stuck, gone, 1.0).unwrap();
+    let wanted = pool.wants(1.0).unwrap();
+    assert_eq!(wanted.memory_bytes, Some(128 * MIB));
+    assert!(!waits(&joined(&pool, &wanted, "g", 128, 2.0), "j"));
+}
+
+#[test]
+fn a_kinds_gain_is_the_least_of_those_wherever_its_device_falls() {
+    // `j`, four parts of 32 MiB and one pinned to MLX, and `k`, of priority 2, one part of 32 MiB
+    // pinned to MLX, wait on devices of 96, 32 and 80 MiB that offer no costs; past `EXHAUSTIVE`.
+    // At 100 s their waits make them count 2.67 and 4.67. A device of 32 MiB runs `k` alone, at
+    // its best rate: a gain of 4.67. One of 160 MiB, `j`'s whole, places both jobs, and gains
+    // according to where it falls. Last in order it is given `j`'s part on MLX and `k`'s, `j`
+    // runs at its best rate and `k` at half of it: 2.67 + 2.33 = 5.0. First, it is given `j`'s
+    // fourth part as well, and they run at two thirds and a third: 1.78 + 1.56 = 3.33. Counting
+    // the least, the pool asks for the device of 32 MiB.
+    let mut pool = pool_of(&[96, 32, 80]);
+    let j = chain_of(
+        "j",
+        1,
+        vec![
+            part_of("p1", 32, None),
+            part_of("p2", 32, None),
+            part_of("p3", 32, None),
+            part_of("p4", 32, None),
+            part_of("on-mlx", 32, Some(Backend::Mlx)),
+        ],
+    );
+    pool.submit(j, Stamp::default(), 0.0).unwrap();
+    let k = chain_of("k", 2, vec![part_of("on-mlx", 32, Some(Backend::Mlx))]);
+    pool.submit(k, Stamp::default(), 20.0).unwrap();
+    assert!(waits(&pool, "j") && waits(&pool, "k"));
+
+    let wanted = pool.wants(100.0).unwrap();
+    let small = DeviceKind {
+        backend: Some(Backend::Mlx),
+        memory_bytes: Some(32 * MIB),
+        ..kind(0, false)
+    };
+    assert_eq!(wanted, small);
+    let whole = DeviceKind {
+        memory_bytes: Some(160 * MIB),
+        dtypes: vec![Dtype::Bf16],
+        ..small.clone()
+    };
+    for (name, given) in [("a", 3), ("g", 2)] {
+        let after = joined(&pool, &whole, name, 160, 100.0);
+        assert!(!waits(&after, "j") && !waits(&after, "k"), "{name}");
+        assert_eq!(parts_on(&after, &["j", "k"], name), given, "{name}");
+    }
+    for name in ["a", "g"] {
+        let after = joined(&pool, &small, name, 32, 100.0);
+        assert!(waits(&after, "j") && !waits(&after, "k"), "{name}");
+    }
+}
+
 #[test]
 fn nothing_is_wanted_while_nothing_waits_or_no_device_kind_would_serve() {
     let mut pool = Pool::new(

@@ -44,7 +44,9 @@
 //! - [`Pool::wants`], the kind of device it most wants while jobs wait: of the kinds that would
 //!   take a waiting job's parts (their memory, a pinned backend, the trust the guard asks for,
 //!   their tolerance classes and dtypes), the one whose device, joining, the loop would place
-//!   parts on for the greatest gain in score, and of equal gains the smallest;
+//!   parts on for the greatest gain in score, wherever its id sorts among the pool's devices,
+//!   and of equal gains the smallest. A kind's memory is doubled until the loop would place parts
+//!   on it, since past [`EXHAUSTIVE`] candidates the loop may give the device other parts first;
 //! - [`Pool::gives_back`], the members that have held no part for the host's idle time, never
 //!   the coordinator's own. When each member last held a part is kept from the changes the pool
 //!   was told, so a replay keeps it, and the ledger is unchanged.
@@ -115,8 +117,8 @@ pub const AGING_SECONDS: f64 = 60.0;
 pub const ESTIMATE_BAND: f64 = 1.0;
 
 /// The member of the device a trial of a wanted kind adds: no member's name, since a member is
-/// named in lower case, and after every one of them in order, so that of equal scores a device
-/// the pool has wins.
+/// named in lower case. Where the device falls among the pool's is where the trial puts its offer,
+/// each place in turn, not where this name sorts.
 const WANTED: &str = "~";
 
 /// Why the pool refuses a change. A refused change leaves the pool as it was, and is not in its
@@ -577,18 +579,39 @@ impl Pool {
     /// `at`: its member trusted at the kind's trust (else `outside`), its memory, tolerance
     /// classes and dtypes the kind's and no more, no pin to a backend met on it unless the kind
     /// names that backend, and every cost on it estimated. The loop then runs on the waiting
-    /// jobs as on a join, their priorities grown by their wait until `at`. The gain is the
-    /// chosen candidate's score less the score of leaving things as they are; a kind whose
-    /// device the chosen candidate puts nothing on, or for which nothing is chosen, gains
-    /// nothing.
+    /// jobs as on a join, their priorities grown by their wait until `at`, once for each place
+    /// the device's id could sort at among the pool's devices, first to last: the loop takes
+    /// devices in that order, and of equal loads or scores the first wins, so a device first in
+    /// order may be given parts that one last is not. The gain is the least, over those places,
+    /// of the chosen candidate's score less the score of leaving things as they are; a kind
+    /// whose device the chosen candidate puts nothing on, or for which nothing is chosen, at any
+    /// one place, gains nothing.
     ///
-    /// **The order, and ties.** The greatest gain wins. Of equal gains, the smaller kind: less
-    /// memory, then a lower trust, then no backend before one named, then the backends, the
-    /// tolerance classes and the dtypes in the order `mag-by` declares them. A host that adds
-    /// the device asked for, and polls again, is asked for the next.
+    /// **The memory.** A kind that gains nothing is tried again with twice the memory, up to the
+    /// memory of every waiting part together, and asked for with the first memory that gains.
+    /// Its parts' memory alone is not always enough: past [`EXHAUSTIVE`] candidates the loop
+    /// places part by part, and may first give the device other parts that fit on it, leaving
+    /// no room for those the kind is for. A device with the memory of every waiting part has
+    /// room for whatever the loop gives it, so past that, what stops a kind is not its memory.
+    /// The memory asked for places parts, but is not always the least that would: a larger
+    /// device may be given a part a smaller one has no room for, and then lack room for the
+    /// kind's own, so a memory between two tried may do where the larger of them did not.
+    ///
+    /// **The order, and ties.** The greatest gain wins. Of equal gains, the smaller kind, as
+    /// asked for: less memory, then a lower trust, then no backend before one named, then the
+    /// backends, the tolerance classes and the dtypes in the order `mag-by` declares them. A
+    /// host that adds the device asked for, and polls again, is asked for the next.
     pub fn wants(&self, at: f64) -> Option<DeviceKind> {
         let mut kinds: Vec<DeviceKind> = Vec::new();
+        // The memory of every waiting part together: the most the loop could put on a device
+        // that joins, since it moves no running job.
+        let mut most: u64 = 0;
         for j in self.jobs.iter().filter(|j| j.waiting()) {
+            most = j
+                .graph
+                .parts
+                .iter()
+                .fold(most, |m, p| m.saturating_add(p.memory_bytes));
             let mut sets = j.groups();
             sets.extend(
                 (0..j.graph.parts.len())
@@ -603,12 +626,15 @@ impl Pool {
                 }
             }
         }
-        kinds.sort_by_key(kind_order);
+        // Ordered as grown, so that of equal gains the smaller kind asked for wins.
+        let mut grown: Vec<(DeviceKind, f64)> = kinds
+            .into_iter()
+            .filter_map(|kind| self.grown(kind, most, at))
+            .collect();
+        grown.sort_by_key(|(kind, _)| kind_order(kind));
         let mut best: Option<(DeviceKind, f64)> = None;
-        for kind in kinds {
-            if let Some(gain) = self.gain(&kind, at)
-                && best.as_ref().is_none_or(|(_, top)| gain > *top)
-            {
+        for (kind, gain) in grown {
+            if best.as_ref().is_none_or(|(_, top)| gain > *top) {
                 best = Some((kind, gain));
             }
         }
@@ -1071,9 +1097,36 @@ impl Pool {
             .collect()
     }
 
+    /// `kind`, its memory doubled until the loop would place a part on a device of it joining at
+    /// `at`, up to `most`, with the gain: see [`Pool::wants`]. `None` when not even a device of
+    /// `most` would take a part.
+    fn grown(&self, mut kind: DeviceKind, most: u64, at: f64) -> Option<(DeviceKind, f64)> {
+        loop {
+            if let Some(gain) = self.gain(&kind, at) {
+                return Some((kind, gain));
+            }
+            let memory = kind.memory_bytes.unwrap_or(0);
+            if memory >= most {
+                return None;
+            }
+            // At least a byte, since the graph's check refuses a part of none: doubling ends.
+            kind.memory_bytes = Some(memory.saturating_mul(2).min(most));
+        }
+    }
+
     /// The gain in score of a device of `kind` joining at `at`, if the loop would place a part
-    /// on it: see [`Pool::wants`].
+    /// on it wherever its id falls among the pool's devices: the least gain of those places. See
+    /// [`Pool::wants`].
     fn gain(&self, kind: &DeviceKind, at: f64) -> Option<f64> {
+        (0..=self.offers.len()).try_fold(f64::INFINITY, |least, place| {
+            self.gain_at(kind, place, at).map(|gain| least.min(gain))
+        })
+    }
+
+    /// [`Pool::gain`] with the device's offer at index `place` among the pool's, where an id that
+    /// sorts there would put it. The loop takes devices in that order, and of equal loads or
+    /// scores the first wins, so where a device falls decides what it is given.
+    fn gain_at(&self, kind: &DeviceKind, place: usize, at: f64) -> Option<f64> {
         let device = DeviceId {
             member: WANTED.into(),
             index: 0,
@@ -1094,14 +1147,17 @@ impl Pool {
             give_back_seconds: 0.0,
             units: None,
         });
-        trial.offers.push(Offer {
-            device: device.clone(),
-            backend: kind.backend.unwrap_or(Backend::Flex),
-            memory_bytes: kind.memory_bytes.unwrap_or(0),
-            tolerances: kind.tolerances.clone(),
-            dtypes: kind.dtypes.clone(),
-            costs: Vec::new(),
-        });
+        trial.offers.insert(
+            place,
+            Offer {
+                device: device.clone(),
+                backend: kind.backend.unwrap_or(Backend::Flex),
+                memory_bytes: kind.memory_bytes.unwrap_or(0),
+                tolerances: kind.tolerances.clone(),
+                dtypes: kind.dtypes.clone(),
+                costs: Vec::new(),
+            },
+        );
         trial.rebase();
         let (current, _) = trial.score(&trial.jobs);
         let record = trial.run(Event::Join { device }, Vec::new());

@@ -429,11 +429,13 @@ three lines from the members' logs, as they were then:
   flight when the laptop stopped, its `relu2` not yet run, had no result, so it ran again from
   `split`: one step more of each of the first four parts, and still one result.
 - While the job waited the pool said it wants no device, not an MLX device: a gap in
-  `mag-mortar`, found here and not mended in this change. `Pool::wants` asks for a device the
-  size of the parts it would take, here `layer3`'s 16 MiB, and the loop, which past 500
-  candidates places part by part, does not place the job with a device that small: replayed from
-  this run's ledger, an MLX device of 16 or 32 MiB joining places nothing, and one of 1 GiB
-  places the job.
+  `mag-mortar`, found here and mended since. `Pool::wants` asked for a device the size of the
+  parts it would take, here `layer3`'s 16 MiB, and the loop, which past 500 candidates places
+  part by part, does not place the job with a device that small: replayed from this run's
+  ledger, an MLX device of 16 or 32 MiB joining places nothing, and one of 1 GiB places the job.
+  `Pool::wants` now doubles a kind's memory until the loop places parts on its device, wherever
+  the device's name sorts among the pool's; replayed from the ledger again, it asks for an MLX
+  device of 64 MiB, of a member at `site`, and the laptop's device of 64 MiB places the job.
 - Throughput is not measured: the server ran beside other work, and the parts are small.
 
 **The bound.** Each result is checked against Python's, worked out in f64 from the same weights

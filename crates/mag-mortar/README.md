@@ -38,12 +38,17 @@ calls it. `Pool::wants` is the kind of device it most wants while jobs wait: a `
 names what a device must be to take a waiting job's parts (their memory, the backend a part is
 pinned to, the trust the guard asks of its member, their tolerance classes and dtypes). Each kind
 the waiting jobs' parts make, for each group, each replicable part's copy and the whole job, is
-tried as one device joining the pool, and the one the loop would place parts on for the greatest
-gain in score is asked for; of equal gains, the smallest: less memory, then a lower trust, then no
-backend before one named. `Pool::gives_back` is the members that have held no part for the
-host's idle time, longest idle first, never the coordinator's own. When each member last held a
-part is kept from the changes the pool is told, so a replayed pool asks the same, and the ledger
-is unchanged.
+tried as one device joining the pool, once for each place its id could sort at among the pool's
+devices, and the one the loop would place parts on at every place, for the greatest gain in score
+at the least of them, is asked for; of equal gains, the smallest: less memory, then a lower trust,
+then no backend before one named. A kind the loop would place nothing on is tried again with twice
+the memory, up to the memory of every waiting part: past 500 candidates the loop places part by
+part, and may give a device other parts before those the kind is for, and a device last in order
+may be given more than one first. The memory asked for places parts, but is not always the least
+that would: a larger device may be given a part a smaller one has no room for. `Pool::gives_back`
+is the members that have held no part for the host's idle time, longest idle first, never the
+coordinator's own. When each member last held a part is kept from the changes the pool is told, so a
+replayed pool asks the same, and the ledger is unchanged.
 
 When the host takes a device back by need, at the coordinator's door, `Pool::give_up` says which
 device the pool gives up: of the devices the `DeviceKind` admits whose members give a device back
