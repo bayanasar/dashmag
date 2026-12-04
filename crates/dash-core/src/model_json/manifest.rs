@@ -9,7 +9,9 @@
 //! names every head of the model: a class head's label is its class, by name or by index in
 //! logit order; a head of continuous values' label is a list of its `dim` values. `null` masks
 //! the head on that frame. Labels of heads the model does not have and the row's other keys are
-//! carried through. Blank lines are skipped.
+//! carried through, on purpose: a training set is the application's, shared by models of other
+//! heads and by its own tools, and a model reads the part it trains on (the predictions, one
+//! model's answers, refuse what they do not know instead). Blank lines are skipped.
 //!
 //! A label that does not fit its head is refused with the line it is on: a class head given a
 //! list, a head of values given a class, a list of another length than `dim`, a value that is not

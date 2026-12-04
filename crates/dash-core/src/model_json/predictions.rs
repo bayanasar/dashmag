@@ -18,7 +18,14 @@
 //! head's logits, one list of `K` per value. A model of class heads alone writes the rows
 //! byte for byte as they were written before heads of values were: `image`, then `predicted`.
 //!
-//! [`read`] reads them back, refusing with its line number a row that does not fit the model.
+//! [`read`] reads them back, refusing with its line number a row that does not fit the model:
+//! one with a key it does not have, an answer for a head the model does not have, or logits for a
+//! head that is not binned. Where the training set carries what it does not know through
+//! ([`super::manifest`]), the predictions refuse it, on purpose: they are one model's answers,
+//! read to score them against its description, and a key that description does not account for
+//! means the file is another model's or another writer's, whose answers would be scored as these.
+//! A writer that adds a key (a score, a time) makes this reader refuse its files until the reader
+//! learns the key.
 
 use super::{f32s_json, quoted};
 use crate::{ModelSpec, OutputKind, OutputSpec, argmax};

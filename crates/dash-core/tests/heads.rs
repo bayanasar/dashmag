@@ -664,10 +664,28 @@ fn an_answer_a_head_cannot_give_is_refused_with_its_line() {
             "[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]",
             "are 2 lists, not 1, one per value",
         ),
+        // An answer for a head the model does not have.
         (
             r#""depth": [1.5]}"#,
             r#""depth": [1.5], "tilt": [0.0]}"#,
-            r#"predicted names "tilt""#,
+            r#"predicted names "tilt", which is no head of the model"#,
+        ),
+        // Logits for a head that is not binned, and for no head at all.
+        (
+            r#""logits": {"depth": [[0.0, 0.0, 0.0]]}"#,
+            r#""logits": {"depth": [[0.0, 0.0, 0.0]], "pose": [[0.25, -0.5]]}"#,
+            r#"logits names "pose", which is no binned head of the model"#,
+        ),
+        (
+            r#""logits": {"depth": [[0.0, 0.0, 0.0]]}"#,
+            r#""logits": {"depth": [[0.0, 0.0, 0.0]], "tilt": [[0.0]]}"#,
+            r#"logits names "tilt", which is no binned head of the model"#,
+        ),
+        // A key a row does not have: a score, say, that a later writer adds.
+        (
+            r#""image": "a.jpg", "#,
+            r#""image": "a.jpg", "score": 0.9, "#,
+            r#"a row has no key "score""#,
         ),
         (r#""image": "a.jpg", "#, "", "no image"),
         (

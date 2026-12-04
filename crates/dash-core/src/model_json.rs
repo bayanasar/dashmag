@@ -89,6 +89,10 @@ impl Description {
     /// The description as `model.json`, which [`parse`] reads back to `self`. A class head is
     /// written as its name, as a reader of class heads alone reads it. A description [`parse`]
     /// would refuse is refused here, with its reason.
+    ///
+    /// It writes what a [`Description`] holds and nothing else: the keys [`parse`] passes over,
+    /// such as `entry_point` or `preprocessing.resize`, do not come back. An application that
+    /// reads a description, changes it and writes it keeps those keys itself.
     pub fn to_json(&self) -> Result<String, String> {
         let q = |s: &str| quoted(s);
         let mut fields: Vec<String> = Vec::new();
