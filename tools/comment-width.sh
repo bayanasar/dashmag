@@ -9,7 +9,9 @@
 #   tools/comment-width.sh BASE [HEAD]   the comment lines HEAD adds or changes since it left BASE
 #   tools/comment-width.sh               every comment line in the tracked files
 #
-# CI runs the second form, on every pull request and on main.
+# CI runs the second form, on every pull request and on main. Both need a git checkout, and exit 2
+# when git cannot answer: outside one, as in a tree `git archive` wrote, there are no tracked files
+# to read, and passing would say they were checked.
 set -u
 export LC_ALL=C.UTF-8
 limit=100
@@ -58,6 +60,12 @@ if [ $# -ge 1 ]; then
     esac
   done < <(git diff -U0 --no-color --no-ext-diff "$base" "$head" -- '*.rs' ':(exclude)patches/')
 else
+  # Asked first, since the loop below cannot see git fail and would pass having read nothing; in
+  # a bare repository git lists an empty index without failing, so it is asked for a work tree.
+  if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" != true ]; then
+    echo "$0: git cannot list the tracked files here, so nothing is checked" >&2
+    exit 2
+  fi
   while IFS= read -r -d '' f; do
     n=0
     while IFS= read -r line || [ -n "$line" ]; do
