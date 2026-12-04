@@ -84,7 +84,7 @@ pub(crate) mod cube;
 #[cfg(feature = "cubecl")]
 pub(crate) mod wmma;
 #[cfg(feature = "cubecl")]
-pub use cube::{device_memory, f32_products_in_tf32};
+pub use cube::{device_memory, devices_seen, f32_products_in_tf32};
 pub mod gated_delta;
 pub mod logprob;
 pub mod loss;

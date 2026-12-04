@@ -139,8 +139,8 @@ pub fn f32_products_in_tf32() -> bool {
 /// process sees (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex and MLX have one device, 0.
 /// Without a call it is device 0. Choosing again the device in use is nothing; choosing another
 /// once a tensor is made, or on CUDA and ROCm once the memory or TF32 is asked about, is refused,
-/// as is an index the side has not (on CUDA and ROCm the first tensor fails instead, as Burn fails
-/// it).
+/// as is an index the side has not: on CUDA and ROCm, while no device is fixed, one past the cards
+/// the process sees, as CubeCL counts them with no context made on any.
 ///
 /// One process runs on one device: a machine's other cards are other processes, each choosing its
 /// own.

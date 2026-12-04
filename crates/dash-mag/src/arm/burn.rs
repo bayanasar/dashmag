@@ -587,14 +587,32 @@ impl Arm for Burn {
     }
 
     /// CUDA's and ROCm's devices by their index among those the process sees
-    /// (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex has one, 0. An index past the cards
-    /// there are fails when the first array is made, as Burn fails it.
+    /// (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`), counted by CubeCL with no context made on
+    /// any, so that an index past them is refused here and not at the first array; Flex has one,
+    /// 0.
     fn use_device(index: usize) -> Result<()> {
         if cfg!(not(any(feature = "cuda", feature = "rocm"))) && index != 0 {
             return refuse(format!(
                 "use_device: {} has one device, 0; asked for {index}",
                 Self::describe()
             ));
+        }
+        // Counted only while no device is fixed: once one is, another index is refused below as
+        // in use, which says why on a machine of one card too.
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        if INDEX.get().is_none() {
+            // Not `device()`, nor `describe`, which asks it: either would fix the device.
+            #[cfg(feature = "cuda")]
+            let (first, runtime) = (Device::cuda(0), "CUDA");
+            #[cfg(all(not(feature = "cuda"), feature = "rocm"))]
+            let (first, runtime) = (Device::rocm(0), "ROCm");
+            let seen = dash_ops::devices_seen(&first).unwrap_or(0);
+            if index >= seen {
+                return refuse(format!(
+                    "use_device: of {runtime}'s cards this process sees {seen}, indexed from 0; \
+                     asked for {index}"
+                ));
+            }
         }
         let chosen = *INDEX.get_or_init(|| index);
         if chosen != index {

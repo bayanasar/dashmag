@@ -165,11 +165,24 @@ pub fn device_memory(device: &Device) -> Option<u64> {
     client(device.as_dispatch()).and_then(|client| client.properties().memory.max_memory())
 }
 
+/// How many devices of `device`'s CubeCL runtime and kind the process sees, as the runtime counts
+/// them, with no context made on any: on CUDA and ROCm the cards `CUDA_VISIBLE_DEVICES` or
+/// `HIP_VISIBLE_DEVICES` leave it, indexed from 0. `None` for a device that is not CubeCL's, as
+/// Flex is.
+pub fn devices_seen(device: &Device) -> Option<usize> {
+    cube(device.as_dispatch()).map(|device| cubecl::Device::enumerate(device.to_id()).len())
+}
+
 /// The compute client of `device` when it is a CubeCL device, with or without autodiff.
 pub(crate) fn client(device: &DispatchDevice) -> Option<Client> {
+    cube(device).map(cubecl::Device::client)
+}
+
+/// The CubeCL device `device` is, with or without autodiff.
+fn cube(device: &DispatchDevice) -> Option<&cubecl::Device> {
     match device {
-        DispatchDevice::Cube(device) => Some(device.client()),
-        DispatchDevice::Autodiff(device) => client(device),
+        DispatchDevice::Cube(device) => Some(device),
+        DispatchDevice::Autodiff(device) => cube(device),
         #[allow(unreachable_patterns)]
         _ => None,
     }
