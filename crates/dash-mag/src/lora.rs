@@ -6,12 +6,11 @@
 //! computes it: the base product at the weight's dtype, the low-rank product in f32, their sum in
 //! f32 and rounded once to `x`'s dtype (`tests/lora_peft.rs` holds it to PEFT's recorded values).
 //! The adapter is never folded into the weight. Folded into a bf16 weight, an update a thousandth
-//! of the weight's spread, as a fine-tuning update is, mostly rounds away: in `tests/lora.rs` 83% of
-//! its elements round to zero, and what is left has a cosine of 0.575 with it. Kept apart, it reaches the
-//! output at f32 precision. A layer holds plain
-//! tensors, so a training step passes an
-//! adapter's factors to [`crate::vjp`] as primals and puts them back with [`LoraLinear::set_factors`];
-//! the base, which `f` captures, stays a constant.
+//! of the weight's spread, as a fine-tuning update is, mostly rounds away: in `tests/lora.rs` 83%
+//! of its elements round to zero, and what is left has a cosine of 0.575 with it. Kept apart, it
+//! reaches the output at f32 precision. A layer holds plain tensors, so a training step passes an
+//! adapter's factors to [`crate::vjp`] as primals and puts them back with
+//! [`LoraLinear::set_factors`]; the base, which `f` captures, stays a constant.
 //!
 //! PEFT's `lora_dropout` is not here: an adapter that asks for it is refused when read.
 
@@ -144,8 +143,8 @@ impl LoraLinear {
         Ok(())
     }
 
-    /// Replaces the frozen base, as a generator with an adapter folded into its weights holds it: of
-    /// the shape the layer has.
+    /// Replaces the frozen base, as a generator with an adapter folded into its weights holds it:
+    /// of the shape the layer has.
     pub fn set_weight(&mut self, weight: Tensor) -> Result<()> {
         if weight.shape() != self.weight.shape() || !weight.dtype().is_floating() {
             return refuse(format!(

@@ -170,8 +170,8 @@ fn adamw_resumes_from_its_named_state() {
     }
 }
 
-/// Moments that do not fit are refused: by themselves when set, against the parameter when used, where
-/// they would otherwise broadcast or change its dtype. The state stays as it was.
+/// Moments that do not fit are refused: by themselves when set, against the parameter when used,
+/// where they would otherwise broadcast or change its dtype. The state stays as it was.
 #[test]
 fn adamw_refuses_moments_that_do_not_fit() {
     let mut optimiser = AdamW::new((0.9, 0.999), 1e-5, 0.0);

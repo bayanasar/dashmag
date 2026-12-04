@@ -115,8 +115,8 @@ pub(crate) trait Arm {
     /// Whether the side has [`Arm::rope`]; otherwise the gateway rotates with tables of its own.
     const HAS_ROPE: bool = false;
     /// Whether LoRA's products on a tensor of rank 3 or more take it as rows. On MLX they keep the
-    /// batch shape: the shape of a bf16 matmul moves its low bits, and the models' numbers are those
-    /// of the products as they are written.
+    /// batch shape: the shape of a bf16 matmul moves its low bits, and the models' numbers are
+    /// those of the products as they are written.
     const LORA_AS_ROWS: bool = true;
     /// Whether [`Arm::quantized_linear`] has a backward pass held to its definition, so that the
     /// gateway takes it inside [`crate::vjp`].
@@ -215,18 +215,18 @@ pub(crate) trait Arm {
     fn argmax(a: &Self::Array, axis: usize) -> Result<Self::Array>;
     fn sort(a: &Self::Array, axis: usize) -> Result<Self::Array>;
 
-    /// The side's own form of [`crate::Tensor::rms_norm`], if it has one: `x` of rank 1 or more, the
-    /// result in the dtype `x` and `weight` meet in.
+    /// The side's own form of [`crate::Tensor::rms_norm`], if it has one: `x` of rank 1 or more,
+    /// the result in the dtype `x` and `weight` meet in.
     fn rms_norm(_: &Self::Array, _: Option<&Self::Array>, _: f32) -> Option<Result<Self::Array>> {
         None
     }
-    /// The side's own log of the sum of exponentials over `axis`, kept with a length of 1, if it has
-    /// one.
+    /// The side's own log of the sum of exponentials over `axis`, kept with a length of 1, if it
+    /// has one.
     fn logsumexp(_: &Self::Array, _: usize) -> Option<Result<Self::Array>> {
         None
     }
-    /// Rotary embeddings of `x` `[.., T, D]` over its first `dim` features: transformers' form. Only
-    /// asked of a side with [`Arm::HAS_ROPE`].
+    /// Rotary embeddings of `x` `[.., T, D]` over its first `dim` features: transformers' form.
+    /// Only asked of a side with [`Arm::HAS_ROPE`].
     fn rope(_: &Self::Array, _: usize, _: f32, _: RopeAt<&Self::Array>) -> Result<Self::Array> {
         crate::refuse("rope: this side has none of its own")
     }

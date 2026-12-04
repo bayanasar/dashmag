@@ -71,9 +71,9 @@ pub fn eval(tensors: &[&Tensor]) -> Result<()> {
     Selected::eval(&arrays)
 }
 
-/// Starts computing these tensors and returns at once, where the side can: reading one waits for it.
-/// A decoding loop queues each step before it reads the last, and a side that queues anyway needs
-/// nothing here.
+/// Starts computing these tensors and returns at once, where the side can: reading one waits for
+/// it. A decoding loop queues each step before it reads the last, and a side that queues anyway
+/// needs nothing here.
 pub fn eval_async(tensors: &[&Tensor]) -> Result<()> {
     let arrays: Vec<&A> = tensors.iter().map(|t| &t.0).collect();
     Selected::eval_async(&arrays)
@@ -720,10 +720,10 @@ impl Tensor {
         Self::wrap(Selected::slice(&self.0, axis, range.start, range.end))
     }
 
-    /// This tensor with `values` written at `indices` along `axis`: `indices` integer and `values` in
-    /// this tensor's dtype after rounding, those two of one shape, which is this tensor's but along
-    /// `axis`. Each place is written once: repeated indices leave which value lands to the side, and
-    /// an index out of range is the caller's to avoid, as not every side checks it.
+    /// This tensor with `values` written at `indices` along `axis`: `indices` integer and `values`
+    /// in this tensor's dtype after rounding, those two of one shape, which is this tensor's but
+    /// along `axis`. Each place is written once: repeated indices leave which value lands to the
+    /// side, and an index out of range is the caller's to avoid, as not every side checks it.
     pub fn put_along_axis(&self, indices: &Tensor, values: &Tensor, axis: isize) -> Result<Self> {
         let (at, values) = self.put_checks(indices, values, axis)?;
         Self::wrap(Selected::put_along_axis(&self.0, &indices.0, &values.0, at))
@@ -958,10 +958,11 @@ impl Tensor {
         Self::wrap(Selected::sort(&self.0, at))
     }
 
-    /// RMSNorm over the last axis: `x / sqrt(mean(x^2) + eps) * weight`, the weight given as its factor.
-    /// It comes out in the dtype `x` and the weight promote to, rounded once: a bf16 `x` with an f32 weight
-    /// gives f32, as MLX's does. In f32, or the side's own where it has one: MLX's `fast` function, as
-    /// mlx-lm's stack runs it, which differs from the f32 form in low bits.
+    /// RMSNorm over the last axis: `x / sqrt(mean(x^2) + eps) * weight`, the weight given as its
+    /// factor. It comes out in the dtype `x` and the weight promote to, rounded once: a bf16 `x`
+    /// with an f32 weight gives f32, as MLX's does. In f32, or the side's own where it has one:
+    /// MLX's `fast` function, as mlx-lm's stack runs it, which differs from the f32 form in low
+    /// bits.
     pub fn rms_norm(&self, weight: Option<&Tensor>, eps: f64) -> Result<Self> {
         let dtype = self.dtype();
         let shape = self.shape();

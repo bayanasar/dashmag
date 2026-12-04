@@ -1,7 +1,7 @@
-//! On the MLX side, every entry point is its dash-mlx operation: outputs and gradients the same bits
-//! as calling dash-mlx directly under MLX's vector-Jacobian product, in f32 and in bf16. So what
-//! dash-mlx's tests hold, against dash-ops' fixtures, the gateway holds too. The kernels are checked
-//! to have run.
+//! On the MLX side, every entry point is its dash-mlx operation: outputs and gradients the same
+//! bits as calling dash-mlx directly under MLX's vector-Jacobian product, in f32 and in bf16. So
+//! what dash-mlx's tests hold, against dash-ops' fixtures, the gateway holds too. The kernels are
+//! checked to have run.
 
 #![cfg(target_os = "macos")]
 

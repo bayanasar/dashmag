@@ -265,9 +265,9 @@ fn the_definition_on_mlx() {
     let bias = spread(16, 1);
     let b = Tensor::from_f32(&bias, &[16]).unwrap();
     // The bound on each output's error, from what MLX's path may round (each rounding one that
-    // `dash_contract::quant` allows), with `p = sum_i x_i W_i` and `y = p (+ bias)` exact, `u` f32's
-    // unit roundoff (2^-24) and `ux` that of `x`'s dtype (half a unit: 2^-24 in f32, 2^-8 in bf16,
-    // 2^-11 in f16):
+    // `dash_contract::quant` allows), with `p = sum_i x_i W_i` and `y = p (+ bias)` exact, `u`
+    // f32's unit roundoff (2^-24) and `ux` that of `x`'s dtype (half a unit: 2^-24 in f32, 2^-8 in
+    // bf16, 2^-11 in f16):
     //
     // - The scales rounded to `x`'s dtype: exact from f16 to f16 or f32; to bf16 within 2^-8 of
     //   each. One scale's rounding is one factor on its group's part of `p`, so the term is
@@ -413,7 +413,8 @@ fn the_backward_on_mlx() {
     //   `x`'s dtype (exact from f16 to f16; to bf16 within 2^-8 of each, and each term has a scale
     //   of its own, so `us S`, `us` 2^-8 from bf16 and 0 from f16), and `W'` rounded to that dtype,
     //   as the forward's matrix path rounds it (`uw = ux`, within `uw (1 + us) |W|`). The products
-    //   of two values in that dtype are exact in f32 and summed in it, `γ(out) (1 + us) (1 + uw) S`.
+    //   of two values in that dtype are exact in f32 and summed in it,
+    //   `γ(out) (1 + us) (1 + uw) S`.
     // - The bias's gradient: `dy` summed over the rows in f32, `γ(rows) S`.
     //
     // `e`, the sum of a path's terms, bounds the value in f32 against `p`; rounded to the

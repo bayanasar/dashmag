@@ -178,8 +178,8 @@ fn set_weight_replaces_the_base_and_refuses_another_shape() {
     assert!(layer.set_weight(integers).is_err());
 }
 
-/// An adapter of rank 0, which PEFT's format does not refuse, goes into the layer and comes back out,
-/// on every side.
+/// An adapter of rank 0, which PEFT's format does not refuse, goes into the layer and comes back
+/// out, on every side.
 #[test]
 fn an_empty_adapter_goes_through_and_back() {
     let mut adapter = PeftAdapter::new(PeftConfig::new(0, 1.0, &["m"]));

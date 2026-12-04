@@ -690,8 +690,8 @@ fn rms_norm_refuses_what_is_not_floating_and_a_weight_not_of_its_features() {
     assert!(x.rms_norm(Some(&t(&[2.0, 1.0], &[2])), 1e-6).is_ok());
 }
 
-/// A dimension past `i32::MAX` is refused on every side: MLX's shapes would wrap it. Each shape here
-/// is empty, so that nothing is allocated if it gets through.
+/// A dimension past `i32::MAX` is refused on every side: MLX's shapes would wrap it. Each shape
+/// here is empty, so that nothing is allocated if it gets through.
 #[test]
 fn a_dimension_past_i32_is_refused() {
     let past = i32::MAX as usize + 1;
@@ -714,8 +714,8 @@ fn a_dimension_past_i32_is_refused() {
     );
 }
 
-/// What comes out is what `x` and the weight promote to, each pair on every side: a bf16 `x` with an
-/// f32 weight gives f32, unrounded, the same as casting `x` first.
+/// What comes out is what `x` and the weight promote to, each pair on every side: a bf16 `x` with
+/// an f32 weight gives f32, unrounded, the same as casting `x` first.
 #[test]
 fn rms_norm_comes_out_in_what_x_and_the_weight_promote_to() {
     let x = |dtype| tensor(81, &[3, 8], dtype);

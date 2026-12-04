@@ -12,8 +12,8 @@
 //!   step's gradients from torch's own factors, and the optimiser alone on torch's gradients. The
 //!   bf16 model reads its adapter from the files PEFT's `save_pretrained` wrote.
 //! - `multi.safetensors` with `peft_multi`: the same model with a trainable "default" adapter (r 8,
-//!   on q_proj and v_proj) and a frozen "reference" one (r 4, rsLoRA, on q_proj and o_proj) over one
-//!   base: the logits under each choice and with none, against PEFT's `set_adapter` and
+//!   on q_proj and v_proj) and a frozen "reference" one (r 4, rsLoRA, on q_proj and o_proj) over
+//!   one base: the logits under each choice and with none, against PEFT's `set_adapter` and
 //!   `disable_adapter()`; then, under "default", `CE + 0.5 KL(default || reference)`, its
 //!   gradients, and one AdamW step, against PEFT's, and bit for bit against the model holding
 //!   "default" alone.
@@ -34,7 +34,8 @@
 //! 1.1 times PEFT's own.
 //!
 //!   cargo test --release -p dash-mag --test lora_peft -- --nocapture
-//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-mag --features cuda --test lora_peft -- --nocapture
+//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-mag --features cuda --test lora_peft \
+//!     -- --nocapture
 //!   MLX_ENABLE_TF32=0 cargo test --release -p dash-mag --test lora_peft -- --nocapture
 
 use std::collections::HashMap;
@@ -686,7 +687,8 @@ fn every_step_s_gradients_match_from_torch_s_factors() {
 fn adamw_matches_torch_on_torch_s_gradients() {
     let _turn = serial();
     let f = Fixture::load("tiny.safetensors");
-    // dash-lora's, from Burn's AdamW on these gradients: 2.3e-7 on Flex, 3.4e-7 on CUDA with fusion.
+    // dash-lora's, from Burn's AdamW on these gradients: 2.3e-7 on Flex, 3.4e-7 on CUDA with
+    // fusion.
     let bound = if ON_CPU { (5e-8, 4e-7) } else { (7e-8, 4.5e-7) };
     for prec in ["f32", "bf16"] {
         let mut model = tiny(&f, prec);

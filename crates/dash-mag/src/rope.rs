@@ -376,10 +376,10 @@ impl Rope {
         self.rotate(x, &table(cos)?, &table(sin)?)
     }
 
-    /// `x` `[B, H, D]`, one token per sequence, at `positions` `[B]`, integer. A position past [`Rope::len`] is the
-    /// caller's to avoid: a check would cost a read of `positions`, which a pipelined decoder cannot wait
-    /// for, and not every side stops there. Flex panics, CUDA can return garbage, and MLX, with no table,
-    /// rotates as asked.
+    /// `x` `[B, H, D]`, one token per sequence, at `positions` `[B]`, integer. A position past
+    /// [`Rope::len`] is the caller's to avoid: a check would cost a read of `positions`, which a
+    /// pipelined decoder cannot wait for, and not every side stops there. Flex panics, CUDA can
+    /// return garbage, and MLX, with no table, rotates as asked.
     pub fn apply_at(&self, x: &Tensor, positions: &Tensor) -> Result<Tensor> {
         let shape = x.shape();
         let integer = matches!(positions.dtype(), DType::I32 | DType::I64);

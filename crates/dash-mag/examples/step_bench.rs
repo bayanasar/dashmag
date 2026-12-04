@@ -1,7 +1,8 @@
 //! One training step of the gate's model (`tests/step.rs`), the whole sequence, with clipping and
 //! AdamW: through dash-mag, and written directly on dash-mlx. Each process times one of the two, so
-//! that they can run in turn; each prints the median over its steps after warm-up, split into building
-//! the graph and the backward pass, evaluating them, and clipping, updating and evaluating that.
+//! that they can run in turn; each prints the median over its steps after warm-up, split into
+//! building the graph and the backward pass, evaluating them, and clipping, updating and evaluating
+//! that.
 //!
 //!   MLX_ENABLE_TF32=0 cargo run --release -p dash-mag --example step_bench -- gateway f32
 //!   MLX_ENABLE_TF32=0 cargo run --release -p dash-mag --example step_bench -- direct bf16

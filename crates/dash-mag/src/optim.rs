@@ -140,7 +140,8 @@ impl AdamW {
         }
     }
 
-    /// The parameter `name` after this step, from its value and its gradient, at learning rate `lr`.
+    /// The parameter `name` after this step, from its value and its gradient, at learning rate
+    /// `lr`.
     pub fn update(&mut self, name: &str, p: &Tensor, g: &Tensor, lr: f64) -> Result<Tensor> {
         if let Some(Moments { m, .. }) = self.state.get(name)
             && (m.shape() != p.shape() || m.dtype() != p.dtype())
@@ -201,8 +202,8 @@ impl AdamW {
     }
 
     /// Puts a parameter's moments back, as [`Self::named_state`] gave them, so that a resumed run
-    /// continues the one it left; [`Self::step`] goes back beside them. They are of one floating dtype and
-    /// shape, and [`Self::update`] holds them to the parameter's.
+    /// continues the one it left; [`Self::step`] goes back beside them. They are of one floating
+    /// dtype and shape, and [`Self::update`] holds them to the parameter's.
     ///
     /// Until [`Self::set_steps`] gives it its own count, the parameter is taken to have had every
     /// step [`Self::step`] counts.

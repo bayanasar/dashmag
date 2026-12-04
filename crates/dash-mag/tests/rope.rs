@@ -62,8 +62,8 @@ fn it_refuses_what_it_does_not_hold() {
     );
 }
 
-/// `Rope` keeps f64 on every side. It rotates at f32's accuracy where it holds tables and better where
-/// it does not, so it is held to f32's.
+/// `Rope` keeps f64 on every side. It rotates at f32's accuracy where it holds tables and better
+/// where it does not, so it is held to f32's.
 #[test]
 fn it_rotates_f64_as_it_does_f32() {
     let rope = Rope::new(4, 10000.0, 8, DType::F64).unwrap();

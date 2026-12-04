@@ -1,7 +1,7 @@
 //! The side on MLX: dash-mlx's operations and MLX's arrays, on Metal.
 //!
-//! An array is MLX's own, at any rank. MLX's GPU has no f64, so an operation that reads or makes f64
-//! runs on the CPU ([`on`]); the gateway refuses it for the operations with Metal kernels.
+//! An array is MLX's own, at any rank. MLX's GPU has no f64, so an operation that reads or makes
+//! f64 runs on the CPU ([`on`]); the gateway refuses it for the operations with Metal kernels.
 
 use dash_mlx::mlx::error::Exception;
 use dash_mlx::mlx::ops::indexing::{argmax_axis, slice};
@@ -55,8 +55,8 @@ fn on<T>(arrays: &[&Array], f: impl FnOnce() -> T) -> T {
 }
 
 /// `a` to read on the host: itself when its data is row-contiguous, so that the read waits for `a`
-/// alone. A `contiguous` node would be scheduled behind all that is queued after `a`, which is what a
-/// pipelined decoder has just queued.
+/// alone. A `contiguous` node would be scheduled behind all that is queued after `a`, which is what
+/// a pipelined decoder has just queued.
 fn readable(a: &Array) -> std::result::Result<Array, Exception> {
     if a.is_row_contiguous()? {
         return Ok(a.clone());
@@ -64,11 +64,11 @@ fn readable(a: &Array) -> std::result::Result<Array, Exception> {
     on(&[a], || a.contiguous())
 }
 
-/// The output a cotangent is taken at, in the cotangent's dtype, so that MLX's cast of it on the way
-/// back rounds the cotangent to the output's own. A node of its own even in that dtype: MLX skips an
-/// output that is a `stop_gradient` without taking a cotangent for it, which would hand the next
-/// output this one's, and it would keep one cotangent for an output returned twice. An output that
-/// is not floating takes no part: a constant in its place uses up its cotangent.
+/// The output a cotangent is taken at, in the cotangent's dtype, so that MLX's cast of it on the
+/// way back rounds the cotangent to the output's own. A node of its own even in that dtype: MLX
+/// skips an output that is a `stop_gradient` without taking a cotangent for it, which would hand
+/// the next output this one's, and it would keep one cotangent for an output returned twice. An
+/// output that is not floating takes no part: a constant in its place uses up its cotangent.
 fn seeded(out: &Array, cotangent: &Array) -> std::result::Result<Array, Exception> {
     if !out.dtype().is_float() {
         return on(&[cotangent], || copy(cotangent));
@@ -82,10 +82,11 @@ fn seeded(out: &Array, cotangent: &Array) -> std::result::Result<Array, Exceptio
     })
 }
 
-/// `exp(x)` of f64, on the host. MLX's `simd::exp` works in `Simd<float, N>`, so its f64 comes back with
-/// f32's error; its log and sqrt do not. The value is the host's `c`, and `c (x - stop_gradient(x) + 1)`
-/// gives it its gradient, `c`, with no custom gradient, whose `stop_gradient` MLX runs on the default
-/// device. An infinite `x` comes back NaN, from `inf - inf`.
+/// `exp(x)` of f64, on the host. MLX's `simd::exp` works in `Simd<float, N>`, so its f64 comes back
+/// with f32's error; its log and sqrt do not. The value is the host's `c`, and
+/// `c (x - stop_gradient(x) + 1)` gives it its gradient, `c`, with no custom gradient, whose
+/// `stop_gradient` MLX runs on the default device. An infinite `x` comes back NaN, from
+/// `inf - inf`.
 fn exact_exp(x: &Array) -> std::result::Result<Array, Exception> {
     if x.size() == 0 {
         return Ok(x.clone());
@@ -187,8 +188,8 @@ impl Arm for Mlx {
         Ok(Array::from_slice(values, &dims(shape)))
     }
 
-    /// The value rounded once to `dtype`, on the host. A scalar stays there: MLX's `full` is a copy on
-    /// the device, and `mul_scalar` and the like make scalars all the time.
+    /// The value rounded once to `dtype`, on the host. A scalar stays there: MLX's `full` is a copy
+    /// on the device, and `mul_scalar` and the like make scalars all the time.
     fn full(shape: &[usize], value: f64, dtype: DType) -> Result<Array> {
         if shape.is_empty() {
             return match dtype {
@@ -460,8 +461,8 @@ impl Arm for Mlx {
         if primals.iter().any(|p| !p.dtype().is_float()) {
             return refuse("vjp: every primal is floating");
         }
-        // MLX makes its tracer of a primal on the primal's stream, or the default device's if it has
-        // none, as an array from the host: on the GPU, which f64 cannot be on.
+        // MLX makes its tracer of a primal on the primal's stream, or the default device's if it
+        // has none, as an array from the host: on the GPU, which f64 cannot be on.
         let primals = primals
             .iter()
             .map(|p| match p.dtype() {
