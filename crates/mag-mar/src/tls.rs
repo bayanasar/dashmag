@@ -301,6 +301,29 @@ pub(crate) fn from_tls(e: rustls::Error) -> LinkError {
     }
 }
 
+/// The failure of an option set on `tcp`, a connected socket, as the connection's where it is
+/// that: macOS answers `EINVAL` to setting a socket option once the other end has reset the
+/// connection, and holds the reset as the socket's pending error, so an `EINVAL` there with an
+/// error pending is that error, as a read would have answered it. An `EINVAL` with none pending,
+/// as from a value the option refuses, stays as it came. (On an Apple M6, macOS 27: after a reset,
+/// `SO_RCVTIMEO` and `TCP_NODELAY` each gave `EINVAL`, the error pending was `ECONNRESET`, and a
+/// read before asking for it gave `ECONNRESET`; after the other end closed the connection in
+/// order, both were set and the read gave the end of the stream.)
+fn set_on(tcp: &TcpStream, set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(e) if cfg!(target_vendor = "apple") && e.raw_os_error() == Some(EINVAL) => {
+            match tcp.take_error() {
+                Ok(Some(pending)) => Err(pending),
+                _ => Err(e),
+            }
+        }
+        set => set,
+    }
+}
+
+/// `EINVAL`, as Darwin numbers it: the only system [`set_on`] reads it on.
+const EINVAL: i32 = 22;
+
 fn timed_out() -> io::Error {
     io::Error::new(
         io::ErrorKind::TimedOut,
@@ -322,8 +345,8 @@ impl Sock {
         if left.is_zero() {
             return Err(timed_out());
         }
-        self.tcp.set_read_timeout(Some(left))?;
-        self.tcp.set_write_timeout(Some(left))
+        set_on(&self.tcp, self.tcp.set_read_timeout(Some(left)))?;
+        set_on(&self.tcp, self.tcp.set_write_timeout(Some(left)))
     }
 }
 
@@ -544,8 +567,8 @@ fn prepare(
     deadline: Instant,
     keepalive: Option<Keepalive>,
 ) -> Result<Sock, LinkError> {
-    tcp.set_nodelay(true)?;
-    watch(&tcp, keepalive)?;
+    set_on(&tcp, tcp.set_nodelay(true))?;
+    set_on(&tcp, watch(&tcp, keepalive))?;
     Ok(Sock { tcp, deadline })
 }
 
@@ -690,8 +713,8 @@ impl TlsLink {
     /// the stream is divided into the channel's two halves.
     fn opened(&self, stream: Stream, peer: Identity, job: String) -> Result<TlsChannel, LinkError> {
         let (tls, tcp) = stream.into_parts();
-        tcp.set_read_timeout(self.silence)?;
-        tcp.set_write_timeout(None)?;
+        set_on(&tcp, tcp.set_read_timeout(self.silence))?;
+        set_on(&tcp, tcp.set_write_timeout(None))?;
         let receiving = tcp.try_clone()?;
         let shared = Arc::new(Shared {
             tls: Mutex::new(tls),
@@ -1311,7 +1334,10 @@ impl TlsReceiver {
     /// channel this end has done with but still reads, which no limit on silence may bound
     /// ([`TlsLink::with_silence`]).
     pub(crate) fn wait_at_most(&self, limit: Duration) -> io::Result<()> {
-        self.inbound.tcp.set_read_timeout(Some(limit))
+        set_on(
+            &self.inbound.tcp,
+            self.inbound.tcp.set_read_timeout(Some(limit)),
+        )
     }
 }
 
@@ -1562,5 +1588,33 @@ mod tests {
         let failed = connect_any("two", dropped, started + Duration::from_millis(300)).unwrap_err();
         let took = started.elapsed();
         assert!(took < Duration::from_millis(500), "{took:?}: {failed}");
+    }
+
+    /// On macOS an `EINVAL` setting an option on a reset connection is the reset the socket holds;
+    /// one with no error pending, as from a value the option refuses, stays `EINVAL`, there and
+    /// elsewhere.
+    #[test]
+    fn einval_setting_an_option_is_a_reset_only_where_the_socket_holds_one() {
+        use std::io::Write;
+        use std::time::Duration;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let healthy = TcpStream::connect(at).unwrap();
+        let _held = listener.accept().unwrap();
+        let einval = set_on(&healthy, Err(io::Error::from_raw_os_error(EINVAL))).unwrap_err();
+        assert_eq!(einval.raw_os_error(), Some(EINVAL), "{einval}");
+        assert!(set_on(&healthy, Ok(())).is_ok());
+        // The other end drops the connection with this end's words unread: it resets it.
+        let mut reset = TcpStream::connect(at).unwrap();
+        reset.write_all(b"hello").unwrap();
+        let (dropped, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        drop(dropped);
+        thread::sleep(Duration::from_millis(50));
+        let set = set_on(&reset, reset.set_nodelay(true));
+        if cfg!(target_vendor = "apple") {
+            let e = set.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset, "{e}");
+        }
     }
 }
