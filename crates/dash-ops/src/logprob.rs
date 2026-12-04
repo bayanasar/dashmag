@@ -21,7 +21,8 @@
 //! ```text
 //! d logprob[i] / d hidden[i] = weight[t[i]] - sum_j p[i, j] weight[j]
 //!                            = (r[i] weight[t[i]] - o[i]) / s[i]
-//! r[i] = sum_{j != t[i]} exp(z[i, j] - m[i]),   o[i] = sum_{j != t[i]} exp(z[i, j] - m[i]) weight[j]
+//! r[i] = sum_{j != t[i]} exp(z[i, j] - m[i]),
+//! o[i] = sum_{j != t[i]} exp(z[i, j] - m[i]) weight[j]
 //! ```
 //!
 //! which does not depend on `g`. So when the output is tracked, the same pass over the vocabulary

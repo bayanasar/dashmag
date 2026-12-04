@@ -41,7 +41,8 @@
 //! fragments are laid out over), 16-byte vectors, and shared memory up to 80.25 KiB (the output
 //! kernel, at `Dk = Dv = 128`; backward, the first kernel's 73.3 KiB where it runs again, the
 //! kernel for all but the WY part 68.5 KiB); the state passings hold 44 KiB forward and 48.5 KiB
-//! backward at `Dk = 128`, so that two of them fit on a multiprocessor of 100 KiB. Otherwise (f32 inputs, other widths, or a device without the instructions) the f32
+//! backward at `Dk = 128`, so that two of them fit on a multiprocessor of 100 KiB. Otherwise (f32
+//! inputs, other widths, or a device without the instructions) the f32
 //! kernels run, in IEEE f32 without tensor cores, nine of them backward. Queries and keys wider
 //! than 128 run f32 kernels of their own (`chunk/cube/wide.rs`) that hold them and the state's
 //! rows a half (128 columns) at a time. The f32 kernels ask 256 units per cube; shared memory up
@@ -86,8 +87,8 @@
 //! this operation's kernels as one sequence, 2.44 ms as four packed ones (fla 0.5.2, run in turn
 //! with them: 2.54 and 2.37 ms), and 0.81 and 0.79 ms forward (fla: 0.69 and 0.70 ms); the loss
 //! around it in the benchmark adds 1.01 ms of Burn's kernels (PyTorch's: 0.57). With heads of 256,
-//! on the f32 kernels, 19.7 and 5.4 ms (fla: 6.6 and 1.9 ms) (`examples/gated_delta_chunk_bench.rs`,
-//! device times summed from `nsys`).
+//! on the f32 kernels, 19.7 and 5.4 ms (fla: 6.6 and 1.9 ms)
+//! (`examples/gated_delta_chunk_bench.rs`, device times summed from `nsys`).
 
 mod reference;
 

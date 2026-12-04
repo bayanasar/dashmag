@@ -10,7 +10,8 @@
 //!
 //!   cargo test --release -p dash-ops --test gated_delta_chunk -- --nocapture
 //!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test gated_delta_chunk
-//!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu --test gated_delta_chunk
+//!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu \
+//!     --test gated_delta_chunk
 
 mod common;
 

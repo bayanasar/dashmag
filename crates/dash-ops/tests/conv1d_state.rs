@@ -11,7 +11,8 @@
 //!
 //!   cargo test --release -p dash-ops --test conv1d_state -- --nocapture
 //!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test conv1d_state
-//!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu --test conv1d_state
+//!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu \
+//!     --test conv1d_state
 //!   DASH_OPS_DEVICE=cpu cargo test --release -p dash-ops --features cpu --test conv1d_state
 
 mod common;

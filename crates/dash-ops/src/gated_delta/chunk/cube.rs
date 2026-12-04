@@ -940,8 +940,9 @@ fn state_backward_kernel(
                 for r in 0..4usize {
                     #[unroll]
                     for cc in 0..2usize {
-                        // One fused operation, written out, so that the sum does not depend on how a
-                        // compiler contracts it: both forms give the same bits however their loops run.
+                        // One fused operation, written out, so that the sum does not depend on how
+                        // a compiler contracts it: both forms give the same bits however their
+                        // loops run.
                         let at = (half * 4usize + r) * 2usize + cc;
                         acc2[at] += fma(
                             qv.extract(r),
@@ -1166,8 +1167,9 @@ fn state_backward_small_kernel(
                     for r in 0..4usize {
                         #[unroll]
                         for cc in 0..2usize {
-                            // One fused operation, written out, so that the sum does not depend on how a
-                            // compiler contracts it: both forms give the same bits however their loops run.
+                            // One fused operation, written out, so that the sum does not depend on
+                            // how a compiler contracts it: both forms give the same bits however
+                            // their loops run.
                             let at = (half * 4usize + r) * 2usize + cc;
                             acc2[at] += fma(
                                 qv.extract(r),

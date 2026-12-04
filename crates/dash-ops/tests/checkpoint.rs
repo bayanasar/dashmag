@@ -15,7 +15,8 @@
 //! so they do not depend on which other tests run at the same time.
 //!
 //!   cargo test --release -p dash-ops --test checkpoint -- --nocapture
-//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test checkpoint -- --nocapture
+//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test checkpoint \
+//!     -- --nocapture
 //!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu --test checkpoint
 //!
 //! and with `cuda,fusion`, `cuda,autotune` and `cuda,fusion,autotune`. `DASH_OPS_MEASURE=1`
@@ -600,11 +601,12 @@ fn rms_rel(actual: &TensorData, expected: &TensorData) -> f64 {
 /// so the forward pass and the recorded pass round it differently. Plain autodiff's gradients
 /// are the decomposition's throughout; the checkpointed ones are the decomposition's evaluated
 /// at the fused kernel's values. In f32 they differ by a few roundings, up to 2.8e-7 of a
-/// tensor's largest value on x86-64 with AVX-512 and 3.8e-7 without it; in bf16 such a rounding now and then moves a bf16 value by a unit,
-/// and the checkpointed gradients are as far from the same stack computed in f32 as plain
-/// autodiff's: over these 8 stacks, at most 2.24 times as far on a single tensor, and over all
-/// of a stack's tensors between 0.955 and 1.115 times (root-mean-square errors). On CUDA layer
-/// norm is the decomposition in both passes, and the gradients agree as for the other stacks.
+/// tensor's largest value on x86-64 with AVX-512 and 3.8e-7 without it; in bf16 such a rounding now
+/// and then moves a bf16 value by a unit, and the checkpointed gradients are as far from the same
+/// stack computed in f32 as plain autodiff's: over these 8 stacks, at most 2.24 times as far on a
+/// single tensor, and over all of a stack's tensors between 0.955 and 1.115 times (root-mean-square
+/// errors). On CUDA layer norm is the decomposition in both passes, and the gradients agree as for
+/// the other stacks.
 #[test]
 fn a_layer_norm_stack_differs_on_flex_by_roundings() {
     let _serial = serial();

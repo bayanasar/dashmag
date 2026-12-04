@@ -312,10 +312,10 @@ pub(super) fn load_vt_blocked<E: Float>(
 
 /// The training forward on RDNA4's layout. One cube per (`16 groups` queries, query head,
 /// batch), query blocks taken last first; `ds` waves per 16 queries, a lane per query and half of
-/// the key or head dimension, wave `w` accumulating columns `(w / groups) D / ds..` of the output. Writes the output, contiguous `[B, Tq, Hq, D]` in 16-byte vectors, and
-/// the natural log-sum-exp, contiguous `[B, Tq, Hq]`, as `forward_kernel()` does. Input strides
-/// are in 8-element vectors. `vt` is `V` as [`blocked_kernel()`] leaves it, `kv_blocks` blocks
-/// a (batch, head) slice.
+/// the key or head dimension, wave `w` accumulating columns `(w / groups) D / ds..` of the output.
+/// Writes the output, contiguous `[B, Tq, Hq, D]` in 16-byte vectors, and the natural log-sum-exp,
+/// contiguous `[B, Tq, Hq]`, as `forward_kernel()` does. Input strides are in 8-element vectors.
+/// `vt` is `V` as [`blocked_kernel()`] leaves it, `kv_blocks` blocks a (batch, head) slice.
 #[cube(launch_unchecked)]
 pub(crate) fn forward_wmma_kernel<E: Float>(
     q: &Tensor<Vector<E, V8>>,

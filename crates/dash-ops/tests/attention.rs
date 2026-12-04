@@ -305,7 +305,8 @@ mod cube {
         common::cube_device().autodiff()
     }
 
-    /// The `[B, Tq, Tk, Hq, Hkv, D]` of inputs from [`inputs`] for `dims` `[B, Hq, Hkv, Tq, Tk, D]`.
+    /// The `[B, Tq, Tk, Hq, Hkv, D]` of inputs from [`inputs`] for `dims`
+    /// `[B, Hq, Hkv, Tq, Tk, D]`.
     fn call_dims([b, hq, hkv, tq, tk, d]: [usize; 6]) -> [usize; 6] {
         [b, tq, tk, hq, hkv, d]
     }
@@ -314,10 +315,9 @@ mod cube {
     /// `dtype` makes on `device`: one forward and three backward kernels where the kernels take
     /// them, and one more each on RDNA4's products (the values, or the keys, copied transposed
     /// ahead of the forward or the query gradient), none where the reference runs;
-    /// [`launches_kernels`] adds the fourth of a
-    /// deterministic backward whose products split. Under CUDA the kernels take every bf16 and f16 call
-    /// with a head dimension of 64, 128 or 256: cards of compute capability 8.0 and later have
-    /// all they ask.
+    /// [`launches_kernels`] adds the fourth of a deterministic backward whose products split. Under
+    /// CUDA the kernels take every bf16 and f16 call with a head dimension of 64, 128 or 256: cards
+    /// of compute capability 8.0 and later have all they ask.
     fn expected_launches(device: &Device, dtype: DType, dims: [usize; 6]) -> usize {
         let [forward, backward] = kernels_take(device, dtype, dims);
         let takes = matches!(dtype, DType::BF16 | DType::F16) && matches!(dims[5], 64 | 128 | 256);

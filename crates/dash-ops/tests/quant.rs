@@ -133,9 +133,9 @@ struct Roundings {
 /// not from any input set: `y` the output by the definition, `s` the sum of `|x_i w_io|` and `|b|`
 /// over the output's terms, `n` the inputs, `unit` the unit roundoff of `x`'s dtype (2^-8 in bf16,
 /// 2^-11 in f16, 2^-24 in f32). Before the output's rounding, the value computed is off by at most
-/// `e`: `W`'s rounding, `unit · s`; the products and their sum in f32 in any order, `gamma · s` with
-/// `gamma = (n + 2) 2^-24 / (1 - (n + 2) 2^-24)` (over the products of `W` rounded, a little more);
-/// and the product's rounding before the bias, of a value within `s (1 + w)(1 + gamma)`. The
+/// `e`: `W`'s rounding, `unit · s`; the products and their sum in f32 in any order, `gamma · s`
+/// with `gamma = (n + 2) 2^-24 / (1 - (n + 2) 2^-24)` (over the products of `W` rounded, a little
+/// more); and the product's rounding before the bias, of a value within `s (1 + w)(1 + gamma)`. The
 /// output's rounding adds `unit · (|y| + e)`. Every f32 operation is taken to round to nearest; an
 /// accumulator that truncates could be off by twice the `gamma` term.
 fn allowed(y: f64, s: f64, n: usize, unit: f64, r: Roundings) -> f64 {
@@ -204,8 +204,8 @@ fn matches_the_definition() {
                     .try_to_vec::<f32>()
                     .unwrap();
                 // The prefill path rounds `W` and the product before the bias; the kernel on matrix
-                // products rounds `W`; the reference and the decoding kernels only the output. In f32
-                // nothing is rounded but the sums.
+                // products rounds `W`; the reference and the decoding kernels only the output. In
+                // f32 nothing is rounded but the sums.
                 let wide = dtype == DType::F32;
                 let roundings = Roundings {
                     w: (pre || mat) && !wide,
@@ -270,8 +270,8 @@ fn matches_the_definition() {
 }
 
 /// The kernel on RDNA4's matrix products where it does not split the inputs between cubes, as
-/// where it does (`matches_the_definition`'s 17 and 100 rows of 40 outputs), each output held to the
-/// definition within what rounding `W` and the output allows ([`allowed`]): 1024 rows of 1024
+/// where it does (`matches_the_definition`'s 17 and 100 rows of 40 outputs), each output held to
+/// the definition within what rounding `W` and the output allows ([`allowed`]): 1024 rows of 1024
 /// outputs over `matches_the_definition`'s 384
 /// inputs make 128 cubes of 64 rows and 128 outputs, enough to fill a device of 64 compute units.
 /// Only on a device the kernel takes, and that does not split this shape ([`matrix_runs`]), saying

@@ -1396,9 +1396,9 @@ pub(super) fn tc_dvlocal_kernel<E: Float>(
 /// product and `qg` for the second (each read into registers during the previous chunk). `qg =
 /// gamma Q` is formed from the raw queries as it is staged: each row times the factor
 /// [`tc_dvlocal_kernel`] kept (with the l2 norm; `scale` without) and rounded to the input dtype,
-/// as the per-chunk kernels' tiles of the queries are, then times `gamma` and rounded again. (Formed
-/// in registers before the first product, to overlap it, it made the kernel spill; after the
-/// second, it lengthened each chunk's step.) `dO` is read from the output's gradient,
+/// as the per-chunk kernels' tiles of the queries are, then times `gamma` and rounded again.
+/// (Formed in registers before the first product, to overlap it, it made the kernel spill; after
+/// the second, it lengthened each chunk's step.) `dO` is read from the output's gradient,
 /// `[B T, H, Dv]`.
 #[cube(launch_unchecked)]
 #[allow(clippy::too_many_arguments)]

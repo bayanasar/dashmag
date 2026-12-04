@@ -12,7 +12,8 @@
 //! fixtures do not reach; and widths the kernels do not take.
 //!
 //!   cargo test --release -p dash-ops --test conv1d -- --nocapture
-//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test conv1d -- --nocapture
+//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test conv1d \
+//!     -- --nocapture
 //!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu --test conv1d
 
 mod common;

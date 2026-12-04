@@ -11,9 +11,12 @@
 //! strided inputs, a state inside a larger buffer and a state the caller still holds.
 //!
 //!   cargo test --release -p dash-ops --test gated_delta_recurrent
-//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test gated_delta_recurrent
-//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda,fusion --test gated_delta_recurrent
-//!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu --test gated_delta_recurrent
+//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda \
+//!     --test gated_delta_recurrent
+//!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda,fusion \
+//!     --test gated_delta_recurrent
+//!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu \
+//!     --test gated_delta_recurrent
 
 mod common;
 

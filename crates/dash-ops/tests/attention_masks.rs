@@ -20,7 +20,8 @@
 //!
 //!   cargo test --release -p dash-ops --test attention_masks
 //!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test attention_masks
-//!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu --test attention_masks
+//!   DASH_OPS_DEVICE=wgpu:vulkan cargo test --release -p dash-ops --features wgpu \
+//!   --test attention_masks
 //!   DASH_OPS_DEVICE=cpu cargo test --release -p dash-ops --features cpu --test attention_masks
 //!
 //! Inputs are drawn from a normal distribution and rounded to bf16, so that the same inputs feed

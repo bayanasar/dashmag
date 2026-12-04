@@ -46,8 +46,8 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// `sampling_logprob`, `tempered_logprob` and `logprob` against their f64 values on rows of a few
-/// tokens: f32 roundings of the logits' differences, the sums and the logarithms (measured: 4.70e-7;
-/// `tempered_logprob` 4.697e-7 on lavapipe, 4.105e-7 elsewhere).
+/// tokens: f32 roundings of the logits' differences, the sums and the logarithms (measured:
+/// 4.70e-7; `tempered_logprob` 4.697e-7 on lavapipe, 4.105e-7 elsewhere).
 const LOGPROB_EXACT: f64 = 1e-6;
 
 /// The same at the larger rows, `V` from 1000 to 248320 (measured: 1.006e-6 on lavapipe, 9.01e-7

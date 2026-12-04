@@ -238,9 +238,9 @@ fn matrix_requirements([rows, inp, out]: [usize; 3]) -> Requirements {
 }
 
 /// Whether the kernel on RDNA4's matrix products takes `x` `[rows, inp]` in `dtype`: more than
-/// [`MATRIX_ROWS_FROM`] rows (where the decoding kernels would cost as for 16), bf16 or f16, inputs a
-/// multiple of 32 (a step's) and groups a multiple of 8 (a packed word's), on a device with RDNA4's
-/// 16 x 16 x 16 products.
+/// [`MATRIX_ROWS_FROM`] rows (where the decoding kernels would cost as for 16), bf16 or f16, inputs
+/// a multiple of 32 (a step's) and groups a multiple of 8 (a packed word's), on a device with
+/// RDNA4's 16 x 16 x 16 products.
 pub(super) fn matrix_takes(
     client: &Client,
     dtype: DType,

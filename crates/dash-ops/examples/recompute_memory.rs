@@ -14,7 +14,8 @@
 //! also printed. The gradient checksum (sum of every adapter gradient's squares) lets the modes
 //! be compared.
 //!
-//!   CUBECL_CUDA_TF32=0 cargo run --release -p dash-ops --features cuda --example recompute_memory -- layer
+//!   CUBECL_CUDA_TF32=0 cargo run --release -p dash-ops --features cuda \
+//!     --example recompute_memory -- layer
 //!   ... -- <none|balanced|layer> [layers 24] [tokens 6144] [timed repetitions 3]
 //!
 //! Each projection is LoRA's layer as dash-mag and PEFT compute it ([`LoraProj`]). The figures

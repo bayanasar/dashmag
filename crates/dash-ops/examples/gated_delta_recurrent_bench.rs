@@ -1,7 +1,8 @@
 //! Time and memory of one decoding step of the recurrent gated delta rule at batch 8, 16 heads,
 //! Dk = Dv = 128 (one of Qwen3.5-0.8B's Gated DeltaNet layers), with the l2 norm of `q` and `k`.
 //!
-//!   CUBECL_CUDA_TF32=0 cargo run --release -p dash-ops --features cuda --example gated_delta_recurrent_bench
+//!   CUBECL_CUDA_TF32=0 cargo run --release -p dash-ops --features cuda \
+//!     --example gated_delta_recurrent_bench
 //!
 //! For the step (one CubeCL kernel on CUDA) and for the reference built from Burn's tensor
 //! operations, with f32 inputs and with bf16 `q`, `k`, `v`, `beta`:
