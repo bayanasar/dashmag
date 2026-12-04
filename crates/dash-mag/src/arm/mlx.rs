@@ -10,7 +10,7 @@ use dash_mlx::mlx::ops::{
     stop_gradient,
 };
 use dash_mlx::mlx::transforms::fallible_vjp;
-use dash_mlx::mlx::{Array, Dtype, fast, memory, nn, transforms, version, with_cpu};
+use dash_mlx::mlx::{Array, Device, Dtype, fast, memory, nn, transforms, version, with_cpu};
 use dash_mlx::quantized::{GROUP_SIZE, gptq_sym4_to_mlx};
 use half::{bf16, f16};
 
@@ -294,6 +294,13 @@ impl Arm for Mlx {
 
     fn reset_peak_memory() {
         let _ = memory::reset_peak_memory();
+    }
+
+    /// Metal's recommended working set for the GPU: of a machine's unified memory, what Metal
+    /// says the GPU can hold without its performance suffering.
+    fn device_memory() -> Option<u64> {
+        let bytes = Device::gpu().info_size(c"max_recommended_working_set_size");
+        bytes.ok().flatten().map(|bytes| bytes as u64)
     }
 
     fn set_cache_limit(bytes: usize) {

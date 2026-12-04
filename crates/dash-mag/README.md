@@ -67,9 +67,14 @@ keep to is in the module's documentation; the figures are in `PROGRESS.md` and
 ## Which device
 
 A build runs on one side and, in one process, on one device: `dash_mag::use_device(index)` chooses
-it before the first tensor, among the cards the process sees on CUDA and ROCm
-(`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); without it, device 0. Flex and MLX have one device.
-A machine's other cards are other processes. A GPU build has no CPU fallback.
+it before the first tensor and the first `dash_mag::device_memory()`, among the cards the process sees
+on CUDA and ROCm (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); without it, device 0. Flex and MLX
+have one device. A machine's other cards are other processes. A GPU build has no CPU fallback.
+`dash_mag::device_memory()` gives the bytes the device can hold, as its backend reports them: on CUDA
+and ROCm the card's total memory, as CubeCL reads it, not what other processes leave free of it; on
+MLX the working set Metal recommends for the GPU; on Flex none, its memory being the host's. On CUDA
+and ROCm it reads the figure through a client on the card, so asking fixes the device as the first
+tensor does: device 0 if none was chosen, and another refused after.
 
 ## On MLX
 

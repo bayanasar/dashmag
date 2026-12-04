@@ -158,6 +158,13 @@ pub fn f32_products_in_tf32(device: &Device) -> bool {
     })
 }
 
+/// The bytes `device` can hold, as its CubeCL runtime reports them (`max_memory`): on CUDA and
+/// ROCm the card's total memory, not what other processes leave free of it. `None` for a device
+/// that is not CubeCL's, as Flex is, or whose runtime has no figure.
+pub fn device_memory(device: &Device) -> Option<u64> {
+    client(device.as_dispatch()).and_then(|client| client.properties().memory.max_memory())
+}
+
 /// The compute client of `device` when it is a CubeCL device, with or without autodiff.
 pub(crate) fn client(device: &DispatchDevice) -> Option<Client> {
     match device {

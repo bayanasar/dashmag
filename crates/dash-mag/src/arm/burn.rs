@@ -561,6 +561,18 @@ impl Arm for Burn {
         device().memory_cleanup();
     }
 
+    /// CubeCL's figure on CUDA and ROCm; Flex has none.
+    fn device_memory() -> Option<u64> {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        {
+            dash_ops::device_memory(device())
+        }
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        {
+            None
+        }
+    }
+
     /// CUDA's and ROCm's devices by their index among those the process sees
     /// (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex has one, 0. An index past the cards
     /// there are fails when the first array is made, as Burn fails it.

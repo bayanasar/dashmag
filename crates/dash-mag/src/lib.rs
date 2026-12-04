@@ -107,11 +107,24 @@ pub fn describe() -> String {
     <arm::Selected as arm::Arm>::describe()
 }
 
-/// Chooses the device this process runs on, by its index, before the first [`Tensor`]: on CUDA and
-/// ROCm, among the cards the process sees (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex and
-/// MLX have one device, 0. Without a call it is device 0. Choosing again the device in use is
-/// nothing; choosing another once a tensor is made is refused, as is an index the side has not
-/// (on CUDA and ROCm the first tensor fails instead, as Burn fails it).
+/// The bytes the device this process runs on can hold, as its backend reports them: on CUDA and
+/// ROCm the card's total memory, as CubeCL reads it, not what other processes leave free of it;
+/// on MLX the working set Metal recommends for the GPU. `None` on Flex, which reports none: its
+/// memory is the host's.
+///
+/// Asking fixes the device, as the first [`Tensor`] does: on CUDA and ROCm the figure is read
+/// through a client on the card, so the device in use is the one [`use_device`] chose, or device
+/// 0 if none was chosen, and choosing another after is refused. Choose the device first.
+pub fn device_memory() -> Option<u64> {
+    <arm::Selected as arm::Arm>::device_memory()
+}
+
+/// Chooses the device this process runs on, by its index, before the first [`Tensor`] and the
+/// first [`device_memory`]: on CUDA and ROCm, among the cards the process sees
+/// (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex and MLX have one device, 0. Without a
+/// call it is device 0. Choosing again the device in use is nothing; choosing another once a
+/// tensor is made, or on CUDA and ROCm once the memory is asked for, is refused, as is an index
+/// the side has not (on CUDA and ROCm the first tensor fails instead, as Burn fails it).
 ///
 /// One process runs on one device: a machine's other cards are other processes, each choosing its
 /// own.

@@ -159,6 +159,10 @@ pub(crate) trait Arm {
         None
     }
     fn reset_peak_memory() {}
+    /// The bytes the device can hold, as its backend reports them, where it reports any.
+    fn device_memory() -> Option<u64> {
+        None
+    }
     /// How much the side may keep cached for reuse, where it has such a limit.
     fn set_cache_limit(_: usize) {}
 

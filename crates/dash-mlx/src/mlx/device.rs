@@ -23,6 +23,31 @@ impl Device {
         Self(unsafe { sys::mlx_device_new_type(sys::mlx_device_type__MLX_GPU, 0) })
     }
 
+    /// A figure MLX reports of this device, by its key, such as Metal's `memory_size` and
+    /// `max_recommended_working_set_size`, in bytes; `None` where it reports none of that name, or
+    /// reports a string under it.
+    pub fn info_size(&self, key: &CStr) -> Result<Option<usize>> {
+        error::init();
+        // SAFETY: the info is new, filled here from a valid handle and freed once; `key` is a C
+        // string for the length of the call, and the one result is written to `size`.
+        unsafe {
+            let mut info = sys::mlx_device_info_new();
+            let status = sys::mlx_device_info_get(&mut info, self.0);
+            let mut size = 0;
+            let got = match status {
+                0 => sys::mlx_device_info_get_size(&mut size, info, key.as_ptr()),
+                _ => status,
+            };
+            sys::mlx_device_info_free(info);
+            match got {
+                0 => Ok(Some(size)),
+                // Not there, or not a number.
+                2 if status == 0 => Ok(None),
+                _ => check(got).map(|()| None),
+            }
+        }
+    }
+
     /// Makes this the device operations run on from now on.
     pub fn set_default(device: &Device) {
         error::init();
