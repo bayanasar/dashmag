@@ -398,27 +398,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
     let me = context.name.as_str();
     let job = work.graph.job.name.as_str();
     let graph = &work.graph;
-    // A part that fails stops the job here, and the coordinator is told, so that it ends the job
-    // as failed instead of waiting for results that will not come.
     let failed = |part: &str, item: Option<u64>, reason: String| {
-        match item {
-            Some(item) => say(
-                me,
-                format_args!("stops the job `{job}` at item {item}: the part `{part}`: {reason}"),
-            ),
-            None => say(
-                me,
-                format_args!("does not run the part `{part}` of `{job}`: {reason}"),
-            ),
-        }
-        (context.tell)(Control::Failed {
-            job: job.into(),
-            submission: work.submission,
-            part: part.into(),
-            places: places.to_vec(),
-            item,
-            reason,
-        });
+        fail(context, (job, work.submission), places, part, item, reason);
     };
     let counts: Vec<usize> = work.items.iter().map(|i| i.items.len()).collect();
     let order = match order(graph, Some(&counts)) {
@@ -571,7 +552,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                     context,
                     stop,
                     &mut outboxes.0,
-                    (job, submission),
+                    (job, submission, places),
                     k,
                     tensor,
                     value.bytes,
@@ -590,6 +571,39 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             work.pending.len()
         ),
     );
+}
+
+/// The part `part` of `job`'s submission `submission`, run on the placing `places`, failed, at
+/// the item `item` if it had begun one, for `reason`: said here, and to the coordinator, so that
+/// it ends the job as failed instead of waiting for results that will not come
+/// ([`Control::Failed`]).
+pub(crate) fn fail(
+    context: &Context,
+    (job, submission): (&str, u64),
+    places: &[Place],
+    part: &str,
+    item: Option<u64>,
+    reason: String,
+) {
+    let me = context.name.as_str();
+    match item {
+        Some(item) => say(
+            me,
+            format_args!("stops the job `{job}` at item {item}: the part `{part}`: {reason}"),
+        ),
+        None => say(
+            me,
+            format_args!("does not run the part `{part}` of `{job}`: {reason}"),
+        ),
+    }
+    (context.tell)(Control::Failed {
+        job: job.into(),
+        submission,
+        part: part.into(),
+        places: places.to_vec(),
+        item,
+        reason,
+    });
 }
 
 /// A runner's outboxes, by the member each sends to. Dropped, however the runner ends, it waits
@@ -660,12 +674,13 @@ fn item_tensor(
 /// once and kept in `outboxes`, which holds it until that member says it took it. While it may
 /// not, it looks again, until `stop`; false then. It looks once even when stopped: a step that
 /// ran, and was said to have run, hands on what it made if it can, rather than leave it to run
-/// again.
+/// again. False too once a receiver refused what the runner sent it for good: the runner, run on
+/// the placing `places`, has failed its part ([`Outbox::push`]).
 fn send(
     context: &Context,
     stop: &AtomicBool,
     outboxes: &mut BTreeMap<String, Outbox>,
-    (job, submission): (&str, u64),
+    (job, submission, places): (&str, u64, &[Place]),
     edge: usize,
     tensor: Tensor,
     bytes: Vec<u8>,
@@ -698,7 +713,7 @@ fn send(
             Ok(to) => {
                 return outboxes
                     .entry(to.clone())
-                    .or_insert_with(|| Outbox::new(context, (job, submission), &to))
+                    .or_insert_with(|| Outbox::new(context, (job, submission), places, &to))
                     .push(edge, tensor, bytes, stop);
             }
             Err(why) => why,

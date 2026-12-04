@@ -14,8 +14,10 @@
 //! it, each given only as [`Placed::may_give`] allows, or sends what an edge of the job carries to
 //! a part placed here, or a result to the coordinator, each taken only as [`Placed::may_receive`]
 //! allows, and answers each tensor taken with the count taken so far (`mag_by::Taken`). Whatever
-//! is not allowed closes the channel. A refused channel the dialling end finds cut short, and it
-//! sends again what was not counted ([`crate::outbox`]).
+//! is not allowed is refused: the member says why before it closes the channel (`mag_by::Refused`),
+//! and whether a word from the coordinator could lift it ([`NotReceived`]). The dialling end sends
+//! again what was not counted, unless no word lifts the refusal: then its part fails
+//! ([`crate::outbox`]).
 //!
 //! A member sends what an edge carries only to a member announced at the edge's level or above
 //! ([`Placed::may_send`]), as a holder gives a blob only to a reader announced at the blob's: both
@@ -29,12 +31,15 @@ use std::time::{Duration, Instant};
 
 use mag_by::{
     Announced, Arrangement, Blob, CONTROL, Control, Description, DeviceId, Edge, Fetch, Holding,
-    ItemsHeld, Place, Taken, Tensor, Trust, Work, WorkTold,
+    ItemsHeld, Place, Refused, Taken, Tensor, Trust, Work, WorkTold,
 };
 
 use crate::member::say;
 use crate::store::Store;
-use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsChannel, TlsLink};
+use crate::{
+    Channel, ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsChannel, TlsLink,
+    TlsReceiver,
+};
 
 /// What is placed on one member: every job with a part on its devices or a blob it holds for
 /// one, where each part of it is, the other members that hold those jobs' parts or the blobs its
@@ -435,7 +440,8 @@ impl Placed {
     /// Whether `me` takes `tensor` from `peer` on the job `job`'s channel: it is what an edge of
     /// the job carries from a part `peer` runs, at an item of the job, of the edge's dtype and
     /// size, and it enters a part `me` runs, or, for a result, `results` says `me` takes the
-    /// job's results. The edge, or why not.
+    /// job's results. The edge, or why not, and whether a word from the coordinator could lift it
+    /// ([`NotReceived`]).
     pub fn may_receive(
         &self,
         me: &str,
@@ -443,52 +449,97 @@ impl Placed {
         job: &str,
         tensor: &Tensor,
         results: bool,
-    ) -> Result<&Edge, String> {
+    ) -> Result<&Edge, NotReceived> {
         let work = self
             .work(job)
-            .ok_or_else(|| format!("the job `{job}` has no work here"))?;
+            .ok_or_else(|| NotReceived::until_told(format!("the job `{job}` has no work here")))?;
         let edge = work
             .graph
             .edges
             .iter()
             .find(|e| e.from == tensor.from && e.to == tensor.to)
             .ok_or_else(|| {
-                format!(
+                NotReceived::for_good(format!(
                     "the job `{job}` has no edge from `{}` to {}",
                     tensor.from,
                     to_name(tensor.to.as_deref())
-                )
+                ))
             })?;
+        if !work.graph.parts.iter().any(|p| p.name == tensor.from) {
+            return Err(NotReceived::for_good(format!(
+                "`{}` is an input of `{job}`, which no member sends",
+                tensor.from
+            )));
+        }
         if self.runs(job, &tensor.from) != Some(peer) {
-            return Err(format!("`{peer}` does not run the part `{}`", tensor.from));
+            return Err(NotReceived::until_told(format!(
+                "`{peer}` does not run the part `{}`",
+                tensor.from
+            )));
         }
         match &tensor.to {
             Some(part) if self.runs(job, part) != Some(me) => {
-                return Err(format!("this member does not run the part `{part}`"));
+                return Err(NotReceived::until_told(format!(
+                    "this member does not run the part `{part}`"
+                )));
             }
-            None if !results => return Err("this member takes no job's results".into()),
+            None if !results => {
+                return Err(NotReceived::for_good("this member takes no job's results"));
+            }
             _ => {}
         }
         let items = work.items.first().map_or(0, |i| i.items.len()) as u64;
         if tensor.step >= items {
-            return Err(format!(
+            return Err(NotReceived::for_good(format!(
                 "its step is {}, and the job has {items} items",
                 tensor.step
-            ));
+            )));
         }
         if tensor.dtype != edge.dtype || tensor.bytes != edge.bytes {
-            return Err(format!(
+            return Err(NotReceived::for_good(format!(
                 "it is {:?} of {} bytes, and the edge carries {:?} of {}",
                 tensor.dtype, tensor.bytes, edge.dtype, edge.bytes
-            ));
+            )));
         }
         if !crate::tensors::fills(tensor.dtype, &tensor.shape, tensor.bytes) {
-            return Err(format!(
+            return Err(NotReceived::for_good(format!(
                 "its shape is {:?}, and a {:?} tensor of that shape is not {} bytes",
                 tensor.shape, tensor.dtype, tensor.bytes
-            ));
+            )));
         }
         Ok(edge)
+    }
+}
+
+/// Why a member does not take a tensor sent to it, and whether a word from the coordinator could
+/// lift it: `until_told` for what it refuses on what is placed on it, the job not placed here,
+/// the part the tensor enters not run here, or the sender not running the part it names. Said to
+/// the sender before the channel closes ([`mag_by::Refused`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotReceived {
+    pub reason: String,
+    pub until_told: bool,
+}
+
+impl NotReceived {
+    fn until_told(reason: impl Into<String>) -> NotReceived {
+        NotReceived {
+            reason: reason.into(),
+            until_told: true,
+        }
+    }
+
+    fn for_good(reason: impl Into<String>) -> NotReceived {
+        NotReceived {
+            reason: reason.into(),
+            until_told: false,
+        }
+    }
+}
+
+impl fmt::Display for NotReceived {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
     }
 }
 
@@ -584,8 +635,10 @@ pub(crate) struct Arrived {
 pub(crate) type Deliver = Arc<dyn Fn(Arrived) + Send + Sync>;
 
 /// Takes or refuses a channel for a job that another member opened, as `placed` says. One taken
-/// is served on a thread of its own ([`serve_channel`]); one refused is dropped unclosed.
-/// `results` says whether this member takes the job's results: the coordinator's does.
+/// is served on a thread of its own ([`serve_channel`]). One refused is told why, as a refusal a
+/// word from the coordinator could lift ([`Refused`]), and closed; a control channel refused, to a
+/// member that does not coordinate, is dropped unclosed. `results` says whether this member takes
+/// the job's results: the coordinator's does.
 pub(crate) fn answer(
     name: &str,
     placed: &Arc<Mutex<Placed>>,
@@ -595,10 +648,10 @@ pub(crate) fn answer(
     channel: TlsChannel,
 ) {
     let (peer, job) = (channel.peer().clone(), channel.job().to_string());
-    let may = placed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .may_open(&peer, &job);
+    let (may, submission) = {
+        let placed = placed.lock().unwrap_or_else(|e| e.into_inner());
+        (placed.may_open(&peer, &job), placed.submission(&job))
+    };
     match may {
         Ok(()) => {
             say(
@@ -619,19 +672,34 @@ pub(crate) fn answer(
                 serve_channel(&name, &placed, store.as_deref(), &deliver, results, channel)
             });
         }
-        Err(why) => say(
-            name,
-            format_args!(
-                "refuses a channel from `{}`, certificate {}, for {}: {why}",
-                peer.member,
-                peer.serial_hex(),
-                if job == CONTROL {
-                    "no job".to_string()
-                } else {
-                    format!("the job `{job}`")
-                }
-            ),
-        ),
+        Err(why) => {
+            say(
+                name,
+                format_args!(
+                    "refuses a channel from `{}`, certificate {}, for {}: {why}",
+                    peer.member,
+                    peer.serial_hex(),
+                    if job == CONTROL {
+                        "no job".to_string()
+                    } else {
+                        format!("the job `{job}`")
+                    }
+                ),
+            );
+            if why == NotTaken::Control {
+                return;
+            }
+            // Everything it refuses a channel on is what is placed on it: told otherwise, it
+            // takes it. Said on a thread of its own, so that no peer holds the next channel.
+            thread::spawn(move || {
+                let refused = Refused {
+                    reason: why.to_string(),
+                    until_told: true,
+                    submission,
+                };
+                refuse(channel, &refused);
+            });
+        }
     }
 }
 
@@ -666,23 +734,37 @@ fn serve_channel(
             Err(LinkError::Closed) => return,
             Err(e) => return ended(e),
         };
-        let refused = match serde_json::from_slice::<Fetch>(&incoming.header) {
+        // What it said that is not taken: as it is said here, why, as the sender is told, and
+        // the submission of the job's work here it was judged by.
+        let now = || {
+            placed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .submission(&job)
+        };
+        let (what, refused, judged) = match serde_json::from_slice::<Fetch>(&incoming.header) {
             Ok(Fetch::Ask { hash }) if incoming.body == 0 => {
                 match give(name, placed, store, &peer, &job, hash, &mut channel) {
                     Ok(()) => continue,
                     Err(e) => return ended(e),
                 }
             }
-            Ok(other) => format!("said {other:?}, where it may only ask for blobs"),
+            Ok(other) => (
+                format!("said {other:?}"),
+                NotReceived::for_good("it may only ask for blobs, or send tensors"),
+                now(),
+            ),
             Err(_) => match serde_json::from_slice::<Tensor>(&incoming.header) {
                 Ok(tensor) => {
                     // Taken for the submission it was allowed by: if the job's work changes while
                     // its bytes are read, it goes to the old submission's mailbox.
                     let may = || {
                         let placed = placed.lock().unwrap_or_else(|e| e.into_inner());
+                        let submission = placed.submission(&job);
                         placed
                             .may_receive(name, &peer.member, &job, &tensor, results)
-                            .map(|_| placed.submission(&job).unwrap_or_default())
+                            .map(|_| submission.unwrap_or_default())
+                            .map_err(|refused| (refused, submission))
                     };
                     // The coordinator tells the members of a change one after another: the
                     // sender may have been told before this member was.
@@ -698,10 +780,11 @@ fn serve_channel(
                             .filter(|_| incoming.body == tensor.bytes)
                             .map(|length| (length, submission))
                             .ok_or_else(|| {
-                                format!(
+                                let refused = NotReceived::for_good(format!(
                                     "its body has {} bytes, and it says {}",
                                     incoming.body, tensor.bytes
-                                )
+                                ));
+                                (refused, Some(submission))
                             })
                     });
                     match allowed {
@@ -724,27 +807,66 @@ fn serve_channel(
                             }
                             continue;
                         }
-                        Err(why) => format!(
-                            "sent what `{}` carries to {} at item {}, which is not taken: {why}",
-                            tensor.from,
-                            to_name(tensor.to.as_deref()),
-                            tensor.step
+                        Err((refused, judged)) => (
+                            format!(
+                                "sent what `{}` carries to {} at item {}, which is not taken",
+                                tensor.from,
+                                to_name(tensor.to.as_deref()),
+                                tensor.step
+                            ),
+                            refused,
+                            judged,
                         ),
                     }
                 }
-                Err(_) => "said what is neither an ask for a blob nor a tensor".into(),
+                Err(_) => (
+                    "said what is neither an ask for a blob nor a tensor".into(),
+                    NotReceived::for_good("it may only ask for blobs, or send tensors"),
+                    now(),
+                ),
             },
         };
         say(
             name,
             format_args!(
-                "`{}` {refused}, on the job `{job}`'s channel: closed",
-                peer.member
+                "`{}` {what}: {refused}{}, on the job `{job}`'s channel: closed",
+                peer.member,
+                if refused.until_told {
+                    ", until it is told otherwise"
+                } else {
+                    ""
+                }
             ),
         );
-        break;
+        // Why, before it closes: a refusal no word lifts, judged by the sender's submission,
+        // fails the sender's part.
+        let refused = Refused {
+            reason: refused.reason,
+            until_told: refused.until_told,
+            submission: judged,
+        };
+        return refuse(channel, &refused);
     }
-    let _ = channel.close();
+}
+
+/// How long a member that refused a channel or a tensor goes on reading, and dropping, what the
+/// sender still sends on it, for the sender to read the refusal and close the channel first: a
+/// channel closed with what was sent on it unread is reset, and the refusal can be lost with it.
+const LINGER: Duration = Duration::from_secs(2);
+
+/// Says `refused` on `channel` and closes its way of it; then reads and drops what the other end
+/// still sends, the body of the tensor refused first, until it closes the channel, and stops at
+/// the next word after [`LINGER`]. A channel open and quiet holds it as one served does.
+fn refuse(channel: TlsChannel, refused: &Refused) {
+    let (mut sending, mut receiving): (_, TlsReceiver) = channel.split();
+    let _ = sending.send_word(refused);
+    let _ = sending.close();
+    let until = Instant::now() + LINGER;
+    while receiving.drop_body().is_ok() && Instant::now() < until {
+        if receiving.recv().is_err() {
+            return;
+        }
+    }
 }
 
 /// Gives `peer` the blob `hash` for `job` on `channel` as `placed` allows now, or says why not.
@@ -1396,31 +1518,38 @@ mod tests {
                 .may_receive("server", "laptop", "tally", &ok, false)
                 .is_ok()
         );
-        for (peer, t, why) in [
+        // Each refused, and whether a word from the coordinator could lift it: what is placed
+        // here could say otherwise of who runs which part, and of nothing else.
+        for (peer, t, why, until_told) in [
             (
                 "phone",
                 ok.clone(),
                 "`phone` does not run the part `halves`",
+                true,
             ),
             (
                 "laptop",
                 tensor("halves", Some("total"), 3, 16),
                 "its step is 3",
+                false,
             ),
             (
                 "laptop",
                 tensor("halves", Some("total"), 0, 8),
                 "of 8 bytes",
+                false,
             ),
             (
                 "laptop",
                 tensor("numbers", Some("halves"), 0, 16),
-                "does not run",
+                "`numbers` is an input of `tally`, which no member sends",
+                false,
             ),
             (
                 "laptop",
                 tensor("halves", None, 0, 16),
                 "no edge from `halves` to a result",
+                false,
             ),
             (
                 "laptop",
@@ -1429,14 +1558,16 @@ mod tests {
                     ..ok.clone()
                 },
                 "its shape is [3], and a F32 tensor of that shape is not 16 bytes",
+                false,
             ),
         ] {
             let refused = server
                 .may_receive("server", peer, "tally", &t, false)
                 .unwrap_err();
-            assert!(refused.contains(why), "{refused}");
+            assert!(refused.reason.contains(why), "{refused}");
+            assert_eq!(refused.until_told, until_told, "{refused}");
         }
-        // `laptop` runs `halves`, not `total`: it takes nothing for `total`.
+        // `laptop` runs `halves`, not `total`: it takes nothing for `total`, until told.
         let laptop = Placed::of("laptop", &pool, announce, reads, "workstation", |_| {
             Some(work())
         });
@@ -1444,10 +1575,18 @@ mod tests {
             .may_receive("laptop", "laptop", "tally", &ok, false)
             .unwrap_err();
         assert!(
-            refused.contains("does not run the part `total`"),
-            "{refused}"
+            refused.reason.contains("does not run the part `total`") && refused.until_told,
+            "{refused:?}"
         );
-        // A result: only where results are taken.
+        // A job with no work here: until told.
+        let refused = Placed::default()
+            .may_receive("server", "laptop", "tally", &ok, false)
+            .unwrap_err();
+        assert!(
+            refused.reason.contains("has no work here") && refused.until_told,
+            "{refused:?}"
+        );
+        // A result: only where results are taken, which no word changes.
         let result = tensor("total", None, 0, 4);
         let holder = Placed::of("workstation", &pool, announce, reads, "workstation", |_| {
             Some(work())
@@ -1460,6 +1599,9 @@ mod tests {
         let refused = server
             .may_receive("server", "server", "tally", &result, false)
             .unwrap_err();
-        assert!(refused.contains("takes no job's results"), "{refused}");
+        assert!(
+            refused.reason.contains("takes no job's results") && !refused.until_told,
+            "{refused:?}"
+        );
     }
 }

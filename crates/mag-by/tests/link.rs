@@ -2,8 +2,8 @@
 
 use mag_by::{
     Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Fetch, Graph, Holding,
-    InputItems, ItemsHeld, Member, Offer, Open, Place, Refusal, Taken, Tensor, Tolerance, Trust,
-    WIRE_VERSION, Work, WorkTold,
+    InputItems, ItemsHeld, Member, Offer, Open, Place, Refusal, Refused, Taken, Tensor, Tolerance,
+    Trust, WIRE_VERSION, Work, WorkTold,
 };
 use serde_json::{Value, json};
 
@@ -237,6 +237,43 @@ fn a_receiver_says_how_many_tensors_it_has_taken_on_a_channel() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn a_receiver_says_why_it_refuses_and_whether_a_word_from_the_coordinator_could_lift_it() {
+    round_trip(
+        &Refused {
+            reason: "the job has no part here".into(),
+            until_told: true,
+            submission: None,
+        },
+        json!({ "reason": "the job has no part here", "until_told": true }),
+    );
+    round_trip(
+        &Refused {
+            reason: "its step is 9, and the job has 3 items".into(),
+            until_told: false,
+            submission: Some(4),
+        },
+        json!({ "reason": "its step is 9, and the job has 3 items", "until_told": false,
+                "submission": 4 }),
+    );
+    for bad in [
+        json!({ "reason": "no" }),
+        json!({ "until_told": true }),
+        json!({ "reason": "no", "until_told": true, "submission": null }),
+        json!({ "reason": "no", "until_told": true, "tensors": 3 }),
+    ] {
+        assert!(
+            serde_json::from_value::<Refused>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
+    // A count is not a refusal, nor a refusal a count: the sender tells them apart.
+    assert!(serde_json::from_value::<Refused>(json!({ "tensors": 3 })).is_err());
+    assert!(
+        serde_json::from_value::<Taken>(json!({ "reason": "no", "until_told": true })).is_err()
+    );
 }
 
 #[test]

@@ -3,14 +3,21 @@
 //!
 //! A runner hands each tensor for another member to that member's outbox ([`Outbox::push`]). The
 //! outbox sends them in order on the job's channel to it, opened when there is something to send,
-//! and holds each until a count the receiver says covers it. A channel that ends first, refused
-//! when it opens, closed on a tensor the receiver refused after its settle wait, or lost, is opened
-//! again after a wait that doubles from [`REDIAL_FIRST`] to [`REDIAL`], as a fetch's does, and what
-//! it held is sent again in its order. It is held for as long as what is placed on the sender sends
-//! that edge to that member ([`Placed::goes_to`]), and sent only while that member is announced at
-//! the edge's level or above ([`Placed::may_send`]). A tensor whose edge now goes to another member
-//! or to none, or whose job's work here is another submission's, is dropped, and said: its item
-//! runs again from its first part when the coordinator places the job again.
+//! and holds each until a count the receiver says covers it. A channel that ends first, refused at
+//! its opening or on a tensor after the receiver's settle wait as what a word from the coordinator
+//! could lift, or lost, is opened again after a wait that doubles from [`REDIAL_FIRST`] to
+//! [`REDIAL`], as a fetch's does, and what it held is sent again in its order. It is held for as
+//! long as what is placed on the sender sends that edge to that member ([`Placed::goes_to`]), and
+//! sent only while that member is announced at the edge's level or above ([`Placed::may_send`]). A
+//! tensor whose edge now goes to another member or to none, or whose job's work here is another
+//! submission's, is dropped, and said: its item runs again from its first part when the
+//! coordinator places the job again.
+//!
+//! A receiver says why it refuses a channel or a tensor before it closes the channel
+//! (`mag_by::Refused`). A refusal a word from the coordinator could lift is waited out as a channel
+//! ended is. One no word lifts, judged by the submission the runner runs, fails the part that made
+//! the tensor ([`crate::work::fail`]): the outbox drops all it holds and takes nothing more, and
+//! the coordinator ends the job as failed, rather than the tensor being sent for ever.
 //!
 //! A count lost with its channel makes the receiver take a tensor twice: the coordinator counts a
 //! result once, and a member puts a tensor for a part in its job's mailbox again, where a runner
@@ -22,17 +29,22 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mag_by::{Taken, Tensor};
+use mag_by::{Place, Refused, Taken, Tensor};
 
 use crate::member::{REDIAL, REDIAL_FIRST, say};
 use crate::placed::{Placed, to_name};
-use crate::work::{Context, LOOK};
+use crate::work::{Context, LOOK, fail};
 use crate::{Channel, Link, Receiver, Sender, TlsReceiver, TlsSender};
 
 /// How many tensors an outbox holds, sent or not, before a runner that hands it another waits:
 /// so that a member that cannot take them holds back the part that makes them, as a full socket
 /// did.
 pub(crate) const WINDOW: usize = 16;
+
+/// How many bytes of tensors an outbox holds, sent or not, before a runner that hands it another
+/// waits, whichever of this and [`WINDOW`] comes first: so that tensors of tens of MiB do not fill
+/// a member's memory where a socket held a few MiB. A tensor larger than this is held alone.
+pub(crate) const WINDOW_BYTES: usize = 64 << 20;
 
 /// How long a runner that ends waits for its outboxes to have what they hold taken: long enough
 /// for a receiver that answers to count the last of it, short enough that a receiver gone does
@@ -61,6 +73,24 @@ struct State {
     ended: Option<String>,
     /// The runner hands it no more: once all it holds is taken or dropped, it closes.
     done: bool,
+    /// Why the receiver refused, for good, what was sent on the current channel, until the outbox
+    /// has seen to it.
+    refused: Option<String>,
+    /// The part that made what it held failed: it holds nothing, and is handed nothing more.
+    failed: bool,
+}
+
+impl State {
+    /// Whether a tensor of `bytes` bytes may be handed to it now: it holds fewer than [`WINDOW`]
+    /// tensors, and with it no more than [`WINDOW_BYTES`] of their bytes; or it holds none.
+    fn has_room(&self, bytes: usize) -> bool {
+        let (n, held) = self
+            .unsent
+            .iter()
+            .chain(&self.held)
+            .fold((0, 0), |(n, held), h| (n + 1, held + h.bytes.len()));
+        n == 0 || (n < WINDOW && held + bytes <= WINDOW_BYTES)
+    }
 }
 
 struct Shared {
@@ -81,25 +111,33 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    /// An outbox for what the runner of `job`'s submission `submission` sends to the member `to`.
-    pub(crate) fn new(context: &Context, (job, submission): (&str, u64), to: &str) -> Outbox {
+    /// An outbox for what the runner of `job`'s submission `submission`, started on the placing
+    /// `places`, sends to the member `to`.
+    pub(crate) fn new(
+        context: &Context,
+        (job, submission): (&str, u64),
+        places: &[Place],
+        to: &str,
+    ) -> Outbox {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
-        let (context, s, job, to) = (
+        let (context, s, job, places, to) = (
             context.clone(),
             shared.clone(),
             job.to_string(),
+            places.to_vec(),
             to.to_string(),
         );
-        thread::spawn(move || keep(&context, s, (&job, submission), &to));
+        thread::spawn(move || keep(&context, s, (&job, submission), &places, &to));
         Outbox { shared }
     }
 
-    /// Hands it `tensor`, what the edge `edge` carries, to be sent; first waiting while it holds
-    /// [`WINDOW`] tensors, until `stop`: false then, and the tensor is not sent. A runner that
-    /// stopped after its step still hands on what the step made, if there is room for it.
+    /// Hands it `tensor`, what the edge `edge` carries, to be sent; first waiting while it has no
+    /// room for it ([`WINDOW`], [`WINDOW_BYTES`]), until `stop`: false then, and the tensor is not
+    /// sent. A runner that stopped after its step still hands on what the step made, if there is
+    /// room for it. False too once a refusal no word lifts failed the part: the runner stops.
     pub(crate) fn push(
         &self,
         edge: usize,
@@ -108,7 +146,13 @@ impl Outbox {
         stop: &AtomicBool,
     ) -> bool {
         let mut state = self.shared.lock();
-        while state.unsent.len() + state.held.len() >= WINDOW {
+        loop {
+            if state.failed {
+                return false;
+            }
+            if state.has_room(bytes.len()) {
+                break;
+            }
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
@@ -156,13 +200,48 @@ impl Drop for Outbox {
 }
 
 /// Sends what the outbox is handed to `to` and holds it until taken, opening the channel again
-/// when it ends, until the runner is done with it and all it held is taken or dropped.
-fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), to: &str) {
+/// when it ends, until the runner is done with it and all it held is taken or dropped. A refusal
+/// no word lifts fails the part that made what was refused, and the outbox holds nothing more.
+fn keep(
+    context: &Context,
+    shared: Arc<Shared>,
+    (job, submission): (&str, u64),
+    places: &[Place],
+    to: &str,
+) {
     let me = context.name.as_str();
     let mut sender: Option<TlsSender> = None;
     let mut waiting = Waiting::new(me);
     loop {
         let mut state = shared.lock();
+        if let Some(reason) = state.refused.take() {
+            // The receiver takes tensors in the order they were sent, so what it refused is the
+            // first not counted.
+            let refused = state.held.front().or(state.unsent.front()).cloned();
+            state.unsent.clear();
+            state.held.clear();
+            state.failed = true;
+            state.channel += 1;
+            state.ended = None;
+            shared.changed.notify_all();
+            drop(state);
+            sender = None;
+            if let Some(h) = refused {
+                fail(
+                    context,
+                    (job, submission),
+                    places,
+                    &h.tensor.from,
+                    Some(h.tensor.step),
+                    format!(
+                        "`{to}` refused what it made for {} at item {}: {reason}",
+                        to_name(h.tensor.to.as_deref()),
+                        h.tensor.step
+                    ),
+                );
+            }
+            continue;
+        }
         // A channel ended: what it held and was not counted goes first again, in its order, after
         // a wait whenever anything is left to send, so that a receiver refusing every channel at
         // its opening is not dialled without pause.
@@ -256,7 +335,8 @@ fn keep(context: &Context, shared: Arc<Shared>, (job, submission): (&str, u64), 
                     let mut state = shared.lock();
                     state.taken = 0;
                     let (shared, channel) = (shared.clone(), state.channel);
-                    thread::spawn(move || read_taken(&shared, channel, r));
+                    let to = to.to_string();
+                    thread::spawn(move || read_taken(&shared, channel, (&to, submission), r));
                     sender = Some(s);
                 }
                 Err(why) => waiting.not_yet(format!("{n} tensors of `{job}` for `{to}`: {why}")),
@@ -412,18 +492,66 @@ fn drop_moved(context: &Context, state: &mut State, (job, submission): (&str, u6
     });
 }
 
+/// What a receiver says on a job's channel opened to it.
+#[derive(Debug, PartialEq)]
+enum Said {
+    /// How many tensors it has taken on the channel.
+    Taken(u64),
+    /// Why it refused the channel, or the tensor sent next on it, before it closes it.
+    Refused(Refused),
+}
+
+/// The receiver's next word on a channel: a count, or a refusal; why not, if it said neither or
+/// the channel ended.
+fn hear(receiver: &mut TlsReceiver) -> Result<Said, String> {
+    let word = receiver
+        .recv_word::<serde_json::Value>()
+        .map_err(|e| e.to_string())?;
+    if let Ok(Taken { tensors }) = serde_json::from_value(word.clone()) {
+        return Ok(Said::Taken(tensors));
+    }
+    serde_json::from_value(word)
+        .map(Said::Refused)
+        .map_err(|_| "it said what is neither a count nor a refusal".into())
+}
+
+/// Whether `refused` fails the part that made what was refused, for the runner of the submission
+/// `submission`: no word from the coordinator lifts it, and it was judged by that submission's
+/// work. A receiver told of a new submission later than the sender judges by the old one's graph.
+fn for_good(refused: &Refused, submission: u64) -> bool {
+    !refused.until_told && refused.submission == Some(submission)
+}
+
 /// Reads the receiver's counts on the channel `channel`, dropping from what is held each tensor a
-/// count covers, until the channel ends or says what is not a count of what was sent: then the
-/// outbox is told why, unless it has opened another channel since.
-fn read_taken(shared: &Shared, channel: u64, mut receiver: TlsReceiver) {
+/// count covers, until the channel ends, the receiver refuses, or it says what is not a count of
+/// what was sent: then the outbox is told why, unless it has opened another channel since. A
+/// refusal no word lifts, for the submission `submission`, is told as one: the outbox fails the
+/// part.
+fn read_taken(
+    shared: &Shared,
+    channel: u64,
+    (to, submission): (&str, u64),
+    mut receiver: TlsReceiver,
+) {
     loop {
-        let word = receiver.recv_word::<Taken>();
+        let word = hear(&mut receiver);
         let mut state = shared.lock();
+        // A refusal no word lifts stands though the outbox has seen this channel end since, and
+        // opened another: what was refused is the first it sends on that one too.
+        if let Ok(Said::Refused(refused)) = &word
+            && for_good(refused, submission)
+        {
+            if state.refused.is_none() && !state.failed {
+                state.refused = Some(refused.reason.clone());
+            }
+            shared.changed.notify_all();
+            return;
+        }
         if state.channel != channel {
             return;
         }
         let why = match word {
-            Ok(Taken { tensors }) => {
+            Ok(Said::Taken(tensors)) => {
                 let sent = state.taken + state.held.len() as u64;
                 match tensors.checked_sub(state.taken) {
                     Some(n) if tensors <= sent => {
@@ -438,7 +566,17 @@ fn read_taken(shared: &Shared, channel: u64, mut receiver: TlsReceiver) {
                     ),
                 }
             }
-            Err(e) => e.to_string(),
+            Ok(Said::Refused(Refused {
+                reason, until_told, ..
+            })) => format!(
+                "`{to}` refused it {}: {reason}",
+                if until_told {
+                    "until it is told otherwise"
+                } else {
+                    "as another submission's work"
+                }
+            ),
+            Err(e) => e,
         };
         if state.ended.is_none() {
             state.ended = Some(why);
@@ -452,6 +590,7 @@ fn read_taken(shared: &Shared, channel: u64, mut receiver: TlsReceiver) {
 mod tests {
     use super::*;
     use mag_by::{Announced, Arrangement, DeviceId, Dtype, Place, Trust, Work};
+    use std::sync::mpsc;
 
     fn on(member: &str) -> Place {
         Place::On(DeviceId {
@@ -535,6 +674,127 @@ mod tests {
         // Its receiver announced below the edge's level: held, not sent, not dropped.
         let lowered = placed([on("laptop"), on("server")], Trust::Outside);
         assert!(matches!(of(&lowered, 1, "server"), Verdict::Hold(why) if why.contains("below")));
+    }
+
+    /// An outbox with no thread to send what it holds: what a test hands it stays there until
+    /// the test takes it out, as a receiver's count would.
+    fn idle() -> Arc<Outbox> {
+        Arc::new(Outbox {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State::default()),
+                changed: Condvar::new(),
+            }),
+        })
+    }
+
+    /// What `a` made for `b` at item 0, of `bytes` bytes.
+    fn of_bytes(bytes: usize) -> (Tensor, Vec<u8>) {
+        let tensor = Tensor {
+            shape: vec![bytes as u64],
+            bytes: bytes as u64,
+            dtype: Dtype::U8,
+            ..from_a().tensor
+        };
+        (tensor, vec![0; bytes])
+    }
+
+    /// Hands `outbox` a tensor of `bytes` bytes on a thread of its own: what `push` gave, once
+    /// it returns.
+    fn pushing(outbox: &Arc<Outbox>, bytes: usize) -> mpsc::Receiver<bool> {
+        let (tx, rx) = mpsc::channel();
+        let outbox = outbox.clone();
+        thread::spawn(move || {
+            let (tensor, bytes) = of_bytes(bytes);
+            let _ = tx.send(outbox.push(1, tensor, bytes, &AtomicBool::new(false)));
+        });
+        rx
+    }
+
+    /// The tensor held longest is counted by its receiver.
+    fn count_one(outbox: &Outbox) {
+        outbox.shared.lock().unsent.pop_front();
+        outbox.shared.changed.notify_all();
+    }
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn an_outbox_holds_at_most_64_mib_of_tensors_and_one_larger_alone() {
+        let outbox = idle();
+        // The first of 40 MiB is held at once; the second waits, 80 MiB being more than an
+        // outbox holds, until the first is counted.
+        assert_eq!(
+            pushing(&outbox, 40 * MIB).recv_timeout(Duration::from_secs(5)),
+            Ok(true)
+        );
+        let second = pushing(&outbox, 40 * MIB);
+        assert!(second.recv_timeout(Duration::from_millis(300)).is_err());
+        count_one(&outbox);
+        assert_eq!(second.recv_timeout(Duration::from_secs(5)), Ok(true));
+        // 24 MiB more fits beside it, to the byte; one byte past that does not.
+        assert_eq!(
+            pushing(&outbox, 24 * MIB).recv_timeout(Duration::from_secs(5)),
+            Ok(true)
+        );
+        let past = pushing(&outbox, 1);
+        assert!(past.recv_timeout(Duration::from_millis(300)).is_err());
+        count_one(&outbox);
+        count_one(&outbox);
+        assert_eq!(past.recv_timeout(Duration::from_secs(5)), Ok(true));
+        count_one(&outbox);
+        // A tensor larger than the bound is held alone: at once to an outbox that holds none,
+        // and nothing beside it.
+        assert_eq!(WINDOW_BYTES, 64 * MIB);
+        assert_eq!(
+            pushing(&outbox, 65 * MIB).recv_timeout(Duration::from_secs(5)),
+            Ok(true)
+        );
+        let behind = pushing(&outbox, 1);
+        assert!(behind.recv_timeout(Duration::from_millis(300)).is_err());
+        count_one(&outbox);
+        assert_eq!(behind.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn an_outbox_holds_at_most_16_tensors() {
+        let outbox = idle();
+        for _ in 0..WINDOW {
+            assert_eq!(
+                pushing(&outbox, 4).recv_timeout(Duration::from_secs(5)),
+                Ok(true)
+            );
+        }
+        let next = pushing(&outbox, 4);
+        assert!(next.recv_timeout(Duration::from_millis(300)).is_err());
+        count_one(&outbox);
+        assert_eq!(next.recv_timeout(Duration::from_secs(5)), Ok(true));
+    }
+
+    #[test]
+    fn an_outbox_whose_part_failed_is_handed_nothing_more() {
+        let outbox = idle();
+        outbox.shared.lock().failed = true;
+        assert_eq!(
+            pushing(&outbox, 4).recv_timeout(Duration::from_secs(5)),
+            Ok(false)
+        );
+        assert!(outbox.shared.lock().unsent.is_empty());
+    }
+
+    #[test]
+    fn a_refusal_fails_the_part_only_if_no_word_lifts_it_judged_by_the_runners_submission() {
+        let refused = |until_told, submission| Refused {
+            reason: "it is F32 of 4 bytes, and the edge carries F32 of 8".into(),
+            until_told,
+            submission,
+        };
+        assert!(for_good(&refused(false, Some(1)), 1));
+        // A word from the coordinator could lift it: sent again.
+        assert!(!for_good(&refused(true, Some(1)), 1));
+        // Judged by another submission's work, or by none: the receiver was not yet told the
+        // runner's, and is sent it again.
+        assert!(!for_good(&refused(false, Some(2)), 1));
+        assert!(!for_good(&refused(false, None), 1));
     }
 
     #[test]

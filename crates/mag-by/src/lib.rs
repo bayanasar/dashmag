@@ -25,10 +25,11 @@
 //!   need, what the pool [`Asks`] of the host, and the [`Start`] file a member's program begins
 //!   from, with the pool's authority certificate, its [`Peer`]s and where it answers them.
 //! - The words of a link between two members, at [`WIRE_VERSION`]: the [`Open`] each end says
-//!   once on a channel for a job, a [`Tensor`] whose bytes follow it, and the count of tensors
-//!   [`Taken`] its receiver answers with; and on a member's control channel to the coordinator,
-//!   opened for no job ([`CONTROL`]), the [`Control`] words it joins and leaves with, and with
-//!   which the coordinator tells it to give a device back and it says it has.
+//!   once on a channel for a job, a [`Tensor`] whose bytes follow it, the count of tensors
+//!   [`Taken`] its receiver answers with, or why it is [`Refused`]; and on a member's control
+//!   channel to the coordinator, opened for no job ([`CONTROL`]), the [`Control`] words it joins
+//!   and leaves with, and with which the coordinator tells it to give a device back and it says
+//!   it has.
 //! - The words of the door, the coordinator's local socket: a [`DoorRequest`], to submit a job
 //!   with its stamp, end one, ask the pool's status or take a device back by need, and the
 //!   coordinator's [`DoorAnswer`], or its [`DoorRefusal`].
@@ -77,8 +78,8 @@ pub use keep::{Keeps, Trust};
 #[cfg(feature = "graph")]
 pub use ledger::{LedgerError, ReadLedger, ledger_schema};
 pub use link::{
-    Announced, CONTROL, Control, DROP_AT_ONCE, Fetch, Holding, ItemsHeld, Open, Taken, Tensor,
-    WIRE_VERSION, Work, WorkTold,
+    Announced, CONTROL, Control, DROP_AT_ONCE, Fetch, Holding, ItemsHeld, Open, Refused, Taken,
+    Tensor, WIRE_VERSION, Work, WorkTold,
 };
 pub use pool::{
     Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Failure, Format,

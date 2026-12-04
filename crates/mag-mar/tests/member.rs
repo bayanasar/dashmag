@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 use mag_by::{
     Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
     DeviceKind, DoorAnswer, DoorRefusal, Dtype, Event, Fetch, Holding, InputItems, Ledger, Member,
-    Offer, Peer, Place, Record, Start, Taken, Tolerance, Trust,
+    Offer, Peer, Place, Record, Refused, Start, Taken, Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
-use mag_mar::{ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
+use mag_mar::{Channel, ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
 
 /// The members' time to give their devices back, in seconds.
 const GIVE_BACK: f64 = 2.0;
@@ -328,12 +328,17 @@ impl Program {
     /// Sends SIGTERM, and waits for the program to exit, failing it after `limit`: its status,
     /// and the time from the signal to its exit.
     fn terminate(&mut self, limit: Duration) -> (ExitStatus, Duration) {
+        self.notice();
+        self.exits(limit)
+    }
+
+    /// Sends SIGTERM, and does not wait.
+    fn notice(&self) {
         // SAFETY: kill(2) on the child this test started and has not waited for.
         assert_eq!(
             unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
             0
         );
-        self.exits(limit)
     }
 
     /// Waits for the program to exit, failing it after `limit`: its status, and the time it took.
@@ -362,6 +367,28 @@ impl Program {
 
     fn said(&self, what: &str) -> bool {
         self.said.iter().any(|l| l.contains(what))
+    }
+
+    /// Whether it says a line that holds `what` within `limit`, or has said one: the lines it
+    /// says meanwhile are kept, as [`Program::says`] keeps them.
+    fn says_within(&mut self, what: &str, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        if self.said(what) {
+            return true;
+        }
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    let found = line.contains(what);
+                    self.said.push(line);
+                    if found {
+                        return true;
+                    }
+                }
+                Err(_) => return false,
+            }
+        }
     }
 
     /// Waits until it has said a line that holds `what` `times` times.
@@ -985,6 +1012,14 @@ fn closed(channel: &mut mag_mar::TlsChannel) {
     }
 }
 
+/// What a job's channel hears next: why its other end refused it, or what was sent on it, said
+/// before that end closed it.
+fn refused(channel: &mut mag_mar::TlsChannel) -> Refused {
+    let refused = channel.recv_word::<Refused>().unwrap();
+    closed(channel);
+    refused
+}
+
 #[test]
 fn a_join_whose_names_are_not_its_certificates_or_whose_member_is_held_is_refused() {
     let pool = Pool::new("refused-join");
@@ -1026,11 +1061,15 @@ fn a_join_whose_names_are_not_its_certificates_or_whose_member_is_held_is_refuse
     );
     closed(&mut c);
     coordinating.says("`workstation` is the coordinator");
-    // On a channel for a job, not the control channel: cut short as it opens, before any join,
-    // as no part of the job is on the coordinator's member. Nothing is said on it: the
-    // coordinator does not read it, and a word sent may meet the cut first and fail.
+    // On a channel for a job, not the control channel: refused as it opens, before any join, as
+    // no part of the job is on the coordinator's member; told why, as what a word from the
+    // coordinator could lift, and closed.
     let mut c = open_as(&pool, "server", &at, "j");
-    cut_short(&mut c);
+    let why = refused(&mut c);
+    assert_eq!(
+        (why.reason.as_str(), why.until_told),
+        ("the job has no part here", true)
+    );
     coordinating.says("for the job `j`: the job has no part here");
     assert_eq!(read_ledger(&pool).0.entries.len(), 0);
 
@@ -3133,13 +3172,22 @@ fn the_holder_gives_a_blob_only_to_a_reader_named_for_it() {
     channel.close().unwrap();
 
     // The server, which holds a part but reads none of the coordinator's blobs: its channel is
-    // taken, for the results it sends; a word that is neither an ask nor a tensor closes it.
+    // taken, for the results it sends; a word that is neither an ask nor a tensor closes it,
+    // refused for good.
     let mut channel = open_on(on_server, &at, "two");
     channel.send_word(&Control::Leave).unwrap();
-    closed(&mut channel);
+    let why = refused(&mut channel);
+    assert!(!why.until_told, "{why:?}");
     coordinating.says("`server` said what is neither an ask for a blob nor a tensor");
-    // The laptop on another certificate: cut short as it opens.
-    cut_short(&mut open_on(pool.credentials("laptop"), &at, "two"));
+    // The laptop on another certificate: refused as it opens, until it is told otherwise.
+    let why = refused(&mut open_on(pool.credentials("laptop"), &at, "two"));
+    assert!(
+        why.until_told
+            && why
+                .reason
+                .contains("its certificate is not the one it joined on"),
+        "{why:?}"
+    );
 }
 
 #[test]
@@ -3969,7 +4017,8 @@ fn a_member_takes_a_jobs_channel_only_from_a_member_placed_with_it_on_the_certif
     };
     // The laptop, on the certificate it joined on, for the job they share: taken. The job was
     // submitted with no data, so it has no work: what the laptop sends for it is refused, once the
-    // server has waited to be told otherwise, and the channel closed.
+    // server has waited to be told otherwise, as what a word from the coordinator could lift, and
+    // the channel closed.
     let mut channel = dial(on_laptop.clone(), "two");
     server.says("takes the channel for the job `two` from `laptop`");
     let tensor = mag_by::Tensor {
@@ -3981,15 +4030,34 @@ fn a_member_takes_a_jobs_channel_only_from_a_member_placed_with_it_on_the_certif
         bytes: 4096,
     };
     channel.send_tensor(&tensor, &[0; 4096]).unwrap();
-    closed(&mut channel);
-    server.says("the job `two` has no work here, on the job `two`'s channel: closed");
-    // Each of the others cut short as it opens, and said why.
-    cut_short(&mut dial(on_laptop, "other"));
+    let why = refused(&mut channel);
+    assert_eq!(
+        (why.reason.as_str(), why.until_told, why.submission),
+        ("the job `two` has no work here", true, None)
+    );
+    server.says(
+        "the job `two` has no work here, until it is told otherwise, on the job `two`'s channel: \
+         closed",
+    );
+    // Each of the others refused as it opens, until it is told otherwise, and said why.
+    let refusal = |mut channel: mag_mar::TlsChannel| {
+        let why = refused(&mut channel);
+        assert!(why.until_told, "{why:?}");
+        why.reason
+    };
+    assert_eq!(
+        refusal(dial(on_laptop, "other")),
+        "the job has no part here"
+    );
     server.says("for the job `other`: the job has no part here");
-    cut_short(&mut dial(pool.credentials("laptop"), "two"));
+    assert!(refusal(dial(pool.credentials("laptop"), "two")).contains("not the one it joined on"));
     server.says("its certificate is not the one it joined on");
-    cut_short(&mut dial(pool.credentials("workstation"), "two"));
+    assert_eq!(
+        refusal(dial(pool.credentials("workstation"), "two")),
+        "it holds no part of the job"
+    );
     server.says("it holds no part of the job");
+    // A control channel, to a member that does not coordinate: cut short as it opens.
     cut_short(&mut dial(pool.credentials("laptop"), CONTROL));
     server.says("a control channel, and this member does not coordinate");
 }
@@ -4382,6 +4450,226 @@ fn a_tensor_its_receiver_refuses_is_held_and_sent_again_and_its_result_counts_on
     }
     coordinating.says("takes the result of `sum` for item 1 of `two` from `server`: 2 of 2");
     coordinating.says("`two` is done, its 2 results in");
+}
+
+/// A coordinator and a laptop member, and a stand-in server which the test speaks for, joined
+/// with a port of its own: the job `two` submitted with `n` numbered items, its `split` placed on
+/// the laptop and its `sum` on the server. The programs come first, so that they are stopped
+/// before the pool's directory is removed.
+struct WithStandIn {
+    coordinating: Program,
+    laptop: Program,
+    at: String,
+    start: PathBuf,
+    /// Where the stand-in server takes the channels the laptop opens to it.
+    answering: Arc<TlsLink>,
+    on_server: Credentials,
+    /// The stand-in's control channel, held open: dropped, the server is gone.
+    _control: mag_mar::TlsChannel,
+    /// The job's submission, as the coordinator told the server.
+    submission: u64,
+    pool: Pool,
+}
+
+fn with_stand_in(name: &str, n: usize) -> WithStandIn {
+    let pool = Pool::new(name);
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    let on_server = pool.credentials("server");
+    let answering = Arc::new(TlsLink::bind(on_server.clone(), "127.0.0.1:0").unwrap());
+    let port = answering.local_addr().unwrap().port();
+    let mut control = join_on(
+        on_server.clone(),
+        &at,
+        &join_with("server", Trust::Owner, 16 << 30, Some(port)),
+    );
+    let items = numbered_items(&pool, n);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let mut placed = placed_of(control.recv_word::<Control>().unwrap());
+    let work = placed.work.remove(0);
+    assert_eq!(work.pending, (0..n as u64).collect::<Vec<_>>());
+    WithStandIn {
+        coordinating,
+        laptop,
+        at,
+        start,
+        answering,
+        on_server,
+        _control: control,
+        submission: work.submission,
+        pool,
+    }
+}
+
+/// Says `refused` on `channel`, as a member says why before it closes a channel, and reads and
+/// drops what the other end still sends, until it closes the channel: so that what it sent is
+/// not left unread, which would reset the channel and lose the refusal with it.
+fn refuse_on(channel: mag_mar::TlsChannel, refused: &Refused) {
+    let (mut sending, mut receiving) = channel.split();
+    sending.send_word(refused).unwrap();
+    let _ = sending.close();
+    while let Ok(incoming) = receiving.recv() {
+        if receiving
+            .read_body(&mut vec![0; incoming.body as usize])
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// The tensor of `split` for `sum` at the next item on `channel`, its body read: its step.
+fn next_step(channel: &mut mag_mar::TlsChannel) -> u64 {
+    let tensor = channel.recv_tensor().unwrap();
+    assert_eq!(
+        (tensor.from.as_str(), tensor.to.as_deref()),
+        ("split", Some("sum"))
+    );
+    channel.read_body(&mut [0; 4096]).unwrap();
+    tensor.step
+}
+
+#[test]
+fn a_receiver_that_refuses_a_tensor_for_good_ends_its_job_as_failed_and_the_door_says_why() {
+    let mut t = with_stand_in("refused-for-good", 2);
+    // Item 0's, refused for a reason no word from the coordinator lifts, judged by the job's
+    // submission: the laptop's part fails, rather than send it for ever.
+    let reason = "it is F32 of 4096 bytes, and the edge carries F16 of 2048";
+    let mut channel = accept_within(&t.answering, &["laptop"]);
+    assert_eq!(next_step(&mut channel), 0);
+    let refusal = Refused {
+        reason: reason.into(),
+        until_told: false,
+        submission: Some(t.submission),
+    };
+    refuse_on(channel, &refusal);
+    let why = format!("`server` refused what it made for `sum` at item 0: {reason}");
+    t.laptop.says(&format!(
+        "stops the job `two` at item 0: the part `split`: {why}"
+    ));
+    t.coordinating
+        .says("`two` failed: the part `split` failed at item 0 on `laptop`");
+    let progress = progress_of(&t.start, "two");
+    assert_eq!(
+        (progress.results, progress.failed),
+        (
+            0,
+            Some(mag_by::Failure {
+                part: "split".into(),
+                item: Some(0),
+                member: "laptop".into(),
+                reason: why.clone(),
+            })
+        )
+    );
+    let status = door(&t.start, &["status"]);
+    assert!(
+        status.said.contains(&format!(
+            "`two` failed, 0 of 2 results in: the part `split` failed at item 0 on `laptop`: \
+             {why}"
+        )),
+        "{}",
+        status.said
+    );
+    // Nothing of it is sent again: the laptop opens no channel to the server once it failed.
+    let (tx, rx) = mpsc::channel();
+    let answering = t.answering.clone();
+    thread::spawn(move || {
+        let _ = tx.send(answering.accept(&["laptop"]).is_ok());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(2)).is_err());
+}
+
+#[test]
+fn a_tensor_refused_until_its_receiver_is_told_otherwise_is_sent_again_and_its_result_counts_once()
+{
+    let mut t = with_stand_in("refused-until-told", 2);
+    // Twice refused, as a member not yet told what is placed on it refuses: a word from the
+    // coordinator could lift it, so the laptop sends it again.
+    let reason = "this member does not run the part `sum`";
+    for time in 1..=2 {
+        let mut channel = accept_within(&t.answering, &["laptop"]);
+        assert_eq!(next_step(&mut channel), 0);
+        let refusal = Refused {
+            reason: reason.into(),
+            until_told: true,
+            submission: Some(t.submission),
+        };
+        refuse_on(channel, &refusal);
+        t.laptop.says_times(
+            &format!("`server` refused it until it is told otherwise: {reason}"),
+            time,
+        );
+    }
+    // Then taken: each item once, in order.
+    let mut channel = accept_within(&t.answering, &["laptop"]);
+    for item in 0..2u64 {
+        assert_eq!(next_step(&mut channel), item);
+        channel.send_word(&Taken { tensors: item + 1 }).unwrap();
+    }
+    // As `sum`, each item's result to the coordinator: each counted once, and the job done.
+    let mut to_coordinator = open_on(t.on_server.clone(), &t.at, "two");
+    for item in 0..2u64 {
+        let result = mag_by::Tensor {
+            from: "sum".into(),
+            to: None,
+            step: item,
+            dtype: Dtype::F32,
+            shape: vec![],
+            bytes: 4,
+        };
+        to_coordinator
+            .send_tensor(&result, &(item as f32).to_le_bytes())
+            .unwrap();
+    }
+    t.coordinating.says("`two` is done, its 2 results in");
+    let mut counted: Vec<u64> = read_ledger(&t.pool)
+        .0
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Result { item, .. } => Some(*item),
+            _ => None,
+        })
+        .collect();
+    counted.sort_unstable();
+    assert_eq!(counted, [0, 1]);
+    assert!(!t.laptop.said("stops the job"), "{:#?}", t.laptop.said);
+    assert!(!t.coordinating.said("failed"), "{:#?}", t.coordinating.said);
+}
+
+#[test]
+fn a_member_given_notice_leaves_only_once_its_receiver_has_counted_what_it_sent() {
+    let mut t = with_stand_in("flush-on-notice", 20);
+    // The laptop sends as many as its outbox holds, and its part waits: none is counted.
+    let mut channel = accept_within(&t.answering, &["laptop"]);
+    for item in 0..16u64 {
+        assert_eq!(next_step(&mut channel), item);
+    }
+    // Its notice comes while all 16 are held. For 300 ms the count does not come, and the
+    // laptop does not leave: it waits for the count before it gives its devices back.
+    t.laptop.notice();
+    t.laptop.says("has its notice");
+    assert!(
+        !t.coordinating
+            .says_within("`laptop` left", Duration::from_millis(300)),
+        "{:#?}",
+        t.coordinating.said
+    );
+    // The last count, late: the laptop closes the channel, all it sent counted, and leaves.
+    channel.send_word(&Taken { tensors: 16 }).unwrap();
+    closed(&mut channel);
+    t.coordinating.says("`laptop` left");
+    let (status, _) = t.laptop.exits(Duration::from_secs(20));
+    assert!(status.success(), "{status:?}");
+    t.laptop.says("left: the coordinator recorded it");
 }
 
 #[test]

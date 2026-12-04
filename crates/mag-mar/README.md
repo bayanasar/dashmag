@@ -76,19 +76,25 @@ item), and a result to the coordinator. An input's item is a tensor of the edge'
 dimension. A member sends what an edge carries only to a member announced at the edge's level or
 above, by the same check as a holder giving a blob; it waits while it may not, and tries again.
 It takes what is sent to it only from the member running the part it comes from, for a part it
-runs, at an item of the job, of the edge's dtype and size; anything else closes the channel, once
-it has waited 2 s to be told what would allow it, since the coordinator tells the members in turn.
-After each tensor it takes it says how many it has taken on the channel (`mag_by::Taken`), and the
-sender holds each tensor until a count covers it. A channel that ends first, refused when it opens
-by a member not yet told the job is placed on it, closed on a refused tensor, or lost, is opened
-again after a wait that doubles from 250 ms to 2 s, and what it held is sent again in its order,
-for as long as what is placed on the sender sends that edge to that member; a tensor whose edge
-goes elsewhere now is dropped, and said, and its item runs again when the job is placed again. A
-sender holding 16 tensors for one member waits before its part makes more, and a runner that ends,
-done, replaced or stopped on its notice, gives what it holds up to 1 s to be taken first. A count lost with its
-channel has a tensor taken twice: a result is counted once, and a part takes an item's tensor
-once. What comes before its part needs it waits in the job's mailbox. Each step it says how long the
-part took (`mag_by::Control::Stepped`).
+runs, at an item of the job, of the edge's dtype and size. Anything else it refuses, once it has
+waited 2 s to be told what would allow it, since the coordinator tells the members in turn: it
+says why on the channel before it closes it (`mag_by::Refused`), with the submission it judged
+by, and whether a word from the coordinator could lift it (`until_told`), as one could for a job
+not placed here, a part not run here, or a sender not running the part it names. After each
+tensor it takes it says how many it has taken on the channel (`mag_by::Taken`), and the sender
+holds each tensor until a count covers it. A channel that ends first, refused until told, or
+lost, is opened again after a wait that doubles from 250 ms to 2 s, and what it held is sent
+again in its order, for as long as what is placed on the sender sends that edge to that member;
+a tensor whose edge goes elsewhere now is dropped, and said, and its item runs again when the
+job is placed again. A refusal no word lifts, judged by the submission the sender runs, fails
+the part that made the tensor at its item (`Control::Failed`, below), and what the sender holds
+for that member is dropped, rather than sent for ever; one judged by another submission, by a
+receiver told of the sender's later, is sent again. A sender holding 16 tensors, or 64 MiB of
+them, for one member waits before its part makes more; a tensor larger than 64 MiB is held
+alone. A runner that ends, done, replaced or stopped on its notice, gives what it holds up to
+1 s to be taken first. A count lost with its channel has a tensor taken twice: a result is
+counted once, and a part takes an item's tensor once. What comes before its part needs it waits
+in the job's mailbox. Each step it says how long the part took (`mag_by::Control::Stepped`).
 
 The coordinator keeps each result by hash in its store and counts it once, by the part that made
 it and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted.
@@ -164,10 +170,11 @@ start file (`mag-by`'s `Start`):
   job though it holds no part of it. So a member that joins again keeps nothing of a job ended while
   it was away. A channel another member opens for a job is taken only if the job is placed here,
   that member holds a part of it, and it opened the channel on the certificate it joined on; any
-  other is refused, cut short as it opens, and so is a control channel to a member that does not
-  coordinate. On a channel taken the other member fetches blobs, or sends what an edge carries,
-  each only as what this member was told allows; anything else closes it. What it was told stands
-  while the coordinator cannot be reached.
+  other is refused as it opens, told why as a refusal a word from the coordinator could lift, and
+  closed. A control channel to a member that does not coordinate is cut short as it opens. On a
+  channel taken the other member fetches blobs, or sends what an edge carries, each only as what
+  this member was told allows; anything else is refused, said why, and the channel closed. What it
+  was told stands while the coordinator cannot be reached.
 - **On SIGTERM it gives back.** It stops its parts at their next step boundary, then says
   `mag_by::Control::Leave`, closes its way of the control
   channel, and waits for the coordinator to close the other way, the sign that the leaving is

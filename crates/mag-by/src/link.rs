@@ -311,6 +311,37 @@ pub struct Taken {
     pub tensors: u64,
 }
 
+/// What the member a job's channel was opened to says, in place of a count, when it does not take
+/// the channel or the tensor sent next on it, before it closes the channel: why, in words, and
+/// whether a word from the coordinator could lift it. `until_told` is true for what it refuses on
+/// what is placed on it: the job not placed there, the part the tensor enters not run there, the
+/// sender not running the part it names. The member that sends then sends it again, as it does
+/// on a channel ended with no reason. It is false for what no word lifts, such as an edge the
+/// job's graph does not have, a dtype or a size the edge does not carry, a step past the job's
+/// items, or a word that is neither a tensor nor an ask for a blob. Then the sender's part fails
+/// ([`Control::Failed`]), unless `submission`, the submission of the job's work the refusal was
+/// judged by, is not the sender's: a member told of a new submission later than the sender judges
+/// by the old one's graph, and that refusal is sent again too.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Refused {
+    pub reason: String,
+    pub until_told: bool,
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub submission: Option<u64>,
+}
+
 /// A blob a part reads, as the coordinator says where it is: the job, the blob, the member that
 /// holds it, and the member whose part reads it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

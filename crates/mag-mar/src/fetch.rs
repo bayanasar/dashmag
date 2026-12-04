@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mag_by::{Blob, Fetch, Holding, Peer};
+use mag_by::{Blob, Fetch, Holding, Peer, Refused};
 
 use crate::member::{REDIAL, REDIAL_FIRST, say};
 use crate::placed::Placed;
@@ -173,7 +173,16 @@ fn ask(name: &str, mut channel: TlsChannel, holder: &str, wanted: &[Holding], st
 /// Receives the holder's answer to one ask, and keeps the blob if given and checked.
 fn receive(channel: &mut TlsChannel, holding: &Holding, store: &Store) -> Result<(), String> {
     let incoming = channel.recv().map_err(|e| e.to_string())?;
-    let word: Fetch = serde_json::from_slice(&incoming.header).map_err(|e| e.to_string())?;
+    let word: Fetch = match serde_json::from_slice(&incoming.header) {
+        Ok(word) => word,
+        // The holder took no channel for the job, and said why before it closed it.
+        Err(e) => {
+            return Err(match serde_json::from_slice::<Refused>(&incoming.header) {
+                Ok(refused) => format!("refused: {}", refused.reason),
+                Err(_) => e.to_string(),
+            });
+        }
+    };
     match word {
         Fetch::Blob { hash, bytes } if hash == holding.hash && bytes == incoming.body => {
             if bytes != holding.bytes {

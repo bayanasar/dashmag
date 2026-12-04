@@ -1290,6 +1290,27 @@ pub struct TlsReceiver {
     received: Measure,
 }
 
+impl TlsReceiver {
+    /// Reads and drops what is unread of the last body, a piece at a time, rather than hold it
+    /// whole: as a member does with a tensor it refused, whose size only its sender vouches for.
+    pub(crate) fn drop_body(&mut self) -> Result<(), LinkError> {
+        let mut piece = vec![0; DROP_PIECE.min(self.left) as usize];
+        while self.left > 0 {
+            let n = DROP_PIECE.min(self.left);
+            let mut left = n;
+            let m = frame::read_body(&mut self.inbound, &mut left, &mut piece[..n as usize])
+                .map_err(|e| self.inbound.shared.failed(e))?;
+            self.left -= n;
+            self.received.add(m.bytes, m.seconds);
+            self.end.count(false, m);
+        }
+        Ok(())
+    }
+}
+
+/// How much of a body [`TlsReceiver::drop_body`] reads at a time.
+const DROP_PIECE: u64 = 1 << 20;
+
 impl ChannelEnd for TlsSender {
     fn peer(&self) -> &Identity {
         &self.end.peer
@@ -1439,6 +1460,31 @@ mod tests {
                 probes: sock.tcp_keepalive_retries().unwrap(),
             })
         })
+    }
+
+    #[test]
+    fn a_body_is_dropped_a_piece_at_a_time_and_the_next_word_read_after_it() {
+        let (answered, dialled) = ends(|link| link);
+        let (mut sending, _) = dialled.split();
+        let (_, mut receiving) = answered.split();
+        // More than one piece, and not a whole number of them.
+        let body = vec![7; DROP_PIECE as usize * 2 + 3];
+        let writing = thread::spawn(move || {
+            sending.send(b"{}", &body).unwrap();
+            sending.send(b"[]", &[1, 2]).unwrap();
+            sending
+        });
+        assert_eq!(receiving.recv().unwrap().body, DROP_PIECE * 2 + 3);
+        receiving.drop_body().unwrap();
+        assert_eq!(receiving.received.bytes, DROP_PIECE * 2 + 3);
+        let next = receiving.recv().unwrap();
+        assert_eq!((next.header.as_slice(), next.body), (b"[]".as_slice(), 2));
+        let mut two = [0; 2];
+        receiving.read_body(&mut two).unwrap();
+        assert_eq!(two, [1, 2]);
+        // Nothing left of a body: nothing read.
+        receiving.drop_body().unwrap();
+        drop(writing.join().unwrap());
     }
 
     #[test]
