@@ -6,6 +6,8 @@ For inference, torchvision's checkpoint gives torch's class, 258 @ 11.728306 on 
 
 ResNet (`dash_models::ResNet`, `resnet18`, `resnet34` and `resnet50` in a `ModelSpec`) has torchvision's parameter paths, with torchvision's `fc` as `heads.0`: its published ImageNet checkpoints give torch's class on every input tried and every logit within 3e-5 of torch's on Flex, on two CPUs, and of tract running torch's export. It trains as MobileNetV3-Small does, but for dropout, which it does not have.
 
+MediaPipe's face detector, BlazeFace, front and back (`dash_models::BlazeFace`), and its face landmark model, Face Mesh (`dash_models::FaceMesh`), are here for inference alone, on the weights of a PyTorch port of MediaPipe's TFLite models (Apache-2.0), read under the port's own names: an image in, the network's raw tensors out (the detector's regressions and score logits by anchor; the mesh's 468 points in the crop's pixels and its face logit). Decoding against anchors, suppressing overlaps, cutting faces out and mapping points back are the application's. Every value is within twice torch's own f32 rounding of the port's on public-domain portraits and the faces cut from them, and of tract running torch's export of the port.
+
 Part of [Dashmag](https://github.com/bayanasar/dashmag) — a machine-learning library in Rust
 on Burn. See the repository for the full picture.
 
