@@ -69,7 +69,7 @@ fn run() -> Result<(), String> {
         .spec
         .outputs
         .iter()
-        .map(|o| format!("{} ({})", o.name, o.classes.len()))
+        .map(|o| format!("{} ({})", o.name, o.width()))
         .collect();
     eprintln!(
         "{pth} -> {out}: {} with outputs {}, {} bytes",

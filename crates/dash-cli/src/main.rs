@@ -4,10 +4,10 @@
 //! artifact with its `BackendKind` and declared IO, and lets the registry
 //! *dispatch*. Same path the acceptance tests drive.
 
-use dash_core::model_json;
+use dash_core::model_json::{self, Description};
 use dash_core::{
-    AccelClass, Artifact, ArtifactMeta, BackendKind, DType, HostTensor, Registry, TargetProfile,
-    Tensor, TensorSpec, argmax,
+    AccelClass, Artifact, ArtifactMeta, BackendKind, DType, HostTensor, OutputKind, OutputSpec,
+    Registry, TargetProfile, Tensor, TensorSpec, argmax,
 };
 use std::fs;
 use std::process::ExitCode;
@@ -73,7 +73,8 @@ fn parse_shape(s: &str) -> Result<Vec<usize>, String> {
         .collect()
 }
 
-fn parse_rgb(s: &str) -> Result<[f32; 3], String> {
+/// One value per channel: three (R,G,B) or one (gray).
+fn parse_channels(s: &str) -> Result<Vec<f32>, String> {
     let v: Vec<f32> = s
         .split(',')
         .map(|t| {
@@ -82,38 +83,106 @@ fn parse_rgb(s: &str) -> Result<[f32; 3], String> {
                 .map_err(|e| format!("bad value {t:?}: {e}"))
         })
         .collect::<Result<_, _>>()?;
-    v.try_into()
-        .map_err(|v: Vec<f32>| format!("expected three values R,G,B, got {}", v.len()))
+    match v.len() {
+        1 | 3 => Ok(v),
+        n => Err(format!(
+            "expected three values R,G,B or one for gray, got {n}"
+        )),
+    }
+}
+
+/// The image's channels and what the model is fed of them: the description's, or, without one,
+/// the shape's, one channel gray and three RGB.
+#[cfg(feature = "image")]
+fn channels(desc: Option<&Description>, shape: &[usize]) -> dash_image::Channels {
+    use dash_image::Channels;
+    match desc {
+        Some(d) if d.replicate => Channels::GrayAsRgb,
+        Some(d) if d.channels == 1 => Channels::Gray,
+        Some(_) => Channels::Rgb,
+        None if shape.get(1) == Some(&1) => Channels::Gray,
+        None => Channels::Rgb,
+    }
 }
 
 #[cfg(feature = "image")]
 fn image_tensor(
     path: &str,
     shape: &[usize],
-    mean: Option<[f32; 3]>,
-    std: Option<[f32; 3]>,
+    desc: Option<&Description>,
+    mean: Option<Vec<f32>>,
+    std: Option<Vec<f32>>,
 ) -> Result<Vec<f32>, String> {
-    let [1, 3, h, w] = shape[..] else {
-        return Err(format!("--image needs --shape 1,3,H,W, got {shape:?}"));
+    use dash_image::Channels;
+    let channels = channels(desc, shape);
+    let c = channels.count();
+    let &[1, sc, h, w] = shape else {
+        return Err(format!("--image needs --shape 1,{c},H,W, got {shape:?}"));
+    };
+    if sc != c {
+        return Err(format!(
+            "--image makes {c} channel(s) for this model ({channels:?}), and --shape has {sc}"
+        ));
+    }
+    let imagenet = |v: [f32; 3]| (channels != Channels::Gray).then(|| v.to_vec());
+    let mean = mean.or_else(|| imagenet(dash_image::IMAGENET_MEAN));
+    let std = std.or_else(|| imagenet(dash_image::IMAGENET_STD));
+    let (Some(mean), Some(std)) = (mean, std) else {
+        return Err("a gray input needs --mean and --std, or a description recording them".into());
     };
     let bytes = fs::read(path).map_err(|e| format!("read image {path}: {e}"))?;
-    dash_image::image_input(
-        &bytes,
-        h,
-        w,
-        mean.unwrap_or(dash_image::IMAGENET_MEAN),
-        std.unwrap_or(dash_image::IMAGENET_STD),
-    )
+    dash_image::image_input_as(&bytes, h, w, channels, &mean, &std)
 }
 
 #[cfg(not(feature = "image"))]
 fn image_tensor(
     _: &str,
     _: &[usize],
-    _: Option<[f32; 3]>,
-    _: Option<[f32; 3]>,
+    _: Option<&Description>,
+    _: Option<Vec<f32>>,
+    _: Option<Vec<f32>>,
 ) -> Result<Vec<f32>, String> {
     Err("--image needs dash built with the `image` feature".into())
+}
+
+/// A head of continuous values' answer on each frame: its values, each with its name and the
+/// head's units, a binned head's the expectation over its bins.
+fn values_line(o: &OutputSpec, logits: &[f32]) -> Option<String> {
+    let q = o.quantity()?;
+    let width = o.width();
+    let frames: Vec<String> = logits
+        .chunks(width.max(1))
+        .map(|frame| {
+            let values: Vec<f64> = match &o.kind {
+                OutputKind::BinnedRegression(_, bins) => frame
+                    .chunks(bins.count())
+                    .map(|z| bins.expectation(z))
+                    .collect(),
+                _ => frame.iter().map(|&v| f64::from(v)).collect(),
+            };
+            let units = if q.units.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", q.units)
+            };
+            let each: Vec<String> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| match q.names.get(i) {
+                    Some(name) => format!("{name} {v:.4}{units}"),
+                    None => format!("{v:.4}{units}"),
+                })
+                .collect();
+            each.join(", ")
+        })
+        .collect();
+    let how = match &o.kind {
+        OutputKind::BinnedRegression(_, bins) => {
+            format!("  (expectation over {} bins)", bins.count())
+        }
+        _ => String::new(),
+    };
+    Some(format!("{}{how}", frames.join("; ")))
 }
 
 fn usage() -> ! {
@@ -126,12 +195,16 @@ fn usage() -> ! {
          --input takes a prepared little-endian f32 tensor. --image takes a JPEG and\n\
          prepares it here: the whole frame resized to --shape's H x W exactly as\n\
          Pillow's bilinear resize does, scaled to [0, 1], normalised by --mean and\n\
-         --std (the model's, from --meta, else ImageNet's), NCHW.\n\
+         --std (the model's, from --meta, else ImageNet's), NCHW. A model fed one\n\
+         channel (--meta's preprocessing, or --shape 1,1,H,W) gets the image's luma,\n\
+         as Pillow's convert(\"L\") gives it, and --mean and --std take one value;\n\
+         a description may replicate it to three channels.\n\
          \n\
-         --meta reads the model's description: each output's name and classes, the\n\
-         outputs that mean nothing under a condition (printed as undefined, not as an\n\
-         answer), and defaults for --shape, --out-shape, --mean and --std. A burn\n\
-         artifact is weights only and needs it, to know which model to build.\n\
+         --meta reads the model's description: each output's name and what it answers,\n\
+         a class, or values with their names and units (a binned head's the expectation\n\
+         over its bins), the outputs that mean nothing under a condition (printed as\n\
+         undefined, not as an answer), and defaults for --shape, --out-shape, --mean and\n\
+         --std. A burn artifact is weights only and needs it, to know which model to build.\n\
          \n\
          --out-shape declares the model's output shape so every backend returns\n\
          the same shape (runners that emit raw buffers otherwise return flat).\n\
@@ -152,8 +225,8 @@ fn run() -> Result<(), String> {
     let mut device = String::from("local-task");
     let mut function: Option<String> = None;
     let mut image: Option<String> = None;
-    let mut mean: Option<[f32; 3]> = None;
-    let mut std: Option<[f32; 3]> = None;
+    let mut mean: Option<Vec<f32>> = None;
+    let mut std: Option<Vec<f32>> = None;
     let mut meta_path: Option<String> = None;
     let mut logits_path: Option<String> = None;
 
@@ -169,8 +242,8 @@ fn run() -> Result<(), String> {
             "--device" => device = args.next().unwrap_or(device),
             "--function" => function = args.next(),
             "--image" => image = args.next(),
-            "--mean" => mean = Some(parse_rgb(&args.next().ok_or("--mean needs a value")?)?),
-            "--std" => std = Some(parse_rgb(&args.next().ok_or("--std needs a value")?)?),
+            "--mean" => mean = Some(parse_channels(&args.next().ok_or("--mean needs a value")?)?),
+            "--std" => std = Some(parse_channels(&args.next().ok_or("--std needs a value")?)?),
             "--shape" => {
                 shape = Some(parse_shape(&args.next().ok_or("--shape needs a value")?)?);
             }
@@ -200,23 +273,26 @@ fn run() -> Result<(), String> {
     // Explicit flags win; the model's own description comes next; then the old defaults.
     let shape = shape
         .or_else(|| desc.as_ref().and_then(|d| d.input.clone()))
-        .unwrap_or_else(|| vec![1, 3, 224, 224]);
+        .unwrap_or_else(|| {
+            let c = desc.as_ref().map_or(3, Description::input_channels);
+            vec![1, c, 224, 224]
+        });
     // A flag that contradicts the model's recorded preprocessing is almost always a mistake,
     // and what it produces is a confident wrong answer, so it is said out loud.
     if image.is_some() {
         for (flag, given, recorded) in [
-            ("--mean", mean, desc.as_ref().and_then(|d| d.mean)),
-            ("--std", std, desc.as_ref().and_then(|d| d.std)),
+            ("--mean", &mean, desc.as_ref().and_then(|d| d.mean.as_ref())),
+            ("--std", &std, desc.as_ref().and_then(|d| d.std.as_ref())),
         ] {
             if let (Some(g), Some(r)) = (given, recorded)
-                && g.iter().zip(&r).any(|(a, b)| (a - b).abs() > 1e-6)
+                && (g.len() != r.len() || g.iter().zip(r).any(|(a, b)| (a - b).abs() > 1e-6))
             {
                 eprintln!("warning: {flag} {g:?} overrides the model's recorded {r:?}");
             }
         }
     }
-    let mean = mean.or_else(|| desc.as_ref().and_then(|d| d.mean));
-    let std = std.or_else(|| desc.as_ref().and_then(|d| d.std));
+    let mean = mean.or_else(|| desc.as_ref().and_then(|d| d.mean.clone()));
+    let std = std.or_else(|| desc.as_ref().and_then(|d| d.std.clone()));
     if let (true, Some(d)) = (out_shapes.is_empty(), &desc) {
         out_shapes = d.spec.widths().iter().map(|&w| vec![shape[0], w]).collect();
     }
@@ -276,7 +352,7 @@ fn run() -> Result<(), String> {
                 .map(|c| f32::from_le_bytes(*c))
                 .collect()
         }
-        (None, Some(image)) => image_tensor(&image, &shape, mean, std)?,
+        (None, Some(image)) => image_tensor(&image, &shape, desc.as_ref(), mean, std)?,
         (None, None) => unreachable!("checked above"),
     };
     let expected: usize = shape.iter().product();
@@ -307,10 +383,19 @@ fn run() -> Result<(), String> {
 
     let mut all = Vec::with_capacity(out.len());
     let mut top1 = Vec::with_capacity(out.len());
-    for tensor in &out {
+    for (i, tensor) in out.iter().enumerate() {
         let host = tensor.host().map_err(|e| e.to_string())?;
         let logits = host.as_f32().map_err(|e| e.to_string())?;
-        top1.push(argmax(&logits).map_err(|e| e.to_string())?);
+        // A head of values has no top class; its entry is not read.
+        let values = desc
+            .as_ref()
+            .and_then(|d| d.spec.outputs.get(i))
+            .is_some_and(|o| o.kind != OutputKind::Class);
+        top1.push(if values {
+            (0, f32::NAN)
+        } else {
+            argmax(&logits).map_err(|e| e.to_string())?
+        });
         all.push(logits);
     }
     if let Some(p) = &logits_path {
@@ -338,6 +423,8 @@ fn run() -> Result<(), String> {
                     why.join(", "),
                     tensor.shape()
                 );
+            } else if let Some(values) = values_line(o, &all[i]) {
+                println!("{}: {values}   [shape {:?}]", o.name, tensor.shape());
             } else {
                 let name = o
                     .classes

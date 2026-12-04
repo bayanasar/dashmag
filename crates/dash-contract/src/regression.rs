@@ -215,6 +215,23 @@ impl Bins {
         bin_among(&self.edges(), y)
     }
 
+    /// What one value's logits over these bins stand for, on the host: the expectation over the
+    /// bins of their softmax, `sum_k p_k v_k`, evaluated in f64, as a reader of a binned head's
+    /// outputs computes it. `logits` are `K`; a different count is the caller's to avoid, and
+    /// gives NaN.
+    pub fn expectation(&self, logits: &[f32]) -> f64 {
+        let values = self.values();
+        if logits.len() != values.len() {
+            return f64::NAN;
+        }
+        let top = logits
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &z| m.max(f64::from(z)));
+        let weights: Vec<f64> = logits.iter().map(|&z| (f64::from(z) - top).exp()).collect();
+        let total: f64 = weights.iter().sum();
+        weights.iter().zip(&values).map(|(w, v)| w * v).sum::<f64>() / total
+    }
+
     /// Why these bins are outside the contract, if they are: fewer than two bins or more than
     /// [`MAX_BINS`], or edges that are not finite or not strictly increasing (a width not finite
     /// and above 0, or so small beside `start` that two edges round to one).
@@ -300,6 +317,28 @@ mod tests {
         let lower = bins.clone().with_value(BinValue::LowerEdge);
         assert_eq!(lower.values()[1], -176.0);
         assert!(bins.check().is_ok());
+    }
+
+    #[test]
+    fn the_expectation_is_the_softmax_mean_of_the_values() {
+        // Centres -0.5 and 0.5, the second bin `e` times as likely as the first.
+        let bins = Bins::uniform(-1.0, 1.0, 2);
+        let e = 1f64.exp();
+        let want = (-0.5 + 0.5 * e) / (1.0 + e);
+        let got = bins.expectation(&[0.0, 1.0]);
+        assert!(
+            (got - want).abs() <= 4.0 * f64::EPSILON * want.abs(),
+            "{got} {want}"
+        );
+        assert_eq!(bins.expectation(&[100.0, 101.0]), got, "shifted by 100");
+        // Large logits do not overflow: all the weight on the first bin.
+        assert_eq!(bins.expectation(&[1000.0, 0.0]), -0.5);
+        assert_eq!(
+            bins.with_value(BinValue::LowerEdge)
+                .expectation(&[0.0, 0.0]),
+            -0.5
+        );
+        assert!(Bins::uniform(0.0, 1.0, 3).expectation(&[0.0, 0.0]).is_nan());
     }
 
     /// A target on an edge is in the bin it opens; past either end, in the end bin.

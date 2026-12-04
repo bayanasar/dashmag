@@ -10,6 +10,10 @@
 //! fixed point, horizontal pass first, the intermediate rounded to 8 bits. Given the
 //! same RGB pixels, the output bytes are Pillow's bytes.
 //!
+//! A model fed one channel, gray or infrared, gets Pillow's `convert("L")` of the decoded image,
+//! before the resize, as a trainer's `Image.open(path).convert("L").resize(size)` gives it; a
+//! backbone trained on RGB may be fed that channel three times ([`Channels`]).
+//!
 //! Decoding is the one step that is not exact. JPEG decoders are allowed to differ by
 //! a level or two per pixel, and Pillow uses libjpeg-turbo while this uses zune-jpeg
 //! (pure Rust, so a static cross-build is unaffected). zune-jpeg is built without its
@@ -178,6 +182,50 @@ pub fn resize_bilinear(src: &Rgb8, width: usize, height: usize) -> Rgb8 {
     }
 }
 
+/// Pillow's `convert("L")` of an RGB image, each pixel's luma `(19595 R + 38470 G + 7471 B +
+/// 0x8000) >> 16` (ITU-R 601-2 in Pillow's 16-bit fixed point), written to all three channels, so
+/// that [`resize_bilinear`] resizes it as Pillow resizes the one channel.
+pub fn luma(img: &Rgb8) -> Rgb8 {
+    let data = img
+        .data
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|px| {
+            let [r, g, b] = px.map(u32::from);
+            let y = ((19595 * r + 38470 * g + 7471 * b + 0x8000) >> 16) as u8;
+            [y; 3]
+        })
+        .collect();
+    Rgb8 {
+        width: img.width,
+        height: img.height,
+        data,
+    }
+}
+
+/// What a model's input channels are made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Channels {
+    /// The image's red, green and blue.
+    #[default]
+    Rgb,
+    /// Its luma ([`luma`]), one channel.
+    Gray,
+    /// Its luma three times, for a backbone trained on RGB.
+    GrayAsRgb,
+}
+
+impl Channels {
+    /// How many channels the model is fed.
+    pub fn count(self) -> usize {
+        match self {
+            Channels::Gray => 1,
+            Channels::Rgb | Channels::GrayAsRgb => 3,
+        }
+    }
+}
+
 /// Scale to [0, 1], normalise per channel, and lay out as NCHW with N = 1.
 pub fn to_nchw(img: &Rgb8, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
     let plane = img.width * img.height;
@@ -188,6 +236,60 @@ pub fn to_nchw(img: &Rgb8, mean: [f32; 3], std: [f32; 3]) -> Vec<f32> {
         }
     }
     out
+}
+
+/// [`to_nchw`] of `img` as `channels` says, `mean` and `std` one per channel the model is fed;
+/// for [`Channels::Gray`] and [`Channels::GrayAsRgb`] `img` is [`luma`]'s, its three channels
+/// equal, and the first is read.
+pub fn to_nchw_as(
+    img: &Rgb8,
+    channels: Channels,
+    mean: &[f32],
+    std: &[f32],
+) -> Result<Vec<f32>, String> {
+    let n = channels.count();
+    if mean.len() != n || std.len() != n {
+        return Err(format!(
+            "{} means and {} standard deviations for {n} channels",
+            mean.len(),
+            std.len()
+        ));
+    }
+    let plane = img.width * img.height;
+    let mut out = vec![0f32; n * plane];
+    for (i, px) in img.data.as_chunks::<3>().0.iter().enumerate() {
+        for ch in 0..n {
+            let v = if channels == Channels::Rgb {
+                px[ch]
+            } else {
+                px[0]
+            };
+            out[ch * plane + i] = (f32::from(v) / 255.0 - mean[ch]) / std[ch];
+        }
+    }
+    Ok(out)
+}
+
+/// [`image_input`] for a model fed `channels`: decode, take the luma for a gray model, resize,
+/// normalise by `mean` and `std`, one per channel the model is fed.
+pub fn image_input_as(
+    bytes: &[u8],
+    height: usize,
+    width: usize,
+    channels: Channels,
+    mean: &[f32],
+    std: &[f32],
+) -> Result<Vec<f32>, String> {
+    if height == 0 || width == 0 {
+        return Err(format!(
+            "cannot resize to {height}x{width}: both sides must be non-zero"
+        ));
+    }
+    let mut img = decode_jpeg(bytes)?;
+    if channels != Channels::Rgb {
+        img = luma(&img);
+    }
+    to_nchw_as(&resize_bilinear(&img, width, height), channels, mean, std)
 }
 
 /// The whole transform: decode a JPEG, resize the whole frame to `height` x `width`,
@@ -263,6 +365,86 @@ mod tests {
             145, 255, 58, 117,
         ];
         assert_eq!(resize_bilinear(&pattern(6, 4), 9, 7).data, expected);
+    }
+
+    /// Pillow 12.3: `Image.frombytes("RGB", (w, h), src).convert("L")`, then `.resize((dw, dh),
+    /// Image.BILINEAR)` of that.
+    #[test]
+    fn gray_is_pillows_luma_resized_as_pillow_resizes_it() {
+        let luma_13x9: [u8; 117] = [
+            48, 85, 122, 159, 167, 204, 91, 51, 88, 125, 162, 170, 207, 149, 180, 90, 73, 133, 164,
+            74, 152, 183, 93, 76, 136, 167, 71, 77, 160, 214, 165, 69, 75, 74, 80, 163, 67, 168,
+            72, 95, 172, 51, 73, 102, 124, 153, 98, 175, 54, 76, 105, 50, 167, 69, 114, 166, 134,
+            84, 202, 170, 72, 117, 169, 137, 87, 118, 164, 184, 175, 71, 62, 53, 121, 167, 158,
+            178, 74, 65, 142, 61, 75, 89, 103, 117, 131, 145, 64, 78, 92, 106, 120, 214, 101, 61,
+            98, 135, 172, 180, 67, 104, 64, 101, 138, 175, 88, 148, 179, 89, 72, 132, 163, 91, 151,
+            182, 92, 75, 135,
+        ];
+        let down: [u8; 20] = [
+            114, 139, 113, 117, 143, 115, 121, 121, 111, 103, 126, 118, 114, 123, 110, 121, 108,
+            134, 106, 118,
+        ];
+        let up: [u8; 63] = [
+            48, 67, 91, 116, 141, 160, 166, 186, 204, 84, 102, 117, 112, 120, 132, 151, 173, 190,
+            142, 158, 160, 106, 86, 88, 126, 152, 167, 110, 120, 128, 126, 135, 145, 148, 133, 117,
+            73, 78, 95, 141, 178, 197, 168, 117, 73, 86, 113, 130, 98, 107, 124, 124, 114, 104, 95,
+            134, 152, 71, 62, 78, 97, 113, 124,
+        ];
+        let first = |img: &Rgb8| img.data.iter().step_by(3).copied().collect::<Vec<u8>>();
+        let gray = luma(&pattern(13, 9));
+        assert_eq!(first(&gray), luma_13x9);
+        assert!(
+            gray.data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|p| p[0] == p[1] && p[1] == p[2])
+        );
+        assert_eq!(first(&resize_bilinear(&gray, 5, 4)), down);
+        assert_eq!(first(&resize_bilinear(&luma(&pattern(6, 4)), 9, 7)), up);
+        // White, black, and each primary at its weight.
+        let px = |r, g, b| {
+            luma(&Rgb8 {
+                width: 1,
+                height: 1,
+                data: vec![r, g, b],
+            })
+            .data[0]
+        };
+        assert_eq!(
+            [
+                px(255, 255, 255),
+                px(0, 0, 0),
+                px(255, 0, 0),
+                px(0, 255, 0),
+                px(0, 0, 255)
+            ],
+            [255, 0, 76, 150, 29]
+        );
+    }
+
+    #[test]
+    fn one_channel_is_fed_once_or_three_times() {
+        let img = luma(&Rgb8 {
+            width: 2,
+            height: 1,
+            data: vec![255, 255, 255, 0, 0, 0],
+        });
+        let gray = to_nchw_as(&img, Channels::Gray, &[0.5], &[0.5]).unwrap();
+        assert_eq!(gray, [1.0, -1.0]);
+        let three = to_nchw_as(&img, Channels::GrayAsRgb, &[0.0; 3], &[1.0, 2.0, 4.0]).unwrap();
+        assert_eq!(three, [1.0, 0.0, 0.5, 0.0, 0.25, 0.0]);
+        let rgb = Rgb8 {
+            width: 2,
+            height: 1,
+            data: vec![255, 0, 51, 0, 255, 102],
+        };
+        assert_eq!(
+            to_nchw_as(&rgb, Channels::Rgb, &[0.0; 3], &[1.0; 3]).unwrap(),
+            to_nchw(&rgb, [0.0; 3], [1.0; 3])
+        );
+        let err = to_nchw_as(&img, Channels::Gray, &[0.0; 3], &[1.0; 3]).unwrap_err();
+        assert!(err.contains("for 1 channels"), "{err}");
     }
 
     #[test]

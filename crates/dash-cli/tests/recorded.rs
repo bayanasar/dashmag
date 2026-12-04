@@ -123,7 +123,8 @@ fn burn_reproduces_recorded_logits() {
     };
     assert_eq!(n, names.len(), "one decoded frame per name");
     let pixels = fs::read(&bin).unwrap();
-    let (mean, std) = (desc.mean.unwrap(), desc.std.unwrap());
+    let three = |v: Option<Vec<f32>>| -> [f32; 3] { v.unwrap().try_into().unwrap() };
+    let (mean, std) = (three(desc.mean), three(desc.std));
     let outputs = desc.spec.outputs.len();
 
     // Same pixels: the same logits.

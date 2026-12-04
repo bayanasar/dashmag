@@ -12,8 +12,8 @@ use dash_models::Model;
 
 fn spec(arch: &str) -> ModelSpec {
     let out = |name: &str, n: usize| OutputSpec {
-        name: name.to_string(),
         classes: (0..n).map(|i| format!("{name}{i}")).collect(),
+        ..OutputSpec::class(name, &[])
     };
     ModelSpec {
         arch: arch.to_string(),
@@ -99,10 +99,7 @@ fn a_model_this_binary_does_not_have_is_refused_with_a_reason() {
 fn weights_for_a_different_model_are_refused_not_half_loaded() {
     // Three heads written, two expected: a tensor with nowhere to go.
     let mut three = spec("mobilenet_v3_small");
-    three.outputs.push(OutputSpec {
-        name: "c".to_string(),
-        classes: vec!["c0".to_string(), "c1".to_string()],
-    });
+    three.outputs.push(OutputSpec::class("c", &["c0", "c1"]));
     let bytes = Model::init(&three, &mut Rng::new(3))
         .unwrap()
         .to_safetensors()

@@ -11,9 +11,18 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-# `model.json`, a model's description as its trainer writes it and `dash --meta` reads it. Off by
-# default, so that dash-core alone has no dependency.
+# `model.json`, a model's description as its trainer writes it and `dash --meta` reads it, and the
+# training set and predictions files beside it. Off by default, so that dash-core alone depends on
+# nothing but dash-contract, which depends on nothing.
 model-json = ["dep:serde_json"]
 
 [dependencies]
-serde_json = { version = "1", optional = true }
+# A binned head's bins are the binned loss's own.
+dash-contract = { workspace = true }
+# float_roundtrip: a description, a training set or predictions written by these modules must read
+# back to the same bits, bins' edges included.
+serde_json = { version = "1", optional = true, features = ["float_roundtrip"] }
+
+[[test]]
+name = "heads"
+required-features = ["model-json"]

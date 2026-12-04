@@ -194,7 +194,7 @@ impl TensorSpec {
 /// erases output shape (a raw buffer from a subprocess) recover it from
 /// [`ArtifactMeta::output_shape`], so the same model returns the same shape
 /// through every backend.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ArtifactMeta {
     pub inputs: Vec<TensorSpec>,
     pub outputs: Vec<TensorSpec>,
@@ -211,22 +211,114 @@ pub struct ArtifactMeta {
 /// outputs in output order.
 ///
 /// A backend that builds models from code ([`Capability::architectures`]) constructs the
-/// architecture with one output per entry of `outputs`, as wide as its class list, and
-/// then loads the artifact's weights into it. Any consumer reads `outputs` to name what
-/// it got, and [`ModelSpec::undefined`] to know which outputs carry no answer.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// architecture with one output per entry of `outputs`, as wide as [`ModelSpec::widths`]
+/// says, and then loads the artifact's weights into it. Any consumer reads `outputs` to name
+/// what it got, and [`ModelSpec::undefined`] to know which outputs carry no answer.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ModelSpec {
     pub arch: String,
     pub outputs: Vec<OutputSpec>,
     pub undefined_when: Vec<UndefinedWhen>,
 }
 
-/// One output of a model: its name and its classes, in logit order.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One output of a model: its name, what kind of answer it gives, and, for a class head, its
+/// classes in logit order (empty for any other kind).
+#[derive(Debug, Clone, PartialEq)]
 pub struct OutputSpec {
     pub name: String,
     pub classes: Vec<String>,
+    pub kind: OutputKind,
 }
+
+impl OutputSpec {
+    /// A class head: one logit per class, in this order.
+    pub fn class(name: impl Into<String>, classes: &[&str]) -> Self {
+        OutputSpec {
+            name: name.into(),
+            classes: classes.iter().map(|c| c.to_string()).collect(),
+            kind: OutputKind::Class,
+        }
+    }
+
+    /// A head of continuous values, `kind` [`OutputKind::Regression`] or
+    /// [`OutputKind::BinnedRegression`].
+    pub fn values(name: impl Into<String>, kind: OutputKind) -> Self {
+        OutputSpec {
+            name: name.into(),
+            classes: Vec::new(),
+            kind,
+        }
+    }
+
+    /// How many logits the output has for one frame: a class head one per class, a regression
+    /// head one per value, a binned head `K` per value, value by value.
+    pub fn width(&self) -> usize {
+        match &self.kind {
+            OutputKind::Class => self.classes.len(),
+            OutputKind::Regression(q) => q.dim,
+            OutputKind::BinnedRegression(q, bins) => q.dim.saturating_mul(bins.count()),
+        }
+    }
+
+    /// What a head of continuous values measures; `None` for a class head.
+    pub fn quantity(&self) -> Option<&Quantity> {
+        match &self.kind {
+            OutputKind::Class => None,
+            OutputKind::Regression(q) | OutputKind::BinnedRegression(q, _) => Some(q),
+        }
+    }
+
+    /// Why this output is not one a model can have, if it is not: a class list on a head that
+    /// is not a class head, no value, names that are not one per value, or bins outside
+    /// dash-contract's.
+    pub fn check(&self) -> Result<()> {
+        let bad = |why: String| Err(Error::Shape(format!("output {:?}: {why}", self.name)));
+        let Some(q) = self.quantity() else {
+            return Ok(());
+        };
+        if !self.classes.is_empty() {
+            return bad("a head of continuous values has no classes".into());
+        }
+        if q.dim == 0 {
+            return bad("dim is 0".into());
+        }
+        if !q.names.is_empty() && q.names.len() != q.dim {
+            return bad(format!("{} names for {} values", q.names.len(), q.dim));
+        }
+        if let OutputKind::BinnedRegression(_, bins) = &self.kind {
+            bins.check().or_else(|why| bad(format!("bins: {why}")))?;
+        }
+        Ok(())
+    }
+}
+
+/// What kind of answer an output gives.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum OutputKind {
+    /// One class, the top logit's: the output has a logit per class.
+    #[default]
+    Class,
+    /// `dim` continuous values, the output's own.
+    Regression(Quantity),
+    /// `dim` continuous values, each the expectation over `bins` of the softmax of its `K`
+    /// logits ([`Bins::expectation`]); the output has `dim × K` logits, the first value's
+    /// `K` first. The bins are those the binned loss trains it over
+    /// ([`dash_contract::regression::BinnedOptions`]).
+    BinnedRegression(Quantity, Bins),
+}
+
+/// What a head of continuous values measures: how many values, in what units, and the name of
+/// each value or none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Quantity {
+    pub dim: usize,
+    /// As written, `rad` or `px` or empty; printed, never converted.
+    pub units: String,
+    /// One per value, or none.
+    pub names: Vec<String>,
+}
+
+pub use dash_contract::regression::{BinValue, Bins, Edges};
 
 /// Output `output` carries no meaning when output `when` takes class `is`. It still returns
 /// logits there, and they look as confident as any others — the condition is the only way
@@ -239,16 +331,26 @@ pub struct UndefinedWhen {
 }
 
 impl ModelSpec {
-    /// Width of each output, in output order.
+    /// Width of each output, in output order ([`OutputSpec::width`]).
     pub fn widths(&self) -> Vec<usize> {
-        self.outputs.iter().map(|o| o.classes.len()).collect()
+        self.outputs.iter().map(OutputSpec::width).collect()
     }
 
-    /// Given each output's top-1 class index, which outputs are undefined.
+    /// Why this description cannot be a model's, if it cannot: an output [`OutputSpec::check`]
+    /// refuses, or a condition that could never fire.
+    pub fn check(&self) -> Result<()> {
+        for o in &self.outputs {
+            o.check()?;
+        }
+        self.undefined(&vec![0; self.outputs.len()]).map(|_| ())
+    }
+
+    /// Given each output's top-1 class index, which outputs are undefined. The entry of an
+    /// output that is not a class head is not read.
     ///
-    /// Errors on a condition naming an output or class the model does not have, and on a
-    /// top-1 list of the wrong length: a condition that can never fire is a broken
-    /// description, not a quiet `false`.
+    /// Errors on a condition naming an output or class the model does not have, or on a
+    /// condition on an output that is not a class head, and on a top-1 list of the wrong
+    /// length: a condition that can never fire is a broken description, not a quiet `false`.
     pub fn undefined(&self, top1: &[usize]) -> Result<Vec<bool>> {
         if top1.len() != self.outputs.len() {
             return Err(Error::Shape(format!(
@@ -268,6 +370,12 @@ impl ModelSpec {
         let mut undefined = vec![false; self.outputs.len()];
         for c in &self.undefined_when {
             let (target, when) = (index(&c.output)?, index(&c.when)?);
+            if self.outputs[when].kind != OutputKind::Class {
+                return Err(Error::Shape(format!(
+                    "undefined_when: output {:?} is not a class head",
+                    c.when
+                )));
+            }
             let class = self.outputs[when]
                 .classes
                 .iter()
@@ -792,10 +900,7 @@ mod tests {
     // --- output shape uniformity: the whole point of ArtifactMeta ---
 
     fn attributes() -> ModelSpec {
-        let out = |name: &str, classes: &[&str]| OutputSpec {
-            name: name.to_string(),
-            classes: classes.iter().map(|c| c.to_string()).collect(),
-        };
+        let out = OutputSpec::class;
         ModelSpec {
             arch: "mobilenet_v3_small".to_string(),
             outputs: vec![
@@ -829,6 +934,61 @@ mod tests {
         assert!(c.admits(&meta).is_ok());
         // A backend that carries its own graph never reads the description.
         assert!(cap(AccelClass::Cpu, false).admits(&meta).is_ok());
+    }
+
+    #[test]
+    fn a_head_of_values_is_as_wide_as_its_values_and_their_bins() {
+        let gaze = |dim, names: &[&str], bins: Bins| {
+            let q = Quantity {
+                dim,
+                units: "deg".into(),
+                names: names.iter().map(|n| n.to_string()).collect(),
+            };
+            OutputSpec::values("gaze", OutputKind::BinnedRegression(q, bins))
+        };
+        let pose = OutputSpec::values(
+            "pose",
+            OutputKind::Regression(Quantity {
+                dim: 3,
+                ..Quantity::default()
+            }),
+        );
+        let mut m = attributes();
+        m.outputs
+            .push(gaze(2, &["yaw", "pitch"], Bins::uniform(-180.0, 4.0, 90)));
+        m.outputs.push(pose.clone());
+        assert_eq!(m.widths(), [3, 3, 180, 3]);
+        assert!(m.check().is_ok());
+        assert_eq!(
+            m.undefined(&[1, 0, 7, 7]).unwrap(),
+            [false, true, false, false]
+        );
+
+        let refused = |o: OutputSpec, why: &str| {
+            let err = o.check().unwrap_err().to_string();
+            assert!(err.contains(why), "{err:?} does not say {why:?}");
+        };
+        refused(gaze(0, &[], Bins::uniform(0.0, 1.0, 2)), "dim is 0");
+        refused(
+            gaze(2, &["yaw"], Bins::uniform(0.0, 1.0, 2)),
+            "1 names for 2 values",
+        );
+        refused(gaze(1, &[], Bins::uniform(0.0, 1.0, 1)), "1 bins");
+        refused(
+            OutputSpec {
+                classes: vec!["a".into()],
+                ..pose
+            },
+            "has no classes",
+        );
+        // A condition is on a class head.
+        m.undefined_when[0].when = "pose".into();
+        assert!(
+            m.check()
+                .unwrap_err()
+                .to_string()
+                .contains("not a class head")
+        );
     }
 
     #[test]

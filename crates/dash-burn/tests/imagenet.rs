@@ -60,8 +60,8 @@ fn a_burn_artifact_answers_as_tract_does_through_the_registry() {
     let spec = ModelSpec {
         arch: "mobilenet_v3_small".to_string(),
         outputs: vec![OutputSpec {
-            name: "imagenet".to_string(),
             classes: classes.lines().map(str::to_string).collect(),
+            ..OutputSpec::class("imagenet", &[])
         }],
         undefined_when: Vec::new(),
     };

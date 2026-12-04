@@ -1,10 +1,11 @@
 //! `dash --backend burn`: weights and a description in, the model's own answer out.
 //!
-//! A two-head MobileNetV3-Small drawn from a seed is written as `model.safetensors` and
-//! `model.json`, as a trainer would leave them; `dash` must build the model the description
-//! names, load the weights, and return the model's logits bit for bit.
+//! A three-head MobileNetV3-Small drawn from a seed, two class heads and a regression head, is
+//! written as `model.safetensors` and `model.json`, as a trainer would leave them; `dash` must
+//! build the model the description names, load the weights, and return the model's logits bit for
+//! bit.
 
-use dash_core::{ModelSpec, OutputSpec};
+use dash_core::{ModelSpec, OutputKind, OutputSpec, Quantity};
 use dash_mag::random::Rng;
 use dash_models::Model;
 use std::path::PathBuf;
@@ -20,14 +21,16 @@ fn dash_runs_a_burn_model_from_weights_and_its_description() {
     let spec = ModelSpec {
         arch: "mobilenet_v3_small".to_string(),
         outputs: vec![
-            OutputSpec {
-                name: "a".to_string(),
-                classes: vec!["a0".into(), "a1".into(), "a2".into()],
-            },
-            OutputSpec {
-                name: "b".to_string(),
-                classes: vec!["b0".into(), "b1".into()],
-            },
+            OutputSpec::class("a", &["a0", "a1", "a2"]),
+            OutputSpec::class("b", &["b0", "b1"]),
+            OutputSpec::values(
+                "gaze",
+                OutputKind::Regression(Quantity {
+                    dim: 2,
+                    units: "rad".into(),
+                    names: vec!["yaw".into(), "pitch".into()],
+                }),
+            ),
         ],
         undefined_when: Vec::new(),
     };
@@ -53,7 +56,9 @@ fn dash_runs_a_burn_model_from_weights_and_its_description() {
     fs::write(&weights, model.to_safetensors().unwrap()).unwrap();
     fs::write(
         &meta,
-        r#"{"arch": "mobilenet_v3_small", "heads": ["a", "b"],
+        r#"{"arch": "mobilenet_v3_small",
+            "heads": ["a", "b", {"name": "gaze", "kind": "regression", "dim": 2, "units": "rad",
+                                 "names": ["yaw", "pitch"]}],
             "classes": {"a": ["a0", "a1", "a2"], "b": ["b0", "b1"]},
             "input": [1, 3, 64, 64]}"#,
     )
@@ -96,4 +101,17 @@ fn dash_runs_a_burn_model_from_weights_and_its_description() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.starts_with("a: a"), "{text}");
     assert!(text.lines().nth(1).unwrap().starts_with("b: b"), "{text}");
+    let gaze: Vec<f32> = want[(3 + 2) * 4..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    assert_eq!(
+        text.lines().nth(2).unwrap(),
+        format!(
+            "gaze: yaw {:.4} rad, pitch {:.4} rad   [shape [1, 2]]",
+            gaze[0], gaze[1]
+        )
+    );
 }
