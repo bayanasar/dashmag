@@ -549,8 +549,13 @@ backend reports, a lower figure kept. And the program as it starts, built for a 
 ledger no more than the backend reports; a second device listed, a device of another backend, on
 Flex and MLX an index the backend has not, and on CUDA a card that would run f32 products in TF32
 with `CUBECL_CUDA_TF32` unset, each refused with exit 2 and its reason before it binds an address
-or begins a ledger; and with no device listed, none touched, started with `CUBECL_CUDA_TF32` unset
-so that on CUDA a card touched would be refused. Of 27 mutants planted by hand, 17 on the three
+or begins a ledger; with no device listed, none touched, started with `CUBECL_CUDA_TF32` unset
+so that on CUDA a card touched would be refused; and a job of units over tensors handed in at the
+door, `split`, `linear`, `relu`, `linear` and `sum` over five items with their weights, all small
+integers so that every product and sum is exact in `f32`, run on the member's one device to its
+results, each the value worked out in integers, bit for bit, and in the ledger once. The job fails
+with a part's weights given to its unit in another order, and with `linear`'s output sent with its
+input's shape. Of 27 mutants planted by hand, 17 on the three
 units' arithmetic and checks, `dash-mag`'s `relu` among them, and 10 on the cap and the start, all
 27 failed one of these tests: 25 on Flex, and on CUDA the two Flex cannot see, the start making no
 tensor and the offer left uncapped, since CUDA refuses a card that would run in TF32 with the

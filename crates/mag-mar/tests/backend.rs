@@ -1,7 +1,8 @@
 //! A member built for a backend (`flex`, `cuda`, `rocm` or `mlx`) as it starts: it runs on one
 //! device, of its backend, the one its start file lists for it, and refuses any other list before
-//! it touches a device or begins a ledger. Each member here is the coordinator of a pool of its
-//! own, on loopback.
+//! it touches a device or begins a ledger; and a job of units over tensors, handed in at the door
+//! with its items and weights, runs on that device to its results. Each member here is the
+//! coordinator of a pool of its own, on loopback.
 //!
 //! The member program's other tests (`tests/member.rs`) run in a build without a backend, whose
 //! members offer what is listed: their pool gives the server two devices.
@@ -114,6 +115,35 @@ impl Files {
         let file = self.dir.join("start.json");
         std::fs::write(&file, start.to_json()).unwrap();
         file
+    }
+
+    /// [`Files::start`], with a state directory, in which the coordinator keeps what is handed in
+    /// at the door and the results.
+    fn start_keeping(&self, devices: &[(u32, Backend)]) -> PathBuf {
+        let file = self.start(devices);
+        let mut start = Start::from_json(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        start.state_directory = Some(self.dir.join("state").to_str().unwrap().into());
+        std::fs::write(&file, start.to_json()).unwrap();
+        file
+    }
+
+    /// A safetensors file of the one `f32` tensor `name`, of `shape`, at `file` in the directory:
+    /// its path, and its bytes.
+    fn f32_file(
+        &self,
+        file: &str,
+        name: &str,
+        shape: &[usize],
+        values: &[f32],
+    ) -> (PathBuf, Vec<u8>) {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape.to_vec(), &bytes)
+                .unwrap();
+        let data = safetensors::serialize([(name, view)], None).unwrap();
+        let path = self.dir.join(file);
+        std::fs::write(&path, &data).unwrap();
+        (path, data)
     }
 }
 
@@ -329,6 +359,211 @@ fn a_card_that_would_run_f32_products_in_tf32_is_refused_as_it_starts() {
         &files,
         "workstation/0 is refused by its backend: this device would run f32 matmuls in TF32",
     );
+}
+
+/// What `mag-mar door ARGS` did, run with `MAG_START` naming `start`: its exit status, and what it
+/// said on standard error.
+fn door(start: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_mag-mar"))
+        .arg("door")
+        .args(args)
+        .env("MAG_START", start)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (out.status.code(), String::from_utf8(out.stderr).unwrap())
+}
+
+/// The MLP's two layers: `W`, its rows, and `b`, each of small integers.
+const W1: [[i64; 4]; 3] = [[1, -2, 3, 0], [-1, 2, 1, -3], [2, 0, -1, 1]];
+const B1: [i64; 3] = [1, -2, 0];
+const W2: [[i64; 3]; 2] = [[2, -1, 1], [-3, 1, 2]];
+const B2: [i64; 2] = [-1, 3];
+/// Items, each of 8 elements, and how many.
+const ELEMENTS: usize = 8;
+const ITEMS: usize = 5;
+
+/// Item `i`'s elements, small integers. No two of the five items are alike, nor are their
+/// results, so that a result written for another item is seen.
+fn item(i: usize) -> Vec<i64> {
+    (0..ELEMENTS)
+        .map(|j| ((7 * i + 5 * j) % 11) as i64 - 5)
+        .collect()
+}
+
+/// Item `i`'s result, worked out in integers: `split` to two rows of 4, each through `linear`
+/// (`W1`, `B1`), `relu` and `linear` (`W2`, `B2`), and `sum` over both rows' outputs.
+fn expected(i: usize) -> i64 {
+    let linear = |x: &[i64], w: &[&[i64]], b: &[i64]| -> Vec<i64> {
+        w.iter()
+            .zip(b)
+            .map(|(row, b)| row.iter().zip(x).map(|(w, x)| w * x).sum::<i64>() + b)
+            .collect()
+    };
+    let w1: Vec<&[i64]> = W1.iter().map(|r| r.as_slice()).collect();
+    let w2: Vec<&[i64]> = W2.iter().map(|r| r.as_slice()).collect();
+    item(i)
+        .chunks(ELEMENTS / 2)
+        .map(|row| {
+            let hidden: Vec<i64> = linear(row, &w1, &B1)
+                .into_iter()
+                .map(|h| h.max(0))
+                .collect();
+            linear(&hidden, &w2, &B2).iter().sum::<i64>()
+        })
+        .sum()
+}
+
+fn f32s(values: impl IntoIterator<Item = i64>) -> Vec<f32> {
+    values.into_iter().map(|v| v as f32).collect()
+}
+
+/// A job of units over tensors, `split`, `linear`, `relu`, `linear` and `sum`, handed in at the
+/// door with its items and its weights, runs on the member's one device, and its results come
+/// back at the door: each the value worked out here in integers, bit for bit, and each in the
+/// ledger once. Every element, product and sum is a small integer, exact in f32 on any backend.
+/// The layers are of 4 inputs to 3 outputs and 3 to 2, so that a layer's output has another shape
+/// than its input.
+#[test]
+fn a_job_of_units_over_tensors_handed_in_at_the_door_runs_to_its_results() {
+    let files = Files::new("job");
+    let start = files.start_keeping(&[(0, BACKEND)]);
+    let mut program = Program::start(&start, Some("0"));
+    program.says("serves the door");
+
+    let flat = |w: &[&[i64]]| f32s(w.iter().flat_map(|r| r.iter().copied()));
+    let w1: Vec<&[i64]> = W1.iter().map(|r| r.as_slice()).collect();
+    let w2: Vec<&[i64]> = W2.iter().map(|r| r.as_slice()).collect();
+    let weights = [
+        files.f32_file("w1", "w", &[3, 4], &flat(&w1)),
+        files.f32_file("b1", "b", &[3], &f32s(B1)),
+        files.f32_file("w2", "w", &[2, 3], &flat(&w2)),
+        files.f32_file("b2", "b", &[2], &f32s(B2)),
+    ];
+    let blob = |(_, data): &(PathBuf, Vec<u8>)| {
+        serde_json::json!({
+            "hash": mag_mar::store::hash_of(data),
+            "bytes": data.len(),
+            "keep": "site"
+        })
+    };
+    let part = |name: &str, unit: &str, weights: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "name": name,
+            "unit": { "name": unit, "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 1 << 20,
+            "weights": weights,
+            "tolerance": "f32"
+        })
+    };
+    let edge = |from: &str, to: &str, elements: usize| {
+        let bytes = elements * 4;
+        serde_json::json!({ "from": from, "to": to, "dtype": "f32", "bytes": bytes })
+    };
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": "mlp", "priority": 1 },
+        "inputs": [{ "name": "numbers", "bytes": ELEMENTS * 4, "keep": "site" }],
+        "parts": [
+            part("split", "split", vec![]),
+            part("layer1", "linear", vec![blob(&weights[0]), blob(&weights[1])]),
+            part("relu", "relu", vec![]),
+            part("layer2", "linear", vec![blob(&weights[2]), blob(&weights[3])]),
+            part("sum", "sum", vec![]),
+        ],
+        "chains": [],
+        "edges": [
+            edge("numbers", "split", ELEMENTS),
+            edge("split", "layer1", ELEMENTS),
+            edge("layer1", "relu", 2 * 3),
+            edge("relu", "layer2", 2 * 3),
+            edge("layer2", "sum", 2 * 2),
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    let graph = files.dir.join("mlp.json");
+    std::fs::write(&graph, text).unwrap();
+
+    let path = |p: &Path| p.to_str().unwrap().to_string();
+    let mut args = vec!["submit".to_string(), path(&graph)];
+    for i in 0..ITEMS {
+        let (file, _) = files.f32_file(&format!("item{i}"), "item", &[ELEMENTS], &f32s(item(i)));
+        args.extend(["--item".into(), "numbers".into(), path(&file)]);
+    }
+    for (file, _) in &weights {
+        args.extend(["--weight".into(), path(file)]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, said) = door(&start, &args);
+    assert_eq!(code, Some(0), "{said}");
+
+    // Asked for its results until it is done: refused (4) while it runs.
+    let results = files.dir.join("results");
+    let limit = Instant::now() + Duration::from_secs(60);
+    loop {
+        let (code, said) = door(&start, &["result", "mlp", &path(&results)]);
+        if code == Some(0) {
+            break;
+        }
+        assert_eq!(code, Some(4), "{said}");
+        assert!(said.contains("not done"), "{said}");
+        assert!(Instant::now() < limit, "not done after a minute: {said}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    for i in 0..ITEMS {
+        let file = std::fs::read(results.join(format!("sum-{i}.safetensors"))).unwrap();
+        let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
+        let sum = tensors.tensor("sum").unwrap();
+        assert_eq!(sum.dtype(), safetensors::Dtype::F32);
+        assert_eq!(sum.shape(), [0usize; 0]);
+        let got = f32::from_le_bytes(sum.data().try_into().unwrap());
+        assert_eq!(
+            got.to_bits(),
+            (expected(i) as f32).to_bits(),
+            "item {i}: {got}"
+        );
+    }
+    let mut distinct: Vec<i64> = (0..ITEMS).map(expected).collect();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(
+        distinct.len(),
+        ITEMS,
+        "two items' results alike: {distinct:?}"
+    );
+    let mut results: Vec<std::fs::DirEntry> = std::fs::read_dir(&results)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    results.sort_by_key(|e| e.file_name());
+    assert_eq!(results.len(), ITEMS);
+
+    // The ledger counts each item's result once.
+    let ledger = std::fs::read_to_string(files.ledger()).unwrap();
+    let mut counted: Vec<(String, String, u64)> = ledger
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            let result = entry["change"].get("result")?;
+            Some((
+                result["job"].as_str().unwrap().to_string(),
+                result["part"].as_str().unwrap().to_string(),
+                result["item"].as_u64().unwrap(),
+            ))
+        })
+        .collect();
+    counted.sort();
+    let each_once: Vec<(String, String, u64)> = (0..ITEMS as u64)
+        .map(|i| ("mlp".into(), "sum".into(), i))
+        .collect();
+    assert_eq!(counted, each_once);
+    assert!(program.terminate().success(), "{:#?}", program.said);
 }
 
 /// A member with no device listed for it touches none, and says so. It starts with
