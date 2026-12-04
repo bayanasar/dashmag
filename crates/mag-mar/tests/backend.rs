@@ -317,8 +317,9 @@ fn a_device_its_backend_does_not_have_is_refused_as_it_starts() {
     );
 }
 
-/// With TF32 left on, CUDA refuses the member's first tensor, and so the member, as it starts,
-/// rather than the first part placed on it. On a card of compute capability 8.0 or later.
+/// With `CUBECL_CUDA_TF32` unset, CUDA refuses the member's first tensor on a card that would run
+/// f32 products in TF32, and so the member, as it starts, rather than the first part placed on it.
+/// On a card of compute capability 8.0 or later.
 #[cfg(feature = "cuda")]
 #[test]
 fn a_card_that_would_run_f32_products_in_tf32_is_refused_as_it_starts() {

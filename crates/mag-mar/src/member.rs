@@ -297,8 +297,10 @@ pub fn read_start() -> Result<Start, MemberError> {
 /// listed, or a device of another backend, is refused ([`DeviceError`]). It chooses the device by
 /// its index (`dash_mag::use_device`), so that the index in the start file is the card it runs
 /// on among those the process sees (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`), and makes one
-/// tensor on it, refused here where the backend refuses the device, as CUDA does while it would
-/// run f32 products in TF32. The offer then offers no more memory than the backend reports of the
+/// tensor on it, refused here where the backend refuses the device, as CUDA does a card that would
+/// run f32 products in TF32 while `CUBECL_CUDA_TF32` is unset (`0` keeps them IEEE; `1` runs them
+/// in TF32, which no check here refuses, so a member listed with `f32` must not be started so).
+/// The offer then offers no more memory than the backend reports of the
 /// device (`dash_mag::device_memory`), where it reports any: on CUDA and ROCm the card's total
 /// memory, on MLX Metal's recommended working set.
 pub fn offers(start: &Start) -> Result<Vec<Offer>, MemberError> {

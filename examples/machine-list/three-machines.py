@@ -228,7 +228,9 @@ def bound(i, layers):
 
     It catches wrong arithmetic: a transposed `W`, a `b` left out, other weights or another unit.
     It is some `10^4` times what a run is off by, so it does not catch a loss of precision such
-    as TF32's at these sizes: the members keep TF32 out, not the bound.
+    as TF32's at these sizes. How the members are started keeps TF32 out, not the bound: on CUDA
+    `CUBECL_CUDA_TF32` unset refuses a card that would use it, `0` keeps the products IEEE, and
+    `1` runs them in TF32, which nothing checks yet; on the laptop `MLX_ENABLE_TF32=0`.
     """
     half = ELEMENTS // 2
     x = item(i)

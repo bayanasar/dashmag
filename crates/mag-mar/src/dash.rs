@@ -44,9 +44,11 @@ pub(crate) fn register(registry: &mut Registry) {
 ///
 /// It chooses the device by its index (`dash_mag::use_device`) before anything touches it, and
 /// makes one tensor on it, so that a device the backend refuses (an index Flex or MLX has not,
-/// CUDA running f32 products in TF32) stops the member as it starts, with the backend's reason,
-/// and not the first part placed there. The offer then offers no more memory than the backend
-/// reports of the device ([`capped`]). With no device listed, none is touched.
+/// on CUDA a card that would run f32 products in TF32 with `CUBECL_CUDA_TF32` unset) stops the
+/// member as it starts, with the backend's reason, and not the first part placed there. With
+/// `CUBECL_CUDA_TF32=1` CUDA accepts TF32, and nothing here refuses it. The offer then offers no
+/// more memory than the backend reports of the device ([`capped`]). With no device listed, none is
+/// touched.
 pub(crate) fn take(listed: Vec<Offer>) -> Result<Vec<Offer>, DeviceError> {
     let offer = match listed.as_slice() {
         [] => return Ok(listed),

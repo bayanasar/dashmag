@@ -449,6 +449,10 @@ there.
 
 So the bound catches wrong arithmetic, a transposed `W`, a `b` left out, other weights or another
 unit, but it is some 10^4 times what a run is off by, and does not catch a loss of precision such
-as TF32's at these sizes. The members keep TF32 out: on CUDA a member refuses to start on a card
-that would run f32 products in TF32 (`CUBECL_CUDA_TF32=0` keeps them IEEE), and so on ROCm, where
-no switch turns it off; on the laptop the recipe sets `MLX_ENABLE_TF32=0`, as `dash-mag` asks.
+as TF32's at these sizes. What keeps TF32 out is how each member is started. On CUDA,
+`CUBECL_CUDA_TF32` decides: unset, a member refuses to start on a card that would run f32 products
+in TF32; `0` keeps them IEEE, as the recipe starts the workstation; `1` runs them in TF32, which
+`dash-mag` takes as wanted, so a member whose card is listed with `f32`, as here, must not be
+started with it, and nothing checks that yet. On ROCm a member refuses such a card, no switch
+turning TF32 off. On the laptop the recipe sets `MLX_ENABLE_TF32=0`, as `dash-mag` asks, and
+nothing checks that it is set.
