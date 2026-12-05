@@ -4239,6 +4239,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "machine-list-infer"
+version = "0.0.1"
+dependencies = [
+ "dash-image",
+ "dash-mag",
+ "dash-models",
+ "libc",
+ "mag-by",
+ "mag-mar",
+ "ring",
+ "safetensors 0.8.0",
+ "serde_json",
+]
+
+[[package]]
 name = "mag-by"
 version = "0.0.1"
 dependencies = [

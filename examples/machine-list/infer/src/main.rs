@@ -1,0 +1,216 @@
+//! `machine-list-infer`: `mag-mar`'s member program carrying `resnet18` besides `mag-mar`'s own
+//! units, and the door's command; and the recipe's tools around the inference job.
+//!
+//!     machine-list-infer                         the member program, with MAG_START
+//!     machine-list-infer door ...                the door's command, as `mag-mar door`
+//!     machine-list-infer items OUT [IMAGE...]    JPEG images made items, one file each in OUT;
+//!                                                with none given, their paths on standard input
+//!     machine-list-infer graph WEIGHT ITEM [JOB] the job's graph, on standard output
+//!     machine-list-infer standalone WEIGHT ITEM... [--device N] [--seconds S]
+//!                                                the unit alone on one device: items a second
+//!     machine-list-infer throughput LEDGER JOB [MEMBER=RATE]...
+//!                                                the job's items a second, from the ledger, and
+//!                                                against the sum of its members' standalone rates
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use machine_list_infer::{BACKEND, graph, item, standalone, throughput, units};
+
+const USAGE: &str = "usage: machine-list-infer, with MAG_START naming the member's start file
+       machine-list-infer door ...
+       machine-list-infer items OUT [IMAGE.jpg...]
+       machine-list-infer graph WEIGHT ITEM [JOB]
+       machine-list-infer standalone WEIGHT ITEM... [--device N] [--seconds S]
+       machine-list-infer throughput LEDGER JOB [MEMBER=RATE]...";
+
+const NO_BACKEND: &str = "machine-list-infer: built without a backend, so it runs no unit over \
+                          tensors: build it with `--features flex`, `cuda`, `rocm` or `mlx`";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let tool = match args.split_first() {
+        Some((first, rest)) if first == "items" => items(rest),
+        Some((first, rest)) if first == "graph" => write_graph(rest),
+        Some((first, rest)) if first == "standalone" => run_standalone(rest),
+        Some((first, rest)) if first == "throughput" => read_throughput(rest),
+        Some((first, _)) if first == "door" => return mag_mar::program(units()),
+        _ if !BACKEND => {
+            eprintln!("{NO_BACKEND}");
+            return ExitCode::from(2);
+        }
+        _ => return mag_mar::program(units()),
+    };
+    match tool {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("machine-list-infer: {why}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn usage<T>() -> Result<T, String> {
+    Err(format!("arguments not taken\n{USAGE}"))
+}
+
+/// `items OUT [IMAGE...]`: each image made an item, `OUT/NNNNN.safetensors` in the order given.
+fn items(args: &[String]) -> Result<(), String> {
+    let [out, images @ ..] = args else {
+        return usage();
+    };
+    // None given: their paths on standard input, a line each, as `find` lists them.
+    let read: Vec<String>;
+    let images = if images.is_empty() {
+        read = std::io::stdin()
+            .lines()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("standard input: {e}"))?
+            .into_iter()
+            .filter(|l| !l.is_empty())
+            .collect();
+        read.as_slice()
+    } else {
+        images
+    };
+    if images.is_empty() {
+        return Err("no images given".into());
+    }
+    let out = Path::new(out);
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let side = machine_list_infer::CROP;
+    for (i, image) in images.iter().enumerate() {
+        let bytes = std::fs::read(image).map_err(|e| format!("{image}: {e}"))?;
+        let values = item::from_jpeg(&bytes).map_err(|e| format!("{image}: {e}"))?;
+        let file = out.join(format!("{i:05}.safetensors"));
+        std::fs::write(&file, item::file(&[1, 3, side, side], &values))
+            .map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    eprintln!(
+        "machine-list-infer: {} items of [1, 3, {side}, {side}] in {}",
+        images.len(),
+        out.display()
+    );
+    Ok(())
+}
+
+/// `graph WEIGHT ITEM [JOB]`: the job's graph, the weight named by its hash, the input's items
+/// as large as ITEM's tensor.
+fn write_graph(args: &[String]) -> Result<(), String> {
+    let (weight, one, job) = match args {
+        [w, i] => (w, i, "infer"),
+        [w, i, j] => (w, i, j.as_str()),
+        _ => return usage(),
+    };
+    let bytes = std::fs::read(weight).map_err(|e| format!("{weight}: {e}"))?;
+    let item = item::read(Path::new(one))?;
+    let graph = graph(
+        job,
+        &machine_list_infer::blob(&bytes),
+        item.bytes.len() as u64,
+    );
+    println!("{}", serde_json::to_string_pretty(&graph).expect("JSON"));
+    Ok(())
+}
+
+/// `standalone WEIGHT ITEM... [--device N] [--seconds S]`.
+fn run_standalone(args: &[String]) -> Result<(), String> {
+    if !BACKEND {
+        return Err(NO_BACKEND.trim_start_matches("machine-list-infer: ").into());
+    }
+    let (mut device, mut seconds) = (0usize, 30.0f64);
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--device" => {
+                device = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or("`--device` takes an index")?;
+            }
+            "--seconds" => {
+                seconds = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .filter(|s: &f64| s.is_finite() && *s >= 0.0)
+                    .ok_or("`--seconds` takes a number of seconds")?;
+            }
+            _ => files.push(arg.into()),
+        }
+    }
+    let [weight, items @ ..] = files.as_slice() else {
+        return usage();
+    };
+    let items = items
+        .iter()
+        .map(|p| item::read(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let report = standalone::run(weight, &items, device, 3, seconds)?;
+    println!(
+        "standalone: {} on {}{}: {} steps in {:.3} s, {:.3} items/s; the median step {:.2} ms",
+        machine_list_infer::UNIT,
+        report.device,
+        if report.tf32 {
+            " (f32 products in TF32)"
+        } else {
+            ""
+        },
+        report.steps,
+        report.seconds,
+        report.rate(),
+        report.median * 1e3
+    );
+    Ok(())
+}
+
+/// `throughput LEDGER JOB [MEMBER=RATE]...`.
+fn read_throughput(args: &[String]) -> Result<(), String> {
+    let [ledger, job, rates @ ..] = args else {
+        return usage();
+    };
+    let text = std::fs::read_to_string(ledger).map_err(|e| format!("{ledger}: {e}"))?;
+    let run = throughput::read(&text, job).ok_or(format!("no result of `{job}` in {ledger}"))?;
+    let window = run.ended - run.began;
+    println!(
+        "{job}: {} results in {window:.3} s from its first step to its last result: {:.3} items/s",
+        run.results,
+        run.rate()
+    );
+    if let (Some(submitted), Some(done)) = (run.submitted, run.done) {
+        println!(
+            "{job}: {:.3} s from its submission to its end, {:.3} items/s",
+            done - submitted,
+            run.results as f64 / (done - submitted)
+        );
+    }
+    for (member, m) in &run.members {
+        println!(
+            "{job}: {member}: {} results; {} steps in {:.3} s of steps, {:.3} items/s of its steps",
+            m.results,
+            m.steps,
+            m.seconds,
+            m.steps as f64 / m.seconds
+        );
+    }
+    if rates.is_empty() {
+        return Ok(());
+    }
+    let mut sum = 0.0;
+    for given in rates {
+        let (member, rate) = given
+            .split_once('=')
+            .and_then(|(m, r)| Some((m, r.parse::<f64>().ok()?)))
+            .ok_or(format!("`{given}` is not MEMBER=RATE"))?;
+        if !run.members.contains_key(member) {
+            println!("{job}: {member} ran none of its items");
+        }
+        sum += rate;
+    }
+    println!(
+        "{job}: {:.3} items/s against the sum of the standalone rates, {sum:.3}: {:.1}%",
+        run.rate(),
+        100.0 * run.rate() / sum
+    );
+    Ok(())
+}

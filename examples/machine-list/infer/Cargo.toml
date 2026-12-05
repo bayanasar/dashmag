@@ -1,0 +1,39 @@
+[package]
+name = "machine-list-infer"
+description = "The list-of-machines recipe's inference job: a member program over mag-mar carrying ResNet-18's whole forward from dash-models as one unit, and the tools around it."
+# Kept with the recipe, never published: it is where dash-models meets mag-mar, so that no mag-
+# crate depends on dash-models.
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mag-mar = { workspace = true }
+mag-by = { workspace = true, features = ["graph"] }
+# The model, and torchvision's checkpoint read as published (`pytorch`).
+dash-models = { workspace = true, features = ["pytorch"] }
+# Without its default device: the backend features below choose it, through mag-mar.
+dash-mag = { path = "../../../crates/dash-mag", version = "0.0.1", default-features = false }
+# Images made tensors as torchvision's ImageNet transform makes them.
+dash-image = { workspace = true }
+safetensors = "0.8"
+serde_json = "1"
+# SHA-256, for the graph's weight and items: already in the tree, through mag-mar.
+ring = "0.17.14"
+
+[features]
+# The backend the program runs on, one a build, passed through to mag-mar and so to dash-mag:
+# `cuda` over `rocm` over Flex, and MLX on macOS alone. Without one the program says so and
+# exits 2.
+flex = ["mag-mar/flex"]
+cuda = ["mag-mar/cuda"]
+rocm = ["mag-mar/rocm"]
+mlx = ["mag-mar/mlx"]
+
+[dev-dependencies]
+mag-mar = { workspace = true, features = ["issue"] }
+# SIGTERM, to give a member's devices back as a host does.
+libc = "0.2.189"
