@@ -65,6 +65,7 @@ fn a_record_of_one_run() {
         )],
         score: Some(1.0),
         band: Some(0.05),
+        moved: vec![],
     };
     let removed = Candidate {
         arrangements: vec![a],
@@ -78,6 +79,7 @@ fn a_record_of_one_run() {
         left_out: vec![],
         score: None,
         band: None,
+        moved: vec![],
     };
     let r = Record {
         event: Event::Arrival { job: "job".into() },

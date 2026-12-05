@@ -33,7 +33,8 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// ([`Change::Result`]), a job that ended because it was done ([`Change::Done`]) and one that ended
 /// because a part failed ([`Change::Failed`]); the blobs a member held above its trust and drops
 /// ([`Change::Dropped`]); the units a member carries ([`Member::units`]) and a
-/// candidate removed for a unit ([`Removal::Unit`]). It stays open until M-1 is accepted or the
+/// candidate removed for a unit ([`Removal::Unit`]); and a running job a candidate moves on a
+/// join ([`Candidate::moved`], [`Move::Migrate`]). It stays open until M-1 is accepted or the
 /// crates are published, whichever comes first, and takes what is recorded before then.
 pub const LEDGER_VERSION: u64 = 3;
 
@@ -285,6 +286,11 @@ pub enum Move {
     Squeeze,
     /// The arrival, or a job of lower priority, left in the queue.
     Wait,
+    /// A running job's parts onto a device that joined, its other parts where they are (J6,
+    /// version 3): every runner of the job begins again, and each item without a result runs
+    /// again from its first part. A move that only adds copies of a running job's replicable
+    /// parts there is [`Move::Spread`].
+    Migrate,
 }
 
 /// Why a candidate was removed before it was scored, or why a device was given no copy of a
@@ -415,6 +421,59 @@ pub struct Candidate {
         )
     )]
     pub band: Option<f64>,
+    /// Each running job it moves, with what moving it costs and gains, in the order of
+    /// `arrangements` after the jobs the event touched (version 3; none before).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub moved: Vec<Moved>,
+}
+
+/// A running job a candidate moves on a join (J6), and the two figures the move is weighed by,
+/// each with its band in seconds: the seconds its progress stops, and the seconds it saves on the
+/// items it has left. The candidate scores the job at its rate over what it has left,
+/// `items_left / (stop_seconds + items_left / rate)`, so that the move is charged once and wins,
+/// for this job, only where `gain_seconds` is more than `stop_seconds`.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Moved {
+    pub job: String,
+    /// Its items without a result: of the items its submission handed in, those some part with
+    /// an edge out of the job has no result for.
+    pub items_left: u64,
+    /// Its rate where it runs now, in items a second.
+    pub rate_now: f64,
+    /// Its rate under the candidate, in items a second.
+    pub rate: f64,
+    /// Seconds to fetch the weights each part moved holds to a member that does not hold them.
+    pub fetch_seconds: f64,
+    /// Seconds the steps run on its items without a result took, since its runners last began:
+    /// those steps run again.
+    pub rerun_seconds: f64,
+    /// The seconds its progress stops: `fetch_seconds` and `rerun_seconds` together.
+    pub stop_seconds: f64,
+    /// How far the seconds stopped may be from `stop_seconds`, either way.
+    pub stop_band_seconds: f64,
+    /// The seconds saved on its items left: `items_left / rate_now` less `items_left / rate`.
+    pub gain_seconds: f64,
+    /// How far the seconds saved may be from `gain_seconds`, either way, from the bands of the
+    /// costs each rate was taken from: wide where a cost is an estimate, as on a device the
+    /// job's parts never ran on.
+    pub gain_band_seconds: f64,
+}
+
+impl Moved {
+    /// Whether the two figures' bands overlap, so that the prediction cannot say whether the move
+    /// pays: where the loop is to probe the candidates on the job's own steps (not built).
+    pub fn overlaps(&self) -> bool {
+        (self.gain_seconds - self.stop_seconds).abs()
+            <= self.gain_band_seconds + self.stop_band_seconds
+    }
 }
 
 /// One run of the placement loop: the event, every candidate, and the choice.

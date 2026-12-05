@@ -336,6 +336,14 @@ fn version_3(entry: &Entry) -> Option<&'static str> {
     {
         return Some("a candidate removed for a unit its member does not carry (`unit`)");
     }
+    if entry
+        .record
+        .candidates
+        .iter()
+        .any(|c| !c.moved.is_empty() || c.moves.contains(&crate::Move::Migrate))
+    {
+        return Some("a candidate that moves a running job (`moved`, `migrate`)");
+    }
     match &entry.change {
         crate::Change::Submit { items, .. } if !items.is_empty() => Some("a submission's `items`"),
         crate::Change::Ended { .. } => Some("the end of a lease (`ended`)"),

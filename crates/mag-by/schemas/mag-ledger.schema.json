@@ -94,6 +94,13 @@
           },
           "type": "array"
         },
+        "moved": {
+          "description": "Each running job it moves, with what moving it costs and gains, in the order of\n`arrangements` after the jobs the event touched (version 3; none before).",
+          "items": {
+            "$ref": "#/$defs/Moved"
+          },
+          "type": "array"
+        },
         "moves": {
           "items": {
             "$ref": "#/$defs/Move"
@@ -1315,8 +1322,81 @@
           "const": "wait",
           "description": "The arrival, or a job of lower priority, left in the queue.",
           "type": "string"
+        },
+        {
+          "const": "migrate",
+          "description": "A running job's parts onto a device that joined, its other parts where they are (J6,\nversion 3): every runner of the job begins again, and each item without a result runs\nagain from its first part. A move that only adds copies of a running job's replicable\nparts there is [`Move::Spread`].",
+          "type": "string"
         }
       ]
+    },
+    "Moved": {
+      "additionalProperties": false,
+      "description": "A running job a candidate moves on a join (J6), and the two figures the move is weighed by,\neach with its band in seconds: the seconds its progress stops, and the seconds it saves on the\nitems it has left. The candidate scores the job at its rate over what it has left,\n`items_left / (stop_seconds + items_left / rate)`, so that the move is charged once and wins,\nfor this job, only where `gain_seconds` is more than `stop_seconds`.",
+      "properties": {
+        "fetch_seconds": {
+          "description": "Seconds to fetch the weights each part moved holds to a member that does not hold them.",
+          "format": "double",
+          "type": "number"
+        },
+        "gain_band_seconds": {
+          "description": "How far the seconds saved may be from `gain_seconds`, either way, from the bands of the\ncosts each rate was taken from: wide where a cost is an estimate, as on a device the\njob's parts never ran on.",
+          "format": "double",
+          "type": "number"
+        },
+        "gain_seconds": {
+          "description": "The seconds saved on its items left: `items_left / rate_now` less `items_left / rate`.",
+          "format": "double",
+          "type": "number"
+        },
+        "items_left": {
+          "description": "Its items without a result: of the items its submission handed in, those some part with\nan edge out of the job has no result for.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "job": {
+          "type": "string"
+        },
+        "rate": {
+          "description": "Its rate under the candidate, in items a second.",
+          "format": "double",
+          "type": "number"
+        },
+        "rate_now": {
+          "description": "Its rate where it runs now, in items a second.",
+          "format": "double",
+          "type": "number"
+        },
+        "rerun_seconds": {
+          "description": "Seconds the steps run on its items without a result took, since its runners last began:\nthose steps run again.",
+          "format": "double",
+          "type": "number"
+        },
+        "stop_band_seconds": {
+          "description": "How far the seconds stopped may be from `stop_seconds`, either way.",
+          "format": "double",
+          "type": "number"
+        },
+        "stop_seconds": {
+          "description": "The seconds its progress stops: `fetch_seconds` and `rerun_seconds` together.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "job",
+        "items_left",
+        "rate_now",
+        "rate",
+        "fetch_seconds",
+        "rerun_seconds",
+        "stop_seconds",
+        "stop_band_seconds",
+        "gain_seconds",
+        "gain_band_seconds"
+      ],
+      "type": "object"
     },
     "Need": {
       "additionalProperties": false,

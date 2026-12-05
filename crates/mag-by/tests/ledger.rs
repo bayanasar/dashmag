@@ -5,8 +5,8 @@ use std::path::Path;
 
 use mag_by::{
     Arrangement, Backend, Candidate, Change, Cost, DeviceId, DeviceKind, Dtype, Entry, Event,
-    Graph, InputItems, Ledger, LedgerError, Member, Move, Offer, Place, Record, Removal, Stamp,
-    Tolerance, Trust, Unit, Weighed, ledger_schema,
+    Graph, InputItems, Ledger, LedgerError, Member, Move, Moved, Offer, Place, Record, Removal,
+    Stamp, Tolerance, Trust, Unit, Weighed, ledger_schema,
 };
 use serde_json::Value;
 
@@ -110,6 +110,7 @@ fn sample() -> Ledger {
                             left_out: vec![],
                             score: None,
                             band: None,
+                            moved: vec![],
                         },
                         Candidate {
                             arrangements: vec![placed],
@@ -132,6 +133,7 @@ fn sample() -> Ledger {
                             ],
                             score: Some(1.0 / 3.0),
                             band: Some(0.05),
+                            moved: vec![],
                         },
                     ],
                     Some(1),
@@ -674,7 +676,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
 }
 
 #[test]
-fn the_units_a_member_carries_and_a_removal_for_a_unit_are_version_3s() {
+fn the_units_a_member_carries_a_removal_for_a_unit_and_a_job_moved_are_version_3s() {
     let offer = sample().offers[0].clone();
     let carrying = Member {
         units: Some(vec![Unit {
@@ -721,10 +723,46 @@ fn the_units_a_member_carries_and_a_removal_for_a_unit_are_version_3s() {
         left_out: vec![],
         score: None,
         band: None,
+        moved: vec![],
+    }];
+    // A join whose record moves a running job (J6): only that is.
+    let mut moving = Entry {
+        at: 5.0,
+        change: Change::Join {
+            member: None,
+            offer: offer.clone(),
+        },
+        record: quiet(Event::Join {
+            device: offer.device.clone(),
+        }),
+    };
+    moving.record.candidates = vec![Candidate {
+        arrangements: vec![Arrangement {
+            job: "label".into(),
+            places: vec![Place::On(offer.device.clone())],
+        }],
+        moves: vec![Move::Migrate],
+        removed: None,
+        left_out: vec![],
+        score: Some(0.5),
+        band: Some(0.05),
+        moved: vec![Moved {
+            job: "label".into(),
+            items_left: 100,
+            rate_now: 10.0,
+            rate: 100.0,
+            fetch_seconds: 1.0,
+            rerun_seconds: 0.1,
+            stop_seconds: 1.1,
+            stop_band_seconds: 1.0,
+            gain_seconds: 9.0,
+            gain_band_seconds: 0.5,
+        }],
     }];
     for (entry, written) in [
         (join, r#""units":[{"name":"split","version":1}]"#),
         (end, r#""removed":{"unit":{"part":"b0","device":"#),
+        (moving, r#""moves":["migrate"],"#),
     ] {
         let mut ledger = sample();
         if let Change::Submit { items, .. } = &mut ledger.entries[0].change {

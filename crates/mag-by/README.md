@@ -66,8 +66,10 @@ the files kept in [`tests/v1`](tests/v1) show:
   device that met the need with its loss (`Event::GivenUp`); a member's report with no device
   (`Change::Report`); each step a part ran, by job, part, item and member, with its seconds
   (`Change::Step`); each result counted, once for each part and item, with its hash and the tensor
-  it is (`Change::Result`); and a job that ended because every result was in (`Change::Done`);
-  what it adds is refused under an older header. A ledger of version 1 or 2 is
+  it is (`Change::Result`); a job that ended because every result was in (`Change::Done`); and a
+  candidate that moves a running job on a join (`Move::Migrate`, `Candidate::moved`), with what the
+  move costs and gains, each with its band (`Moved`); what it adds is refused under an older
+  header. A ledger of version 1 or 2 is
   written again whole before it is appended to.
 - `Start::from_json` and `Start::to_json`: the start file (`"mag-start"`, version 1), which the
   environment variable `MAG_START` names: this member's name, where it answers other members
