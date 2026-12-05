@@ -6,7 +6,7 @@ name: mag-by
 # still has no dependencies, and runs the crate's tests, which hold the kept schemas and DOT to
 # what the code generates; that mag-mortar, without its files, depends on mag-by alone; and
 # mag-mar's link between two members over loopback, and its member program, without a backend and
-# built for Flex.
+# built for Flex; and the list-of-machines recipe's inference job on Flex.
 
 on:
   pull_request:
@@ -74,6 +74,13 @@ jobs:
       # other list. The member program's other tests need a build without a backend, above.
       - name: The units over tensors, on Flex
         run: cargo test --locked -p mag-mar --features flex
+
+      # The list-of-machines recipe's inference job, a program of its own over mag-mar carrying
+      # ResNet-18's forward from dash-models: two members on Flex, a copy on each, over a model
+      # drawn from a seed, each result the model's own bit for bit. Its tests on torchvision's
+      # checkpoint are ignored here, as dash-models' are: they need the download.
+      - name: The inference job's program, on Flex
+        run: cargo test --locked -p machine-list-infer --features flex
 
       # Alone, outside its tests: a feature a dev-dependency turns on does not reach a build of
       # mag-mar for a member, or for a crate that depends on it.
