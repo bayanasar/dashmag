@@ -5719,3 +5719,220 @@ fn a_coordinator_started_again_tells_an_arrangement_by_the_same_number_and_no_ru
     assert_eq!(started, 1, "{:#?}", server.said);
     assert_eq!(results_in(&pool), every_result(&["sum"], 3));
 }
+
+// Copies that share a job's items: each copy's runner pulls batches of them from the coordinator.
+
+/// A job of one part, `sum`, replicable and pinned to the server, which reads the input `numbers`
+/// and makes the result: its copies, one on each of the server's devices, share the items.
+fn copies_graph(pool: &Pool, job: &str) -> PathBuf {
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": job, "priority": 1 },
+        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+        "parts": [{
+            "name": "sum",
+            "unit": { "name": "sum", "version": 1 },
+            "mark": "replicable",
+            "step": "item",
+            "memory_bytes": 1 << 20,
+            "weights": [],
+            "tolerance": "exact",
+            "pin": { "member": "server" }
+        }],
+        "chains": [],
+        "edges": [
+            { "from": "numbers", "to": "sum", "dtype": "f32", "bytes": 4096 },
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let path = pool.dir.join(format!("{job}.json"));
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// A stand-in server, joined with both its devices and holding a copy on each, of a job of
+/// [`copies_graph`].
+struct WithCopies {
+    coordinating: Program,
+    /// The server's control channel.
+    control: mag_mar::TlsChannel,
+    on_server: Credentials,
+    /// Where the coordinator answers.
+    at: String,
+    /// The job's work, as the server was told it.
+    work: mag_by::Work,
+    /// Its files, removed when it is dropped: kept by a test until it ends.
+    _pool: Pool,
+}
+
+/// [`WithCopies`], of the job `job` over `n` items.
+fn with_copies(name: &str, job: &str, n: usize) -> WithCopies {
+    let pool = Pool::new(name);
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let on_server = pool.credentials("server");
+    let mut control = join_on(
+        on_server.clone(),
+        &at,
+        &Control::Join {
+            member: member("server", Trust::Owner, GIVE_BACK),
+            offers: vec![offer("server", 0, 16 << 30), offer("server", 1, 24 << 30)],
+            port: None,
+        },
+    );
+    let items = numbered_items(&pool, n);
+    let graph = copies_graph(&pool, job);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let mut placed = placed_of(control.recv_word::<Control>().unwrap());
+    assert_eq!(
+        placed.jobs[0].places,
+        [Place::Copies(vec![
+            device("server", 0),
+            device("server", 1)
+        ])]
+    );
+    let work = placed.work.remove(0);
+    assert_eq!(work.pending, (0..n as u64).collect::<Vec<_>>());
+    WithCopies {
+        coordinating,
+        control,
+        on_server,
+        at,
+        work,
+        _pool: pool,
+    }
+}
+
+/// The pull of the copy on `device` of `sum` of `work`'s job.
+fn pull(work: &mag_by::Work, device: DeviceId) -> Control {
+    pull_under(work, (work.submission, work.arrangement), device)
+}
+
+/// The same, under the submission and the arrangement `under`.
+fn pull_under(
+    work: &mag_by::Work,
+    (submission, arrangement): (u64, u64),
+    device: DeviceId,
+) -> Control {
+    Control::Pull {
+        job: work.graph.job.name.clone(),
+        submission,
+        arrangement,
+        part: "sum".into(),
+        device,
+    }
+}
+
+/// The next `Given` the coordinator says on `channel`, past any other word: its device and items.
+fn next_given(channel: &mut mag_mar::TlsChannel) -> (DeviceId, Vec<[u64; 2]>) {
+    loop {
+        if let Control::Given { device, items, .. } = channel.recv_word::<Control>().unwrap() {
+            return (device, items);
+        }
+    }
+}
+
+#[test]
+fn copies_are_given_each_free_item_once_in_order_and_a_void_pull_is_dropped() {
+    let WithCopies {
+        mut coordinating,
+        mut control,
+        work,
+        _pool,
+        ..
+    } = with_copies("copies-free", "shared", 6);
+    // Void: under another arrangement or submission, for a device that holds no copy, or for
+    // another member's device. Dropped, and answered with nothing.
+    let (s, a) = (work.submission, work.arrangement);
+    let void = [
+        pull_under(&work, (s, a + 1), device("server", 0)),
+        pull_under(&work, (s + 1, a), device("server", 0)),
+        pull(&work, device("server", 2)),
+        pull(&work, device("laptop", 0)),
+    ];
+    for word in &void {
+        control.send_word(word).unwrap();
+    }
+    for why in [
+        format!(
+            "on server/0 under the arrangement {}: not the job's arrangement now",
+            a + 1
+        ),
+        format!("on server/0 under the arrangement {a}: not the job's submission now"),
+        format!(
+            "on server/2 under the arrangement {a}: no copy of a part sharing the job's items is \
+             placed there"
+        ),
+        format!(
+            "on laptop/0 under the arrangement {a}: said by `server`, which does not hold the \
+             device"
+        ),
+    ] {
+        coordinating.says(&format!("drops the pull of `sum` of `shared` {why}"));
+    }
+    // Each copy's pull, in turn, is given the first free item: no step said yet, one at a time,
+    // and no item twice. The first `Given` answers the first pull that was not void.
+    for item in 0..6u64 {
+        let on = device("server", (item % 2) as u32);
+        control.send_word(&pull(&work, on.clone())).unwrap();
+        assert_eq!(next_given(&mut control), (on, vec![[item, item + 1]]));
+    }
+}
+
+#[test]
+fn a_pull_with_nothing_to_give_is_held_and_answered_once_its_copy_is_idle() {
+    let WithCopies {
+        mut coordinating,
+        mut control,
+        on_server,
+        at,
+        work,
+        _pool,
+        ..
+    } = with_copies("copies-held", "held", 2);
+    let (first, second) = (device("server", 0), device("server", 1));
+    control.send_word(&pull(&work, first.clone())).unwrap();
+    assert_eq!(next_given(&mut control), (first.clone(), vec![[0, 1]]));
+    control.send_word(&pull(&work, second.clone())).unwrap();
+    assert_eq!(next_given(&mut control), (second.clone(), vec![[1, 2]]));
+    // None free, and each copy holds an item without a result: each pull is held, not answered
+    // empty.
+    control.send_word(&pull(&work, first.clone())).unwrap();
+    coordinating.says("holds the pull of `sum` of `held` on server/0: nothing to give it yet");
+    control.send_word(&pull(&work, second.clone())).unwrap();
+    coordinating.says("holds the pull of `sum` of `held` on server/1: nothing to give it yet");
+    // Item 0's result in, the first copy is idle: its held pull is given item 1, which the second
+    // holds still.
+    let result = |step: u64| mag_by::Tensor {
+        from: "sum".into(),
+        to: None,
+        step,
+        arrangement: work.arrangement,
+        dtype: Dtype::F32,
+        shape: vec![],
+        bytes: 4,
+    };
+    let mut results = open_on(on_server, &at, "held");
+    results
+        .send_tensor(&result(0), &1024f32.to_le_bytes())
+        .unwrap();
+    assert_eq!(next_given(&mut control), (first, vec![[1, 2]]));
+    // Item 1's result, from either: the job is done, and the second's pull, held, is dropped
+    // with it, never answered.
+    results
+        .send_tensor(&result(1), &2048f32.to_le_bytes())
+        .unwrap();
+    coordinating.says("`held` is done, its 2 results in");
+    loop {
+        match control.recv_word::<Control>().unwrap() {
+            Control::Placed { jobs, .. } if jobs.is_empty() => break,
+            Control::Given { device, items, .. } => panic!("{device} given {items:?}"),
+            _ => {}
+        }
+    }
+}

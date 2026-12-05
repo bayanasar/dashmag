@@ -88,3 +88,7 @@ harness = false
 [[test]]
 name = "moves"
 harness = false
+
+[[test]]
+name = "copies"
+harness = false
