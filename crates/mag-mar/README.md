@@ -134,7 +134,27 @@ the job's arrangement last changed, and that arrangement's number (`Work::arrang
 in the ledger of the entry that last changed where the job's parts are, so the same on every
 member told it, greater for each later arrangement of the submission, and the same again from a
 coordinator that took up the ledger. Each part runs on the member of its device, or of its first
-copy's: copies sharing the items are not built.
+copy's, but a part whose copies share the items.
+
+**Copies sharing a job's items** (mag.md 8.8, rule 3). A part placed as copies whose every edge
+in is from an input of the job and every edge out is a result has its copies share the items:
+each copy is one device, with a runner of its own on its member, which pulls a batch of items from
+the coordinator on its control channel (`Control::Pull`) and is given them as runs
+(`Control::Given`). It runs each batch in increasing order, its inputs read from its member's
+store (each copy's member is a reader of the job's inputs) and each result sent to the
+coordinator, and pulls again when one item of its batch is left. The coordinator's queue gives a
+pull the first `b` items without a result that no copy holds, `b = max(1, min(⌊2 s / t⌋, ⌈free /
+(2 × copies)⌉))`, `t` the mean of the last 8 steps of the part by the copy's member, and 1 before
+its first: a slower copy takes fewer, and the batches shrink as the queue empties. With none free,
+a copy whose every item has a result is given items another copy holds, those given out first
+first, one at a time, and the first result is counted, once; a pull with nothing to give is held
+until there is. The queue is made from the items without a result when the job is placed, when
+its arrangement changes, and when a coordinator takes up its ledger: a pull or a batch under
+another arrangement is void, and nothing of the queue is in the ledger. A copy whose control
+channel ends runs the batch it holds, and pulls again once its member has joined again; items
+given to it on the channel that ended come free again when it pulls on the new one, and so do
+those of a `Given` that could not be said. A part placed as copies with an edge from or to another
+part runs on its first copy alone, through every item.
 
 A member runs its parts of a job one item at a time, in the order of the job's edges: each part
 after every part with an edge into it. A part's inputs, in the order of its edges in, are the item
@@ -774,5 +794,9 @@ sending (2026-11-25, three runs).
   it is given and while it is fetched, so a weight larger than a member's memory cannot be.
 - A member other than the coordinator holding blobs for others: the coordinator holds all the
   data handed in, and is the only holder.
-- Copies of a part sharing a job's items: one copy, the first, works through them all.
+- Copies sharing the items of a part with an edge from or to another part: its first copy
+  works through them all. A part after copies that share the items would wait on the slowest
+  copy's batch (issue 361, Q1).
+- Batches sized on the three machines: 2 s and 8 steps are constants, which M-1's throughput
+  run is to check.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.

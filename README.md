@@ -169,7 +169,7 @@ this table "is to" marks what is not built.
 | starting the program on each machine | **the host's**; the program is `mag-mar` | you, by hand or over ssh | `sbatch`, not tried | that system's |
 | taking a machine back | **the host's**: by name, it sends the member's program SIGTERM, and the member gives its devices back within its `give_back_seconds` and the coordinator writes their leave to the ledger; by need, at the coordinator's door (`mag-mar door take-back`), the pool chooses the device of the kind it loses least by, writes its leave, and its member gives it back; the member stops its parts at their next step, and the pool places their jobs again, each item without a result running again from its first part, since a part keeps no state between items | you, with `kill -TERM` or at the door | Slurm's preemption, with a grace time, not tried; by need, at the door, not tried | that system's |
 | coordinating: running the loop over time and keeping its ledger | one of the pool's machines, named by the host; `mag-mortar` does no I/O and hands its state over (`Pool::apply`, `Pool::ledger`, `Ledger::line`, `Pool::replay`, `Pool::follow`); `mag-mar`'s coordinator writes each entry before it acknowledges it, and one started on the ledger of one that stopped takes it up, its members joining again | the same | the same | the same |
-| carrying a placement out on the machines | `mag-mar`'s: each member runs the parts placed on its device, one item at a time, and sends what an edge carries to the member of the next part; the coordinator holds the data handed in at the door, counts each result once and writes the results out at the door. Copies of a part sharing a job's items, and a member other than the coordinator holding data for others, are not built | the same | the same, not tried | the same |
+| carrying a placement out on the machines | `mag-mar`'s: each member runs the parts placed on its device, one item at a time, and sends what an edge carries to the member of the next part; the coordinator holds the data handed in at the door, counts each result once and writes the results out at the door. Copies of a part sharing a job's items are built for a part that reads the job's inputs and makes its results; a member other than the coordinator holding data for others is not built | the same | the same, not tried | the same |
 | finding machines, waking a sleeping one, keeping it awake | **the host's** | yours: they must be on | the cluster's | that system's |
 
 It is designed for:
@@ -186,8 +186,9 @@ It is designed for:
 
 Of these, what has run is jobs placed against each other, and placed again when the host takes
 a machine back (recipes 1c and 1d). The loop's tests hold it to the rest as it plans them, but
-none has run as a job: a part's copies are placed, and the first works through all the items;
-dividing a chain is not built. When a job runs, the coordinator, which holds the data handed in
+none has run as a job: a part's copies are placed, and share the items only if the part reads the
+job's inputs and makes its results, else the first works through them all; dividing a chain is
+not built. When a job runs, the coordinator, which holds the data handed in
 at the door, gives it only to a member it named that data's reader, trusted at its level.
 
 **Planning, before anything runs.** [`mag-by`](crates/mag-by) reads a graph file, refuses one
@@ -256,9 +257,9 @@ Not built yet, as plainly as what is:
 - **Your own unit, at run time.** A unit of yours is compiled into a program of your own, so a
   new unit is a new build on each machine that is to run it; handing a running pool a unit's
   code is not built, nor decided.
-- **Placing.** Dividing a chain between devices; copies of a part sharing a job's items; moving a
-  running job with its parts' state (a part keeps none between items, so a job placed again runs
-  its items without a result from their first part).
+- **Placing.** Dividing a chain between devices; copies sharing the items of a part with an edge
+  from or to another part; moving a running job with its parts' state (a part keeps none between
+  items, so a job placed again runs its items without a result from their first part).
 - **Data.** A member other than the coordinator holding a job's data for others; fetching a blob
   in pieces, so a weight larger than a member's memory cannot be; a tensor kept on its device from
   one part to the next (each unit over tensors moves its inputs to the device and its output back
