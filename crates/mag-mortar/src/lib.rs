@@ -50,10 +50,11 @@
 //!    model's rate now times the seconds an item now, with the edges that would stop crossing,
 //!    over the model's seconds under the candidate, with the edges that would begin to:
 //!    `rate_now × (1 / rate_now + stops) / (1 / modelled + begins)`. With no edge changed it is
-//!    the model's; the rate now stays the model's, so no rate outside such a comparison changes. So the move is charged once, the score stays a
-//!    rate that sums with the other jobs', and for the job alone the move wins only where the
-//!    seconds it saves on its items left are more than the seconds it stops. The record gives
-//!    both figures, each with its band ([`mag_by::Moved`]).
+//!    the model's; the rate now stays the model's, so no rate outside such a comparison changes.
+//!    So the move is charged once, the score stays a rate that sums with the other jobs', and
+//!    for the job alone the move wins only where the seconds it saves on its items left are
+//!    more than the seconds it stops. The record gives both figures, each with its band
+//!    ([`mag_by::Moved`]).
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run.
 //!
