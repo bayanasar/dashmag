@@ -163,7 +163,7 @@ this table "is to" marks what is not built.
 | which machines are in the pool | **the host's** | you write the pool file; the [list-of-machines recipe](examples/machine-list) has one for three machines, and says where each field comes from | the allocation, one Slurm job per machine; turning it into a pool description is not built | that system's |
 | the pool's description: its members, the level each is trusted at (`outside`, `site` or `owner`), how soon it gives a device back, and each device's backend, memory, tolerance classes, dtypes and costs; a member built for a backend is one device of it, so each other device of a machine is a member of its own | the format is `mag-by`'s (`Description`, the pool file, [`schemas/mag-pool.schema.json`](crates/mag-by/schemas/mag-pool.schema.json)) | yours, by hand | is to come from the allocation; not built | is to come from that system; not built |
 | the costs in an offer: seconds per step of each part's unit on each device | the format is `mag-by`'s (`Cost`) | you time one step of each unit on each device yourself, at the batch its memory allows, after warm-up and on an idle device, and write it with a band, how far a later measurement may fall from it; a cost you leave out is taken as the slowest any other device measured for that unit, or 1 s if none did, flagged `estimate` with a band of 100% | is to be measured by `mag-mar`; not built | is to be measured by `mag-mar`; not built |
-| the placement loop: list the arrangements, remove those that break a constraint, score, commit, record | `mag-mortar`'s `Pool`, public; probing candidates, the time of edges, dividing a chain and moving a running job are not built | `mag plan` shows its decision on your two files | the same library | the same library |
+| the placement loop: list the arrangements, remove those that break a constraint, score, commit, record | `mag-mortar`'s `Pool`, public; a running job moves only on a join, onto the device that joined, when the seconds it would save on its items left are more than the seconds the move stops it (J6); probing candidates, the time of edges and dividing a chain are not built | `mag plan` shows its decision on your two files | the same library | the same library |
 | the queue of jobs and the priority between them | **the pool's**: `mag-mortar`'s, every job submitted to the pool placed against the others; a job is submitted to a running pool, and ended, at the coordinator's door (`mag-mar door`), and written to its ledger; its parts run on the members it places them on | the pool's: you submit and end each job at the door, on the coordinator's machine | the pool's; Slurm queues only the machines' allocations; the door's command is to run as a step in the coordinator's job, not tried | the pool's; that system's agent is to ask at the door |
 | which machines a job may use | the host's, given to mag as data: the pool it is handed, a member's `trust`, the level an input or weights are kept at (`keep`), the devices and priority ceiling of a job's stamp, a part's `pin` | the pool file is your policy: list only the machines you allow, and trust a rented one at `outside` | Slurm's accounts and partitions decide the allocation | that system's own authorization decides the pool before mag sees it |
 | starting the program on each machine | **the host's**; the program is `mag-mar` | you, by hand or over ssh | `sbatch`, not tried | that system's |
@@ -204,11 +204,13 @@ draw your own, with Graphviz installed:
     cargo run -p mag-by --features graph --example dot -- your-graph.json | dot -Tsvg > graph.svg
 
 [`mag-mortar`](crates/mag-mortar) holds the placement loop, run on what each device offers given as
-data: on every arrival, end, join or leave it lists the ways to place the jobs waiting, removes
-those that break memory, a part's tolerance and dtypes, a pin, a job's need, the devices the job's
-stamp allows, or the guard that keeps data off machines trusted below its level, scores the rest
-from the devices' measured costs and the jobs' priorities, commits the best, and records every
-candidate with why any was left out. Its tests hold it to the cases it is designed for: a job on the
+data: on every arrival, end, join or leave it lists the ways to place the jobs waiting, and on a
+join the ways to move a running job onto the device that joined, removes those that break memory,
+a part's tolerance and dtypes, a pin, a job's need, the devices the job's stamp allows, or the
+guard that keeps data off machines trusted below its level, scores the rest from the devices'
+measured costs and the jobs' priorities, commits the best, and records every candidate with why
+any was left out. A running job moves only when the seconds it would save on its items left are
+more than the seconds the move stops it, which the record gives with their bands. Its tests hold it to the cases it is designed for: a job on the
 fastest device that holds it, copies wherever they fit, a pinned job waiting for its backend, the
 higher priority of two first, a stamped job only on its devices, and no data on a machine trusted
 below its level.

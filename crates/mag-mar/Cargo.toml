@@ -84,3 +84,7 @@ harness = false
 [[test]]
 name = "restart"
 harness = false
+
+[[test]]
+name = "moves"
+harness = false

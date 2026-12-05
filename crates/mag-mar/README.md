@@ -635,7 +635,14 @@ its ledger at its address, the door answering no one meanwhile (exit 5), the mem
 while it is down, and the job to its end once it is back. Each result is right bit for bit and
 counted once across both coordinators; each item's step ran once, so no part was started again;
 each step is in the ledger once, those run while the coordinator was down among them; and a job
-that waited, its unit no member's, still waits, its time waited kept. Against stand-in members,
+that waited, its unit no member's, still waits, its time waited kept. A program of one's own whose
+unit, `weighed`, holds a weight of 25 MB and writes down each step it runs (`tests/moves.rs`), its
+job's three parts a chain on the coordinator's device, and a member stated fifty times as fast at
+it joining (J6): joining once one of 40 results is in, it takes the job, the move's gain more than
+its cost in the ledger, the rest of the items run on it and the coordinator's runner stops; joining
+with at most three items left, the job stays, the candidate that moves it in the ledger and not
+chosen, and the member runs no step. Each result is right bit for bit and counted once either way.
+Against stand-in members,
 a member is told its steps are recorded once they are written, and a step it says again is
 recorded once, and one run again, in another time, is recorded again.
 These two programs are offered a device of the build's backend, so they run in a build for `flex`,
@@ -743,6 +750,8 @@ sending (2026-11-25, three runs).
 
 ## Not built yet
 
+- Probing two candidates whose bands overlap on the job's own steps: a running job is moved on a
+  member's join, or not, as `mag-mortar` predicts, the gain and the cost in its record.
 - Giving a device back with its parts' state at a step: parts hold no state between items yet,
   so a part stopped runs again from the first item without a result.
 - The door's own take-back by name of a single device, which SIGTERM cannot say, since it ends
