@@ -1,0 +1,463 @@
+//! J6: a running job moved onto a device that joins, only when the seconds it saves on the items
+//! it has left are more than the seconds its progress stops, the fetch of the weights the device's
+//! member lacks and the steps run again; and moved on a join alone.
+
+mod common;
+
+use common::*;
+use mag_by::{
+    Backend, Blob, Change, Cost, Dtype, Graph, InputItems, Mark, Move, Moved, Pin, Place, Record,
+};
+use mag_mortar::{ESTIMATE_BAND, FETCH_BYTES_PER_SECOND, Pool};
+
+/// One item a second at the slow device, the time a test's changes are told at.
+struct Run {
+    pool: Pool,
+    t: f64,
+}
+
+impl Run {
+    /// A pool of the members `a`, `b`, `c` and `d`, with `a/0` alone in it, 0.1 s a step of `u`.
+    fn new() -> Run {
+        Run {
+            pool: Pool::new(
+                ["a", "b", "c", "d"]
+                    .iter()
+                    .map(|m| member(m, Owner))
+                    .collect(),
+                vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.1)])],
+            ),
+            t: 0.0,
+        }
+    }
+
+    fn apply(&mut self, change: Change) -> Record {
+        self.t += 1.0;
+        self.pool.apply(change, self.t).unwrap().clone()
+    }
+
+    /// `graph` arrives with `items` items, or with none handed in.
+    fn submit(&mut self, graph: Graph, items: Option<u64>) -> Record {
+        let items = items
+            .map(|n| {
+                vec![InputItems {
+                    input: "x".into(),
+                    dtype: Dtype::Bf16,
+                    shape: vec![1],
+                    items: (0..n).map(|i| format!("sha256:{i:04}")).collect(),
+                }]
+            })
+            .unwrap_or_default();
+        self.apply(Change::Submit {
+            graph,
+            stamp: Stamp::default(),
+            items,
+        })
+    }
+
+    /// `member` ran `part` of `job` on each of `items`, each step taking `seconds`.
+    fn steps(&mut self, job: &str, part: &str, member: &str, items: std::ops::Range<u64>, s: f64) {
+        for item in items {
+            self.apply(Change::Step {
+                job: job.into(),
+                part: part.into(),
+                item,
+                member: member.into(),
+                seconds: s,
+            });
+        }
+    }
+
+    /// The results of `part` of `job` for each of `items`.
+    fn results(&mut self, job: &str, part: &str, items: std::ops::Range<u64>) {
+        for item in items {
+            self.apply(Change::Result {
+                job: job.into(),
+                part: part.into(),
+                item,
+                member: "a".into(),
+                hash: format!("sha256:r{item}"),
+                dtype: Dtype::Bf16,
+                shape: vec![1],
+            });
+        }
+    }
+
+    /// `member`'s device 0 joins, `costs` its seconds a step.
+    fn join(&mut self, member: &str, costs: &[(&str, f64)]) -> Record {
+        self.apply(Change::Join {
+            member: None,
+            offer: offer(device(member, 0), Backend::Cuda, 16, costs),
+        })
+    }
+
+    fn places(&self, job: &str) -> Vec<Place> {
+        self.pool.arrangement(job).unwrap().places.clone()
+    }
+}
+
+fn on(member: &str) -> Place {
+    Place::On(device(member, 0))
+}
+
+/// `map`: one atomic part `f` of the unit `u`, holding `weights` bytes of weights if any, from
+/// the input `x` to the job's results.
+fn map(weights: Option<u64>) -> Graph {
+    let mut f = part("f", "u", Mark::Atomic, 1);
+    f.weights = weights
+        .map(|bytes| {
+            vec![Blob {
+                hash: "sha256:weights".into(),
+                bytes,
+                keep: Outside,
+            }]
+        })
+        .unwrap_or_default();
+    job(
+        "map",
+        1,
+        vec![input("x", Outside)],
+        vec![f],
+        vec![edge("x", Some("f")), edge("f", None)],
+    )
+}
+
+/// The candidates of `record` that move `job`, with its figures in each.
+fn moving<'a>(record: &'a Record, job: &str) -> Vec<(usize, &'a Moved)> {
+    record
+        .candidates
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.moved.iter().find(|m| m.job == job).map(|m| (i, m)))
+        .collect()
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// Bytes that take `seconds` to fetch.
+fn fetched_in(seconds: f64) -> u64 {
+    (seconds * FETCH_BYTES_PER_SECOND) as u64
+}
+
+#[test]
+fn a_move_that_pays_is_made_and_its_cost_charged_once() {
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(1.0))), Some(1000));
+    assert_eq!(run.places("map"), [on("a")]);
+    let arranged = run.pool.arranged("map").unwrap();
+    // Item 0's step ran, and its result is not in: it runs again.
+    run.steps("map", "f", "a", 0..1, 0.1);
+
+    // Ten times as fast: 100 s left at 10 items a second, 10 s at 100, against a stop of 1.1 s.
+    let r = run.join("b", &[("u", 0.01)]);
+    let chosen = r.chosen.expect("the move is made");
+    let c = &r.candidates[chosen];
+    assert_eq!(c.moves, [Move::Migrate]);
+    assert_eq!(c.arrangements[0].job, "map");
+    assert_eq!(c.arrangements[0].places, [on("b")]);
+    let m = &c.moved[0];
+    assert_eq!((m.job.as_str(), m.items_left), ("map", 1000));
+    assert!(close(m.rate_now, 10.0) && close(m.rate, 100.0), "{m:?}");
+    assert!(close(m.fetch_seconds, 1.0), "{m:?}");
+    assert!(close(m.rerun_seconds, 0.1), "{m:?}");
+    assert!(close(m.stop_seconds, 1.1), "{m:?}");
+    assert!(close(m.stop_band_seconds, ESTIMATE_BAND), "{m:?}");
+    assert!(close(m.gain_seconds, 90.0), "{m:?}");
+    // The costs' bands, 5% of each side's time.
+    assert!(
+        close(m.gain_band_seconds, 0.05 * 100.0 + 0.05 * 10.0),
+        "{m:?}"
+    );
+    assert!(!m.overlaps());
+    // Scored at its rate over what it has left, once: 1000 items in 11.1 s.
+    let best = 1000.0 / 11.1 / 100.0;
+    assert!(close(c.score.unwrap(), best), "{c:?}");
+    assert_eq!(run.places("map"), [on("b")]);
+    assert!(run.pool.arranged("map").unwrap() > arranged);
+}
+
+#[test]
+fn a_job_near_its_end_is_not_moved() {
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(1.0))), Some(1000));
+    run.results("map", "f", 0..995);
+    // Five items left: 0.5 s at 10 a second, 0.05 s at 100, against a fetch of 1 s.
+    let r = run.join("b", &[("u", 0.01)]);
+    let moves = moving(&r, "map");
+    assert_eq!(moves.len(), 1);
+    let (i, m) = moves[0];
+    assert_eq!(m.items_left, 5);
+    assert!(
+        close(m.gain_seconds, 0.45) && close(m.stop_seconds, 1.0),
+        "{m:?}"
+    );
+    assert_ne!(r.chosen, Some(i));
+    assert_eq!(run.places("map"), [on("a")]);
+}
+
+#[test]
+fn the_steps_to_run_again_are_charged() {
+    // Twenty items left save 1.8 s on the faster device.
+    for (stepped, moves) in [(20, false), (10, true)] {
+        let mut run = Run::new();
+        run.submit(map(None), Some(20));
+        // Each item stepped and without a result runs again: 2 s, or 1 s.
+        run.steps("map", "f", "a", 0..stepped, 0.1);
+        let r = run.join("b", &[("u", 0.01)]);
+        let (_, m) = moving(&r, "map")[0];
+        assert!(close(m.rerun_seconds, stepped as f64 * 0.1), "{m:?}");
+        assert!(close(m.fetch_seconds, 0.0), "{m:?}");
+        assert_eq!(
+            run.places("map") == [on("b")],
+            moves,
+            "{stepped} stepped: {m:?}"
+        );
+    }
+}
+
+#[test]
+fn an_item_with_its_result_is_neither_left_nor_run_again() {
+    let mut run = Run::new();
+    run.submit(map(None), Some(20));
+    run.steps("map", "f", "a", 0..20, 0.1);
+    // Half of them in: ten left, 0.9 s saved, against 1 s of their steps.
+    run.results("map", "f", 0..10);
+    // A step said late, for an item whose result is in, is not run again.
+    run.steps("map", "f", "a", 0..1, 0.1);
+    let r = run.join("b", &[("u", 0.01)]);
+    let (_, m) = moving(&r, "map")[0];
+    assert_eq!(m.items_left, 10);
+    assert!(close(m.rerun_seconds, 1.0), "{m:?}");
+    assert_eq!(run.places("map"), [on("a")]);
+}
+
+#[test]
+fn the_fetch_is_charged_unless_the_member_holds_the_weights() {
+    // Fifty items left save 4.5 s; the weights take 8 s to fetch to a member without them.
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(8.0))), Some(50));
+    let r = run.join("b", &[("u", 0.01)]);
+    let (_, m) = moving(&r, "map")[0];
+    assert!(close(m.fetch_seconds, 8.0), "{m:?}");
+    assert_eq!(run.places("map"), [on("a")]);
+
+    // `b` ran a step of a part holding the same weights, for another job: it holds them.
+    let mut run = Run::new();
+    run.join("b", &[("u", 0.01)]);
+    let mut warm = map(Some(fetched_in(8.0)));
+    warm.job.name = "warm".into();
+    warm.parts[0].pin = Some(Pin::Member("b".into()));
+    run.submit(warm, Some(1));
+    assert_eq!(run.places("warm"), [on("b")]);
+    run.steps("warm", "f", "b", 0..1, 0.01);
+    run.apply(Change::End { job: "warm".into() });
+    run.apply(Change::Leave {
+        device: device("b", 0),
+    });
+    run.submit(map(Some(fetched_in(8.0))), Some(50));
+    assert_eq!(run.places("map"), [on("a")]);
+    let r = run.join("b", &[("u", 0.01)]);
+    let (_, m) = moving(&r, "map")[0];
+    assert!(close(m.fetch_seconds, 0.0), "{m:?}");
+    assert_eq!(run.places("map"), [on("b")]);
+
+    // Unless it said it dropped them.
+    let mut run = Run::new();
+    run.join("b", &[("u", 0.01)]);
+    let mut warm = map(Some(fetched_in(8.0)));
+    warm.job.name = "warm".into();
+    warm.parts[0].pin = Some(Pin::Member("b".into()));
+    run.submit(warm, Some(1));
+    run.steps("warm", "f", "b", 0..1, 0.01);
+    run.apply(Change::End { job: "warm".into() });
+    run.apply(Change::Dropped {
+        member: "b".into(),
+        trust: Outside,
+        blobs: vec!["sha256:weights".into()],
+    });
+    run.apply(Change::Leave {
+        device: device("b", 0),
+    });
+    run.submit(map(Some(fetched_in(8.0))), Some(50));
+    let r = run.join("b", &[("u", 0.01)]);
+    let (_, m) = moving(&r, "map")[0];
+    assert!(close(m.fetch_seconds, 8.0), "{m:?}");
+    assert_eq!(run.places("map"), [on("a")]);
+}
+
+#[test]
+fn a_job_with_no_known_end_is_not_moved() {
+    let mut run = Run::new();
+    // Handed in no items, as a service would be: the pool does not know what it has left.
+    run.submit(map(None), None);
+    let r = run.join("b", &[("u", 0.01)]);
+    assert!(moving(&r, "map").is_empty(), "{r:#?}");
+    assert!(r.candidates.iter().all(|c| c.moved.is_empty()));
+    assert_eq!(run.places("map"), [on("a")]);
+}
+
+#[test]
+fn a_running_job_moves_on_a_join_alone_and_onto_the_device_that_joined() {
+    let mut run = Run::new();
+    // A device of `d` that holds nothing, to leave later.
+    run.join("d", &[("u", 1.0)]);
+    run.submit(map(None), Some(1000));
+    assert_eq!(run.places("map"), [on("a")]);
+    // 95 s of steps to run again, against 90 s saved: `b` joins, and the job stays.
+    run.steps("map", "f", "a", 0..950, 0.1);
+    let r = run.join("b", &[("u", 0.01)]);
+    assert_eq!(moving(&r, "map").len(), 1);
+    assert_eq!(run.places("map"), [on("a")]);
+
+    // Their results in, a move to `b` would now pay; but no change other than a join moves it.
+    run.results("map", "f", 0..950);
+    let other = job(
+        "other",
+        1,
+        vec![],
+        vec![pinned(
+            part("p", "u", Mark::Atomic, 1),
+            Pin::Member("d".into()),
+        )],
+        vec![],
+    );
+    for r in [
+        run.submit(other, None),
+        run.apply(Change::End {
+            job: "other".into(),
+        }),
+        run.apply(Change::Report {
+            member: member("c", Owner),
+        }),
+        run.apply(Change::Leave {
+            device: device("d", 0),
+        }),
+    ] {
+        assert!(moving(&r, "map").is_empty(), "{r:#?}");
+        assert_eq!(run.places("map"), [on("a")]);
+    }
+    // A slower device joining: the job is not moved onto `b`, which did not join now.
+    let r = run.join("c", &[("u", 0.2)]);
+    assert!(
+        moving(&r, "map")
+            .iter()
+            .all(|(i, _)| r.candidates[*i].arrangements[0].places == [on("c")]),
+        "{r:#?}"
+    );
+    assert_eq!(run.places("map"), [on("a")]);
+}
+
+#[test]
+fn steps_run_before_the_job_last_moved_are_not_charged_again() {
+    let mut run = Run::new();
+    run.submit(map(None), Some(1000));
+    // 50 s of steps to run again, against 90 s saved on `b`: it moves.
+    run.steps("map", "f", "a", 0..500, 0.1);
+    run.join("b", &[("u", 0.01)]);
+    assert_eq!(run.places("map"), [on("b")]);
+    // Twice as fast again saves 5 s, and the steps on `a` ran again already.
+    let r = run.join("c", &[("u", 0.005)]);
+    let (_, m) = moving(&r, "map")[0];
+    assert!(close(m.rerun_seconds, 0.0), "{m:?}");
+    assert_eq!(run.places("map"), [on("c")]);
+}
+
+#[test]
+fn a_group_alone_moves_and_a_copy_added_is_a_spread() {
+    // Two atomic parts: `b` is fast at `u` and slow at `v`, so only `f` moves.
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![offer(
+            device("a", 0),
+            Backend::Cuda,
+            16,
+            &[("u", 0.1), ("v", 0.01)],
+        )],
+    );
+    let two = job(
+        "two",
+        1,
+        vec![input("x", Outside)],
+        vec![
+            part("f", "u", Mark::Atomic, 1),
+            part("g", "v", Mark::Atomic, 1),
+        ],
+        vec![edge("x", Some("f")), edge("f", Some("g")), edge("g", None)],
+    );
+    run.submit(two, Some(1000));
+    let r = run.join("b", &[("u", 0.01), ("v", 1.0)]);
+    let c = &r.candidates[r.chosen.unwrap()];
+    assert_eq!(c.moves, [Move::Migrate]);
+    assert_eq!(run.places("two"), [on("b"), on("a")]);
+
+    // A replicable part: a copy on `b` besides `a`'s.
+    let mut run = Run::new();
+    let mut copies = map(None);
+    copies.parts[0].mark = Mark::Replicable;
+    run.submit(copies, Some(1000));
+    assert_eq!(run.places("map"), [Place::Copies(vec![device("a", 0)])]);
+    let r = run.join("b", &[("u", 0.01)]);
+    let c = &r.candidates[r.chosen.unwrap()];
+    assert_eq!(c.moves, [Move::Spread]);
+    assert_eq!(
+        run.places("map"),
+        [Place::Copies(vec![device("a", 0), device("b", 0)])]
+    );
+}
+
+#[test]
+fn a_rate_estimated_has_a_wide_band_and_overlapping_bands_are_recorded() {
+    let estimated = |seconds: f64| Cost {
+        unit: unit("u"),
+        seconds_per_step: seconds,
+        band: ESTIMATE_BAND,
+        estimate: true,
+    };
+    // 25 items left: 2.25 s saved, if `b`'s estimate holds, against 1.1 s stopped.
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(1.0))), Some(25));
+    run.steps("map", "f", "a", 0..1, 0.1);
+    let mut b = offer(device("b", 0), Backend::Cuda, 16, &[]);
+    b.costs = vec![estimated(0.01)];
+    let r = run.apply(Change::Join {
+        member: None,
+        offer: b,
+    });
+    let (i, m) = moving(&r, "map")[0];
+    // 5% of 2.5 s now, all of 0.25 s on `b`.
+    assert!(close(m.gain_band_seconds, 0.05 * 2.5 + 0.25), "{m:?}");
+    assert!(m.overlaps(), "{m:?}");
+    // Probes are not built: it is committed as predicted.
+    assert_eq!(r.chosen, Some(i));
+    assert_eq!(run.places("map"), [on("b")]);
+
+    // A device that states no cost for the unit is taken at the slowest measured, estimated,
+    // and the job does not move to it.
+    let mut run = Run::new();
+    run.submit(map(None), Some(1000));
+    let r = run.join("b", &[]);
+    let (_, m) = moving(&r, "map")[0];
+    assert!(
+        close(m.rate, m.rate_now) && m.gain_band_seconds >= 100.0,
+        "{m:?}"
+    );
+    assert_eq!(run.places("map"), [on("a")]);
+}
+
+#[test]
+fn a_pool_that_moved_a_running_job_replays_from_its_lines() {
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(1.0))), Some(1000));
+    run.steps("map", "f", "a", 0..3, 0.1);
+    run.results("map", "f", 0..2);
+    run.join("b", &[("u", 0.01)]);
+    assert_eq!(run.places("map"), [on("b")]);
+    let lines = run.pool.ledger().to_lines();
+    let read = mag_by::Ledger::from_lines(&lines).unwrap();
+    let again = Pool::replay(&read.ledger).unwrap();
+    assert_eq!(again.ledger(), run.pool.ledger());
+    assert_eq!(again.arranged("map"), run.pool.arranged("map"));
+}

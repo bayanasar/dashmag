@@ -16,6 +16,23 @@ A member's report that lowers its trust or changes its units, or an offer that c
 every job a part of which is no longer eligible where it is off its devices, to be placed again
 in the same run: a part never stays where it may no longer be.
 
+A device that joins may also take a running job (J6). On a join, and only then, each running job
+whose end the pool knows (its submission handed in its items) may move one or more of its parts
+onto the device that joined, its other parts where they are, or add a copy of a replicable part
+there. A move begins every runner of the job again, so a candidate that makes one scores the job
+at its rate over what it has left: its items without a result, over the seconds its progress
+stops plus the seconds those items take at its rate there. The seconds stopped are the fetch, to
+the member it moves to, of the weights that member does not hold (at 125 MB a second, proposed,
+an estimate with a band of 100%, since no member states or measures its link yet), and the steps
+already run on the items without a result since the job last moved, as the ledger's steps give
+their seconds; they run again. So the move is charged once, and for the job alone it wins only
+where the seconds it saves on its items left are more than the seconds it stops: a job near its
+end stays where it is. The record gives both figures with their bands (`mag_by::Moved`); a rate on
+a device the job never ran on is taken from an estimated cost, with a wide band. A job submitted
+with no items has no end the pool knows, as a service has none, and is not moved. A member is
+taken to hold a part's weights once it has run a step of that part, and not once it says it
+dropped them.
+
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps
 what it was told, with each record, as a ledger: the coordinator is to append each entry, and a pool
@@ -75,9 +92,12 @@ submitted again, with its graph and stamp, in the order it arrived. The new ledg
 the old one, and its entries are those submissions, so it replays by itself. A job this version
 refuses is left out and returned with why.
 
-This step runs on offers given as data: no member, network or device yet. It does not probe
-candidates, count the time of edges between machines, divide a chain across devices or move a
-running job; those come with the steps that measure them. A pool that follows an old ledger
+This step runs on offers given as data; `mag-mar`'s coordinator runs it on its members' joins and
+leaves, and on the steps and results they report. It does not probe candidates: where a move's
+gain and cost overlap in their bands, it is made or not as predicted, and trying the two on the
+job's own steps is not built. Nor does it count the time of edges between machines, divide a
+chain across devices, or move a running job on any change but a join, or onto any device but the
+one that joined; those come with the steps that measure them. A pool that follows an old ledger
 places its jobs afresh, each waiting from 0, rather than holding each where its members say it
 runs, with its time waited: no part runs on a member yet, and the ledger's words carry neither,
 so a pool begun that way could not be replayed from its own ledger.

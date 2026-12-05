@@ -13,7 +13,9 @@ mod common;
 use std::path::PathBuf;
 
 use common::*;
-use mag_by::{Backend, Change, DeviceKind, Dtype, Event, Failure, Ledger, Mark, Removal};
+use mag_by::{
+    Backend, Change, DeviceKind, Dtype, Event, Failure, InputItems, Ledger, Mark, Removal,
+};
 use mag_mortar::{Pool, VERSION};
 
 fn kept() -> PathBuf {
@@ -207,6 +209,59 @@ fn written() -> Pool {
             job: "label".into(),
         },
     );
+    // A job handed its items runs on `house`, one step run and one result in; `lab` joins again,
+    // fifty times as fast, and the job moves to it (J6).
+    let scan = job(
+        "scan",
+        1,
+        vec![input("pages", Outside)],
+        vec![part("read", "u", Mark::Atomic, 1)],
+        vec![edge("pages", Some("read")), edge("read", None)],
+    );
+    next(
+        &mut pool,
+        Change::Submit {
+            graph: scan,
+            stamp: Stamp::default(),
+            items: vec![InputItems {
+                input: "pages".into(),
+                dtype: Dtype::Bf16,
+                shape: vec![1],
+                items: (0..100).map(|i| format!("sha256:{i:02}")).collect(),
+            }],
+        },
+    );
+    for item in 0..2 {
+        next(
+            &mut pool,
+            Change::Step {
+                job: "scan".into(),
+                part: "read".into(),
+                item,
+                member: "house".into(),
+                seconds: 0.05,
+            },
+        );
+    }
+    next(
+        &mut pool,
+        Change::Result {
+            job: "scan".into(),
+            part: "read".into(),
+            item: 0,
+            member: "house".into(),
+            hash: "sha256:10".into(),
+            dtype: Dtype::Bf16,
+            shape: vec![1],
+        },
+    );
+    next(
+        &mut pool,
+        Change::Join {
+            member: None,
+            offer: offer(device("lab", 0), Backend::Rocm, 32, &[("u", 0.001)]),
+        },
+    );
     pool
 }
 
@@ -249,6 +304,11 @@ fn the_kept_ledger_holds_the_decisions_it_is_kept_for() {
     assert!(removed(&|r| matches!(r, Removal::Guard { .. })));
     assert!(removed(&|r| matches!(r, Removal::Unit { .. })));
     assert!(records.iter().any(|r| r.lowered == ["house"]));
+    assert!(
+        records
+            .iter()
+            .any(|r| r.chosen.is_some_and(|c| !r.candidates[c].moved.is_empty()))
+    );
     for event in [
         |e: &Event| matches!(e, Event::Step { .. }),
         |e: &Event| matches!(e, Event::Result { .. }),
