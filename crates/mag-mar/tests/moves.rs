@@ -1,7 +1,8 @@
 //! J6 in a running pool: a member that joins while a job runs on the coordinator's device takes
 //! the job when the seconds it would save on the items left are more than the seconds the move
-//! stops it, the fetch of the weights it lacks and the steps run again, and not when the job is
-//! near its end. Either way each result is right bit for bit and counted once.
+//! stops it, the fetch of the weights it lacks, the steps run again and those in flight, and not
+//! when the job is near its end, nor a part of it alone. Either way each result is right bit for
+//! bit and counted once.
 //!
 //! Both members are this test's binary as a program of one's own, carrying `weighed`, a unit
 //! that holds one weight and takes its time over each step, and writes down each step it runs in
@@ -148,10 +149,8 @@ mod test {
         pool
     }
 
-    /// The job `j6`'s graph, `split`, `weighed` holding the weight `hash`, and `sum`, written in
-    /// the directory: its path. The three are a chain, so that they move together: a part
-    /// moved alone off the device that holds the rest saves its own time on that device, which
-    /// the pool counts, while the time of the edge it adds is not counted.
+    /// The job `j6`'s graph, `split`, `weighed` holding the weight `hash`, and `sum`, three parts
+    /// that may each move alone, written in the directory: its path.
     fn graph(files: &Files, hash: &str) -> PathBuf {
         let part = |name: &str, weights: serde_json::Value| {
             serde_json::json!({
@@ -173,7 +172,6 @@ mod test {
             "inputs": [{ "name": "numbers", "bytes": ELEMENTS * 4, "keep": "site" }],
             "parts": [part("split", serde_json::json!([])), part("weighed", weight),
                       part("sum", serde_json::json!([]))],
-            "chains": [{ "name": "squares", "parts": ["split", "weighed", "sum"] }],
             "edges": [
                 edge("numbers", "split"),
                 edge("split", "weighed"),
@@ -287,8 +285,9 @@ mod test {
         laptop: Vec<u64>,
     }
 
-    /// The figures of each candidate of `record` that moves `j6`, with whether it was chosen.
-    fn moving(record: &serde_json::Value) -> Vec<(bool, serde_json::Value)> {
+    /// The figures of each candidate of `record` that moves `j6`, with whether it was chosen and
+    /// the members its parts would be on.
+    fn moving(record: &serde_json::Value) -> Vec<(bool, serde_json::Value, Vec<String>)> {
         let chosen = record["chosen"].as_u64();
         record["candidates"]
             .as_array()
@@ -297,7 +296,15 @@ mod test {
             .enumerate()
             .filter_map(|(i, c)| {
                 let moved = c["moved"].as_array()?.iter().find(|m| m["job"] == "j6")?;
-                Some((chosen == Some(i as u64), moved.clone()))
+                let places = c["arrangements"]
+                    .as_array()?
+                    .iter()
+                    .find(|a| a["job"] == "j6")?["places"]
+                    .as_array()?
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect();
+                Some((chosen == Some(i as u64), moved.clone(), places))
             })
             .collect()
     }
@@ -306,9 +313,9 @@ mod test {
         // At most 39 items left, 1.9 s saved, against 0.2 s to fetch the weight and a few steps.
         let ran = run("long", 1, None);
         let moves = moving(&ran.join);
-        let (chosen, m) = moves
+        let (chosen, m, _) = moves
             .iter()
-            .find(|(chosen, _)| *chosen)
+            .find(|(chosen, _, _)| *chosen)
             .unwrap_or_else(|| panic!("the job did not move: {:#}", ran.join));
         assert!(chosen);
         assert!(m["fetch_seconds"].as_f64().unwrap() > 0.19, "{m:#}");
@@ -326,8 +333,8 @@ mod test {
     }
 
     pub fn a_job_near_its_end_is_not_moved_to_a_member_that_joins() {
-        // The last three items take 3 s a step, so the laptop joins with at most three left:
-        // 0.15 s saved at most, against 0.2 s to fetch the weight.
+        // The last three items take 3 s a step, so the laptop joins with at most three left and
+        // a step of 3 s in flight: 0.15 s saved at most, against 0.2 s to fetch the weight.
         let ran = run("near-end", ITEMS - 3, Some(ITEMS - 3));
         let moves = moving(&ran.join);
         assert!(
@@ -335,10 +342,26 @@ mod test {
             "no candidate moved the job: {:#}",
             ran.join
         );
-        for (chosen, m) in &moves {
-            assert!(!chosen, "{m:#}");
+        for (chosen, m, places) in &moves {
+            assert!(!chosen, "moved to {places:?}: {m:#}");
             assert!(m["items_left"].as_u64().unwrap() <= 3, "{m:#}");
         }
+        // Each stops the job for half a step of `weighed`, the costliest part.
+        for (_, m, _) in &moves {
+            assert!(m["in_flight_seconds"].as_f64().unwrap() >= 0.025, "{m:#}");
+        }
+        // `split` alone onto the laptop saves its own 0.1 ms on the workstation, and its edge to
+        // `weighed` begins to cross, a millisecond and more an item: it is not moved.
+        let laptop = |p: &String| p.contains("laptop");
+        let (_, alone, _) = moves
+            .iter()
+            .find(|(_, _, places)| laptop(&places[0]) && !places[1..].iter().any(laptop))
+            .unwrap_or_else(|| panic!("no candidate moved `split` alone: {:#}", ran.join));
+        assert!(alone["edge_seconds"].as_f64().unwrap() > 0.001, "{alone:#}");
+        assert!(
+            alone["rate"].as_f64().unwrap() < alone["rate_now"].as_f64().unwrap(),
+            "{alone:#}"
+        );
         assert!(ran.laptop.is_empty(), "the laptop ran {:?}", ran.laptop);
         assert_eq!(ran.workstation.len(), ITEMS, "{:?}", ran.workstation);
     }

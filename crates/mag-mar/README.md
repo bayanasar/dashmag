@@ -637,11 +637,12 @@ counted once across both coordinators; each item's step ran once, so no part was
 each step is in the ledger once, those run while the coordinator was down among them; and a job
 that waited, its unit no member's, still waits, its time waited kept. A program of one's own whose
 unit, `weighed`, holds a weight of 25 MB and writes down each step it runs (`tests/moves.rs`), its
-job's three parts a chain on the coordinator's device, and a member stated fifty times as fast at
-it joining (J6): joining once one of 40 results is in, it takes the job, the move's gain more than
-its cost in the ledger, the rest of the items run on it and the coordinator's runner stops; joining
-with at most three items left, the job stays, the candidate that moves it in the ledger and not
-chosen, and the member runs no step. Each result is right bit for bit and counted once either way.
+job's three parts each free to move alone on the coordinator's device, and a member stated fifty
+times as fast at it joining (J6): joining once one of 40 results is in, it takes the job, the
+move's gain more than its cost in the ledger, the rest of the items run on it and the coordinator's
+runner stops; joining with at most three items left and a step of 3 s in flight, the job stays,
+the candidates that move it in the ledger and not chosen, each charged the step in flight, the one
+that moves its first part alone charged the edge it makes cross, and the member runs no step. Each result is right bit for bit and counted once either way.
 Against stand-in members,
 a member is told its steps are recorded once they are written, and a step it says again is
 recorded once, and one run again, in another time, is recorded again.
