@@ -448,14 +448,23 @@ pub struct Moved {
     pub items_left: u64,
     /// Its rate where it runs now, in items a second.
     pub rate_now: f64,
-    /// Its rate under the candidate, in items a second.
+    /// Its rate under the candidate, in items a second, `edge_seconds` an item included.
     pub rate: f64,
     /// Seconds to fetch the weights each part moved holds to a member that does not hold them.
     pub fetch_seconds: f64,
     /// Seconds the steps run on its items without a result took, since its runners last began:
     /// those steps run again.
     pub rerun_seconds: f64,
-    /// The seconds its progress stops: `fetch_seconds` and `rerun_seconds` together.
+    /// Seconds of the steps in flight, which run again: for each member that runs parts of it
+    /// now, half a step of the costliest of them there, since a step may have just begun or be
+    /// nearly done. Its band is as much again.
+    pub in_flight_seconds: f64,
+    /// Seconds an item spends on the edges between its parts that the move makes cross from one
+    /// member to another, less those it makes stop crossing: each edge's bytes over the link's
+    /// rate and a constant for the crossing, estimates both. Only the change from now.
+    pub edge_seconds: f64,
+    /// The seconds its progress stops: `fetch_seconds`, `rerun_seconds` and `in_flight_seconds`
+    /// together.
     pub stop_seconds: f64,
     /// How far the seconds stopped may be from `stop_seconds`, either way.
     pub stop_band_seconds: f64,

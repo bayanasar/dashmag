@@ -1334,6 +1334,11 @@
       "additionalProperties": false,
       "description": "A running job a candidate moves on a join (J6), and the two figures the move is weighed by,\neach with its band in seconds: the seconds its progress stops, and the seconds it saves on the\nitems it has left. The candidate scores the job at its rate over what it has left,\n`items_left / (stop_seconds + items_left / rate)`, so that the move is charged once and wins,\nfor this job, only where `gain_seconds` is more than `stop_seconds`.",
       "properties": {
+        "edge_seconds": {
+          "description": "Seconds an item spends on the edges between its parts that the move makes cross from one\nmember to another, less those it makes stop crossing: each edge's bytes over the link's\nrate and a constant for the crossing, estimates both. Only the change from now.",
+          "format": "double",
+          "type": "number"
+        },
         "fetch_seconds": {
           "description": "Seconds to fetch the weights each part moved holds to a member that does not hold them.",
           "format": "double",
@@ -1349,6 +1354,11 @@
           "format": "double",
           "type": "number"
         },
+        "in_flight_seconds": {
+          "description": "Seconds of the steps in flight, which run again: for each member that runs parts of it\nnow, half a step of the costliest of them there, since a step may have just begun or be\nnearly done. Its band is as much again.",
+          "format": "double",
+          "type": "number"
+        },
         "items_left": {
           "description": "Its items without a result: of the items its submission handed in, those some part with\nan edge out of the job has no result for.",
           "format": "uint64",
@@ -1359,7 +1369,7 @@
           "type": "string"
         },
         "rate": {
-          "description": "Its rate under the candidate, in items a second.",
+          "description": "Its rate under the candidate, in items a second, `edge_seconds` an item included.",
           "format": "double",
           "type": "number"
         },
@@ -1379,7 +1389,7 @@
           "type": "number"
         },
         "stop_seconds": {
-          "description": "The seconds its progress stops: `fetch_seconds` and `rerun_seconds` together.",
+          "description": "The seconds its progress stops: `fetch_seconds`, `rerun_seconds` and `in_flight_seconds`\ntogether.",
           "format": "double",
           "type": "number"
         }
@@ -1391,6 +1401,8 @@
         "rate",
         "fetch_seconds",
         "rerun_seconds",
+        "in_flight_seconds",
+        "edge_seconds",
         "stop_seconds",
         "stop_band_seconds",
         "gain_seconds",

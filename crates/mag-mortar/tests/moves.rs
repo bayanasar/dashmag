@@ -8,7 +8,7 @@ use common::*;
 use mag_by::{
     Backend, Blob, Change, Cost, Dtype, Graph, InputItems, Mark, Move, Moved, Pin, Place, Record,
 };
-use mag_mortar::{ESTIMATE_BAND, FETCH_BYTES_PER_SECOND, Pool};
+use mag_mortar::{CROSSING_SECONDS, ESTIMATE_BAND, FETCH_BYTES_PER_SECOND, Pool};
 
 /// One item a second at the slow device, the time a test's changes are told at.
 struct Run {
@@ -136,6 +136,11 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
+/// The seconds an item an edge of [`edge`]'s bytes takes to cross between members.
+fn crossing() -> f64 {
+    (1 << 20) as f64 / FETCH_BYTES_PER_SECOND + CROSSING_SECONDS
+}
+
 /// Bytes that take `seconds` to fetch.
 fn fetched_in(seconds: f64) -> u64 {
     (seconds * FETCH_BYTES_PER_SECOND) as u64
@@ -150,7 +155,8 @@ fn a_move_that_pays_is_made_and_its_cost_charged_once() {
     // Item 0's step ran, and its result is not in: it runs again.
     run.steps("map", "f", "a", 0..1, 0.1);
 
-    // Ten times as fast: 100 s left at 10 items a second, 10 s at 100, against a stop of 1.1 s.
+    // Ten times as fast: 100 s left at 10 items a second, 10 s at 100, against a stop of 1.15 s:
+    // the fetch, the step to run again and half the step in flight on a.
     let r = run.join("b", &[("u", 0.01)]);
     let chosen = r.chosen.expect("the move is made");
     let c = &r.candidates[chosen];
@@ -162,8 +168,10 @@ fn a_move_that_pays_is_made_and_its_cost_charged_once() {
     assert!(close(m.rate_now, 10.0) && close(m.rate, 100.0), "{m:?}");
     assert!(close(m.fetch_seconds, 1.0), "{m:?}");
     assert!(close(m.rerun_seconds, 0.1), "{m:?}");
-    assert!(close(m.stop_seconds, 1.1), "{m:?}");
-    assert!(close(m.stop_band_seconds, ESTIMATE_BAND), "{m:?}");
+    assert!(close(m.in_flight_seconds, 0.05), "{m:?}");
+    assert_eq!(m.edge_seconds, 0.0);
+    assert!(close(m.stop_seconds, 1.15), "{m:?}");
+    assert!(close(m.stop_band_seconds, ESTIMATE_BAND + 0.05), "{m:?}");
     assert!(close(m.gain_seconds, 90.0), "{m:?}");
     // The costs' bands, 5% of each side's time.
     assert!(
@@ -171,8 +179,8 @@ fn a_move_that_pays_is_made_and_its_cost_charged_once() {
         "{m:?}"
     );
     assert!(!m.overlaps());
-    // Scored at its rate over what it has left, once: 1000 items in 11.1 s.
-    let best = 1000.0 / 11.1 / 100.0;
+    // Scored at its rate over what it has left, once: 1000 items in 11.15 s.
+    let best = 1000.0 / 11.15 / 100.0;
     assert!(close(c.score.unwrap(), best), "{c:?}");
     assert_eq!(run.places("map"), [on("b")]);
     assert!(run.pool.arranged("map").unwrap() > arranged);
@@ -183,14 +191,15 @@ fn a_job_near_its_end_is_not_moved() {
     let mut run = Run::new();
     run.submit(map(Some(fetched_in(1.0))), Some(1000));
     run.results("map", "f", 0..995);
-    // Five items left: 0.5 s at 10 a second, 0.05 s at 100, against a fetch of 1 s.
+    // Five items left: 0.5 s at 10 a second, 0.05 s at 100, against a fetch of 1 s and half
+    // the step in flight.
     let r = run.join("b", &[("u", 0.01)]);
     let moves = moving(&r, "map");
     assert_eq!(moves.len(), 1);
     let (i, m) = moves[0];
     assert_eq!(m.items_left, 5);
     assert!(
-        close(m.gain_seconds, 0.45) && close(m.stop_seconds, 1.0),
+        close(m.gain_seconds, 0.45) && close(m.stop_seconds, 1.05),
         "{m:?}"
     );
     assert_ne!(r.chosen, Some(i));
@@ -285,6 +294,160 @@ fn the_fetch_is_charged_unless_the_member_holds_the_weights() {
     let (_, m) = moving(&r, "map")[0];
     assert!(close(m.fetch_seconds, 8.0), "{m:?}");
     assert_eq!(run.places("map"), [on("a")]);
+}
+
+/// A blob of weights `hash`, of `bytes` bytes.
+fn weights(hash: &str, bytes: u64) -> Blob {
+    Blob {
+        hash: hash.into(),
+        bytes,
+        keep: Outside,
+    }
+}
+
+/// The candidate of `record` that places `job`'s parts at `places`, with its figures for `job`.
+fn placing<'a>(record: &'a Record, job: &str, places: &[Place]) -> &'a Moved {
+    let c = record
+        .candidates
+        .iter()
+        .find(|c| {
+            c.arrangements
+                .iter()
+                .any(|a| a.job == job && a.places == places)
+        })
+        .unwrap_or_else(|| panic!("no candidate places {job} at {places:?}: {record:#?}"));
+    c.moved.iter().find(|m| m.job == job).unwrap()
+}
+
+#[test]
+fn a_blob_two_parts_hold_is_fetched_once_to_a_member() {
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![offer(
+            device("a", 0),
+            Backend::Cuda,
+            16,
+            &[("u", 0.1), ("v", 0.1)],
+        )],
+    );
+    let mut f = part("f", "u", Mark::Atomic, 1);
+    let mut g = part("g", "v", Mark::Atomic, 1);
+    f.weights = vec![weights("sha256:shared", fetched_in(1.0))];
+    g.weights = vec![weights("sha256:shared", fetched_in(1.0))];
+    let pair = job(
+        "pair",
+        1,
+        vec![input("x", Outside)],
+        vec![f, g],
+        vec![edge("x", Some("f")), edge("f", Some("g")), edge("g", None)],
+    );
+    run.submit(pair, Some(1000));
+    assert_eq!(run.places("pair"), [on("a"), on("a")]);
+    let r = run.join("b", &[("u", 0.01), ("v", 0.01)]);
+    let m = placing(&r, "pair", &[on("b"), on("b")]);
+    assert!(close(m.fetch_seconds, 1.0), "{m:?}");
+    assert_eq!(run.places("pair"), [on("b"), on("b")]);
+}
+
+#[test]
+fn a_part_that_stays_is_charged_no_fetch() {
+    // `f` on `a` and `g` on `b`, neither having run a step: `b` does not hold `g`'s weights.
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.2), ("v", 1.0)]),
+            offer(device("b", 0), Backend::Cuda, 16, &[("u", 1.0), ("v", 0.1)]),
+        ],
+    );
+    let mut f = part("f", "u", Mark::Atomic, 1);
+    let mut g = part("g", "v", Mark::Atomic, 1);
+    f.weights = vec![weights("sha256:f", fetched_in(1.0))];
+    g.weights = vec![weights("sha256:g", fetched_in(4.0))];
+    let two = job(
+        "two",
+        1,
+        vec![input("x", Outside)],
+        vec![f, g],
+        vec![edge("x", Some("f")), edge("f", Some("g")), edge("g", None)],
+    );
+    run.submit(two, Some(1000));
+    assert_eq!(run.places("two"), [on("a"), on("b")]);
+    // `f` alone onto `c`: its weights are fetched, and `g`'s stay where they are.
+    let r = run.join("c", &[("u", 0.01), ("v", 1.0)]);
+    let m = placing(&r, "two", &[on("c"), on("b")]);
+    assert!(close(m.fetch_seconds, 1.0), "{m:?}");
+    assert_eq!(run.places("two"), [on("c"), on("b")]);
+}
+
+#[test]
+fn the_step_in_flight_on_each_member_is_charged_and_an_edge_that_stops_crossing_credited() {
+    // `f` and `g` on `a`, `h` on `b`, as fast as each other.
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(
+                device("a", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 0.2), ("v", 0.1), ("w", 1.0)],
+            ),
+            offer(
+                device("b", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 1.0), ("v", 1.0), ("w", 0.3)],
+            ),
+        ],
+    );
+    let three = job(
+        "three",
+        1,
+        vec![input("x", Outside)],
+        vec![
+            part("f", "u", Mark::Atomic, 1),
+            part("g", "v", Mark::Atomic, 1),
+            part("h", "w", Mark::Atomic, 1),
+        ],
+        vec![
+            edge("x", Some("f")),
+            edge("f", Some("g")),
+            edge("g", Some("h")),
+            edge("h", None),
+        ],
+    );
+    run.submit(three, Some(1000));
+    assert_eq!(run.places("three"), [on("a"), on("a"), on("b")]);
+    let r = run.join("c", &[("u", 0.01), ("v", 0.01), ("w", 0.01)]);
+    let c = &r.candidates[r.chosen.expect("the move is made")];
+    let m = &c.moved[0];
+    assert_eq!(c.arrangements[0].places, [on("c"), on("c"), on("c")]);
+    // Half a step of `f` on `a`, the costlier there, and half a step of `h` on `b`.
+    assert!(close(m.in_flight_seconds, 0.1 + 0.15), "{m:?}");
+    assert!(close(m.stop_seconds, 0.25), "{m:?}");
+    assert!(close(m.stop_band_seconds, 0.25), "{m:?}");
+    // The edge from `g` to `h` stops crossing: its seconds are taken off each item's.
+    assert!(close(m.edge_seconds, -crossing()), "{m:?}");
+    assert!(close(m.rate, 1.0 / (0.03 - crossing())), "{m:?}");
+    // The gain's band: 5% of 300 s now and of the 30 s the model gives `c`, and all of the
+    // edge's seconds, an estimate.
+    assert!(
+        close(
+            m.gain_band_seconds,
+            0.05 * 300.0 + 0.05 * 30.0 + 1000.0 * crossing()
+        ),
+        "{m:?}"
+    );
+    assert!(
+        close(
+            c.score.unwrap(),
+            1000.0 / (0.25 + 1000.0 * (0.03 - crossing())) * 0.03
+        ),
+        "{c:?}"
+    );
+    assert_eq!(run.places("three"), [on("c"), on("c"), on("c")]);
 }
 
 #[test]
@@ -392,6 +555,8 @@ fn a_group_alone_moves_and_a_copy_added_is_a_spread() {
     let c = &r.candidates[r.chosen.unwrap()];
     assert_eq!(c.moves, [Move::Migrate]);
     assert_eq!(run.places("two"), [on("b"), on("a")]);
+    // The edge from `f` to `g` begins to cross, and is charged an item.
+    assert!(close(c.moved[0].edge_seconds, crossing()), "{c:?}");
 
     // A replicable part: a copy on `b` besides `a`'s.
     let mut run = Run::new();
@@ -416,7 +581,7 @@ fn a_rate_estimated_has_a_wide_band_and_overlapping_bands_are_recorded() {
         band: ESTIMATE_BAND,
         estimate: true,
     };
-    // 25 items left: 2.25 s saved, if `b`'s estimate holds, against 1.1 s stopped.
+    // 25 items left: 2.25 s saved, if `b`'s estimate holds, against 1.15 s stopped.
     let mut run = Run::new();
     run.submit(map(Some(fetched_in(1.0))), Some(25));
     run.steps("map", "f", "a", 0..1, 0.1);

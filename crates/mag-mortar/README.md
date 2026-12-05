@@ -25,7 +25,13 @@ stops plus the seconds those items take at its rate there. The seconds stopped a
 the member it moves to, of the weights that member does not hold (at 125 MB a second, proposed,
 an estimate with a band of 100%, since no member states or measures its link yet), and the steps
 already run on the items without a result since the job last moved, as the ledger's steps give
-their seconds; they run again. So the move is charged once, and for the job alone it wins only
+their seconds; they run again; and the steps in flight, which run again too: for each member that
+runs parts of the job, half a step of the costliest of them there, with a band of the same half.
+The job's rate there counts the edges between its parts the move makes cross from one member to
+another: each adds its bytes at that rate and 1 ms (proposed, standing in for a link's measured
+latency, which no member states) to an item's seconds, an estimate; an edge it makes stop crossing
+takes as much off. Only that difference from now is counted, so no other rate changes, and a part
+moved alone off a device that holds the rest pays for the edges it adds. So the move is charged once, and for the job alone it wins only
 where the seconds it saves on its items left are more than the seconds it stops: a job near its
 end stays where it is. The record gives both figures with their bands (`mag_by::Moved`); a rate on
 a device the job never ran on is taken from an estimated cost, with a wide band. A job submitted
@@ -95,7 +101,8 @@ refuses is left out and returned with why.
 This step runs on offers given as data; `mag-mar`'s coordinator runs it on its members' joins and
 leaves, and on the steps and results they report. It does not probe candidates: where a move's
 gain and cost overlap in their bands, it is made or not as predicted, and trying the two on the
-job's own steps is not built. Nor does it count the time of edges between machines, divide a
+job's own steps is not built. Nor does it count the time of edges between machines but in
+weighing a move, divide a
 chain across devices, or move a running job on any change but a join, or onto any device but the
 one that joined; those come with the steps that measure them. A pool that follows an old ledger
 places its jobs afresh, each waiting from 0, rather than holding each where its members say it

@@ -40,12 +40,18 @@
 //!    A running job a candidate moves is scored at its rate over what it has left: `items_left
 //!    / (stop + items_left / rate)`, its rate under the candidate. A move is a new arrangement,
 //!    so every runner of the job begins again, and its progress stops for the time to fetch to
-//!    the members it moves to the weights they do not hold, at [`FETCH_BYTES_PER_SECOND`], and
-//!    for the steps already run on its items without a result, which run again: the seconds the
-//!    ledger's steps say they took. So the move is charged once, the score stays a rate that sums
-//!    with the other jobs', and for the job alone the move wins only where the seconds it saves
-//!    on its items left are more than the seconds it stops. The record gives both figures, each
-//!    with its band ([`mag_by::Moved`]).
+//!    the members it moves to the weights they do not hold, at [`FETCH_BYTES_PER_SECOND`]; for
+//!    the steps already run on its items without a result, which run again: the seconds the
+//!    ledger's steps say they took; and for the steps in flight, which run again too: for each
+//!    member that runs parts of the job, half a step of the costliest of them there, with a band
+//!    of the same half. The rate under the candidate counts the edges between the job's parts
+//!    that the move makes cross from one member to another: each adds to an item's seconds its
+//!    bytes at [`FETCH_BYTES_PER_SECOND`] and [`CROSSING_SECONDS`], and an edge it makes stop
+//!    crossing takes as much off, both estimates; only that difference from now is counted, so
+//!    no rate outside such a comparison changes. So the move is charged once, the score stays a
+//!    rate that sums with the other jobs', and for the job alone the move wins only where the
+//!    seconds it saves on its items left are more than the seconds it stops. The record gives
+//!    both figures, each with its band ([`mag_by::Moved`]).
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run.
 //!
@@ -87,7 +93,9 @@
 //! What this step leaves out, and where it comes:
 //! - probing candidates whose bands overlap, which needs runs (with `mag-mar`): a move whose gain
 //!   and cost overlap in their bands is committed or not as predicted;
-//! - the time of edges, within a device and across a link;
+//! - the time of edges, within a device and across a link, but for the change a J6 move makes to
+//!   the edges that cross between members, at a link's rate and latency both stood in for by
+//!   constants, as no member states or measures them;
 //! - dividing a device's time between the jobs on it by priority, as the design has it, rather
 //!   than summing it; and a replicable job's copies taking more items where others are busy,
 //!   rather than one busy copy setting its rate (M-6);
@@ -143,6 +151,12 @@ pub const ESTIMATE_BAND: f64 = 1.0;
 /// (proposed: gigabit Ethernet's). No member states or measures its link to the pool yet, so a
 /// fetch's time is an estimate, with [`ESTIMATE_BAND`].
 pub const FETCH_BYTES_PER_SECOND: f64 = 125_000_000.0;
+
+/// The seconds an item of a running job spends on an edge between two of its parts that a move
+/// makes cross from one member to another, beside its bytes at [`FETCH_BYTES_PER_SECOND`]
+/// (proposed: 1 ms). It stands in for a link's measured latency, which no member states yet, and
+/// is an estimate, with [`ESTIMATE_BAND`].
+pub const CROSSING_SECONDS: f64 = 0.001;
 
 /// The member of the device a trial of a wanted kind adds: no member's name, since a member is
 /// named in lower case. Where the device falls among the pool's is where the trial puts its offer,
@@ -1413,7 +1427,8 @@ impl Pool {
                 moves.push(m);
                 moved.push(self.moved(i, &b.jobs, &rates_now));
             }
-            // A job a candidate would stop altogether is no way to move it.
+            // A job a candidate would stop altogether, or one whose edges' credit leaves no seconds
+            // an item, is no way to move it.
             if moved.iter().any(|m| m.rate <= 0.0) {
                 continue;
             }
@@ -1520,10 +1535,19 @@ impl Pool {
         let left = j.items_left().unwrap_or(0);
         let (rate_now, band_now) = rates_now[name];
         let (rate, band) = self.rates(jobs)[name];
-        let fetch_seconds =
-            self.fetch_bytes(j, &jobs[i].arrangement.places) as f64 / FETCH_BYTES_PER_SECOND;
+        let places = &jobs[i].arrangement.places;
+        let fetch_seconds = self.fetch_bytes(j, places) as f64 / FETCH_BYTES_PER_SECOND;
         let rerun_seconds: f64 = j.steps.values().sum();
-        let (now, then) = (left as f64 / rate_now, left as f64 / rate);
+        let in_flight_seconds = self.in_flight(j);
+        let edge_seconds = edge_seconds(j, places);
+        // The rate model's seconds an item under the candidate, and the edges' change beside it.
+        // A credit of as many seconds as the model gives an item or more leaves no rate to score,
+        // and the candidate is not taken.
+        let modelled = 1.0 / rate;
+        let seconds = modelled + edge_seconds;
+        let rate = if seconds > 0.0 { 1.0 / seconds } else { 0.0 };
+        let left_f = left as f64;
+        let (now, then) = (left_f / rate_now, left_f / rate);
         Moved {
             job: name.into(),
             items_left: left,
@@ -1531,12 +1555,32 @@ impl Pool {
             rate,
             fetch_seconds,
             rerun_seconds,
-            stop_seconds: fetch_seconds + rerun_seconds,
-            // The steps' seconds are as they ran; the fetch's are estimated.
-            stop_band_seconds: fetch_seconds * ESTIMATE_BAND,
+            in_flight_seconds,
+            edge_seconds,
+            stop_seconds: fetch_seconds + rerun_seconds + in_flight_seconds,
+            // The steps' seconds are as they ran; the fetch's are estimated, and a step in flight
+            // may have just begun or be nearly done.
+            stop_band_seconds: fetch_seconds * ESTIMATE_BAND + in_flight_seconds,
             gain_seconds: now - then,
-            gain_band_seconds: now * band_now + then * band,
+            gain_band_seconds: now * band_now
+                + left_f * modelled * band
+                + left_f * edge_seconds.abs() * ESTIMATE_BAND,
         }
+    }
+
+    /// The seconds of the steps a move loses in flight: for each member that runs parts of job
+    /// `j` now, half a step of the costliest of them there, at the cost the rate model takes.
+    fn in_flight(&self, j: &Live) -> f64 {
+        let mut costliest: BTreeMap<&str, f64> = BTreeMap::new();
+        for (p, place) in j.arrangement.places.iter().enumerate() {
+            for d in devices_of(place) {
+                let Some(o) = self.offer(d) else { continue };
+                let seconds = self.cost(o, &j.graph.parts[p].unit).seconds_per_step;
+                let most = costliest.entry(d.member.as_str()).or_insert(0.0);
+                *most = most.max(seconds);
+            }
+        }
+        costliest.values().map(|s| s / 2.0).sum()
     }
 
     /// The bytes of the weights a job's parts, placed at `places`, hold that a member they would
@@ -1994,7 +2038,7 @@ impl Pool {
             let (mut rate, b) = rates[name];
             if let Some(m) = moved.iter().find(|m| m.job == name) {
                 let left = m.items_left as f64;
-                rate = left / (m.stop_seconds + left / rate);
+                rate = left / (m.stop_seconds + left / m.rate);
             }
             if j.best_alone > 0.0 {
                 score += self.priority(j) * rate / j.best_alone;
@@ -2036,6 +2080,40 @@ impl Pool {
             .map(|b| alone.rates(&b.jobs)[name].0)
             .fold(0.0, f64::max)
     }
+}
+
+/// The members a place's devices are of.
+fn members_of(place: &Place) -> BTreeSet<&str> {
+    devices_of(place)
+        .into_iter()
+        .map(|d| d.member.as_str())
+        .collect()
+}
+
+/// The seconds an item of job `j` gains, or loses when below 0, on the edges between its parts
+/// at `places` against where they are: for each edge whose two parts are on one member now and
+/// would not be, its bytes at [`FETCH_BYTES_PER_SECOND`] and [`CROSSING_SECONDS`], and as much
+/// less for each edge that stops crossing. Only the difference from now: the rate model times no
+/// edge.
+fn edge_seconds(j: &Live, places: &[Place]) -> f64 {
+    let index = |name: &str| j.graph.parts.iter().position(|p| p.name == name);
+    let local = |places: &[Place], a: usize, b: usize| {
+        let (ma, mb) = (members_of(&places[a]), members_of(&places[b]));
+        ma.len() == 1 && ma == mb
+    };
+    let mut seconds = 0.0;
+    for e in &j.graph.edges {
+        let (Some(a), Some(b)) = (index(&e.from), e.to.as_deref().and_then(index)) else {
+            continue;
+        };
+        let crossing = e.bytes as f64 / FETCH_BYTES_PER_SECOND + CROSSING_SECONDS;
+        match (local(&j.arrangement.places, a, b), local(places, a, b)) {
+            (true, false) => seconds += crossing,
+            (false, true) => seconds -= crossing,
+            _ => {}
+        }
+    }
+    seconds
 }
 
 /// The kind of device that takes the parts `set` of job `j` together: see [`Pool::wants`].
