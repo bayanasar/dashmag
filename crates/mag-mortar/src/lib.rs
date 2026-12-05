@@ -709,8 +709,9 @@ impl Pool {
     /// submission's if none since, if the pool holds it: the number its host gives that
     /// arrangement of the job's work. It only grows while the pool holds the job, a job submitted
     /// again under a name starts above every number of the one before, and [`Pool::replay`] gives
-    /// the same, since it is kept from the changes alone. A step or a result changes it never, a
-    /// change that places the job where it was neither.
+    /// the same, since it is kept from the changes alone. A step or a result changes it only
+    /// where it ends the job's trial by going back ([`Record::trials`]); a change that places the
+    /// job where it was does not.
     pub fn arranged(&self, job: &str) -> Option<u64> {
         self.jobs
             .iter()

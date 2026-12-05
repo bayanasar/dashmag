@@ -1068,8 +1068,12 @@ struct Keeper {
     /// that name is submitted again.
     done: BTreeMap<String, Run>,
     /// How many jobs have been done since it began: a step or a result that does none changes
-    /// nothing placed.
+    /// nothing placed, unless it moves one ([`Keeper::moved`]).
     finished: u64,
+    /// How many steps and results noted since it began moved a job: one that ends a trial by
+    /// going back places the job anew, under its entry's arrangement number
+    /// ([`Pool::arranged`]). Any other moves nothing.
+    moved: u64,
     /// Which submission of each job is the latest: the place of its `submit` among the ledger's
     /// entries ([`Work::submission`]).
     submissions: BTreeMap<String, u64>,
@@ -1729,11 +1733,24 @@ impl Keeper {
     /// result is counted to its sender only after that sync ([`crate::work::Count::Written`]),
     /// so a result lost so is sent again once its member joins again, and still counted once; and
     /// a job is done only once its `done` is synced, with every result before it.
+    ///
+    /// A change that moves a job, a step or a result ending its trial by going back, is counted
+    /// in [`Keeper::moved`]: a job it moves is arranged by its entry.
     fn note(&mut self, changes: Vec<Change>) {
         for change in changes {
             let what = describe(&change);
-            if let Err(e) = self.pool.apply(change, now()) {
-                say(&self.name, format_args!("the pool refused {what} ({e})"));
+            let entry = self.pool.ledger().entries.len() as u64;
+            match self.pool.apply(change, now()) {
+                Ok(record) => {
+                    let tried: Vec<String> = record.trials.iter().map(|t| t.job.clone()).collect();
+                    if tried
+                        .iter()
+                        .any(|job| self.pool.arranged(job) == Some(entry))
+                    {
+                        self.moved += 1;
+                    }
+                }
+                Err(e) => say(&self.name, format_args!("the pool refused {what} ({e})")),
             }
         }
     }
@@ -2765,6 +2782,7 @@ pub(crate) fn run(
         runs: BTreeMap::new(),
         done: BTreeMap::new(),
         finished: 0,
+        moved: 0,
         submissions: BTreeMap::new(),
         levels: BTreeMap::new(),
         levels_lost: BTreeSet::new(),
@@ -2972,10 +2990,11 @@ pub(crate) fn run(
     // The certificates members left on, each with its member: a join on one is refused. In the
     // ledger, so that one started again on it refuses them too.
     let mut ended = ended_of(keeper.pool.ledger());
-    // Whether the last event was a step or a result that ended no job: then nothing placed has
-    // changed, and no member is told anything new, so the pool is not worked through again. A
-    // job's parts send a step and a result for every item, and the coordinator keeps up with
-    // them, and answers the door between them, only so.
+    // Whether the last event was a step or a result that ended no job and moved none: then
+    // nothing placed has changed, and no member is told anything new, so the pool is not worked
+    // through again. A job's parts send a step and a result for every item, and the coordinator
+    // keeps up with them, and answers the door between them, only so. One that ends a trial by
+    // going back moves its job ([`Keeper::moved`]): its members are told at once.
     let mut quiet = false;
     loop {
         if !quiet {
@@ -3071,7 +3090,7 @@ pub(crate) fn run(
                     ..
                 }
         );
-        let finished = keeper.finished;
+        let (finished, moved) = (keeper.finished, keeper.moved);
         match event {
             Event::Notice => {
                 say(&name, "has its notice: records its own devices' leave");
@@ -3558,7 +3577,13 @@ pub(crate) fn run(
         }
         // The answers to the copies' pulls this event made, or a result it took.
         give(&mut members, runners.as_mut(), &mut keeper);
-        quiet = routine && keeper.finished == finished;
+        // A step or a result that moved a job is synced before its members are told: the
+        // arrangement they are told is in the ledger, as after any other change that moves one.
+        if keeper.moved != moved {
+            keeper.sync()?;
+            recorded(&mut members);
+        }
+        quiet = routine && keeper.finished == finished && keeper.moved == moved;
     }
 }
 
@@ -3924,6 +3949,7 @@ mod tests {
             runs: BTreeMap::new(),
             done: BTreeMap::new(),
             finished: 0,
+            moved: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
@@ -4157,6 +4183,7 @@ mod tests {
             runs: BTreeMap::new(),
             done: BTreeMap::new(),
             finished: 0,
+            moved: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
@@ -4201,6 +4228,7 @@ mod tests {
             runs: BTreeMap::new(),
             done: BTreeMap::new(),
             finished: 0,
+            moved: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
@@ -4268,6 +4296,7 @@ mod tests {
             runs: BTreeMap::new(),
             done: BTreeMap::new(),
             finished: 0,
+            moved: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::from([(owner.clone(), Trust::Owner), (site.clone(), Trust::Site)]),
             levels_lost: BTreeSet::new(),
@@ -4350,6 +4379,7 @@ mod tests {
             runs: BTreeMap::new(),
             done: BTreeMap::new(),
             finished: 0,
+            moved: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::from([(item.clone(), Trust::Owner), (other.clone(), Trust::Owner)]),
             levels_lost: BTreeSet::new(),
@@ -4405,6 +4435,7 @@ mod tests {
             runs: BTreeMap::new(),
             done: BTreeMap::new(),
             finished: 0,
+            moved: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
@@ -4510,6 +4541,7 @@ mod tests {
             runs: BTreeMap::new(),
             done: BTreeMap::new(),
             finished: 0,
+            moved: 0,
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),

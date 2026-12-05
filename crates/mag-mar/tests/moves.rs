@@ -260,6 +260,29 @@ mod test {
             .collect()
     }
 
+    /// Waits until the ledger file holds `j6`'s end, reading it alone: nothing is asked at the
+    /// door meanwhile. A line being written when it is read is read again at the next turn.
+    fn done(files: &Files, workstation: &mut Program) {
+        let limit = Instant::now() + Duration::from_secs(120);
+        let ledger = files.dir.join("ledger.jsonl");
+        loop {
+            let text = std::fs::read_to_string(&ledger).unwrap();
+            if text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .any(|e| e.pointer("/change/done/job") == Some(&"j6".into()))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < limit,
+                "not done after two minutes: {:#?}",
+                workstation.all_said()
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// The record of the laptop's device's join.
     fn laptop_join(files: &Files) -> serde_json::Value {
         files
@@ -271,8 +294,9 @@ mod test {
     }
 
     /// Runs `j6` on the workstation, the coordinator, starts the laptop once the case's first
-    /// results are counted, and waits for the job's results: the laptop's join's record, the
-    /// steps of `weighed` each member ran, the ledger, and the door's status at the end.
+    /// results are counted, and waits for the job's end in the ledger, asking nothing at the door
+    /// until then: the laptop's join's record, the steps of `weighed` each member ran, the
+    /// ledger, and the door's status at the end.
     fn run(test: &str, case: &Case) -> Ran {
         let files = Files::new("moves", test);
         let pool = stated(case.laptop_estimated);
@@ -303,6 +327,9 @@ mod test {
         let mut laptop = Program::start(&laptop_start, true, &lt_env);
         laptop.says("joined the pool");
 
+        // Waited for on the ledger alone: the coordinator acts on the steps and results between
+        // door requests, and none comes until the job is done.
+        done(&files, &mut workstation);
         let sums = results(&files, &start, "j6", case.items);
         for (i, (got, item)) in sums.iter().zip(items(case.items)).enumerate() {
             let want: f32 = item.iter().map(|v| v * v).sum();

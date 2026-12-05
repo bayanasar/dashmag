@@ -6078,3 +6078,143 @@ fn a_result_is_counted_to_its_sender_only_once_its_ledger_line_is_synced() {
         assert_eq!(written, (0..=item).collect::<Vec<_>>());
     }
 }
+
+// A move on trial whose steps end it by going back.
+
+/// `member`'s device 0, of `memory_bytes`, with `sum` at `seconds` a step: stated, or estimated
+/// with the estimate's band, 100%, if `estimated`.
+fn offer_of_sum(member: &str, memory_bytes: u64, seconds: f64, estimated: bool) -> Offer {
+    Offer {
+        costs: vec![mag_by::Cost {
+            unit: mag_by::Unit {
+                name: "sum".into(),
+                version: 1,
+            },
+            seconds_per_step: seconds,
+            band: if estimated { 1.0 } else { 0.05 },
+            estimate: estimated,
+        }],
+        ..offer(member, 0, memory_bytes)
+    }
+}
+
+/// A job of one part, `sum`, pinned to no member, the data kept at `site`.
+fn movable_graph(pool: &Pool, job: &str) -> PathBuf {
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": job, "priority": 1 },
+        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+        "parts": [{
+            "name": "sum",
+            "unit": { "name": "sum", "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 1 << 20,
+            "weights": [],
+            "tolerance": "exact"
+        }],
+        "chains": [],
+        "edges": [
+            { "from": "numbers", "to": "sum", "dtype": "f32", "bytes": 4096 },
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let path = pool.dir.join(format!("{job}.json"));
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_request() {
+    // The server states `sum` at 1 s a step, the workstation at 10 s; the laptop estimates it at
+    // 0.5 s, band 100%. With 200 items left at the server's 1 s, the laptop's join saves 100 s
+    // within a band of 200 s: the bands overlap, and the move is tried for 5% of the 200 s left,
+    // 10 s, against two stops of half a step in flight each, nothing to fetch.
+    let mut described = description();
+    described.offers[0] = offer_of_sum("workstation", 8 << 30, 10.0, false);
+    let pool = Pool::new("tried-back");
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, described);
+    with_state(&pool, &start);
+    let (_coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let mut server = join_on(
+        pool.credentials("server"),
+        &at,
+        &Control::Join {
+            member: member("server", Trust::Owner, GIVE_BACK),
+            offers: vec![offer_of_sum("server", 16 << 30, 1.0, false)],
+            port: None,
+        },
+    );
+    let items = numbered_items(&pool, 200);
+    let graph = movable_graph(&pool, "tried");
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let submitted = work_placed(&mut server).work[0].arrangement;
+
+    // The laptop joins: `sum` is moved onto it, on trial.
+    let mut laptop = say_on(
+        pool.credentials("laptop"),
+        &at,
+        &Control::Join {
+            member: member("laptop", Trust::Site, GIVE_BACK),
+            offers: vec![offer_of_sum("laptop", 4 << 30, 0.5, true)],
+            port: None,
+        },
+    );
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    let on_trial = work_placed(&mut laptop);
+    let joined = last_entry(&pool, |c| matches!(c, Change::Join { .. }));
+    assert_eq!(on_trial.work[0].arrangement, joined);
+    let (ledger, text) = read_ledger(&pool);
+    let record = &ledger.entries[joined as usize].record;
+    let chosen = &record.candidates[record.chosen.expect("a candidate chosen")];
+    let trial = chosen.moved.iter().find(|m| m.job == "tried");
+    assert!(
+        trial.is_some_and(|m| m.trial_seconds.is_some()),
+        "not on trial: {text}"
+    );
+
+    // Eight steps of 5 s each on the laptop, said with nothing asked at the door after them:
+    // the eighth ends the trial, the job measured at 0.2 a second against 1 before, and it goes
+    // back to the server. Both are told so at once, under the eighth step's entry.
+    for item in 0..8 {
+        laptop
+            .send_word(&Control::Stepped {
+                job: "tried".into(),
+                part: "sum".into(),
+                item,
+                seconds: 5.0,
+            })
+            .unwrap();
+    }
+    let gone = loop {
+        match laptop.recv_word::<Control>() {
+            Ok(word @ Control::Placed { .. }) => break placed_after(word, &on_trial),
+            Ok(_) => {}
+            Err(e) => panic!(
+                "the laptop was not told the job went back ({e}): {}",
+                read_ledger(&pool).1
+            ),
+        }
+    };
+    assert!(gone.work.is_empty(), "{:?}", gone.work);
+    let back = work_placed(&mut server).work[0].arrangement;
+    let (ledger, text) = read_ledger(&pool);
+    let stepped = last_entry(&pool, |c| matches!(c, Change::Step { .. }));
+    assert_eq!(back, stepped, "{text}");
+    assert!(back > joined && joined > submitted);
+    let trials = &ledger.entries[stepped as usize].record.trials;
+    assert_eq!(trials.len(), 1, "{text}");
+    assert!(trials[0].went_back, "{:?}", trials[0]);
+    assert_eq!(
+        ledger
+            .entries
+            .iter()
+            .filter(|e| matches!(e.change, Change::Step { .. }))
+            .count(),
+        8
+    );
+}

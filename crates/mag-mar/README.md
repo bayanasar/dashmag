@@ -417,7 +417,9 @@ program (`mag_mar::coordinator`):
   the events waiting, so the door is answered within an event however many results wait before
   it; and a submission's files are read and synced into the store on the door's thread, before
   its request reaches the pool, so that the pool takes results while they are. A step or a result
-  that ends no job changes nothing placed, and the pool is not worked through again for it. The coordinator already took its members' words this way, and a lock around the pool
+  that ends no job and moves none changes nothing placed, and the pool is not worked through
+  again for it; one that ends a trial by going back moves its job, and its members are told at
+  once. The coordinator already took its members' words this way, and a lock around the pool
   would add nothing but a lock held through every sync of the ledger.
 
 **Not settled: the trust of a member that joins later.** A member the coordinator's start file
