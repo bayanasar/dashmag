@@ -1,8 +1,9 @@
 //! J6 in a running pool: a member that joins while a job runs on the coordinator's device takes
 //! the job when the seconds it would save on the items left are more than the seconds the move
 //! stops it, the fetch of the weights it lacks, the steps run again and those in flight, and not
-//! when the job is near its end, nor a part of it alone. Either way each result is right bit for
-//! bit and counted once.
+//! when the job is near its end, nor a part of it alone; and a member whose cost is an estimate,
+//! the move's bands overlapping, takes it on trial, and gives it back when its steps are slower.
+//! Each time each result is right bit for bit and counted once.
 //!
 //! Both members are this test's binary as a program of one's own, carrying `weighed`, a unit
 //! that holds one weight and takes its time over each step, and writes down each step it runs in
@@ -24,6 +25,10 @@ fn main() -> std::process::ExitCode {
             (
                 "a_job_near_its_end_is_not_moved_to_a_member_that_joins",
                 test::a_job_near_its_end_is_not_moved_to_a_member_that_joins,
+            ),
+            (
+                "a_move_tried_on_a_member_slower_than_it_estimated_goes_back",
+                test::a_move_tried_on_a_member_slower_than_it_estimated_goes_back,
             ),
         ],
     );
@@ -60,6 +65,32 @@ mod test {
 
     /// The weight's bytes: 0.2 s to fetch at the 125 MB a second the pool takes a link to give.
     const WEIGHT_BYTES: usize = 25_000_000;
+
+    /// A run of `j6`: its items, its weight's bytes, the laptop's cost of `weighed` (stated at
+    /// 0.001 s, or estimated at 0.03 s), the results counted before the laptop starts, and the
+    /// item from which each member's steps of `weighed` take [`LONG`].
+    struct Case {
+        items: usize,
+        weight_bytes: usize,
+        laptop_estimated: bool,
+        results_first: usize,
+        long_from: Option<usize>,
+        laptop_long_from: Option<usize>,
+    }
+
+    impl Case {
+        /// [`ITEMS`] items, a weight of [`WEIGHT_BYTES`], the laptop's cost stated, no step long.
+        fn new(results_first: usize) -> Case {
+            Case {
+                items: ITEMS,
+                weight_bytes: WEIGHT_BYTES,
+                laptop_estimated: false,
+                results_first,
+                long_from: None,
+                laptop_long_from: None,
+            }
+        }
+    }
 
     /// `weighed`, version 1: each item's squares, holding one weight it does not read, each step
     /// taking [`STEP`], or [`LONG`] from the item [`LONG_FROM`] names, and written down in the
@@ -115,34 +146,39 @@ mod test {
         units
     }
 
-    /// Item `i`: `i` and the numbers after it, so that its first element names it.
-    fn items() -> Vec<Vec<f32>> {
-        (0..ITEMS)
+    /// Item `i` of `n`: `i` and the numbers after it, so that its first element names it.
+    fn items(n: usize) -> Vec<Vec<f32>> {
+        (0..n)
             .map(|i| (0..ELEMENTS).map(|j| (i + j) as f32).collect())
             .collect()
     }
 
     /// The pool of `programs::pool`, both devices of 1 GiB, stating each unit's seconds a step:
     /// `weighed` 0.05 s on the workstation's and 0.001 s on the laptop's, the built-in units
-    /// 0.0001 s on each. The laptop saves 0.049 s on each item left.
-    fn stated() -> Description {
+    /// 0.0001 s on each. The laptop saves 0.049 s on each item left. If `estimated`, the laptop
+    /// estimates `weighed` at 0.03 s instead, with the estimate's band, 100%.
+    fn stated(estimated: bool) -> Description {
         let mut pool = pool(1 << 30);
         for offer in &mut pool.offers {
-            let weighed = if offer.device.member == "workstation" {
-                0.05
-            } else {
-                0.001
+            let laptop = offer.device.member == "laptop";
+            let weighed = match (laptop, estimated) {
+                (false, _) => 0.05,
+                (true, false) => 0.001,
+                (true, true) => 0.03,
             };
             offer.costs = [("split", 0.0001), ("weighed", weighed), ("sum", 0.0001)]
                 .iter()
-                .map(|&(name, seconds)| Cost {
-                    unit: UnitName {
-                        name: name.into(),
-                        version: 1,
-                    },
-                    seconds_per_step: seconds,
-                    band: 0.05,
-                    estimate: false,
+                .map(|&(name, seconds)| {
+                    let estimate = laptop && estimated && name == "weighed";
+                    Cost {
+                        unit: UnitName {
+                            name: name.into(),
+                            version: 1,
+                        },
+                        seconds_per_step: seconds,
+                        band: if estimate { 1.0 } else { 0.05 },
+                        estimate,
+                    }
                 })
                 .collect();
         }
@@ -151,7 +187,7 @@ mod test {
 
     /// The job `j6`'s graph, `split`, `weighed` holding the weight `hash`, and `sum`, three parts
     /// that may each move alone, written in the directory: its path.
-    fn graph(files: &Files, hash: &str) -> PathBuf {
+    fn graph(files: &Files, hash: &str, bytes: usize) -> PathBuf {
         let part = |name: &str, weights: serde_json::Value| {
             serde_json::json!({
                 "name": name,
@@ -164,7 +200,7 @@ mod test {
             })
         };
         let edge = |from: &str, to: &str| serde_json::json!({ "from": from, "to": to, "dtype": "f32", "bytes": ELEMENTS * 4 });
-        let weight = serde_json::json!([{ "hash": hash, "bytes": WEIGHT_BYTES, "keep": "site" }]);
+        let weight = serde_json::json!([{ "hash": hash, "bytes": bytes, "keep": "site" }]);
         let graph = serde_json::json!({
             "format": "mag-graph",
             "version": 2,
@@ -187,13 +223,14 @@ mod test {
     }
 
     /// Submits `j6` at the door of `start`, with its items and the weight.
-    fn submit(files: &Files, start: &Path) {
-        let weight: Vec<u8> = (0..WEIGHT_BYTES).map(|i| (i % 251) as u8).collect();
+    fn submit(files: &Files, start: &Path, case: &Case) {
+        let weight: Vec<u8> = (0..case.weight_bytes).map(|i| (i % 251) as u8).collect();
         let weight_file = files.dir.join("weight");
         std::fs::write(&weight_file, &weight).unwrap();
-        let graph = graph(files, &mag_mar::store::hash_of(&weight));
+        let hash = mag_mar::store::hash_of(&weight);
+        let graph = graph(files, &hash, case.weight_bytes);
         let mut args = vec!["submit".to_string(), path(&graph)];
-        for (i, values) in items().iter().enumerate() {
+        for (i, values) in items(case.items).iter().enumerate() {
             let file = files.f32_file(&format!("j6-item{i}"), "item", values);
             args.extend(["--item".into(), "numbers".into(), path(&file)]);
         }
@@ -233,46 +270,56 @@ mod test {
             .clone()
     }
 
-    /// Runs `j6` on the workstation, the coordinator, starts the laptop once `results` of its
-    /// results are counted, and waits for the job's results: the laptop's join's record, and the
-    /// steps of `weighed` each member ran.
-    fn run(test: &str, results_first: usize, long_from: Option<usize>) -> Ran {
+    /// Runs `j6` on the workstation, the coordinator, starts the laptop once the case's first
+    /// results are counted, and waits for the job's results: the laptop's join's record, the
+    /// steps of `weighed` each member ran, the ledger, and the door's status at the end.
+    fn run(test: &str, case: &Case) -> Ran {
         let files = Files::new("moves", test);
-        let pool = stated();
+        let pool = stated(case.laptop_estimated);
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
         let (workstation_steps, laptop_steps) = (files.path("ws-steps"), files.path("lt-steps"));
-        let long = long_from.map(|i| i.to_string()).unwrap_or_default();
-        let mut env = vec![(STEPS, workstation_steps.as_str())];
-        if long_from.is_some() {
-            env.push((LONG_FROM, long.as_str()));
-        }
-        let mut workstation = Program::start(&start, true, &env);
+        let env = |steps: &str, long_from: Option<usize>| {
+            let mut env = vec![(STEPS, steps.to_string())];
+            if let Some(from) = long_from {
+                env.push((LONG_FROM, from.to_string()));
+            }
+            env
+        };
+        let ws_env = env(&workstation_steps, case.long_from);
+        let ws_env: Vec<(&str, &str)> = ws_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut workstation = Program::start(&start, true, &ws_env);
         workstation.says("serves the door");
-        submit(&files, &start);
+        submit(&files, &start, case);
 
         let limit = Instant::now() + Duration::from_secs(120);
-        while counted(&files).len() < results_first {
+        while counted(&files).len() < case.results_first {
             assert!(Instant::now() < limit, "{:#?}", workstation.all_said());
             thread::sleep(Duration::from_millis(10));
         }
-        env[0].1 = laptop_steps.as_str();
-        let mut laptop = Program::start(&laptop_start, true, &env);
+        let lt_env = env(&laptop_steps, case.laptop_long_from.or(case.long_from));
+        let lt_env: Vec<(&str, &str)> = lt_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let mut laptop = Program::start(&laptop_start, true, &lt_env);
         laptop.says("joined the pool");
 
-        let sums = results(&files, &start, "j6", ITEMS);
-        for (i, (got, item)) in sums.iter().zip(items()).enumerate() {
+        let sums = results(&files, &start, "j6", case.items);
+        for (i, (got, item)) in sums.iter().zip(items(case.items)).enumerate() {
             let want: f32 = item.iter().map(|v| v * v).sum();
             assert_eq!(got.to_bits(), want.to_bits(), "item {i}: {got}");
         }
         let mut counted = counted(&files);
         counted.sort_unstable();
-        assert_eq!(counted, (0..ITEMS as u64).collect::<Vec<_>>());
+        assert_eq!(counted, (0..case.items as u64).collect::<Vec<_>>());
+        let (code, said, status) = door(&start, &["status"]);
+        assert_eq!(code, Some(0), "{said}");
         let ran = Ran {
             join: laptop_join(&files),
             workstation: steps(&workstation_steps),
             laptop: steps(&laptop_steps),
+            ledger: files.ledger(),
+            status: serde_json::from_str(&status).unwrap(),
+            said,
         };
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
         assert!(workstation.terminate().success(), "{:#?}", workstation.said);
@@ -283,6 +330,9 @@ mod test {
         join: serde_json::Value,
         workstation: Vec<u64>,
         laptop: Vec<u64>,
+        ledger: Vec<serde_json::Value>,
+        status: serde_json::Value,
+        said: String,
     }
 
     /// The figures of each candidate of `record` that moves `j6`, with whether it was chosen and
@@ -311,7 +361,7 @@ mod test {
 
     pub fn a_member_that_joins_takes_a_long_running_job() {
         // At most 39 items left, 1.9 s saved, against 0.2 s to fetch the weight and a few steps.
-        let ran = run("long", 1, None);
+        let ran = run("long", &Case::new(1));
         let moves = moving(&ran.join);
         let (chosen, m, _) = moves
             .iter()
@@ -335,7 +385,13 @@ mod test {
     pub fn a_job_near_its_end_is_not_moved_to_a_member_that_joins() {
         // The last three items take 3 s a step, so the laptop joins with at most three left and
         // a step of 3 s in flight: 0.15 s saved at most, against 0.2 s to fetch the weight.
-        let ran = run("near-end", ITEMS - 3, Some(ITEMS - 3));
+        let ran = run(
+            "near-end",
+            &Case {
+                long_from: Some(ITEMS - 3),
+                ..Case::new(ITEMS - 3)
+            },
+        );
         let moves = moving(&ran.join);
         assert!(
             !moves.is_empty(),
@@ -367,5 +423,74 @@ mod test {
         );
         assert!(ran.laptop.is_empty(), "the laptop ran {:?}", ran.laptop);
         assert_eq!(ran.workstation.len(), ITEMS, "{:?}", ran.workstation);
+    }
+
+    pub fn a_move_tried_on_a_member_slower_than_it_estimated_goes_back() {
+        // 70 items left once the laptop joins: at the workstation's stated 0.05 s a step 3.5 s,
+        // at the laptop's estimate of 0.03 s 2.1 s, its band all of that: the bands overlap. Its
+        // trial may take 5% of the 7 s left at the 0.1 s a step measured on the workstation,
+        // 0.35 s, and two stops, of a 1 MB weight, half a step in flight and at most a step to
+        // run again, are less. The laptop takes 3 s a step: the trial ends with the first change
+        // past 0.35 s, and the job goes back.
+        let case = Case {
+            items: 80,
+            weight_bytes: 1_000_000,
+            laptop_estimated: true,
+            laptop_long_from: Some(0),
+            ..Case::new(10)
+        };
+        let ran = run("tried", &case);
+        let moves = moving(&ran.join);
+        let (_, m, _) = moves
+            .iter()
+            .find(|(chosen, _, _)| *chosen)
+            .unwrap_or_else(|| panic!("the job did not move: {:#}", ran.join));
+        let trial = m["trial_seconds"].as_f64().expect("the move on trial");
+        assert!((0.3..0.4).contains(&trial), "{m:#}");
+        let trials: Vec<&serde_json::Value> = ran
+            .ledger
+            .iter()
+            .filter_map(|e| e.pointer("/record/trials"))
+            .flat_map(|t| t.as_array().unwrap())
+            .collect();
+        assert_eq!(trials.len(), 1, "{trials:#?}");
+        let t = trials[0];
+        assert_eq!(t["job"], "j6");
+        assert_eq!(t["went_back"], true, "{t:#}");
+        assert!(
+            t["rate_measured"].as_f64().unwrap() < 1.0,
+            "a step of 3 s on the laptop: {t:#}"
+        );
+        // The workstation ran the rest: the laptop at most the steps it began.
+        assert!(ran.laptop.len() <= 2, "{:?}", ran.laptop);
+        let mut all: Vec<u64> = ran.workstation.iter().chain(&ran.laptop).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        assert_eq!(all, (0..case.items as u64).collect::<Vec<_>>());
+        // The door's status: `weighed` on the workstation, predicted 0.05 s and measured near
+        // 0.1 s, a line said for it.
+        let measured = ran
+            .status
+            .pointer("/status/measured")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let weighed = measured
+            .iter()
+            .find(|m| m["unit"]["name"] == "weighed" && m["device"]["member"] == "workstation")
+            .unwrap_or_else(|| panic!("{measured:#?}"));
+        assert_eq!(weighed["predicted_seconds"].as_f64(), Some(0.05));
+        assert!(
+            weighed["mean_seconds"].as_f64().unwrap() >= 0.1,
+            "{weighed:#}"
+        );
+        assert!(weighed["count"].as_u64().unwrap() >= 70, "{weighed:#}");
+        assert!(
+            ran.said
+                .lines()
+                .any(|l| l.starts_with("`weighed` version 1 on workstation/0: 0.05 s")),
+            "{}",
+            ran.said
+        );
     }
 }

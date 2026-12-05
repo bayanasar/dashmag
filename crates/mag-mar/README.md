@@ -483,8 +483,11 @@ machine, with the coordinator's start file, asks the pool there:
     when it wants none, and `gives_back`, the members that have held no part for the start
     file's `idle_seconds`, never the coordinator's own. The host polls it and decides; the
     coordinator calls no one. With them, how far each job with data has run (`progress`): how
-    many of its results are in, of how many, the jobs done among them. The command's line for a
-    person says which jobs are done, and ends with what the pool asks.
+    many of its results are in, of how many, the jobs done among them; and each unit on each
+    device that ran a step of it, its seconds a step predicted and measured over how many steps
+    (`measured`, `Pool::measured`). The command's line for a person says which jobs are done, and
+    ends with what the pool asks, then a line for each unit and device measured with how far the
+    measured mean is from the prediction.
   - **`result`** writes the results of a job that is done as files in DIRECTORY, which the
     coordinator makes if it is not there: each `<part>-<item>.safetensors`, one tensor named by
     its part, of the dtype and shape and with the bytes the part made, never over a file there
@@ -671,8 +674,12 @@ times as fast at it joining (J6): joining once one of 40 results is in, it takes
 move's gain more than its cost in the ledger, the rest of the items run on it and the coordinator's
 runner stops; joining with at most three items left and a step of 3 s in flight, the job stays,
 the candidates that move it in the ledger and not chosen, each charged the step in flight, the one
-that moves its first part alone charged the edge it makes cross, and the member runs no step.
-Each result is right bit for bit and counted once either way. Against stand-in members,
+that moves its first part alone charged the edge it makes cross, and the member runs no step; and
+a member that estimates `weighed` (100% band) joining with 70 of 80 items left takes the job on
+trial, the trial's seconds in the ledger, and, its steps taking 3 s, the trial ends and the job
+goes back, the ledger's record of it holding the rate measured and the choice, the door's status
+giving `weighed` on the coordinator's device predicted against measured, and a line said for it.
+Each result is right bit for bit and counted once each time. Against stand-in members,
 a member is told its steps are recorded once they are written, and a step it says again is
 recorded once, and one run again, in another time, is recorded again.
 These two programs are offered a device of the build's backend, so they run in a build for `flex`,
@@ -780,8 +787,8 @@ sending (2026-11-25, three runs).
 
 ## Not built yet
 
-- Probing two candidates whose bands overlap on the job's own steps: a running job is moved on a
-  member's join, or not, as `mag-mortar` predicts, the gain and the cost in its record.
+- A measured cost standing in place of a stated one in the loop (step 4c): measured costs decide
+  a move's trial alone. The memory a part peaks at, which nothing measures.
 - Giving a device back with its parts' state at a step: parts hold no state between items yet,
   so a part stopped runs again from the first item without a result.
 - The door's own take-back by name of a single device, which SIGTERM cannot say, since it ends
