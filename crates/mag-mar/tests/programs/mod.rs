@@ -1,0 +1,387 @@
+//! What the tests of programs of one's own share: a pool's files in a directory of its own, a
+//! member's program started and read, and the door's command. Each such test runs without
+//! libtest's harness, so that its binary is also a member program carrying units of its own: run
+//! with [`AS_MEMBER`] set, it is `mag_mar::program` with them ([`main`]).
+
+#![allow(dead_code)] // Each test binary uses its own share of these.
+
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mag_by::{Backend, Description, DeviceId, Dtype, Member, Offer, Peer, Start, Tolerance, Trust};
+use mag_mar::issue::Authority;
+use mag_mar::unit::Registry;
+
+/// Set in the environment of a test's binary started as a member's program.
+pub const AS_MEMBER: &str = "MAG_MAR_TEST_PROGRAM";
+
+/// The test binary's `main`: the member program carrying `units` when started as one, and
+/// otherwise each of `tests` that no name given to `cargo test` leaves out.
+pub fn main(units: fn() -> Registry, tests: &[(&str, fn())]) -> ExitCode {
+    if std::env::var_os(AS_MEMBER).is_some() {
+        return mag_mar::program(units());
+    }
+    let filters: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let chosen: Vec<&(&str, fn())> = tests
+        .iter()
+        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+        .collect();
+    println!("\nrunning {} tests", chosen.len());
+    for (name, test) in chosen {
+        test();
+        println!("test {name} ... ok");
+    }
+    println!();
+    ExitCode::SUCCESS
+}
+
+/// The pool's files in a directory of their own, removed when dropped.
+pub struct Files {
+    pub dir: PathBuf,
+    authority: Authority,
+}
+
+impl Files {
+    /// For the test `test` of the binary `binary`.
+    pub fn new(binary: &str, test: &str) -> Files {
+        let dir =
+            std::env::temp_dir().join(format!("mag-mar-{binary}-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Files {
+            dir,
+            authority: Authority::new(1).unwrap(),
+        }
+    }
+
+    pub fn path(&self, name: &str) -> String {
+        self.dir.join(name).to_str().unwrap().into()
+    }
+
+    /// `member`'s start file in the pool `pool`, which `workstation` coordinates and `laptop`
+    /// joins: it listens at `listen`, dials the coordinator at `coordinator` if given, and keeps
+    /// blobs in a state directory of its own. Its path.
+    pub fn start(
+        &self,
+        pool: &Description,
+        member: &str,
+        listen: &str,
+        coordinator: Option<&str>,
+    ) -> PathBuf {
+        let issued = self.authority.issue(member, 1).unwrap();
+        let (cert, key) = (format!("{member}.pem"), format!("{member}.key"));
+        std::fs::write(self.dir.join(&cert), &issued.certificate).unwrap();
+        std::fs::write(self.dir.join(&key), &issued.key).unwrap();
+        std::fs::set_permissions(
+            self.dir.join(&key),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let other = if member == "workstation" {
+            "laptop"
+        } else {
+            "workstation"
+        };
+        let start = Start {
+            member: member.into(),
+            listen: Some(listen.into()),
+            pool: pool.clone(),
+            authority: self.authority.certificate().into(),
+            peers: vec![Peer {
+                member: other.into(),
+                address: coordinator.map(String::from),
+            }],
+            coordinator: "workstation".into(),
+            ledger: self.path("ledger.jsonl"),
+            door: self.path("door.sock"),
+            idle_seconds: 900.0,
+            certificate_file: self.path(&cert),
+            key_file: self.path(&key),
+            state_directory: Some(self.path(&format!("state-{member}"))),
+        };
+        let file = self.dir.join(format!("{member}.json"));
+        std::fs::write(&file, start.to_json()).unwrap();
+        file
+    }
+
+    /// A safetensors file of the one `f32` tensor `name` of `values`, in the directory.
+    pub fn f32_file(&self, file: &str, name: &str, values: &[f32]) -> PathBuf {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let view = safetensors::tensor::TensorView::new(
+            safetensors::Dtype::F32,
+            vec![values.len()],
+            &bytes,
+        )
+        .unwrap();
+        let data = safetensors::serialize([(name, view)], None).unwrap();
+        let path = self.dir.join(file);
+        std::fs::write(&path, data).unwrap();
+        path
+    }
+
+    /// The ledger's entries, after its header.
+    pub fn ledger(&self) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(self.dir.join("ledger.jsonl"))
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The pool `workstation` coordinates and `laptop` joins, one CPU device each, the workstation's
+/// of `workstation_memory` bytes and the laptop's of 1 GiB, every member trusted at `owner`.
+pub fn pool(workstation_memory: u64) -> Description {
+    let member = |name: &str| Member {
+        name: name.into(),
+        trust: Trust::Owner,
+        give_back_seconds: 10.0,
+        units: None,
+    };
+    let offer = |member: &str, memory_bytes: u64| Offer {
+        device: DeviceId {
+            member: member.into(),
+            index: 0,
+        },
+        backend: Backend::Flex,
+        memory_bytes,
+        tolerances: vec![Tolerance::F32],
+        dtypes: vec![Dtype::F32],
+        costs: vec![],
+    };
+    Description {
+        at: 0.0,
+        members: vec![member("workstation"), member("laptop")],
+        offers: vec![
+            offer("workstation", workstation_memory),
+            offer("laptop", 1 << 30),
+        ],
+        jobs: vec![],
+        formats: vec![],
+    }
+}
+
+/// A loopback address whose port no one listened on a moment ago: one a coordinator started again
+/// takes again, so that its members dial it where they dialled it before.
+pub fn free_address() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("127.0.0.1:{}", listener.local_addr().unwrap().port())
+}
+
+/// A member's program, running, its standard error read a line at a time. Killed if dropped
+/// still running.
+pub struct Program {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    pub said: Vec<String>,
+}
+
+impl Program {
+    /// `mag-mar`'s own binary, or, `own`, this test's binary as the program of one's own, each
+    /// with `env` in its environment besides.
+    pub fn start(start: &Path, own: bool, env: &[(&str, &str)]) -> Program {
+        let mut command = if own {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command.env(AS_MEMBER, "1");
+            command
+        } else {
+            Command::new(env!("CARGO_BIN_EXE_mag-mar"))
+        };
+        let mut child = command
+            .envs(env.iter().copied())
+            .env("MAG_START", start)
+            .env("CUBECL_CUDA_TF32", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { return };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        Program {
+            child,
+            lines,
+            said: Vec::new(),
+        }
+    }
+
+    /// Waits for a line that holds `what`, and returns it.
+    pub fn says(&mut self, what: &str) -> String {
+        if let Some(line) = self.said.iter().find(|l| l.contains(what)) {
+            return line.clone();
+        }
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = limit.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    self.said.push(line.clone());
+                    if line.contains(what) {
+                        return line;
+                    }
+                }
+                Err(_) => panic!("no line with `{what}`; it said {:#?}", self.said),
+            }
+        }
+    }
+
+    /// Every line it has said so far, those not yet read among them.
+    pub fn all_said(&mut self) -> &[String] {
+        while let Ok(line) = self.lines.try_recv() {
+            self.said.push(line);
+        }
+        &self.said
+    }
+
+    /// SIGTERM, and its exit status once it ends.
+    pub fn terminate(&mut self) -> ExitStatus {
+        // SAFETY: kill(2) on the child this test started and has not waited for.
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
+            0
+        );
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < limit, "still running: {:#?}", self.said);
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// SIGKILL: no notice, nothing more written.
+    pub fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The door's command, `mag-mar door ARGS`: its exit status, what it said on standard error,
+/// and its answer, on standard output.
+pub fn door(start: &Path, args: &[&str]) -> (Option<i32>, String, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_mag-mar"))
+        .arg("door")
+        .args(args)
+        .env("MAG_START", start)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        String::from_utf8(out.stderr).unwrap(),
+        String::from_utf8(out.stdout).unwrap(),
+    )
+}
+
+pub fn path(p: &Path) -> String {
+    p.to_str().unwrap().to_string()
+}
+
+/// The graph of the job `job`: `split`, a part of the unit `unit` and `sum`, over the input
+/// `numbers` of `elements` `f32`s an item, the part named as its unit is. Written in the
+/// directory; its path.
+pub fn graph(files: &Files, job: &str, unit: &str, elements: usize) -> PathBuf {
+    let part = |name: &str| {
+        serde_json::json!({
+            "name": name,
+            "unit": { "name": name, "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 1 << 20,
+            "weights": [],
+            "tolerance": "f32"
+        })
+    };
+    let edge = |from: &str, to: &str| serde_json::json!({ "from": from, "to": to, "dtype": "f32", "bytes": elements * 4 });
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": job, "priority": 1 },
+        "inputs": [{ "name": "numbers", "bytes": elements * 4, "keep": "site" }],
+        "parts": [part("split"), part(unit), part("sum")],
+        "chains": [],
+        "edges": [
+            edge("numbers", "split"),
+            edge("split", unit),
+            edge(unit, "sum"),
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    let file = files.dir.join(format!("{job}.json"));
+    std::fs::write(&file, text).unwrap();
+    file
+}
+
+/// Submits `graph` at the door of `start`, with `items`, each a list of numbers, as its input's
+/// items: as [`door`] answers.
+pub fn submit(
+    files: &Files,
+    start: &Path,
+    graph: &Path,
+    items: &[Vec<f32>],
+) -> (Option<i32>, String, String) {
+    let mut args = vec!["submit".to_string(), path(graph)];
+    for (i, values) in items.iter().enumerate() {
+        let stem = graph.file_stem().unwrap().to_str().unwrap();
+        let file = files.f32_file(&format!("{stem}-item{i}"), "item", values);
+        args.extend(["--item".into(), "numbers".into(), path(&file)]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    door(start, &args)
+}
+
+/// Waits for `job` to be done, writes its results out at the door of `start`, and returns each
+/// item's sum, in item order.
+pub fn results(files: &Files, start: &Path, job: &str, items: usize) -> Vec<f32> {
+    let dir = files.dir.join(format!("results-{job}"));
+    let limit = Instant::now() + Duration::from_secs(120);
+    loop {
+        let (code, said, _) = door(start, &["result", job, &path(&dir)]);
+        if code == Some(0) {
+            break;
+        }
+        assert!(matches!(code, Some(4) | Some(5)), "{said}");
+        assert!(Instant::now() < limit, "not done after two minutes: {said}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    (0..items)
+        .map(|i| {
+            let file = std::fs::read(dir.join(format!("sum-{i}.safetensors"))).unwrap();
+            let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
+            let sum = tensors.tensor("sum").unwrap();
+            f32::from_le_bytes(sum.data().try_into().unwrap())
+        })
+        .collect()
+}

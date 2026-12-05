@@ -75,8 +75,12 @@ required-features = ["issue"]
 name = "loopback"
 required-features = ["issue"]
 
-# Without libtest's harness, so that the test's binary is also the program of one's own it starts
-# as a member, with the units of the example `own_units`.
+# Without libtest's harness, so that each test's binary is also the program of one's own it
+# starts as a member, with units of its own (`tests/programs`).
 [[test]]
 name = "own_units"
+harness = false
+
+[[test]]
+name = "restart"
 harness = false
