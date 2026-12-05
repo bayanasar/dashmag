@@ -512,6 +512,63 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             "{bad}"
         );
     }
+    // A copy's pull of a batch of items, and the coordinator's answer, the items as runs.
+    let device = json!({ "member": "laptop", "index": 1 });
+    round_trip(
+        &Control::Pull {
+            job: "tally".into(),
+            submission: 4,
+            arrangement: 9,
+            part: "total".into(),
+            device: mag_by::DeviceId {
+                member: "laptop".into(),
+                index: 1,
+            },
+        },
+        json!({ "pull": {
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device
+        } }),
+    );
+    round_trip(
+        &Control::Given {
+            job: "tally".into(),
+            submission: 4,
+            arrangement: 9,
+            part: "total".into(),
+            device: mag_by::DeviceId {
+                member: "laptop".into(),
+                index: 1,
+            },
+            items: vec![[0, 3], [5, 6]],
+        },
+        json!({ "given": {
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
+            "items": [[0, 3], [5, 6]]
+        } }),
+    );
+    for bad in [
+        json!({ "pull": { "job": "tally", "submission": 4, "arrangement": 9, "part": "total" } }),
+        json!({ "pull": {
+            "job": "tally", "submission": 4, "arrangement": -1, "part": "total", "device": device
+        } }),
+        json!({ "given": {
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device
+        } }),
+        json!({ "given": {
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
+            "items": [[0, 3, 4]]
+        } }),
+        json!({ "given": {
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
+            "items": [3], "more": 1
+        } }),
+        json!("pull"),
+    ] {
+        assert!(
+            serde_json::from_value::<Control>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
     // A part that failed: on an item, or before it began one.
     round_trip(
         &Control::Failed {

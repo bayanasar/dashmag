@@ -80,6 +80,7 @@ pub mod issue;
 pub mod member;
 mod outbox;
 pub mod placed;
+mod queue;
 pub mod store;
 mod tensors;
 mod tls;

@@ -72,8 +72,9 @@ pub struct Tensor {
 
 /// The words on a member's control channel to the coordinator ([`CONTROL`]): the member's,
 /// [`Control::Join`], [`Control::Leave`], [`Control::GaveBack`], [`Control::Stepped`] and
-/// [`Control::Failed`], and the coordinator's, [`Control::Joined`], [`Control::Placed`],
-/// [`Control::GiveBack`] and [`Control::Recorded`]. Each end takes only the other's.
+/// [`Control::Failed`] and [`Control::Pull`], and the coordinator's, [`Control::Joined`],
+/// [`Control::Placed`], [`Control::GiveBack`], [`Control::Recorded`] and [`Control::Given`]. Each
+/// end takes only the other's.
 ///
 /// When its lease begins, a member dials the coordinator and joins; the host tells the
 /// coordinator nothing. The coordinator says [`Control::Joined`] once the join is in its ledger;
@@ -178,6 +179,33 @@ pub enum Control {
     /// been told so of, and each it could not say, and says them when it joins again; the
     /// coordinator records a step said again, the same word, once.
     Recorded { steps: u64 },
+    /// The member's word, from the runner of one copy of a part whose copies share the job's
+    /// items, the copy on `device`: give it a batch of the items of `job`'s `submission` that
+    /// `part` has no result of, under the arrangement `arrangement`. A part's copies share the
+    /// items only if every edge into it is from an input of the job and every edge out of it is
+    /// a result ([`Work`]). The coordinator answers with [`Control::Given`], or holds the pull
+    /// while it has nothing to give, and drops it once the job ends or its arrangement is another;
+    /// a pull under an arrangement not the job's now it drops at once. A runner whose pull was
+    /// said on a channel that ended pulls again once it is told it joined again.
+    Pull {
+        job: String,
+        submission: u64,
+        arrangement: u64,
+        part: String,
+        device: DeviceId,
+    },
+    /// The coordinator's answer to a [`Control::Pull`]: the copy on `device` runs `items`, as
+    /// runs `[first, end)` like [`WorkTold::pending`], each in increasing order, and sends each
+    /// result to the coordinator. An item may be given to two copies at the end of the job's
+    /// items; the first result is counted, once.
+    Given {
+        job: String,
+        submission: u64,
+        arrangement: u64,
+        part: String,
+        device: DeviceId,
+        items: Vec<[u64; 2]>,
+    },
     /// The member's word: a part placed on it failed, on the item `item` if it had begun one,
     /// and runs no more of the job's `submission`: its unit could not be made, refused a step, or
     /// made outputs its edges do not carry, or an item could not be read. `reason` says which, in
@@ -218,11 +246,13 @@ pub const DROP_AT_ONCE: usize = 10_000;
 ///
 /// A step is one item: item `i` of each input, through each part in the order of its edges, to
 /// the job's results for item `i`. Each part runs on the member holding it, on its first device
-/// if it has copies, and works through `pending` in order; what an edge carries goes to the
-/// member holding the part it enters, on the job's channel ([`Tensor`], its `step` the item),
-/// or within the member if that is itself, and a result to the coordinator. `pending` is the
-/// items with a result still missing, when the job's arrangement last changed: a part placed
-/// again runs those again, and a result is counted once, by job, part and item.
+/// if it has copies, and works through `pending` in order, but a part placed as copies whose
+/// every edge in is from an input and every edge out is a result: its copies share the items,
+/// each pulling batches of them from the coordinator ([`Control::Pull`]). What an edge carries
+/// goes to the member holding the part it enters, on the job's channel ([`Tensor`], its `step`
+/// the item), or within the member if that is itself, and a result to the coordinator. `pending`
+/// is the items with a result still missing, when the job's arrangement last changed: a part
+/// placed again runs those again, and a result is counted once, by job, part and item.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",

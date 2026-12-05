@@ -428,7 +428,7 @@ fn verdict(
         return Verdict::Drop(format!("item {step} is no longer pending"));
     }
     let from = &held.tensor.from;
-    if placed.runs(job, from) != Some(me) {
+    if !placed.makes(job, from, me) {
         return Verdict::Drop(format!("the part `{from}` no longer runs here"));
     }
     match placed.goes_to(coordinator, job, held.edge) {

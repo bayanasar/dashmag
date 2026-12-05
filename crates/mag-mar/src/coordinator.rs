@@ -90,7 +90,12 @@
 //!    writes as a `mag_by::Change::Step`. Those two are written and synced together once no event
 //!    waits, the results' blobs synced first, rather than each on its own; then it tells each
 //!    member how many of the steps it said on its channel are written
-//!    (`mag_by::Control::Recorded`), and records a step said again once. A job with every
+//!    (`mag_by::Control::Recorded`), and records a step said again once. A part whose copies
+//!    share the items ([`crate::placed::shares`]) has a queue of them here (the `queue` module):
+//!    each copy's pull (`mag_by::Control::Pull`) is answered with a batch
+//!    (`mag_by::Control::Given`) on the channel it came on, or, for a copy on its own devices, to
+//!    its runner; the queue is made again when the job's arrangement changes and when a
+//!    coordinator takes up the ledger, and nothing of it is written. A job with every
 //!    result of every item is done, and ends by itself (`mag_by::Change::Done`); one a member says
 //!    a part of failed (`mag_by::Control::Failed`) ends as failed (`mag_by::Change::Failed`), with
 //!    why, its results so far kept and none written at the door. A coordinator
@@ -115,7 +120,7 @@
 //! Not built yet: a member cut off from the coordinator for its grace stopping its parts, so that
 //! the pool placing them again at the grace's end never has a part live in two places.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -128,12 +133,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mag_by::{
     Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
     DoorRequest, Dtype, Failure, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer,
-    Progress, Record, ResultFile, TakeBack, Trust, Work,
+    Place, Progress, Record, ResultFile, TakeBack, Trust, Work,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
 use crate::member::{Ended, MemberError, Notice, give_back_by, say};
 use crate::placed::{Arrived, Deliver, Placed};
+use crate::queue::{On, Queue, STEPS_MEANT};
 use crate::store::{Store, hash_file};
 use crate::unit::Registry;
 use crate::work::{Context, Runners};
@@ -899,6 +905,66 @@ fn tell(
     }
 }
 
+/// Says each answer to a pull the keeper holds ([`Keeper::answers`]), a [`Control::Given`], on
+/// the control channel it goes on, or hands it to the runner of a copy on the coordinator's own
+/// devices (`On` none). One that cannot be said is taken back ([`Keeper::unsent`]), and what that
+/// frees is given to the pulls held.
+fn give(
+    members: &mut BTreeMap<u64, Attached>,
+    mut runners: Option<&mut Runners>,
+    keeper: &mut Keeper,
+) {
+    loop {
+        let answers = std::mem::take(&mut keeper.answers);
+        if answers.is_empty() {
+            return;
+        }
+        for (on, word) in answers {
+            give_one(members, runners.as_deref_mut(), keeper, on, word);
+        }
+    }
+}
+
+/// Says one answer to a pull, as [`give`] does.
+fn give_one(
+    members: &mut BTreeMap<u64, Attached>,
+    mut runners: Option<&mut Runners>,
+    keeper: &mut Keeper,
+    on: On,
+    word: Control,
+) {
+    {
+        let said = match (on, &word) {
+            (
+                None,
+                Control::Given {
+                    job,
+                    submission,
+                    arrangement,
+                    part,
+                    device,
+                    items,
+                },
+            ) => match runners.as_mut() {
+                Some(runners) => {
+                    let items = items.iter().flat_map(|&[first, end]| first..end).collect();
+                    runners.given((job, *submission, *arrangement), part, device, items);
+                    true
+                }
+                None => false,
+            },
+            (Some(id), _) => members
+                .get_mut(&id)
+                .and_then(|m| m.sending.as_mut())
+                .is_some_and(|s| s.send_word(&word).is_ok()),
+            (None, _) => false,
+        };
+        if !said {
+            keeper.unsent(&word);
+        }
+    }
+}
+
 /// The members a member shares its jobs with, as said.
 pub(crate) fn sharing(placed: &Placed) -> String {
     if placed.peers.is_empty() {
@@ -1004,6 +1070,9 @@ struct Keeper {
     /// did. Each is taken as kept at `owner` when a submission names it; a blob read in since is
     /// not.
     levels_lost: BTreeSet<String>,
+    /// The answers to copies' pulls not yet said, each with the channel it goes on: said, or
+    /// handed to its runner, after each event ([`give`]).
+    answers: Vec<(On, Control)>,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -1022,6 +1091,12 @@ struct Run {
     /// Each step recorded, by its part, item, member and the bits of its seconds: one said again,
     /// the same word, as a member says again what it was not told is recorded, is recorded once.
     recorded: BTreeSet<(String, u64, String, u64)>,
+    /// The seconds of the last [`STEPS_MEANT`] steps of each part by each member: a copy's step
+    /// time, which sizes the batches it is given ([`crate::queue::batch`]).
+    recent: BTreeMap<(String, String), VecDeque<f64>>,
+    /// The queue of the items of each part whose copies share them, by the part, made when its
+    /// pending items are ([`crate::queue`]).
+    queues: BTreeMap<String, Queue>,
     /// Why it ended before its results were all in: a part failed.
     failed: Option<Failure>,
 }
@@ -1552,6 +1627,7 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                     *total += seconds;
                     run.recorded
                         .insert((part.clone(), *item, member.clone(), seconds.to_bits()));
+                    run.timed(part, member, *seconds);
                 }
             }
             Change::Result {
@@ -1593,6 +1669,28 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
         }
     }
     (runs, done)
+}
+
+impl Run {
+    /// A step of `part` by `member` took `seconds`: kept among the last [`STEPS_MEANT`].
+    fn timed(&mut self, part: &str, member: &str, seconds: f64) {
+        let recent = self.recent.entry((part.into(), member.into())).or_default();
+        if recent.len() == STEPS_MEANT {
+            recent.pop_front();
+        }
+        recent.push_back(seconds);
+    }
+}
+
+/// The mean of the last [`STEPS_MEANT`] steps of `part` by `member` in `recent`
+/// ([`Run::recent`]): its copies' step time. `None` before its first.
+fn step_time(
+    recent: &BTreeMap<(String, String), VecDeque<f64>>,
+    part: &str,
+    member: &str,
+) -> Option<f64> {
+    let recent = recent.get(&(part.to_string(), member.to_string()))?;
+    (!recent.is_empty()).then(|| recent.iter().sum::<f64>() / recent.len() as f64)
 }
 
 impl Keeper {
@@ -1684,7 +1782,148 @@ impl Keeper {
                         .any(|r| !run.results.contains_key(&(r.clone(), i)))
                 })
                 .collect();
+            // Each part whose copies share the items: a queue of those it has no result of. The
+            // pulls held under the arrangement before are dropped with its queue.
+            run.queues = graph
+                .parts
+                .iter()
+                .enumerate()
+                .filter_map(|(p, part)| {
+                    let place = held.arrangement.places.get(p)?;
+                    let Place::Copies(copies) = place else {
+                        return None;
+                    };
+                    if !crate::placed::shares(graph, p, place) {
+                        return None;
+                    }
+                    let items = (0..item_count(data))
+                        .filter(|&i| !run.results.contains_key(&(part.name.clone(), i)));
+                    Some((part.name.clone(), Queue::new(copies.clone(), items)))
+                })
+                .collect();
         }
+    }
+
+    /// Takes the pull `word` of `who`, said on the control channel `on` ([`Control::Pull`]): the
+    /// batch given it, and any pull held that what came free as it pulled answers, wait in
+    /// `answers` to be said. Nothing for a pull held, nor for one that is void: of a job not
+    /// running here, of another submission or arrangement than the job's now, of a part whose
+    /// copies do not share its items, or of a copy not placed, or not on `who`'s devices.
+    fn pull(&mut self, who: &str, on: On, word: Control) {
+        let Control::Pull {
+            job,
+            submission,
+            arrangement,
+            part,
+            device,
+        } = word
+        else {
+            return;
+        };
+        let void = |why: &str| {
+            say(
+                &self.name,
+                format_args!(
+                    "drops the pull of `{part}` of `{job}` on {device} under the arrangement \
+                     {arrangement}: {why}"
+                ),
+            );
+        };
+        if device.member != who {
+            return void(&format!("said by `{who}`, which does not hold the device"));
+        }
+        if self.submissions.get(&job) != Some(&submission) {
+            return void("not the job's submission now");
+        }
+        let Some(run) = self.runs.get_mut(&job) else {
+            return void("the job does not run here");
+        };
+        if run.arranged != Some(arrangement) {
+            return void("not the job's arrangement now");
+        }
+        let step = step_time(&run.recent, &part, who);
+        let Some(queue) = run.queues.get_mut(&part).filter(|q| q.has(&device)) else {
+            return void("no copy of a part sharing the job's items is placed there");
+        };
+        let mut given = Vec::new();
+        match queue.pull(&device, on, step) {
+            Some(items) => given.push((device, on, items)),
+            None => say(
+                &self.name,
+                format_args!(
+                    "holds the pull of `{part}` of `{job}` on {device}: nothing to give it yet"
+                ),
+            ),
+        }
+        self.answer_held(&job, &part, given);
+    }
+
+    /// Answers each pull held of `job`'s `part` that its queue now has something for, after
+    /// `given`, each copy's batch already given: each a [`Control::Given`] in `answers`, said.
+    fn answer_held(&mut self, job: &str, part: &str, mut given: Vec<(DeviceId, On, Vec<u64>)>) {
+        let submission = self.submissions.get(job).copied().unwrap_or_default();
+        let Some(run) = self.runs.get_mut(job) else {
+            return;
+        };
+        let arrangement = run.arranged.unwrap_or_default();
+        let Some(queue) = run.queues.get_mut(part) else {
+            return;
+        };
+        let recent = &run.recent;
+        given.extend(queue.answer_held(|d| step_time(recent, part, &d.member)));
+        let (free, out) = queue.counts();
+        for (device, on, items) in given {
+            say(
+                &self.name,
+                format_args!(
+                    "gives `{part}` of `{job}` on {device} {} items, from {}: {free} free, {out} \
+                     out",
+                    items.len(),
+                    items[0]
+                ),
+            );
+            self.answers.push((
+                on,
+                Control::Given {
+                    job: job.into(),
+                    submission,
+                    arrangement,
+                    part: part.into(),
+                    device,
+                    items: crate::placed::runs(&items),
+                },
+            ));
+        }
+    }
+
+    /// The [`Control::Given`] `word` could not be said: its items may not have reached its copy,
+    /// and come free if no other copy holds them. Pulls held that they come free for are
+    /// answered.
+    fn unsent(&mut self, word: &Control) {
+        let Control::Given {
+            job,
+            arrangement,
+            part,
+            device,
+            items,
+            ..
+        } = word
+        else {
+            return;
+        };
+        let Some(run) = self
+            .runs
+            .get_mut(job)
+            .filter(|r| r.arranged == Some(*arrangement))
+        else {
+            return;
+        };
+        let Some(queue) = run.queues.get_mut(part) else {
+            return;
+        };
+        let items: Vec<u64> = items.iter().flat_map(|&[first, end]| first..end).collect();
+        queue.unsent(device, &items);
+        self.answer_held(job, part, Vec::new());
     }
 
     /// How far each job with data has run, and each done, in order of name within each.
@@ -1820,6 +2059,7 @@ impl Keeper {
         let (count, total) = run.steps.entry(part.into()).or_default();
         *count += 1;
         *total += seconds;
+        run.timed(part, who, seconds);
         self.note(vec![Change::Step {
             job: job.into(),
             part: part.into(),
@@ -1946,9 +2186,9 @@ impl Keeper {
             );
             return Ok(());
         }
-        // Only the member the part runs on now may end the job: one it was taken from may still
+        // Only a member the part runs on now may end the job: one it was taken from may still
         // finish a step there, and its word is of a placing that is gone.
-        if self.runs_part(job, &part).as_deref() != Some(who) {
+        if !self.makes(job, &part, who) {
             say(
                 &self.name,
                 format_args!(
@@ -2009,15 +2249,30 @@ impl Keeper {
         Ok(())
     }
 
-    /// The member the part `part` of `job` runs on now, as the pool places it: the member of its
-    /// device, or of its first copy's, which works through the items. `None` while it waits, or if
-    /// the job has no such part here.
-    fn runs_part(&self, job: &str, part: &str) -> Option<String> {
-        let graph = self.data.get(job)?.graph.as_ref()?;
-        let index = graph.parts.iter().position(|p| p.name == part)?;
+    /// Whether the part `part` of `job` runs on `member` now, as the pool places it: on its
+    /// device, or its first copy's, which works through the items; or, if its copies share the
+    /// items ([`crate::placed::shares`]), on any of them.
+    fn makes(&self, job: &str, part: &str, member: &str) -> bool {
+        let Some(graph) = self.data.get(job).and_then(|d| d.graph.as_ref()) else {
+            return false;
+        };
+        let Some(index) = graph.parts.iter().position(|p| p.name == part) else {
+            return false;
+        };
         let described = self.pool.describe();
-        let held = described.jobs.iter().find(|h| h.arrangement.job == job)?;
-        crate::placed::runs_on(held.arrangement.places.get(index)?).map(str::to_string)
+        let Some(place) = described
+            .jobs
+            .iter()
+            .find(|h| h.arrangement.job == job)
+            .and_then(|h| h.arrangement.places.get(index))
+        else {
+            return false;
+        };
+        if crate::placed::shares(graph, index, place) {
+            crate::placed::devices(place).any(|d| d.member == member)
+        } else {
+            crate::placed::runs_on(place) == Some(member)
+        }
     }
 
     /// Takes a result a member sent, or that a part on the coordinator's own devices made: kept
@@ -2099,6 +2354,7 @@ impl Keeper {
             raise(&mut self.levels, &hash, keep);
         }
         let run = self.runs.get_mut(&job).expect("found above");
+        let shared = run.queues.get_mut(&from).map(|queue| queue.result(item));
         run.results.insert(
             (from.clone(), item),
             Kept {
@@ -2116,9 +2372,14 @@ impl Keeper {
                  of {wanted}"
             ),
         );
+        // A copy that held it may be idle now, its pull held.
+        if shared.is_some() {
+            self.answer_held(&job, &from, Vec::new());
+        }
         if have < wanted {
             return Ok(());
         }
+        let run = self.runs.get(&job).expect("found above");
         let steps = run
             .steps
             .iter()
@@ -2509,6 +2770,7 @@ pub(crate) fn run(
         submissions: BTreeMap::new(),
         levels: BTreeMap::new(),
         levels_lost: BTreeSet::new(),
+        answers: Vec::new(),
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
@@ -2803,7 +3065,7 @@ pub(crate) fn run(
                 | Event::Stepped(_)
                 | Event::Result(_)
                 | Event::Said {
-                    word: Control::Stepped { .. },
+                    word: Control::Stepped { .. } | Control::Pull { .. },
                     ..
                 }
         );
@@ -3205,7 +3467,19 @@ pub(crate) fn run(
                 seconds,
             }) => keeper.stepped(&name, &job, &part, item, seconds)?,
             Event::Stepped(word @ Control::Failed { .. }) => keeper.failed(&name, word)?,
+            // A pull by a copy on its own devices, answered to its runner directly.
+            Event::Stepped(word @ Control::Pull { .. }) => keeper.pull(&name, None, word),
             Event::Stepped(_) => {}
+            Event::Said {
+                id,
+                word: word @ Control::Pull { .. },
+            } => match members.get(&id).filter(|m| m.joined.is_some()) {
+                Some(m) => {
+                    let who = m.peer.member.clone();
+                    keeper.pull(&who, Some(id), word);
+                }
+                None => say(&name, "a pull said on a channel not joined: not taken"),
+            },
             Event::Said {
                 id,
                 word: Control::Dropped { blobs },
@@ -3238,7 +3512,8 @@ pub(crate) fn run(
                     | Control::Joined
                     | Control::Placed { .. }
                     | Control::Drop { .. }
-                    | Control::Recorded { .. }),
+                    | Control::Recorded { .. }
+                    | Control::Given { .. }),
             } => {
                 let who = members.get(&id).map(|m| m.peer.member.clone());
                 say(
@@ -3279,6 +3554,8 @@ pub(crate) fn run(
                 away.insert(who, by);
             }
         }
+        // The answers to the copies' pulls this event made, or a result it took.
+        give(&mut members, runners.as_mut(), &mut keeper);
         quiet = routine && keeper.finished == finished;
     }
 }
@@ -3647,6 +3924,7 @@ mod tests {
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
         };
         let submit = |keeper: &mut Keeper| {
             let request = DoorRequest::Submit {
@@ -3878,6 +4156,7 @@ mod tests {
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3920,6 +4199,7 @@ mod tests {
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -3985,6 +4265,7 @@ mod tests {
             submissions: BTreeMap::new(),
             levels: BTreeMap::from([(owner.clone(), Trust::Owner), (site.clone(), Trust::Site)]),
             levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
         };
         assert_eq!(
             keeper.drops("lab"),
@@ -4065,6 +4346,7 @@ mod tests {
             submissions: BTreeMap::new(),
             levels: BTreeMap::from([(item.clone(), Trust::Owner), (other.clone(), Trust::Owner)]),
             levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
         };
         let submit = Change::Submit {
             graph: g.clone(),
@@ -4118,6 +4400,7 @@ mod tests {
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4125,9 +4408,8 @@ mod tests {
             items: vec![],
         };
         assert!(keeper.take(submit).unwrap().is_ok());
-        assert_eq!(
-            keeper.runs_part("tally", "split"),
-            None,
+        assert!(
+            !keeper.makes("tally", "split", "laptop"),
             "no data, no graph"
         );
         keeper.data.insert(
@@ -4137,10 +4419,8 @@ mod tests {
                 ..Data::default()
             },
         );
-        assert_eq!(
-            keeper.runs_part("tally", "split").as_deref(),
-            Some("laptop")
-        );
+        assert!(keeper.makes("tally", "split", "laptop"));
+        assert!(!keeper.makes("tally", "split", "server"));
         // Item 1's result is in.
         keeper.runs.insert(
             "tally".into(),
@@ -4223,6 +4503,7 @@ mod tests {
             submissions: BTreeMap::new(),
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),

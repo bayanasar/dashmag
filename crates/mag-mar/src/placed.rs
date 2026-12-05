@@ -33,8 +33,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mag_by::{
-    Announced, Arrangement, Blob, CONTROL, Control, Description, DeviceId, Edge, Fetch, Holding,
-    ItemsHeld, Place, Refused, Taken, Tensor, Trust, Work, WorkTold,
+    Announced, Arrangement, Blob, CONTROL, Control, Description, DeviceId, Edge, Fetch, Graph,
+    Holding, ItemsHeld, Place, Refused, Taken, Tensor, Trust, Work, WorkTold,
 };
 
 use crate::member::say;
@@ -397,12 +397,38 @@ impl Placed {
         self.jobs.iter().find(|a| a.job == job)
     }
 
-    /// The member that runs the part `part` of `job`: the member of its device, or of its first
-    /// copy's; `None` while it waits, or if no such part is placed here.
+    /// The member that runs the part `part` of `job` through every item: the member of its
+    /// device, or of its first copy's; `None` while it waits, if its copies share the items
+    /// ([`shares`]), or if no such part is placed here.
     pub fn runs(&self, job: &str, part: &str) -> Option<&str> {
         let work = self.work(job)?;
         let index = work.graph.parts.iter().position(|p| p.name == part)?;
-        runs_on(self.arrangement(job)?.places.get(index)?)
+        let place = self.arrangement(job)?.places.get(index)?;
+        if shares(&work.graph, index, place) {
+            return None;
+        }
+        runs_on(place)
+    }
+
+    /// The copies of the part `part` of `job`, if they share the job's items ([`shares`]): the
+    /// devices each pulls batches of the items on.
+    pub fn copies(&self, job: &str, part: &str) -> Option<&[DeviceId]> {
+        let work = self.work(job)?;
+        let index = work.graph.parts.iter().position(|p| p.name == part)?;
+        let place = self.arrangement(job)?.places.get(index)?;
+        match place {
+            Place::Copies(devices) if shares(&work.graph, index, place) => Some(devices),
+            _ => None,
+        }
+    }
+
+    /// Whether `member` makes what the part `part` of `job` makes: it runs the part
+    /// ([`Placed::runs`]), or holds one of its copies that share the items.
+    pub fn makes(&self, job: &str, part: &str, member: &str) -> bool {
+        self.runs(job, part) == Some(member)
+            || self
+                .copies(job, part)
+                .is_some_and(|copies| copies.iter().any(|d| d.member == member))
     }
 
     /// Where `me`, running a part of `job`, sends what the edge `edge` carries: to the member
@@ -492,7 +518,7 @@ impl Placed {
                 tensor.from
             )));
         }
-        if self.runs(job, &tensor.from) != Some(peer) {
+        if !self.makes(job, &tensor.from, peer) {
             return Err(NotReceived::until_told(format!(
                 "`{peer}` does not run the part `{}`",
                 tensor.from
@@ -574,13 +600,30 @@ fn holders(arrangement: &Arrangement) -> impl Iterator<Item = &str> {
 }
 
 /// The member that runs a part placed at `place`: its device's, or its first copy's; `None`
-/// while it waits. One copy works through the items; copies sharing them are not built.
+/// while it waits. Whether its copies share the items instead is [`shares`]'.
 pub(crate) fn runs_on(place: &Place) -> Option<&str> {
     match place {
         Place::Waiting => None,
         Place::On(device) => Some(&device.member),
         Place::Copies(devices) => devices.first().map(|d| d.member.as_str()),
     }
+}
+
+/// Whether the copies of the part of index `part` in `graph`, placed at `place`, share the job's
+/// items: it is placed as copies, every edge into it is from an input of the job, and every edge
+/// out of it is a result. The runner of each copy then pulls batches of the items from the
+/// coordinator (the `work` module). A part placed as copies with an edge from or to another part
+/// runs on its first copy alone, through every item, as one placed on a device does.
+pub fn shares(graph: &Graph, part: usize, place: &Place) -> bool {
+    let Some(name) = graph.parts.get(part).map(|p| p.name.as_str()) else {
+        return false;
+    };
+    let is_input = |from: &str| graph.inputs.iter().any(|i| i.name == from);
+    matches!(place, Place::Copies(_))
+        && graph.edges.iter().all(|e| {
+            (e.to.as_deref() != Some(name) || is_input(&e.from))
+                && (e.from != name || e.to.is_none())
+        })
 }
 
 /// A part's name, or a result's, for what is said.
@@ -1264,7 +1307,7 @@ pub(crate) fn serve(
 }
 
 /// `items` as runs of items one after another, each `[first, end)`, in their order.
-fn runs(items: &[u64]) -> Vec<[u64; 2]> {
+pub(crate) fn runs(items: &[u64]) -> Vec<[u64; 2]> {
     let mut runs: Vec<[u64; 2]> = Vec::new();
     for &item in items {
         match runs.last_mut() {
@@ -1542,6 +1585,55 @@ mod tests {
             }],
             pending: vec![0, 1, 2],
         }
+    }
+
+    #[test]
+    fn copies_share_the_items_only_of_a_part_that_reads_inputs_and_makes_results() {
+        let mut tally = work();
+        let copies = Place::Copies(vec![device("laptop", 0), device("server", 1)]);
+        let graph = |edges: serde_json::Value| -> Graph {
+            let mut g = serde_json::to_value(&tally.graph).unwrap();
+            g["edges"] = edges;
+            serde_json::from_value(g).unwrap()
+        };
+        // `total` reads what `halves` makes: its copies do not share the items, nor do `halves`'
+        // copies, whose edge goes to `total`.
+        assert!(!shares(&tally.graph, 1, &copies));
+        assert!(!shares(&tally.graph, 0, &copies));
+        // Each part reads the input and makes a result: as copies, each shares the items; on one
+        // device, or waiting, neither does.
+        let alone = graph(serde_json::json!([
+            { "from": "numbers", "to": "halves", "dtype": "f32", "bytes": 16 },
+            { "from": "numbers", "to": "total", "dtype": "f32", "bytes": 16 },
+            { "from": "halves", "dtype": "f32", "bytes": 16 },
+            { "from": "total", "dtype": "f32", "bytes": 4 }
+        ]));
+        assert!(shares(&alone, 0, &copies) && shares(&alone, 1, &copies));
+        assert!(!shares(&alone, 1, &Place::On(device("laptop", 0))));
+        assert!(!shares(&alone, 1, &Place::Waiting));
+        assert!(!shares(&alone, 2, &copies));
+        // Placed so, no member runs `total` through every item: each copy's member makes it.
+        tally.graph = alone;
+        let placed = Placed {
+            jobs: vec![Arrangement {
+                job: "tally".into(),
+                places: vec![Place::On(device("laptop", 0)), copies.clone()],
+            }],
+            work: vec![tally],
+            ..Placed::default()
+        };
+        assert_eq!(placed.runs("tally", "halves"), Some("laptop"));
+        assert_eq!(placed.runs("tally", "total"), None);
+        assert_eq!(
+            placed.copies("tally", "total"),
+            Some(&[device("laptop", 0), device("server", 1)][..])
+        );
+        assert_eq!(placed.copies("tally", "halves"), None);
+        assert!(
+            placed.makes("tally", "total", "server") && placed.makes("tally", "total", "laptop")
+        );
+        assert!(!placed.makes("tally", "halves", "server"));
+        assert!(!placed.makes("tally", "total", "phone"));
     }
 
     /// What is placed on `member` with `tally` of `n` items, `halves` on the laptop reading them

@@ -42,7 +42,9 @@
 //!    keeping each until the coordinator says it is recorded (`mag_by::Control::Recorded`): those
 //!    it could not say, or was not told are recorded, it says again when it joins again.
 //!    When what it is told of a job changes, its parts there stop at their step boundary and run
-//!    again on the items pending then.
+//!    again on the items pending then. The runner of a copy of a part whose copies share the
+//!    items pulls batches of them instead (`mag_by::Control::Pull`, `mag_by::Control::Given`); a
+//!    pull not answered on a channel that ended it makes again after the next join.
 //! 8. On notice, SIGTERM from the host ([`Notice`]), it stops its parts at their step boundary,
 //!    says `mag_by::Control::Leave`, closes its
 //!    way of the control channel, and waits for the coordinator to close the other way, the sign
@@ -784,6 +786,8 @@ pub fn run(
                 }
                 while let Ok(event) = events.try_recv() {
                     match event {
+                        // Leaving, it takes no more items.
+                        Event::Stepped(Control::Pull { .. }) => {}
                         Event::Stepped(word) => {
                             if let Some(Err(e)) = control.as_mut().map(|s| s.send_word(&word)) {
                                 say(
@@ -839,6 +843,11 @@ pub fn run(
                     ),
                 );
                 say_failures = !failures.is_empty();
+                // A copy's pull said on the channel that ended, or on none, is said again on this
+                // one.
+                if let Some(runners) = runners.as_mut() {
+                    runners.joined();
+                }
                 let kept = steps.unsaid.len();
                 if let Some(sending) = control.as_mut()
                     && kept > 0
@@ -856,6 +865,22 @@ pub fn run(
                 }
             }
             Event::Heard(Control::Recorded { steps: n }) => steps.recorded(n),
+            Event::Heard(Control::Given {
+                job,
+                submission,
+                arrangement,
+                part,
+                device,
+                items,
+            }) => {
+                let items: Vec<u64> = items.iter().flat_map(|&[first, end]| first..end).collect();
+                match runners.as_mut() {
+                    Some(runners) => {
+                        runners.given((&job, submission, arrangement), &part, &device, items)
+                    }
+                    None => say(&name, "is given items, and runs no part"),
+                }
+            }
             Event::Heard(Control::GiveBack {
                 device,
                 deadline_seconds,
@@ -998,7 +1023,7 @@ pub fn run(
                         && now.arrangement(job).is_some_and(|a| a.places == *places)
                         && item
                             .is_none_or(|i| now.work(job).is_some_and(|w| w.pending.contains(&i)))
-                        && now.runs(job, part) == Some(name.as_str())
+                        && now.makes(job, part, &name)
                     {
                         failures.push((word.clone(), placing(&now, job)));
                     } else {
@@ -1013,6 +1038,20 @@ pub fn run(
                         );
                         continue;
                     }
+                }
+                // A pull not said now is made again by its runner once the member joins again.
+                if matches!(word, Control::Pull { .. }) {
+                    if let Some(Err(e)) = control
+                        .as_mut()
+                        .filter(|_| joined)
+                        .map(|s| s.send_word(&word))
+                    {
+                        say(
+                            &name,
+                            format_args!("a copy's pull was not said ({e}): said again on joining"),
+                        );
+                    }
+                    continue;
                 }
                 if matches!(word, Control::Stepped { .. }) {
                     if let Err(e) = steps.say(word, control.as_mut().filter(|_| joined)) {

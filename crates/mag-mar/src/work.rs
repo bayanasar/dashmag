@@ -36,16 +36,23 @@
 //! the new arrangement before this member was told was refused until it was, and is sent again.
 //! A job no longer placed here loses its runner and its mailbox the same way.
 //!
-//! Not built yet: copies of a part sharing the items (one copy, the first, works through them all),
-//! a part's state between items, and moving a part with its state.
+//! A part placed as copies whose every edge in is from an input and every edge out is a result
+//! ([`crate::placed::shares`]) is not the job's runner's: its copies share the job's items. Each
+//! copy on this member's devices has a runner of its own, which pulls batches of items from the
+//! coordinator and runs each in increasing order ([`run_copy`]); the coordinator keeps the queue
+//! ([`crate::queue`]). A copy's runner is replaced, as a job's is, when the job's arrangement or
+//! submission changes. A part placed as copies with an edge from or to another part runs on its
+//! first copy, through every item, in the job's runner.
+//!
+//! Not built yet: a part's state between items, and moving a part with its state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mag_by::{Control, Dtype, Graph, Peer, Place, Tensor, Work};
+use mag_by::{Control, DeviceId, Dtype, Graph, Peer, Place, Tensor, Work};
 
 use crate::TlsLink;
 use crate::member::say;
@@ -456,10 +463,29 @@ impl Drop for Running {
     }
 }
 
-/// The runners of a member, one for each job with a part it runs.
+/// What the runner of a copy is told, apart from what is placed: a batch of items the
+/// coordinator gave it, or that its member joined again, on a new control channel.
+enum Told {
+    Given(Vec<u64>),
+    Joined,
+}
+
+/// A copy, of a part whose copies share the job's items, by its job, its part and its device.
+type CopyOf = (String, String, DeviceId);
+
+/// The runner of a copy, and where what it is told goes.
+struct Copy {
+    running: Running,
+    told: mpsc::Sender<Told>,
+}
+
+/// The runners of a member: one for each job with a part it runs through every item, and one for
+/// each copy on its devices of a part whose copies share the job's items
+/// ([`crate::placed::shares`]).
 pub(crate) struct Runners {
     context: Context,
     running: BTreeMap<String, Running>,
+    copies: BTreeMap<CopyOf, Copy>,
 }
 
 impl Runners {
@@ -467,6 +493,42 @@ impl Runners {
         Runners {
             context,
             running: BTreeMap::new(),
+            copies: BTreeMap::new(),
+        }
+    }
+
+    /// Hands the copy on `device` of the part `part` of `job` the items `items` the coordinator
+    /// gave it ([`Control::Given`]), if it runs under that submission and arrangement; a batch
+    /// given under another is void, and dropped.
+    pub(crate) fn given(
+        &mut self,
+        (job, submission, arrangement): (&str, u64, u64),
+        part: &str,
+        device: &DeviceId,
+        items: Vec<u64>,
+    ) {
+        let key = (job.to_string(), part.to_string(), device.clone());
+        match self.copies.get(&key) {
+            Some(copy)
+                if copy.running.work.submission == submission
+                    && copy.running.work.arrangement == arrangement =>
+            {
+                let _ = copy.told.send(Told::Given(items));
+            }
+            _ => say(
+                &self.context.name,
+                format_args!(
+                    "is given items of `{part}` of `{job}` on {device} under the arrangement                      {arrangement}, which no copy here runs under: dropped"
+                ),
+            ),
+        }
+    }
+
+    /// Its member joined again, on a new control channel: each copy whose pull was not answered
+    /// pulls again on it.
+    pub(crate) fn joined(&mut self) {
+        for copy in self.copies.values() {
+            let _ = copy.told.send(Told::Joined);
         }
     }
 
@@ -495,6 +557,24 @@ impl Runners {
                 now.insert(job.clone(), (work.clone(), arrangement.places.clone()));
             }
         }
+        // Each copy here of a part whose copies share the items, by its device.
+        let mut copies: BTreeMap<CopyOf, (Work, Vec<Place>, usize)> = BTreeMap::new();
+        for work in &placed.work {
+            let job = &work.graph.job.name;
+            let Some(arrangement) = placed.arrangement(job) else {
+                continue;
+            };
+            for (p, part) in work.graph.parts.iter().enumerate() {
+                for device in placed.copies(job, &part.name).unwrap_or_default() {
+                    if device.member == name {
+                        copies.insert(
+                            (job.clone(), part.name.clone(), device.clone()),
+                            (work.clone(), arrangement.places.clone(), p),
+                        );
+                    }
+                }
+            }
+        }
         // Its runner is the arrangement's: one of another, or of a job no longer here, stops.
         let replaced: Vec<String> = self
             .running
@@ -507,9 +587,25 @@ impl Runners {
             })
             .map(|(job, _)| job.clone())
             .collect();
+        let copies_replaced: Vec<CopyOf> = self
+            .copies
+            .iter()
+            .filter(|(key, copy)| {
+                !copies.get(*key).is_some_and(|(work, _, _)| {
+                    work.submission == copy.running.work.submission
+                        && work.arrangement == copy.running.work.arrangement
+                })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
         let stopping: Vec<Running> = replaced
             .into_iter()
             .filter_map(|job| self.running.remove(&job))
+            .chain(
+                copies_replaced
+                    .into_iter()
+                    .filter_map(|key| self.copies.remove(&key).map(|c| c.running)),
+            )
             .collect();
         stop_together(stopping);
         // A mailbox removed is closed: what it kept uncounted is counted, and dropped with it.
@@ -555,10 +651,35 @@ impl Runners {
                 },
             );
         }
+        for (key, (work, places, p)) in copies {
+            if self.copies.contains_key(&key) {
+                continue;
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let (told, inbox) = mpsc::channel();
+            let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
+            let (pl, device) = (places.clone(), key.2.clone());
+            let thread = Some(thread::spawn(move || {
+                run_copy(&context, &w, &pl, (p, &device), &inbox, &s);
+            }));
+            self.copies.insert(
+                key,
+                Copy {
+                    running: Running {
+                        work,
+                        places,
+                        stop,
+                        thread,
+                    },
+                    told,
+                },
+            );
+        }
     }
 
-    /// Stops the runners of the jobs with a part this member runs on `device`, each at its next
-    /// step boundary, and waits until they have: what it does before it gives `device` back.
+    /// Stops the runners of the jobs with a part this member runs on `device`, and of the copies
+    /// on it, each at its next step boundary, and waits until they have: what it does before it
+    /// gives `device` back.
     /// They are not started again until the coordinator says the job's arrangement changed: the
     /// coordinator writes the device's leave as it tells this member, so the job is placed again
     /// under a new arrangement. The jobs stopped.
@@ -576,23 +697,46 @@ impl Runners {
             .filter(|(_, r)| on(&r.places))
             .map(|(job, _)| job.clone())
             .collect();
+        let copies: Vec<CopyOf> = self
+            .copies
+            .keys()
+            .filter(|(_, _, d)| d == device)
+            .cloned()
+            .collect();
+        let mut stopped: Vec<String> = jobs
+            .iter()
+            .chain(copies.iter().map(|(job, _, _)| job))
+            .cloned()
+            .collect();
+        stopped.sort_unstable();
+        stopped.dedup();
         let stopping: Vec<Running> = jobs
             .iter()
             .filter_map(|job| self.running.remove(job))
+            .chain(
+                copies
+                    .iter()
+                    .filter_map(|key| self.copies.remove(key).map(|c| c.running)),
+            )
             .collect();
         stop_together(stopping);
-        jobs
+        stopped
     }
 
     /// Stops every runner at its next step boundary, and waits until they have: what a member
     /// does on its notice, before it says it leaves. No runner follows them here.
     pub(crate) fn stop_all(&mut self) -> usize {
         let running = std::mem::take(&mut self.running);
-        let n = running.len();
-        for (_, r) in running {
-            r.stop();
-        }
-        n
+        let copies = std::mem::take(&mut self.copies);
+        let mut jobs: BTreeSet<String> = running.keys().cloned().collect();
+        jobs.extend(copies.keys().map(|(job, _, _)| job.clone()));
+        stop_together(
+            running
+                .into_values()
+                .chain(copies.into_values().map(|c| c.running))
+                .collect(),
+        );
+        jobs.len()
     }
 }
 
@@ -636,27 +780,12 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
     let mut units: BTreeMap<usize, Box<dyn Unit>> = BTreeMap::new();
     for &p in &mine {
         let part = &graph.parts[p];
-        let Some(paths) = wait_for(stop, || {
-            part.weights
-                .iter()
-                .map(|w| context.store.path(&w.hash))
-                .collect::<Option<Vec<_>>>()
-        }) else {
-            return;
-        };
-        let weights: Vec<Weight<'_>> = part
-            .weights
-            .iter()
-            .zip(&paths)
-            .map(|(blob, path)| Weight { blob, path })
-            .collect();
-        match context.registry.make(&part.unit, &weights) {
-            Ok(unit) => {
+        match make_unit(context, part, stop) {
+            Some(Ok(unit)) => {
                 units.insert(p, unit);
             }
-            Err(e) => {
-                return failed(&part.name, None, format!("its unit could not be made: {e}"));
-            }
+            Some(Err(why)) => return failed(&part.name, None, why),
+            None => return,
         }
     }
     say(
@@ -716,44 +845,12 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 inputs.push(Value::Host(value));
             }
             let unit = units.get_mut(&p).expect("made above");
-            let began = Instant::now();
-            let outputs = match unit.step(&inputs) {
-                Ok(outputs) => outputs,
-                Err(e) => {
-                    return failed(
-                        &part.name,
-                        Some(item),
-                        format!("its unit refused the step: {e}"),
-                    );
-                }
+            let Some(outputs) = step_part(context, work, places, p, unit.as_mut(), item, &inputs)
+            else {
+                return;
             };
-            let seconds = began.elapsed().as_secs_f64();
-            (context.tell)(Control::Stepped {
-                job: job.into(),
-                part: part.name.clone(),
-                item,
-                seconds,
-            });
-            let out: Vec<usize> = (0..graph.edges.len())
-                .filter(|&k| graph.edges[k].from == part.name)
-                .collect();
-            if outputs.len() != out.len() {
-                return failed(
-                    &part.name,
-                    Some(item),
-                    format!(
-                        "it made {} outputs, and it has {} edges out",
-                        outputs.len(),
-                        out.len()
-                    ),
-                );
-            }
-            for (k, output) in out.into_iter().zip(outputs) {
+            for (k, value) in outputs {
                 let edge = &graph.edges[k];
-                let Value::Host(value) = output;
-                if let Some(why) = output_refused(&value, edge) {
-                    return failed(&part.name, Some(item), why);
-                }
                 let here = edge
                     .to
                     .as_deref()
@@ -796,6 +893,245 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             work.pending.len()
         ),
     );
+}
+
+/// Runs the copy on `device` of the part of index `p` in `work`'s graph, one whose copies share
+/// the job's items ([`crate::placed::shares`]), until `stop`. It pulls a batch of items from the
+/// coordinator once its unit is made ([`Control::Pull`]), runs each batch it is given
+/// ([`Control::Given`], through `inbox`) in increasing order, each item's inputs read from this
+/// member's store and each result sent to the coordinator, and pulls again when one item of its
+/// batch is left, so that it does not stand idle for the answer. A pull said while its member had
+/// no joined control channel, or on one that ended before it was answered, it makes again once
+/// its member has joined again ([`Runners::joined`]); a batch it holds it runs meanwhile, and then
+/// waits, holding nothing.
+fn run_copy(
+    context: &Context,
+    work: &Work,
+    places: &[Place],
+    (p, device): (usize, &DeviceId),
+    inbox: &mpsc::Receiver<Told>,
+    stop: &AtomicBool,
+) {
+    let me = context.name.as_str();
+    let graph = &work.graph;
+    let job = graph.job.name.as_str();
+    let part = &graph.parts[p];
+    let mut unit = match make_unit(context, part, stop) {
+        Some(Ok(unit)) => unit,
+        Some(Err(why)) => {
+            return fail(
+                context,
+                (job, work.submission),
+                places,
+                &part.name,
+                None,
+                why,
+            );
+        }
+        None => return,
+    };
+    let pull = || {
+        (context.tell)(Control::Pull {
+            job: job.into(),
+            submission: work.submission,
+            arrangement: work.arrangement,
+            part: part.name.clone(),
+            device: device.clone(),
+        });
+    };
+    say(
+        me,
+        format_args!(
+            "runs a copy of `{}` of the job `{job}` on {device}, pulling its items",
+            part.name
+        ),
+    );
+    let mut outboxes = Outboxes::default();
+    // The batch it runs, and the one given to it while it ran that one.
+    let (mut batch, mut next): (VecDeque<u64>, Vec<u64>) = Default::default();
+    pull();
+    let mut asked = true;
+    loop {
+        // A step boundary: stopped, it begins no step.
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if batch.is_empty() {
+            batch.extend(next.drain(..));
+        }
+        // One item left, or none: it pulls the next batch while it runs that one.
+        if batch.len() <= 1 && next.is_empty() && !asked {
+            pull();
+            asked = true;
+        }
+        let told = if batch.is_empty() {
+            match inbox.recv_timeout(LOOK) {
+                Ok(told) => Some(told),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            inbox.try_recv().ok()
+        };
+        if let Some(told) = told {
+            match told {
+                Told::Given(items) => {
+                    asked = false;
+                    next.extend(items);
+                }
+                // Its pull may have been said on the channel that ended, or on none.
+                Told::Joined if asked => pull(),
+                Told::Joined => {}
+            }
+            continue;
+        }
+        let Some(item) = batch.pop_front() else {
+            continue;
+        };
+        let mut inputs = Vec::new();
+        for edge in graph
+            .edges
+            .iter()
+            .filter(|e| e.to.as_deref() == Some(part.name.as_str()))
+        {
+            let Some(items) = work.items.iter().find(|i| i.input == edge.from) else {
+                continue;
+            };
+            match read_item(context, stop, items, item, edge.dtype) {
+                Some(Ok(value)) => inputs.push(Value::Host(value)),
+                Some(Err(why)) => {
+                    return fail(
+                        context,
+                        (job, work.submission),
+                        places,
+                        &part.name,
+                        Some(item),
+                        format!("its input `{}` could not be read: {why}", edge.from),
+                    );
+                }
+                None => return,
+            }
+        }
+        let Some(outputs) = step_part(context, work, places, p, unit.as_mut(), item, &inputs)
+        else {
+            return;
+        };
+        for (k, value) in outputs {
+            let edge = &graph.edges[k];
+            let tensor = Tensor {
+                from: part.name.clone(),
+                to: None,
+                step: item,
+                arrangement: work.arrangement,
+                dtype: value.dtype,
+                shape: value.shape,
+                bytes: edge.bytes,
+            };
+            if !send(
+                context,
+                stop,
+                &mut outboxes.0,
+                (job, (work.submission, work.arrangement), places),
+                k,
+                tensor,
+                value.bytes,
+            ) {
+                return;
+            }
+        }
+    }
+}
+
+/// The unit of `part`, made with its weights once they are fetched; why not, if it could not be
+/// made; `None` if stopped first.
+fn make_unit(
+    context: &Context,
+    part: &mag_by::Part,
+    stop: &AtomicBool,
+) -> Option<Result<Box<dyn Unit>, String>> {
+    let paths = wait_for(stop, || {
+        part.weights
+            .iter()
+            .map(|w| context.store.path(&w.hash))
+            .collect::<Option<Vec<_>>>()
+    })?;
+    let weights: Vec<Weight<'_>> = part
+        .weights
+        .iter()
+        .zip(&paths)
+        .map(|(blob, path)| Weight { blob, path })
+        .collect();
+    Some(
+        context
+            .registry
+            .make(&part.unit, &weights)
+            .map_err(|e| format!("its unit could not be made: {e}")),
+    )
+}
+
+/// Runs one step of the part of index `p` in `work`'s graph, its unit `unit`, on the item `item`
+/// with `inputs`, and says how long it took ([`Control::Stepped`]): what it made, by the index of
+/// the edge out that carries each, in the order of its edges out. `None` once the part has failed,
+/// its unit refusing the step or making outputs its edges do not carry, which is said
+/// ([`fail`]).
+fn step_part(
+    context: &Context,
+    work: &Work,
+    places: &[Place],
+    p: usize,
+    unit: &mut dyn Unit,
+    item: u64,
+    inputs: &[Value],
+) -> Option<Vec<(usize, HostTensor)>> {
+    let graph = &work.graph;
+    let job = graph.job.name.as_str();
+    let part = &graph.parts[p];
+    let failed = |reason: String| {
+        fail(
+            context,
+            (job, work.submission),
+            places,
+            &part.name,
+            Some(item),
+            reason,
+        );
+    };
+    let began = Instant::now();
+    let outputs = match unit.step(inputs) {
+        Ok(outputs) => outputs,
+        Err(e) => {
+            failed(format!("its unit refused the step: {e}"));
+            return None;
+        }
+    };
+    let seconds = began.elapsed().as_secs_f64();
+    (context.tell)(Control::Stepped {
+        job: job.into(),
+        part: part.name.clone(),
+        item,
+        seconds,
+    });
+    let out: Vec<usize> = (0..graph.edges.len())
+        .filter(|&k| graph.edges[k].from == part.name)
+        .collect();
+    if outputs.len() != out.len() {
+        failed(format!(
+            "it made {} outputs, and it has {} edges out",
+            outputs.len(),
+            out.len()
+        ));
+        return None;
+    }
+    let mut made = Vec::with_capacity(out.len());
+    for (k, output) in out.into_iter().zip(outputs) {
+        let Value::Host(value) = output;
+        if let Some(why) = output_refused(&value, &graph.edges[k]) {
+            failed(why);
+            return None;
+        }
+        made.push((k, value));
+    }
+    Some(made)
 }
 
 /// The part `part` of `job`'s submission `submission`, run on the placing `places`, failed, at
