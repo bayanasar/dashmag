@@ -2,8 +2,8 @@
 
 use mag_by::{
     Arrangement, Asks, Backend, Description, DeviceId, DeviceKind, DoorAnswer, DoorRefusal,
-    DoorRequest, Dtype, Event, Failure, Graph, Items, Place, Progress, Record, ResultFile, Stamp,
-    TakeBack, Trust,
+    DoorRequest, Dtype, Event, Failure, Graph, Items, Measured, Place, Progress, Record,
+    ResultFile, Stamp, TakeBack, Trust, Unit,
 };
 use serde_json::{Value, json};
 
@@ -33,6 +33,7 @@ fn record(job: &str) -> Record {
         chosen: None,
         greedy: false,
         lowered: vec![],
+        trials: vec![],
     }
 }
 
@@ -204,6 +205,7 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
         pool: pool.clone(),
         asks: None,
         progress: vec![],
+        measured: vec![],
     };
     round_trip(
         &status,
@@ -217,10 +219,46 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
                 gives_back: vec!["laptop".into()],
             }),
             progress: vec![],
+            measured: vec![],
         },
         json!({ "status": {
             "pool": serde_json::to_value(&pool).unwrap(),
             "asks": { "gives_back": ["laptop"] }
+        } }),
+    );
+    // Each unit on each device measured, with its prediction, left out when there is none.
+    let measured = Measured {
+        unit: Unit {
+            name: "label".into(),
+            version: 1,
+        },
+        device: DeviceId {
+            member: "laptop".into(),
+            index: 0,
+        },
+        predicted_seconds: 0.05,
+        predicted_band: 1.0,
+        mean_seconds: 0.2,
+        count: 8,
+    };
+    assert!((measured.difference() - 3.0).abs() < 1e-12);
+    round_trip(
+        &DoorAnswer::Status {
+            pool: pool.clone(),
+            asks: None,
+            progress: vec![],
+            measured: vec![measured],
+        },
+        json!({ "status": {
+            "pool": serde_json::to_value(&pool).unwrap(),
+            "measured": [{
+                "unit": { "name": "label", "version": 1 },
+                "device": { "member": "laptop", "index": 0 },
+                "predicted_seconds": 0.05,
+                "predicted_band": 1.0,
+                "mean_seconds": 0.2,
+                "count": 8
+            }]
         } }),
     );
     // How far each job with data has run: one done, one not, one failed, left out when there is
@@ -257,6 +295,7 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
             pool: pool.clone(),
             asks: None,
             progress,
+            measured: vec![],
         },
         json!({ "status": {
             "pool": serde_json::to_value(&pool).unwrap(),

@@ -43,6 +43,18 @@ with no items has no end the pool knows, as a service has none, and is not moved
 taken to hold a part's weights once it has run a step of that part, and not once it says it
 dropped them.
 
+Where a move's gain and stop overlap in their bands, the prediction cannot say that it pays, and
+the move is made on trial (`Moved::trial_seconds`). The trial may take 5% of the job's remaining
+time at the rate measured where it runs (the rate model on its runners' steps, a part's cost on a
+device the mean of its steps there once it has 8); where two stops, there and back, are more, the
+candidate is removed (`Removal::Trial`) and the job stays. The trial ends with the step that gives
+each part moved 8 steps on its new device, or with the first change told past its time, whose
+record holds what was measured, each unit on each device predicted against measured, and the
+choice (`mag_by::Trial`): going back, weighed as any move from the rates measured on both sides,
+its own stop charged and the first not counted again, is made where it pays. A job on trial is
+moved by no other join. `Pool::measured` gives each unit on each device that ran a step of it,
+predicted against measured.
+
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps
 what it was told, with each record, as a ledger: the coordinator is to append each entry, and a pool
@@ -103,9 +115,9 @@ the old one, and its entries are those submissions, so it replays by itself. A j
 refuses is left out and returned with why.
 
 This step runs on offers given as data; `mag-mar`'s coordinator runs it on its members' joins and
-leaves, and on the steps and results they report. It does not probe candidates: where a move's
-gain and cost overlap in their bands, it is made or not as predicted, and trying the two on the
-job's own steps is not built. Nor does it count the time of edges between machines but in
+leaves, and on the steps and results they report. A measured cost stands in place of a stated
+one only in deciding a trial (step 4c brings it to the loop), and placements of waiting jobs
+against each other are not tried. Nor does it count the time of edges between machines but in
 weighing a move, divide a
 chain across devices, or move a running job on any change but a join, or onto any device but the
 one that joined; those come with the steps that measure them. A pool that follows an old ledger

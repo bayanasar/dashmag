@@ -83,6 +83,6 @@ pub use link::{
 };
 pub use pool::{
     Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Failure, Format,
-    Held, InputItems, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Member, Move, Moved, Offer,
-    POOL_FORMAT, POOL_VERSION, Place, Record, Removal, Weighed, is_member_name,
+    Held, InputItems, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Measured, Member, Move, Moved, Offer,
+    POOL_FORMAT, POOL_VERSION, Place, Record, Removal, Trial, Weighed, is_member_name,
 };

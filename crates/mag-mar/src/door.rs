@@ -472,10 +472,11 @@ pub fn command(args: &[String]) -> u8 {
             pool,
             asks,
             progress,
+            measured,
         } => (
             ANSWERED,
             format!(
-                "{} members, {} devices, {} jobs{}{}{}",
+                "{} members, {} devices, {} jobs{}{}{}{}",
                 pool.members.len(),
                 pool.offers.len(),
                 pool.jobs.len(),
@@ -501,7 +502,22 @@ pub fn command(args: &[String]) -> u8 {
                         held.arrangement.job
                     ))
                     .collect::<String>(),
-                asks.as_ref().map(asked).unwrap_or_default()
+                asks.as_ref().map(asked).unwrap_or_default(),
+                // How far the loop's predictions are from what ran: a line each.
+                measured
+                    .iter()
+                    .map(|m| format!(
+                        "\n`{}` version {} on {}: {} s a step predicted, {} s measured over {} \
+                         steps, {:+.1}%",
+                        m.unit.name,
+                        m.unit.version,
+                        m.device,
+                        m.predicted_seconds,
+                        m.mean_seconds,
+                        m.count,
+                        100.0 * m.difference()
+                    ))
+                    .collect::<String>()
             ),
         ),
         DoorAnswer::Results { job, files } => (

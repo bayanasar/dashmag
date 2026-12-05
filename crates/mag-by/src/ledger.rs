@@ -344,6 +344,17 @@ fn version_3(entry: &Entry) -> Option<&'static str> {
     {
         return Some("a candidate that moves a running job (`moved`, `migrate`)");
     }
+    if entry.record.candidates.iter().any(|c| {
+        matches!(c.removed, Some(crate::Removal::Trial { .. }))
+            || c.left_out
+                .iter()
+                .any(|(_, r)| matches!(r, crate::Removal::Trial { .. }))
+    }) {
+        return Some("a candidate removed for a trial too dear (`trial`)");
+    }
+    if !entry.record.trials.is_empty() {
+        return Some("the end of a move's trial (`trials`)");
+    }
     match &entry.change {
         crate::Change::Submit { items, .. } if !items.is_empty() => Some("a submission's `items`"),
         crate::Change::Ended { .. } => Some("the end of a lease (`ended`)"),

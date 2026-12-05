@@ -5,8 +5,8 @@ use std::path::Path;
 
 use mag_by::{
     Arrangement, Backend, Candidate, Change, Cost, DeviceId, DeviceKind, Dtype, Entry, Event,
-    Graph, InputItems, Ledger, LedgerError, Member, Move, Moved, Offer, Place, Record, Removal,
-    Stamp, Tolerance, Trust, Unit, Weighed, ledger_schema,
+    Graph, InputItems, Ledger, LedgerError, Measured, Member, Move, Moved, Offer, Place, Record,
+    Removal, Stamp, Tolerance, Trial, Trust, Unit, Weighed, ledger_schema,
 };
 use serde_json::Value;
 
@@ -54,6 +54,7 @@ fn record(event: Event, candidates: Vec<Candidate>, chosen: Option<usize>) -> Re
         chosen,
         greedy: false,
         lowered: vec![],
+        trials: vec![],
     }
 }
 
@@ -148,6 +149,7 @@ fn sample() -> Ledger {
                 record: Record {
                     greedy: true,
                     lowered: vec!["b".into()],
+                    trials: vec![],
                     ..record(
                         Event::Join {
                             device: device("b", 1),
@@ -278,6 +280,7 @@ fn the_end_of_a_lease_is_written_and_read_back() {
             chosen: None,
             greedy: false,
             lowered: vec![],
+            trials: vec![],
         },
     });
     let text = ledger.to_lines();
@@ -578,6 +581,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
         chosen: None,
         greedy: false,
         lowered: vec![],
+        trials: vec![],
     };
     let added = [
         (
@@ -676,7 +680,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
 }
 
 #[test]
-fn the_units_a_member_carries_a_removal_for_a_unit_and_a_job_moved_are_version_3s() {
+fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_version_3s() {
     let offer = sample().offers[0].clone();
     let carrying = Member {
         units: Some(vec![Unit {
@@ -691,6 +695,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_and_a_job_moved_are_version_3
         chosen: None,
         greedy: false,
         lowered: vec![],
+        trials: vec![],
     };
     // A join whose member says its units: only they are version 3's here.
     let join = Entry {
@@ -760,12 +765,51 @@ fn the_units_a_member_carries_a_removal_for_a_unit_and_a_job_moved_are_version_3
             stop_band_seconds: 1.0,
             gain_seconds: 9.0,
             gain_band_seconds: 0.5,
+            trial_seconds: Some(5.0),
         }],
+    }];
+    // A join whose candidate is removed for a trial too dear, moving nothing: only that is.
+    let mut dear = moving.clone();
+    dear.record.candidates[0].moves = vec![];
+    dear.record.candidates[0].moved = vec![];
+    dear.record.candidates[0].score = None;
+    dear.record.candidates[0].band = None;
+    dear.record.candidates[0].removed = Some(Removal::Trial {
+        job: "label".into(),
+    });
+    // A join that ends a move's trial, its own candidates moving nothing.
+    let mut tried = moving.clone();
+    tried.record.candidates = vec![];
+    let back = moving.record.candidates[0].moved[0].clone();
+    tried.record.trials = vec![Trial {
+        job: "label".into(),
+        rate_predicted: 100.0,
+        rate_predicted_band: 1.0,
+        rate_measured: 8.0,
+        rate_before: 10.0,
+        costs: vec![Measured {
+            unit: Unit {
+                name: "label".into(),
+                version: 1,
+            },
+            device: offer.device.clone(),
+            predicted_seconds: 0.01,
+            predicted_band: 1.0,
+            mean_seconds: 0.125,
+            count: 8,
+        }],
+        back: Some(Moved {
+            trial_seconds: None,
+            ..back
+        }),
+        went_back: true,
     }];
     for (entry, written) in [
         (join, r#""units":[{"name":"split","version":1}]"#),
         (end, r#""removed":{"unit":{"part":"b0","device":"#),
         (moving, r#""moves":["migrate"],"#),
+        (dear, r#""removed":{"trial":{"job":"label"}}"#),
+        (tried, r#""went_back":true"#),
     ] {
         let mut ledger = sample();
         if let Change::Submit { items, .. } = &mut ledger.entries[0].change {
@@ -831,6 +875,7 @@ fn a_header_member_carrying_units_and_a_version_3_record_are_refused_under_versi
                 chosen: None,
                 greedy: false,
                 lowered: vec![],
+                trials: vec![],
             },
         });
         let err = Ledger::from_lines(&at_2(&recorded)).unwrap_err();

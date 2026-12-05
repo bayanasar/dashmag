@@ -1259,6 +1259,48 @@
         }
       ]
     },
+    "Measured": {
+      "additionalProperties": false,
+      "description": "A unit's seconds a step on a device, as predicted and as measured: the steps of it that ran\nthere, as the pool was told them.",
+      "properties": {
+        "count": {
+          "description": "How many steps.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "mean_seconds": {
+          "description": "The mean of the steps' seconds.",
+          "format": "double",
+          "type": "number"
+        },
+        "predicted_band": {
+          "description": "Its band, relative.",
+          "format": "double",
+          "type": "number"
+        },
+        "predicted_seconds": {
+          "description": "The seconds a step the loop takes from the device's offer, or estimates.",
+          "format": "double",
+          "type": "number"
+        },
+        "unit": {
+          "$ref": "#/$defs/Unit"
+        }
+      },
+      "required": [
+        "unit",
+        "device",
+        "predicted_seconds",
+        "predicted_band",
+        "mean_seconds",
+        "count"
+      ],
+      "type": "object"
+    },
     "Member": {
       "additionalProperties": false,
       "description": "A machine in the pool, running `mag-mar`: one lease of the host's.",
@@ -1395,6 +1437,11 @@
         },
         "stop_seconds": {
           "description": "The seconds its progress stops: `fetch_seconds`, `rerun_seconds` and `in_flight_seconds`\ntogether.",
+          "format": "double",
+          "type": "number"
+        },
+        "trial_seconds": {
+          "description": "Where the two figures' bands overlap ([`Moved::overlaps`]): the seconds a trial of the\nmove may take, 5% of the job's remaining time at the rate measured where it runs now. A\nmove made with it is on trial; a candidate whose two stops are more is removed\n([`Removal::Trial`]). Left out where the bands do not overlap, and in going back.",
           "format": "double",
           "type": "number"
         }
@@ -1633,6 +1680,13 @@
           "description": "Members whose trust this event lowered below an earlier report's: of two reports for one\nmember, the lower trust stands.",
           "items": {
             "type": "string"
+          },
+          "type": "array"
+        },
+        "trials": {
+          "description": "The trials of moves this change ended, each with what it measured and the choice, before\nthe change's own run of the loop for any change but a step or a result (version 3).",
+          "items": {
+            "$ref": "#/$defs/Trial"
           },
           "type": "array"
         }
@@ -1877,6 +1931,28 @@
             "need"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The candidate moves a running job whose gain and stop overlap in their bands, and two\nstops, there and back, are more than its trial may take (`Moved::trial_seconds`): where the\nprediction cannot say that the move pays and a trial is too dear, the job stays (version 3).",
+          "properties": {
+            "trial": {
+              "additionalProperties": false,
+              "properties": {
+                "job": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "trial"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1946,6 +2022,59 @@
           "type": "string"
         }
       ]
+    },
+    "Trial": {
+      "additionalProperties": false,
+      "description": "The end of a move's trial (J6): what it measured, and whether the job went back. A move whose\ngain and stop overlap in their bands is made on trial; the trial ends with the change that\nfinds each part moved with 8 steps on its new device, or that is told past the trial's\nseconds. Going back is weighed as any J6 move, from the rates measured on both sides, its own\nstop charged and the first stop not counted again.",
+      "properties": {
+        "back": {
+          "$ref": "#/$defs/Moved",
+          "description": "Going back, as a J6 move weighs it: `rate_now` the rate measured on trial. Left out where\nit cannot go back: a device it was on left, or its old places break a constraint now."
+        },
+        "costs": {
+          "description": "Each unit of the job on each device of either arrangement that ran a step of it.",
+          "items": {
+            "$ref": "#/$defs/Measured"
+          },
+          "type": "array"
+        },
+        "job": {
+          "type": "string"
+        },
+        "rate_before": {
+          "description": "The rate measured where it ran before the move: on the steps its runners ran there, a\ncost taken as measured once it had 8 steps.",
+          "format": "double",
+          "type": "number"
+        },
+        "rate_measured": {
+          "description": "The rate measured on trial: the rate model, on the seconds of the steps run since the\nmove in place of the costs it predicted from.",
+          "format": "double",
+          "type": "number"
+        },
+        "rate_predicted": {
+          "description": "The rate the move predicted, in items a second, and its band.",
+          "format": "double",
+          "type": "number"
+        },
+        "rate_predicted_band": {
+          "format": "double",
+          "type": "number"
+        },
+        "went_back": {
+          "description": "Whether it went back: where going back's gain is more than its stop.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "job",
+        "rate_predicted",
+        "rate_predicted_band",
+        "rate_measured",
+        "rate_before",
+        "costs",
+        "went_back"
+      ],
+      "type": "object"
     },
     "Trust": {
       "description": "How far a machine is trusted, and how far data must be kept, in order: `outside < site <\nowner`. A member is trusted at a level; an input or a blob is kept at a level, and is placed\nonly on a member trusted at least as far.\n\nThe host gives each member its level, and mag judges no one: what a level means is the\nhost's. As a rule of thumb, `owner` is the owner's own machines, `site` a machine inside the\nowner's site that is not the owner's, and `outside` anything else, a rented machine among\nthem.",

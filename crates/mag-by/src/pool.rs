@@ -330,6 +330,10 @@ pub enum Removal {
     Stamp { job: String, device: DeviceId },
     /// The job's need is not met: its rate is below the rate it declared.
     Need { job: String },
+    /// The candidate moves a running job whose gain and stop overlap in their bands, and two
+    /// stops, there and back, are more than its trial may take (`Moved::trial_seconds`): where the
+    /// prediction cannot say that the move pays and a trial is too dear, the job stays (version 3).
+    Trial { job: String },
 }
 
 /// The reason in words, for a person reading a plan.
@@ -374,6 +378,11 @@ impl fmt::Display for Removal {
             Removal::Need { job } => {
                 write!(f, "{job} would run below the rate it needs")
             }
+            Removal::Trial { job } => write!(
+                f,
+                "{job}'s move may or may not pay, and trying it would cost more than its trial may \
+                 take"
+            ),
         }
     }
 }
@@ -479,15 +488,96 @@ pub struct Moved {
     /// costs each rate was taken from: wide where a cost is an estimate, as on a device the
     /// job's parts never ran on.
     pub gain_band_seconds: f64,
+    /// Where the two figures' bands overlap ([`Moved::overlaps`]): the seconds a trial of the
+    /// move may take, 5% of the job's remaining time at the rate measured where it runs now. A
+    /// move made with it is on trial; a candidate whose two stops are more is removed
+    /// ([`Removal::Trial`]). Left out where the bands do not overlap, and in going back.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub trial_seconds: Option<f64>,
 }
 
 impl Moved {
     /// Whether the two figures' bands overlap, so that the prediction cannot say whether the move
-    /// pays: where the loop is to probe the candidates on the job's own steps (not built).
+    /// pays: the move is then tried, if a trial is cheap enough (`trial_seconds`).
     pub fn overlaps(&self) -> bool {
         (self.gain_seconds - self.stop_seconds).abs()
             <= self.gain_band_seconds + self.stop_band_seconds
     }
+}
+
+/// A unit's seconds a step on a device, as predicted and as measured: the steps of it that ran
+/// there, as the pool was told them.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Measured {
+    pub unit: Unit,
+    pub device: DeviceId,
+    /// The seconds a step the loop takes from the device's offer, or estimates.
+    pub predicted_seconds: f64,
+    /// Its band, relative.
+    pub predicted_band: f64,
+    /// The mean of the steps' seconds.
+    pub mean_seconds: f64,
+    /// How many steps.
+    pub count: u64,
+}
+
+impl Measured {
+    /// How far the mean is from the prediction, relative to the prediction: above 0 where the
+    /// steps took longer.
+    pub fn difference(&self) -> f64 {
+        (self.mean_seconds - self.predicted_seconds) / self.predicted_seconds
+    }
+}
+
+/// The end of a move's trial (J6): what it measured, and whether the job went back. A move whose
+/// gain and stop overlap in their bands is made on trial; the trial ends with the change that
+/// finds each part moved with 8 steps on its new device, or that is told past the trial's
+/// seconds. Going back is weighed as any J6 move, from the rates measured on both sides, its own
+/// stop charged and the first stop not counted again.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Trial {
+    pub job: String,
+    /// The rate the move predicted, in items a second, and its band.
+    pub rate_predicted: f64,
+    pub rate_predicted_band: f64,
+    /// The rate measured on trial: the rate model, on the seconds of the steps run since the
+    /// move in place of the costs it predicted from.
+    pub rate_measured: f64,
+    /// The rate measured where it ran before the move: on the steps its runners ran there, a
+    /// cost taken as measured once it had 8 steps.
+    pub rate_before: f64,
+    /// Each unit of the job on each device of either arrangement that ran a step of it.
+    pub costs: Vec<Measured>,
+    /// Going back, as a J6 move weighs it: `rate_now` the rate measured on trial. Left out where
+    /// it cannot go back: a device it was on left, or its old places break a constraint now.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub back: Option<Moved>,
+    /// Whether it went back: where going back's gain is more than its stop.
+    pub went_back: bool,
 }
 
 /// One run of the placement loop: the event, every candidate, and the choice.
@@ -515,6 +605,13 @@ pub struct Record {
     /// Members whose trust this event lowered below an earlier report's: of two reports for one
     /// member, the lower trust stands.
     pub lowered: Vec<String>,
+    /// The trials of moves this change ended, each with what it measured and the choice, before
+    /// the change's own run of the loop for any change but a step or a result (version 3).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub trials: Vec<Trial>,
 }
 
 /// A file format a pool reads, at the version it reads.

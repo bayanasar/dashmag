@@ -2507,6 +2507,7 @@ impl Keeper {
                 pool: self.pool.describe(),
                 asks: Some(self.pool.asks(&self.name, self.idle_seconds, now())),
                 progress: self.progress(),
+                measured: self.pool.measured(),
             },
             DoorRequest::Result { job, directory } => match self.write_results(&job, &directory) {
                 Ok(files) => DoorAnswer::Results { job, files },
@@ -3673,6 +3674,7 @@ mod tests {
                 chosen: None,
                 greedy: false,
                 lowered: vec![],
+                trials: vec![],
             },
         };
         let submit = |name: &str, items: Vec<InputItems>| {
@@ -4579,6 +4581,7 @@ mod tests {
                     chosen: None,
                     greedy: false,
                     lowered: vec![],
+                    trials: vec![],
                 },
             }
         };
@@ -4628,6 +4631,7 @@ mod tests {
                 chosen: None,
                 greedy: false,
                 lowered: vec![],
+                trials: vec![],
             },
         };
         let mut ledger = Ledger {
@@ -4664,6 +4668,7 @@ mod tests {
                 chosen: None,
                 greedy: false,
                 lowered: vec![],
+                trials: vec![],
             },
         };
         Ledger {

@@ -68,7 +68,10 @@ the files kept in [`tests/v1`](tests/v1) show:
   (`Change::Step`); each result counted, once for each part and item, with its hash and the tensor
   it is (`Change::Result`); a job that ended because every result was in (`Change::Done`); and a
   candidate that moves a running job on a join (`Move::Migrate`, `Candidate::moved`), with what the
-  move costs and gains, each with its band (`Moved`); what it adds is refused under an older
+  move costs and gains, each with its band (`Moved`), and the seconds of its trial where the bands
+  overlap; a candidate removed for a trial too dear (`Removal::Trial`); and a record that ends a
+  move's trial (`Record::trials`, `Trial`), each unit on each device predicted against measured
+  (`Measured`), with going back weighed and the choice; what it adds is refused under an older
   header. A ledger of version 1 or 2 is
   written again whole before it is appended to.
 - `Start::from_json` and `Start::to_json`: the start file (`"mag-start"`, version 1), which the
@@ -126,7 +129,8 @@ the files kept in [`tests/v1`](tests/v1) show:
   the pool's status, or take a device back (a `TakeBack`); and the coordinator's `DoorAnswer`:
   the record of the loop's run and where the job's parts are, each on a device or waiting, the
   record of an end, the pool's `Description` with what it `Asks` of the host, left out by a
-  coordinator that does not say it, or the device taken back, with the record of its giving up and
+  coordinator that does not say it, and each unit on each device that ran a step of it, predicted
+  against measured (`Measured`), or the device taken back, with the record of its giving up and
   whether its member said it gave it back before the deadline; or a `DoorRefusal`: a request it
   does not read, a change the pool refuses, an end of a job it does not hold, a need nothing in
   the pool meets (`Unmet`, with the devices of the kind whose members take longer than the

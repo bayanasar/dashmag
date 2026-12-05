@@ -683,9 +683,14 @@ fn a_rate_estimated_has_a_wide_band_and_overlapping_bands_are_recorded() {
     // 5% of 2.5 s now, all of 0.25 s on `b`.
     assert!(close(m.gain_band_seconds, 0.05 * 2.5 + 0.25), "{m:?}");
     assert!(m.overlaps(), "{m:?}");
-    // Probes are not built: it is committed as predicted.
-    assert_eq!(r.chosen, Some(i));
-    assert_eq!(run.places("map"), [on("b")]);
+    // Tried only if two stops are within 5% of its 2.5 s left: they are not, and it stays
+    // (`tests/probe.rs` tries one).
+    assert!(close(m.trial_seconds.unwrap(), 0.125), "{m:?}");
+    assert_eq!(
+        r.candidates[i].removed,
+        Some(mag_by::Removal::Trial { job: "map".into() })
+    );
+    assert_eq!(run.places("map"), [on("a")]);
 
     // A device that states no cost for the unit is taken at the slowest measured, estimated,
     // and the job does not move to it.

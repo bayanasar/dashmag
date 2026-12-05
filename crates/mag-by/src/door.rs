@@ -17,8 +17,8 @@ use alloc::vec::Vec;
 #[cfg(feature = "graph")]
 use crate::graph::present;
 use crate::{
-    Arrangement, Asks, Description, DeviceId, Dtype, Failure, Graph, Place, Record, Stamp,
-    TakeBack, Trust,
+    Arrangement, Asks, Description, DeviceId, Dtype, Failure, Graph, Measured, Place, Record,
+    Stamp, TakeBack, Trust,
 };
 
 /// What a command asks at the door.
@@ -127,6 +127,13 @@ pub enum DoorAnswer {
             serde(default, skip_serializing_if = "Vec::is_empty")
         )]
         progress: Vec<Progress>,
+        /// Each unit on each device in the pool that ran a step of it, its seconds a step as
+        /// predicted and as measured: how far the loop's predictions are from what ran.
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        measured: Vec<Measured>,
     },
     /// The results of a job that is done, each written to its file.
     Results { job: String, files: Vec<ResultFile> },
