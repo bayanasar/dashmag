@@ -2032,7 +2032,7 @@
           "description": "Going back, as a J6 move weighs it: `rate_now` the rate measured on trial. Left out where\nit cannot go back: a device it was on left, or its old places break a constraint now."
         },
         "costs": {
-          "description": "Each unit of the job on each device of either arrangement that ran a step of it.",
+          "description": "Each unit of the job on each device of either arrangement that ran a step of it, as the\npool tallies it (the door's status gives the same): every step of the unit on the device\nthe pool was told since it began, of any job, before the trial and during it. Not the steps\nthe two rates are worked from, which are this job's alone: `rate_measured`'s since the\nmove, `rate_before`'s since its runners last began before it. Where the device ran the unit\nbefore the trial, or for another job, its mean here is not the cost either rate took.",
           "items": {
             "$ref": "#/$defs/Measured"
           },

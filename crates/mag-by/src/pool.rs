@@ -563,7 +563,12 @@ pub struct Trial {
     /// The rate measured where it ran before the move: on the steps its runners ran there, a
     /// cost taken as measured once it had 8 steps.
     pub rate_before: f64,
-    /// Each unit of the job on each device of either arrangement that ran a step of it.
+    /// Each unit of the job on each device of either arrangement that ran a step of it, as the
+    /// pool tallies it (the door's status gives the same): every step of the unit on the device
+    /// the pool was told since it began, of any job, before the trial and during it. Not the steps
+    /// the two rates are worked from, which are this job's alone: `rate_measured`'s since the
+    /// move, `rate_before`'s since its runners last began before it. Where the device ran the unit
+    /// before the trial, or for another job, its mean here is not the cost either rate took.
     pub costs: Vec<Measured>,
     /// Going back, as a J6 move weighs it: `rate_now` the rate measured on trial. Left out where
     /// it cannot go back: a device it was on left, or its old places break a constraint now.

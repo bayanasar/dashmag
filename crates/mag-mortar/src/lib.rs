@@ -1104,7 +1104,8 @@ impl Pool {
                     if let Some(p) = j.graph.parts.iter().position(|p| &p.name == part) {
                         let held = self.holds.entry(member.clone()).or_default();
                         held.extend(j.graph.parts[p].weights.iter().map(|w| w.hash.clone()));
-                        // On the device of its member where the part is placed, if it is.
+                        // On the device of its member where the part is placed, if it is: the
+                        // first, as a step says its member and not its device.
                         let device = devices_of(&j.arrangement.places[p])
                             .into_iter()
                             .find(|d| &d.member == member)
@@ -1838,6 +1839,8 @@ impl Pool {
             None => stated,
         };
         let measured = self.rates_by(&self.jobs, Some((i, &cost)))[j.graph.job.name.as_str()];
+        // The pool's tallies, as `measured` gives them: every step of each unit on each device,
+        // of any job, not the job's trace the rates are worked from (`Trial::costs`).
         let mut costs = Vec::new();
         let mut seen = BTreeSet::new();
         for places in [&t.back, &j.arrangement.places] {
