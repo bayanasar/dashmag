@@ -17,7 +17,9 @@ on CPU run three jobs so, one machine taken back while they run (below): two of 
 into `mag-mar`, `split` and `sum`, and a small MLP of `linear` and `relu`, the units over
 `dash-mag` a member built for a backend carries, here Flex. And three machines, one with a CUDA
 card, one with a ROCm card and a Mac with MLX, run a small MLP with each of its layers pinned to
-one of the three, the Mac taken back while it runs (below).
+one of the three, the Mac taken back while it runs (below). M-1's inference job, ResNet-18 in a
+copy on each of the three machines, the copies sharing the job's images, runs in a program of its
+own over `mag-mar`'s library (below); so far on one machine.
 
 ## The files
 
@@ -30,6 +32,8 @@ one of the three, the Mac taken back while it runs (below).
   CUDA, and a count that alone is released.
 - [`plan.txt`](plan.txt): what `mag plan` prints for the two. A test in `mag-mortar` and the CI
   check that the command still prints it.
+- [`infer/`](infer): `machine-list-infer`, the program of the inference job, `mag-mar`'s program
+  carrying ResNet-18's forward as a unit, and its tools (below).
 
 ## Running it
 
@@ -242,6 +246,7 @@ a member.
   machine is gone; that has not been tried yet.
 - Three containers on CPU (below).
 - Three machines with CUDA, ROCm and MLX (below).
+- The inference job's throughput on the three machines (below).
 
 ## Three containers on CPU
 
@@ -466,3 +471,118 @@ off. On the laptop the recipe sets `MLX_ENABLE_TF32=0`, as `dash-mag` asks: unse
 f32 products in TF32 on a GPU that has the units for it, an Apple M6 among them, and a member
 listed with `f32` refuses to start there too. A host that wants TF32 lists `bf16` alone for the
 device, and the member says as it starts that it runs f32 products in TF32.
+
+## The inference job: ResNet-18 in copies on the three machines
+
+M-1's inference job: a model over a set of public images, one part that every machine runs a copy
+of, the copies sharing the job's items. What it is held to is its throughput across the machines
+against the sum of each machine's standalone throughput of the same unit on the same device.
+
+**The program.** `mag-mar` carries units of one `dash-mag` operation or module and depends on no
+model. A model's forward comes in as a unit of one's own, in a program over `mag-mar`'s library:
+[`infer/`](infer) is that program, `machine-list-infer`, a crate of the workspace kept with this
+recipe and not published. It is `mag-mar`'s program, the door's command included, carrying
+besides `mag-mar`'s own units one more, `resnet18` at version 1: ResNet-18's whole forward from
+`dash-models`, in eval mode, on the device the program was built for. Its one weight is
+torchvision's ImageNet checkpoint as published, the `.pth` file read with no model built (or the
+same tensors as safetensors, as `dash_models::ResNet::to_safetensors` writes them); its input one
+`f32` tensor `[N, 3, H, W]`, images normalised as the weights were trained; its output the
+logits, `[N, 1000]`. It holds nothing from one item to the next, so the graph marks its part
+replicable, and since the part reads the job's input and makes its results, its copies share the
+items (`mag-mar`'s README, "Copies sharing a job's items"). The checkpoint is the part's weight, a
+blob by its hash, handed in at the door and fetched once by each member that runs a copy.
+ResNet-18 is the smallest ResNet torchvision publishes and `dash-models` has.
+
+Each machine builds it for its own backend, as `mag-mar` is built:
+
+    cargo build --locked --release -p machine-list-infer --features cuda   # the workstation
+    cargo build --locked --release -p machine-list-infer --features rocm   # the server
+    cargo build --locked --release -p machine-list-infer --features mlx    # the laptop
+
+Built without a backend it runs no unit over tensors, and says so.
+
+**The weight and the images.** The checkpoint, on each machine (its name carries the first digits
+of its SHA-256, `f37072fd47e89c5e827621c5baffa7500819f7896bbacec160b1a16c560e07ec`):
+
+    curl -LO https://download.pytorch.org/models/resnet18-f37072fd.pth
+
+The images are Imagenette's validation set, fast.ai's public ten-class subset of ImageNet's, 3925
+JPEG images, 320 pixels on the shorter side; only the coordinator's machine needs them. Keep them
+out of the repository, where data goes on your machine:
+
+    curl -LO https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz
+    tar -xzf imagenette2-320.tgz imagenette2-320/val
+
+`machine-list-infer items OUT [IMAGE...]` makes each image an item, `OUT/00000.safetensors` and
+on in the order given (with none given, the paths on standard input, a line each), one `f32` tensor `[1, 3, 224, 224]` each (602,112 bytes): decoded to RGB,
+resized so that the shorter side is 256 by Pillow's bilinear resize byte for byte, cropped to 224
+at the centre with torchvision's offsets, scaled to [0, 1] and normalised by ImageNet's mean and
+standard deviation, as torchvision's `Resize(256)`, `CenterCrop(224)`, `ToTensor()` and
+`Normalize` do on a PIL image. Decoding is the one step not the same: `dash-image` decodes in pure
+Rust and Pillow with libjpeg-turbo, a few levels apart on some pixels (on the Samoyed of
+dash-models' tests, every value within three levels in the channel of the smallest deviation of
+torchvision's, held by an ignored test of the crate). For 2000 items:
+
+    find imagenette2-320/val -name '*.JPEG' | sort | head -n 2000 | machine-list-infer items DIR/items
+    machine-list-infer graph resnet18-f37072fd.pth DIR/items/00000.safetensors infer > DIR/infer.json
+
+The graph is the job `infer`: the input `images`, of 602,112 bytes an item, into `resnet18`,
+replicable, 512 MiB, holding the checkpoint by its hash, whose output is the result.
+
+**Each machine alone first.** On each machine, with nothing else on its device, the unit's
+standalone throughput on the device its member is to run on, with the same switches the member is
+started with (`CUBECL_CUDA_TF32=0` on the workstation, `MLX_ENABLE_TF32=0` on the laptop):
+
+    machine-list-infer standalone resnet18-f37072fd.pth DIR/items/000{00..31}.safetensors --seconds 60
+
+It chooses the device as a member chooses it (`--device N`, by default 0, the index its start
+file lists), makes the unit from the checkpoint through the same registry, runs 3 steps untimed,
+then steps over the items given in turn until 60 seconds have passed, each step the unit's own,
+the image made a tensor on the device and the logits brought back, as in the job. It prints the
+items a second, and the median step. Copy those 32 items to the other two machines for it.
+
+**The pool.** The start files are those of the three machines above (`three-machines.py write DIR
+2000 ADDRESS`; its `mlp` is not used here): the pool offers each card at 1 GiB, room for one copy
+of the 512 MiB part. Start `machine-list-infer` in place of `mag-mar` in each member's directory,
+the workstation first, with the same switches, and at the workstation's door:
+
+    items=(); for f in ../items/*; do items+=(--item images "$f"); done
+    MAG_START=start.json machine-list-infer door submit ../infer.json "${items[@]}" \
+        --weight ../resnet18-f37072fd.pth
+
+The answer gives the arrangement: one place for `resnet18`, its copies one on each card. Once
+`door status` says `` `infer` done ``, `door result infer DIR/results-infer` writes each item's
+logits, `resnet18-I.safetensors`. Then, from the ledger, against the standalone figures:
+
+    machine-list-infer throughput workstation/ledger.jsonl infer \
+        workstation=RATE server=RATE laptop=RATE
+
+It counts the job's results, each once, and takes the job's throughput from its first step's
+beginning (a step's ledger entry less the seconds its member said it took) to its last result's
+entry, on the coordinator's clock; and prints the seconds from the submission to the end besides,
+and for each member the results counted from it, its steps and the seconds they took, the rate of
+its own steps. The last line is the job's throughput against the sum of the rates given: M-1 asks
+90% of it.
+
+**What is held, and where.** `infer/tests/pool.rs`, in the workflow on Flex: two members, each
+running the program with one device and a copy, over a ResNet-18 drawn from a seed and 24 random
+images of 32 by 32; each result is, bit for bit, `dash-models`' forward of that image run alone in
+the test's process on the same backend, each counted once; each copy's results are a quarter of
+the items at least, the steps run twice a quarter at most, and each copy pulled more than one
+batch. Ignored by default, as dash-models' checkpoint tests are: the same on torchvision's
+checkpoint as published, the Samoyed and its mirror image class 258 through the pool; and the
+Samoyed's JPEG made an item within decoding's levels of torchvision's own input.
+
+**Measured.** On one machine only, so far, an AMD Ryzen 9 9900X shared with other work (load
+average about 12), the build on Flex, 2026-12-05: indicative, and not M-1's figure, since two
+members on one CPU share it. The unit alone: 9.2 items a second, the median step 107 ms. The job
+of the first 200 images (every one a tench of ImageNet's class 0, 185 of them given class 0) on
+two members on that CPU: 18.6 items a second, 105 results from the workstation's copy and 95 from
+the laptop's, one step run twice. The three machines' run is next.
+
+**What it may meet there.** Each member that runs a copy fetches every item of the job from the
+coordinator, not only the items its copy is given: on one channel, one blob after another, in the
+order of their hashes, not of the items. 2000 items are 1.2 GB for each member, and a copy waits
+for the items of its batch to arrive. On a card that runs the unit faster than its link brings
+the items, the job's throughput is the links', not the cards'. The throughput command shows it if
+so: each member's rate of its own steps near its standalone rate, and the job's below their sum.
