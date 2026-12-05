@@ -186,13 +186,17 @@ pub enum Control {
     /// a result ([`Work`]). The coordinator answers with [`Control::Given`], or holds the pull
     /// while it has nothing to give, and drops it once the job ends or its arrangement is another;
     /// a pull under an arrangement not the job's now it drops at once. A runner whose pull was
-    /// said on a channel that ended pulls again once it is told it joined again.
+    /// said on a channel that ended pulls again once it is told it joined again. `holds` is what
+    /// the copy holds: the items given it that it has not finished, as runs `[first, end)`. An
+    /// item the coordinator gave the copy that `holds` does not name, and that has no result, is
+    /// given again; one it names is the copy's, the coordinator having given it or not.
     Pull {
         job: String,
         submission: u64,
         arrangement: u64,
         part: String,
         device: DeviceId,
+        holds: Vec<[u64; 2]>,
     },
     /// The coordinator's answer to a [`Control::Pull`]: the copy on `device` runs `items`, as
     /// runs `[first, end)` like [`WorkTold::pending`], each in increasing order, and sends each

@@ -18,8 +18,11 @@
 //!   the job's items an idle copy takes over what a slower one holds, and the first result wins.
 //! - A pull with nothing to give it is held, not answered empty: answered once its copy is idle
 //!   and items are out that it does not hold, or once items come free; dropped with the queue.
-//! - Items given to a copy on a control channel, and pulled for by that copy on another, may never
-//!   have reached it: they come free again. So do items whose `Given` could not be said.
+//! - A pull says what its copy holds: the items given it that it has not finished. An item out
+//!   to the copy that the pull does not name comes free again: its `Given` was lost with a
+//!   channel, or the copy's program started again. An item it names that is free is out to it:
+//!   a coordinator started again learns so what is still out, and gives it to no other copy
+//!   before the end-game. The queue holds what the copies say, not what it said to them.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -54,12 +57,11 @@ pub(crate) fn batch(free: usize, copies: usize, step: Option<f64>) -> usize {
     by_time.min(by_free).max(1)
 }
 
-/// An item given out: to which copies, each with the channel it was given on, and when, as the
-/// queue counts its gifts.
+/// An item given out: to which copies, and when, as the queue counts its gifts.
 #[derive(Clone, Debug)]
 struct Out {
     first: u64,
-    holders: BTreeMap<DeviceId, On>,
+    holders: BTreeSet<DeviceId>,
 }
 
 /// The queue of one part's items under one arrangement of its job.
@@ -97,24 +99,53 @@ impl Queue {
         (self.free.len(), self.out.len())
     }
 
-    /// A pull by the copy on `device`, said on `on`, its step time `step`: the items it is given,
-    /// in increasing order, or `None` if it is held. Items given to it on another channel come
-    /// free first.
+    /// A pull by the copy on `device`, said on `on`, holding `holds`, its step time `step`: the
+    /// items it is given, in increasing order, or `None` if it is held. First what it holds is
+    /// taken as so: an item out to it and not in `holds` comes free, unless another copy holds
+    /// it, and a free item in `holds` is out to it.
     pub(crate) fn pull(
         &mut self,
         device: &DeviceId,
         on: On,
+        holds: &BTreeSet<u64>,
         step: Option<f64>,
     ) -> Option<Vec<u64>> {
-        let elsewhere: Vec<u64> = self
+        let dropped: Vec<u64> = self
             .out
             .iter()
-            .filter(|(_, out)| out.holders.get(device).is_some_and(|o| *o != on))
+            .filter(|(item, out)| out.holders.contains(device) && !holds.contains(item))
             .map(|(&item, _)| item)
             .collect();
-        self.unsent(device, &elsewhere);
+        for item in dropped {
+            if let Some(out) = self.out.get_mut(&item) {
+                out.holders.remove(device);
+                if out.holders.is_empty() {
+                    self.out.remove(&item);
+                    self.free.insert(item);
+                }
+            }
+        }
+        let mut taken = false;
+        for &item in holds {
+            if self.free.remove(&item) {
+                let first = self.gifts;
+                self.out.insert(
+                    item,
+                    Out {
+                        first,
+                        holders: BTreeSet::from([device.clone()]),
+                    },
+                );
+                taken = true;
+            } else if let Some(out) = self.out.get_mut(&item) {
+                out.holders.insert(device.clone());
+            }
+        }
+        if taken {
+            self.gifts += 1;
+        }
         self.held.remove(device);
-        let given = self.give(device, on, step);
+        let given = self.give(device, step);
         if given.is_none() {
             self.held.insert(device.clone(), on);
         }
@@ -122,21 +153,17 @@ impl Queue {
     }
 
     /// Gives the copy on `device` a batch, if it has anything for it.
-    fn give(&mut self, device: &DeviceId, on: On, step: Option<f64>) -> Option<Vec<u64>> {
+    fn give(&mut self, device: &DeviceId, step: Option<f64>) -> Option<Vec<u64>> {
         let items: Vec<u64> = if self.free.is_empty() {
             // The end-game, for a copy that is idle: items out that it does not hold, given out
             // first first.
-            if self
-                .out
-                .values()
-                .any(|out| out.holders.contains_key(device))
-            {
+            if self.out.values().any(|out| out.holders.contains(device)) {
                 return None;
             }
             let mut others: Vec<(u64, u64)> = self
                 .out
                 .iter()
-                .filter(|(_, out)| !out.holders.contains_key(device))
+                .filter(|(_, out)| !out.holders.contains(device))
                 .map(|(&item, out)| (out.first, item))
                 .collect();
             others.sort_unstable();
@@ -161,10 +188,10 @@ impl Queue {
                 .entry(item)
                 .or_insert(Out {
                     first,
-                    holders: BTreeMap::new(),
+                    holders: BTreeSet::new(),
                 })
                 .holders
-                .insert(device.clone(), on);
+                .insert(device.clone());
         }
         self.gifts += 1;
         Some(items)
@@ -176,20 +203,6 @@ impl Queue {
         self.out.remove(&item);
     }
 
-    /// The copy on `device` may not hold `items`: they were given it on a channel it no longer
-    /// pulls on, or their `Given` could not be said. Each held by no other copy comes free.
-    pub(crate) fn unsent(&mut self, device: &DeviceId, items: &[u64]) {
-        for item in items {
-            if let Some(out) = self.out.get_mut(item) {
-                out.holders.remove(device);
-                if out.holders.is_empty() {
-                    self.out.remove(item);
-                    self.free.insert(*item);
-                }
-            }
-        }
-    }
-
     /// Answers each pull held that it now has something for, each copy's step time as `step`
     /// gives it: the copy, the channel its pull came on, and its items.
     pub(crate) fn answer_held(
@@ -199,7 +212,7 @@ impl Queue {
         let held: Vec<(DeviceId, On)> = self.held.iter().map(|(d, o)| (d.clone(), *o)).collect();
         let mut answers = Vec::new();
         for (device, on) in held {
-            if let Some(items) = self.give(&device, on, step(&device)) {
+            if let Some(items) = self.give(&device, step(&device)) {
                 self.held.remove(&device);
                 answers.push((device, on, items));
             }
@@ -235,22 +248,33 @@ mod tests {
         assert_eq!(batch(100, 1, Some(0.0)), 50);
     }
 
+    /// A pull by `device`, holding `holds`, on the channel numbered as its member.
+    fn pull(
+        queue: &mut Queue,
+        device: &DeviceId,
+        holds: &[u64],
+        step: Option<f64>,
+    ) -> Option<Vec<u64>> {
+        let holds: BTreeSet<u64> = holds.iter().copied().collect();
+        queue.pull(device, Some(device.member.len() as u64), &holds, step)
+    }
+
     #[test]
     fn a_pull_takes_the_first_free_items_in_order_and_no_free_item_twice() {
         let (fast, slow) = (device("fast"), device("slow"));
         let mut queue = Queue::new(vec![fast.clone(), slow.clone()], [0, 1, 2, 3, 5, 8]);
-        assert_eq!(queue.pull(&fast, Some(1), None), Some(vec![0]));
-        assert_eq!(queue.pull(&slow, Some(2), None), Some(vec![1]));
+        assert_eq!(pull(&mut queue, &fast, &[], None), Some(vec![0]));
+        assert_eq!(pull(&mut queue, &slow, &[], None), Some(vec![1]));
         // 4 free among 2 copies: 1 at most.
-        assert_eq!(queue.pull(&fast, Some(1), Some(0.01)), Some(vec![2]));
-        assert_eq!(queue.pull(&fast, Some(1), Some(0.01)), Some(vec![3]));
+        assert_eq!(pull(&mut queue, &fast, &[0], Some(0.01)), Some(vec![2]));
+        assert_eq!(pull(&mut queue, &fast, &[0, 2], Some(0.01)), Some(vec![3]));
         assert_eq!(queue.counts(), (2, 4));
         queue.result(0);
         queue.result(2);
         assert_eq!(queue.counts(), (2, 2));
         // 2 free left: no item given before is given again while one is free.
-        assert_eq!(queue.pull(&slow, Some(2), None), Some(vec![5]));
-        assert_eq!(queue.pull(&fast, Some(1), None), Some(vec![8]));
+        assert_eq!(pull(&mut queue, &slow, &[1], None), Some(vec![5]));
+        assert_eq!(pull(&mut queue, &fast, &[3], None), Some(vec![8]));
         assert_eq!(queue.counts(), (0, 4));
     }
 
@@ -258,12 +282,12 @@ mod tests {
     fn with_none_free_an_idle_copy_takes_over_items_out_given_out_first_first() {
         let (fast, slow) = (device("fast"), device("slow"));
         let mut queue = Queue::new(vec![fast.clone(), slow.clone()], 0..4);
-        assert_eq!(queue.pull(&slow, Some(2), None), Some(vec![0]));
-        assert_eq!(queue.pull(&slow, Some(2), None), Some(vec![1]));
-        assert_eq!(queue.pull(&fast, Some(1), None), Some(vec![2]));
-        assert_eq!(queue.pull(&fast, Some(1), None), Some(vec![3]));
-        // None free, and the fast copy holds item 3 still: not idle, its pull is held.
-        assert_eq!(queue.pull(&fast, Some(1), None), None);
+        assert_eq!(pull(&mut queue, &slow, &[], None), Some(vec![0]));
+        assert_eq!(pull(&mut queue, &slow, &[0], None), Some(vec![1]));
+        assert_eq!(pull(&mut queue, &fast, &[], None), Some(vec![2]));
+        assert_eq!(pull(&mut queue, &fast, &[2], None), Some(vec![3]));
+        // None free, and the fast copy holds items 2 and 3 still: not idle, its pull is held.
+        assert_eq!(pull(&mut queue, &fast, &[2, 3], None), None);
         queue.result(2);
         assert!(queue.answer_held(|_| None).is_empty());
         // Item 3's result in, it is idle: given what the slow one holds, item 0 first, as it was
@@ -271,54 +295,59 @@ mod tests {
         queue.result(3);
         assert_eq!(
             queue.answer_held(|_| None),
-            [(fast.clone(), Some(1), vec![0])]
+            [(fast.clone(), Some(4), vec![0])]
         );
         queue.result(0);
-        assert_eq!(queue.pull(&fast, Some(1), None), Some(vec![1]));
+        assert_eq!(pull(&mut queue, &fast, &[], None), Some(vec![1]));
         // It holds all that is out: its pull is held. The first result of an item counts, and
         // the item leaves the queue.
-        assert_eq!(queue.pull(&fast, Some(1), None), None);
+        assert_eq!(pull(&mut queue, &fast, &[1], None), None);
         queue.result(1);
         assert_eq!(queue.counts(), (0, 0));
         assert!(queue.answer_held(|_| None).is_empty());
     }
 
     #[test]
-    fn a_held_pull_is_answered_when_items_come_free_for_it() {
-        let (a, b) = (device("a"), device("b"));
-        let mut queue = Queue::new(vec![a.clone(), b.clone()], 0..1);
-        assert_eq!(queue.pull(&a, Some(1), None), Some(vec![0]));
-        assert_eq!(queue.pull(&b, Some(2), None), Some(vec![0]));
-        assert_eq!(queue.pull(&a, Some(1), None), None);
-        assert_eq!(queue.pull(&b, Some(2), None), None);
-        assert!(queue.answer_held(|_| None).is_empty());
-        // The word giving `a` item 0 could not be said: `a` does not hold it, and is idle; `b`
-        // does. `a`'s held pull is given it again, at the end of the items.
-        queue.unsent(&a, &[0]);
-        assert_eq!(queue.answer_held(|_| None), [(a.clone(), Some(1), vec![0])]);
-        // Said to neither: it comes free, and the pull still held is given it.
-        queue.unsent(&a, &[0]);
-        queue.unsent(&b, &[0]);
-        assert_eq!(queue.counts(), (1, 0));
-        assert_eq!(queue.answer_held(|_| None), [(b, Some(2), vec![0])]);
-        assert_eq!(queue.counts(), (0, 1));
+    fn a_pull_holding_nothing_frees_what_its_copy_was_given_and_it_is_given_it_again() {
+        // A copy alone: its batch lost with its channel, it pulls holding nothing.
+        let a = device("a");
+        let mut queue = Queue::new(vec![a.clone()], 0..4);
+        assert_eq!(pull(&mut queue, &a, &[], Some(0.01)), Some(vec![0, 1]));
+        assert_eq!(queue.counts(), (2, 2));
+        // Were it not to say what it holds, items 0 and 1 would stay out to it, and with 2 and 3
+        // given its pull would be held for ever.
+        assert_eq!(pull(&mut queue, &a, &[], Some(0.01)), Some(vec![0, 1]));
+        assert_eq!(queue.counts(), (2, 2));
+        // Holding one of them, the other comes free, and is given first.
+        assert_eq!(pull(&mut queue, &a, &[1], None), Some(vec![0]));
+        assert_eq!(queue.counts(), (2, 2));
+        // An item another copy holds stays out to that one: none comes free, and the copy that
+        // dropped it, idle, is given it as at the end of the items.
+        let b = device("b");
+        let mut two = Queue::new(vec![a.clone(), b.clone()], 0..1);
+        assert_eq!(pull(&mut two, &a, &[], None), Some(vec![0]));
+        assert_eq!(pull(&mut two, &b, &[], None), Some(vec![0]));
+        assert_eq!(pull(&mut two, &a, &[], None), Some(vec![0]));
+        assert_eq!(two.counts(), (0, 1));
     }
 
     #[test]
-    fn items_given_on_a_channel_that_ended_come_free_when_the_copy_pulls_on_another() {
+    fn a_queue_made_again_takes_what_each_copy_holds_from_its_first_pull() {
+        // A coordinator started again: every item without a result is free.
         let (a, b) = (device("a"), device("b"));
-        let mut queue = Queue::new(vec![a.clone()], 0..4);
-        assert_eq!(queue.pull(&a, Some(1), Some(0.01)), Some(vec![0, 1]));
-        // Pulled again on the channel its member joined again on: items 0 and 1 may never have
-        // reached it. They come free, and it is given them again, first.
-        assert_eq!(queue.pull(&a, Some(3), Some(0.01)), Some(vec![0, 1]));
-        assert_eq!(queue.counts(), (2, 2));
-        // On the same channel, what it holds stays its own.
-        assert_eq!(queue.pull(&a, Some(3), None), Some(vec![2]));
-        assert_eq!(queue.counts(), (1, 3));
-        // The coordinator's own copy has no channel, and keeps what it holds.
-        let mut own = Queue::new(vec![b.clone()], 0..2);
-        assert_eq!(own.pull(&b, None, None), Some(vec![0]));
-        assert_eq!(own.pull(&b, None, None), Some(vec![1]));
+        let mut queue = Queue::new(vec![a.clone(), b.clone()], 0..6);
+        // `a` still runs items 2 and 3: they are out to it, and it is given the first free one.
+        assert_eq!(pull(&mut queue, &a, &[2, 3], None), Some(vec![0]));
+        assert_eq!(queue.counts(), (3, 3));
+        // `b` is given only free items while any is free, never 2 or 3.
+        assert_eq!(pull(&mut queue, &b, &[], None), Some(vec![1]));
+        assert_eq!(pull(&mut queue, &b, &[1], None), Some(vec![4]));
+        assert_eq!(pull(&mut queue, &b, &[1, 4], None), Some(vec![5]));
+        assert_eq!(pull(&mut queue, &b, &[1, 4, 5], None), None);
+        // Idle, at the end, it takes over what `a` held first.
+        for item in [1, 4, 5] {
+            queue.result(item);
+        }
+        assert_eq!(queue.answer_held(|_| None), [(b, Some(1), vec![2])]);
     }
 }

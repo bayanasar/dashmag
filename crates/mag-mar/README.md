@@ -150,11 +150,16 @@ a copy whose every item has a result is given items another copy holds, those gi
 first, one at a time, and the first result is counted, once; a pull with nothing to give is held
 until there is. The queue is made from the items without a result when the job is placed, when
 its arrangement changes, and when a coordinator takes up its ledger: a pull or a batch under
-another arrangement is void, and nothing of the queue is in the ledger. A copy whose control
-channel ends runs the batch it holds, and pulls again once its member has joined again; items
-given to it on the channel that ended come free again when it pulls on the new one, and so do
-those of a `Given` that could not be said. A part placed as copies with an edge from or to another
-part runs on its first copy alone, through every item.
+another arrangement is void, and nothing of the queue is in the ledger. Each pull says what its
+copy holds: the items given it that it has not finished, and those it finished since its last
+pull, whose results may be on their way. An item the queue gave the copy that the pull does not
+name, and that has no result, comes free again, so a `Given` lost with a channel, or a batch a
+member's program started again no longer has, is given again; an item it names that is free is
+out to it, so a coordinator started again learns from each copy's first pull what is still out.
+While the coordinator is down, or its control channel is, a copy finishes the batch it holds,
+about 2 s of its own steps, then stands idle until its member has joined again, when it pulls
+again (mag.md 8.8, rule 3): that idle time is what the batch's size costs. A part placed as copies
+with an edge from or to another part runs on its first copy alone, through every item.
 
 A member runs its parts of a job one item at a time, in the order of the job's edges: each part
 after every part with an edge into it. A part's inputs, in the order of its edges in, are the item

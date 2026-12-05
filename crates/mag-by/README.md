@@ -106,8 +106,8 @@ the files kept in [`tests/v1`](tests/v1) show:
   member says each step its parts ran (`Control::Stepped`), and the coordinator says how many of
   those said on the channel are in its ledger (`Control::Recorded`), so that the member says again,
   when it joins again, what it was not told is recorded. The runner of one copy of a part whose
-  copies share a job's items asks for a batch of them (`Control::Pull`), and the coordinator
-  answers with the items, as runs (`Control::Given`). And
+  copies share a job's items asks for a batch of them (`Control::Pull`), saying the items it
+  holds, and the coordinator answers with the items, as runs (`Control::Given`). And
   after each join, and whenever what is placed on a member changes, the coordinator says
   `Control::Placed`: every job with a part on its devices, as `Arrangement`s, and the members
   holding those jobs' other parts, each `Announced` with where it answers, the serial of the

@@ -94,7 +94,8 @@
 //!    share the items ([`crate::placed::shares`]) has a queue of them here (the `queue` module):
 //!    each copy's pull (`mag_by::Control::Pull`) is answered with a batch
 //!    (`mag_by::Control::Given`) on the channel it came on, or, for a copy on its own devices, to
-//!    its runner; the queue is made again when the job's arrangement changes and when a
+//!    its runner, and says what its copy holds, which the queue takes as so; the queue is made
+//!    again when the job's arrangement changes and when a
 //!    coordinator takes up the ledger, and nothing of it is written. A job with every
 //!    result of every item is done, and ends by itself (`mag_by::Change::Done`); one a member says
 //!    a part of failed (`mag_by::Control::Failed`) ends as failed (`mag_by::Change::Failed`), with
@@ -907,8 +908,8 @@ fn tell(
 
 /// Says each answer to a pull the keeper holds ([`Keeper::answers`]), a [`Control::Given`], on
 /// the control channel it goes on, or hands it to the runner of a copy on the coordinator's own
-/// devices (`On` none). One that cannot be said is taken back ([`Keeper::unsent`]), and what that
-/// frees is given to the pulls held.
+/// devices (`On` none). One that cannot be said is lost with its channel: its copy pulls again
+/// once its member joins again, holding none of its items, and they come free then.
 fn give(
     members: &mut BTreeMap<u64, Attached>,
     mut runners: Option<&mut Runners>,
@@ -959,8 +960,18 @@ fn give_one(
                 .is_some_and(|s| s.send_word(&word).is_ok()),
             (None, _) => false,
         };
-        if !said {
-            keeper.unsent(&word);
+        if !said
+            && let Control::Given {
+                job, part, device, ..
+            } = &word
+        {
+            say(
+                &keeper.name,
+                format_args!(
+                    "could not give `{part}` of `{job}` on {device} its items: given again once \
+                     it pulls holding none of them"
+                ),
+            );
         }
     }
 }
@@ -1816,6 +1827,7 @@ impl Keeper {
             arrangement,
             part,
             device,
+            holds,
         } = word
         else {
             return;
@@ -1846,7 +1858,8 @@ impl Keeper {
             return void("no copy of a part sharing the job's items is placed there");
         };
         let mut given = Vec::new();
-        match queue.pull(&device, on, step) {
+        let holds: BTreeSet<u64> = holds.iter().flat_map(|&[first, end]| first..end).collect();
+        match queue.pull(&device, on, &holds, step) {
             Some(items) => given.push((device, on, items)),
             None => say(
                 &self.name,
@@ -1894,36 +1907,6 @@ impl Keeper {
                 },
             ));
         }
-    }
-
-    /// The [`Control::Given`] `word` could not be said: its items may not have reached its copy,
-    /// and come free if no other copy holds them. Pulls held that they come free for are
-    /// answered.
-    fn unsent(&mut self, word: &Control) {
-        let Control::Given {
-            job,
-            arrangement,
-            part,
-            device,
-            items,
-            ..
-        } = word
-        else {
-            return;
-        };
-        let Some(run) = self
-            .runs
-            .get_mut(job)
-            .filter(|r| r.arranged == Some(*arrangement))
-        else {
-            return;
-        };
-        let Some(queue) = run.queues.get_mut(part) else {
-            return;
-        };
-        let items: Vec<u64> = items.iter().flat_map(|&[first, end]| first..end).collect();
-        queue.unsent(device, &items);
-        self.answer_held(job, part, Vec::new());
     }
 
     /// How far each job with data has run, and each done, in order of name within each.

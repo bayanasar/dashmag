@@ -930,13 +930,28 @@ fn run_copy(
         }
         None => return,
     };
-    let pull = || {
+    // Each pull says what the copy holds: the items given it that it has not finished, and those
+    // it finished since it last pulled, whose results may not have reached the coordinator yet
+    // (an outbox holds a result until its line is in the ledger, and then the item leaves the
+    // queue). Named, they are not given again, to it or to another copy, while their results
+    // are on the way.
+    let pull = |batch: &VecDeque<u64>, next: &[u64], ran: &mut Vec<u64>| {
+        let mut holds: Vec<u64> = batch
+            .iter()
+            .chain(next)
+            .chain(ran.iter())
+            .copied()
+            .collect();
+        ran.clear();
+        holds.sort_unstable();
+        holds.dedup();
         (context.tell)(Control::Pull {
             job: job.into(),
             submission: work.submission,
             arrangement: work.arrangement,
             part: part.name.clone(),
             device: device.clone(),
+            holds: crate::placed::runs(&holds),
         });
     };
     say(
@@ -949,7 +964,9 @@ fn run_copy(
     let mut outboxes = Outboxes::default();
     // The batch it runs, and the one given to it while it ran that one.
     let (mut batch, mut next): (VecDeque<u64>, Vec<u64>) = Default::default();
-    pull();
+    // The items it began since it last pulled.
+    let mut ran: Vec<u64> = Vec::new();
+    pull(&batch, &next, &mut ran);
     let mut asked = true;
     loop {
         // A step boundary: stopped, it begins no step.
@@ -961,7 +978,7 @@ fn run_copy(
         }
         // One item left, or none: it pulls the next batch while it runs that one.
         if batch.len() <= 1 && next.is_empty() && !asked {
-            pull();
+            pull(&batch, &next, &mut ran);
             asked = true;
         }
         let told = if batch.is_empty() {
@@ -980,7 +997,7 @@ fn run_copy(
                     next.extend(items);
                 }
                 // Its pull may have been said on the channel that ended, or on none.
-                Told::Joined if asked => pull(),
+                Told::Joined if asked => pull(&batch, &next, &mut ran),
                 Told::Joined => {}
             }
             continue;
@@ -988,6 +1005,7 @@ fn run_copy(
         let Some(item) = batch.pop_front() else {
             continue;
         };
+        ran.push(item);
         let mut inputs = Vec::new();
         for edge in graph
             .edges

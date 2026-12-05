@@ -524,9 +524,11 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
                 member: "laptop".into(),
                 index: 1,
             },
+            holds: vec![[7, 9]],
         },
         json!({ "pull": {
-            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
+            "holds": [[7, 9]]
         } }),
     );
     round_trip(
@@ -549,7 +551,11 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
     for bad in [
         json!({ "pull": { "job": "tally", "submission": 4, "arrangement": 9, "part": "total" } }),
         json!({ "pull": {
-            "job": "tally", "submission": 4, "arrangement": -1, "part": "total", "device": device
+            "job": "tally", "submission": 4, "arrangement": -1, "part": "total", "device": device,
+            "holds": []
+        } }),
+        json!({ "pull": {
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device
         } }),
         json!({ "given": {
             "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device

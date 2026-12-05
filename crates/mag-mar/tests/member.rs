@@ -5753,7 +5753,7 @@ fn copies_graph(pool: &Pool, job: &str) -> PathBuf {
     path
 }
 
-/// A stand-in server, joined with both its devices and holding a copy on each, of a job of
+/// A stand-in server, joined with its devices and holding a copy on each, of a job of
 /// [`copies_graph`].
 struct WithCopies {
     coordinating: Program,
@@ -5768,22 +5768,30 @@ struct WithCopies {
     _pool: Pool,
 }
 
-/// [`WithCopies`], of the job `job` over `n` items.
+/// [`WithCopies`], of the job `job` over `n` items, the server offering two devices.
 fn with_copies(name: &str, job: &str, n: usize) -> WithCopies {
+    with_copies_on(name, job, n, 2)
+}
+
+/// The server's join, offering `devices` devices.
+fn join_server(devices: u32) -> Control {
+    Control::Join {
+        member: member("server", Trust::Owner, GIVE_BACK),
+        offers: (0..devices)
+            .map(|i| offer("server", i, (16 + 8 * u64::from(i)) << 30))
+            .collect(),
+        port: None,
+    }
+}
+
+/// [`WithCopies`], the server offering `devices` devices.
+fn with_copies_on(name: &str, job: &str, n: usize, devices: u32) -> WithCopies {
     let pool = Pool::new(name);
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
     with_state(&pool, &start);
     let (coordinating, at) = coordinator_from(Program::command(Some(&start)));
     let on_server = pool.credentials("server");
-    let mut control = join_on(
-        on_server.clone(),
-        &at,
-        &Control::Join {
-            member: member("server", Trust::Owner, GIVE_BACK),
-            offers: vec![offer("server", 0, 16 << 30), offer("server", 1, 24 << 30)],
-            port: None,
-        },
-    );
+    let mut control = join_on(on_server.clone(), &at, &join_server(devices));
     let items = numbered_items(&pool, n);
     let graph = copies_graph(&pool, job);
     let taken = submit_with(&start, &graph, &items);
@@ -5791,10 +5799,9 @@ fn with_copies(name: &str, job: &str, n: usize) -> WithCopies {
     let mut placed = placed_of(control.recv_word::<Control>().unwrap());
     assert_eq!(
         placed.jobs[0].places,
-        [Place::Copies(vec![
-            device("server", 0),
-            device("server", 1)
-        ])]
+        [Place::Copies(
+            (0..devices).map(|i| device("server", i)).collect()
+        )]
     );
     let work = placed.work.remove(0);
     assert_eq!(work.pending, (0..n as u64).collect::<Vec<_>>());
@@ -5808,9 +5815,33 @@ fn with_copies(name: &str, job: &str, n: usize) -> WithCopies {
     }
 }
 
-/// The pull of the copy on `device` of `sum` of `work`'s job.
+/// The pull of the copy on `device` of `sum` of `work`'s job, holding nothing.
 fn pull(work: &mag_by::Work, device: DeviceId) -> Control {
-    pull_under(work, (work.submission, work.arrangement), device)
+    pull_holding(work, device, &[])
+}
+
+/// The same, holding `holds`.
+fn pull_holding(work: &mag_by::Work, device: DeviceId, holds: &[u64]) -> Control {
+    let Control::Pull {
+        job,
+        submission,
+        arrangement,
+        part,
+        device,
+        ..
+    } = pull_under(work, (work.submission, work.arrangement), device)
+    else {
+        unreachable!()
+    };
+    let runs = holds.iter().map(|&i| [i, i + 1]).collect();
+    Control::Pull {
+        job,
+        submission,
+        arrangement,
+        part,
+        device,
+        holds: runs,
+    }
 }
 
 /// The same, under the submission and the arrangement `under`.
@@ -5825,6 +5856,7 @@ fn pull_under(
         arrangement,
         part: "sum".into(),
         device,
+        holds: Vec::new(),
     }
 }
 
@@ -5877,9 +5909,13 @@ fn copies_are_given_each_free_item_once_in_order_and_a_void_pull_is_dropped() {
     }
     // Each copy's pull, in turn, is given the first free item: no step said yet, one at a time,
     // and no item twice. The first `Given` answers the first pull that was not void.
+    // Each copy holds what it was given, none of it run yet.
     for item in 0..6u64 {
         let on = device("server", (item % 2) as u32);
-        control.send_word(&pull(&work, on.clone())).unwrap();
+        let holds: Vec<u64> = (0..item).filter(|i| i % 2 == item % 2).collect();
+        control
+            .send_word(&pull_holding(&work, on.clone(), &holds))
+            .unwrap();
         assert_eq!(next_given(&mut control), (on, vec![[item, item + 1]]));
     }
 }
@@ -5902,9 +5938,13 @@ fn a_pull_with_nothing_to_give_is_held_and_answered_once_its_copy_is_idle() {
     assert_eq!(next_given(&mut control), (second.clone(), vec![[1, 2]]));
     // None free, and each copy holds an item without a result: each pull is held, not answered
     // empty.
-    control.send_word(&pull(&work, first.clone())).unwrap();
+    control
+        .send_word(&pull_holding(&work, first.clone(), &[0]))
+        .unwrap();
     coordinating.says("holds the pull of `sum` of `held` on server/0: nothing to give it yet");
-    control.send_word(&pull(&work, second.clone())).unwrap();
+    control
+        .send_word(&pull_holding(&work, second.clone(), &[1]))
+        .unwrap();
     coordinating.says("holds the pull of `sum` of `held` on server/1: nothing to give it yet");
     // Item 0's result in, the first copy is idle: its held pull is given item 1, which the second
     // holds still.
@@ -5935,4 +5975,60 @@ fn a_pull_with_nothing_to_give_is_held_and_answered_once_its_copy_is_idle() {
             _ => {}
         }
     }
+}
+
+#[test]
+fn a_copy_alone_that_lost_its_batch_with_its_channel_is_given_it_again_by_what_it_holds() {
+    let WithCopies {
+        mut coordinating,
+        mut control,
+        on_server,
+        at,
+        work,
+        _pool,
+    } = with_copies_on("copies-lost", "lost", 4, 1);
+    let copy = device("server", 0);
+    control.send_word(&pull(&work, copy.clone())).unwrap();
+    assert_eq!(next_given(&mut control), (copy.clone(), vec![[0, 1]]));
+    control
+        .send_word(&pull_holding(&work, copy.clone(), &[0]))
+        .unwrap();
+    assert_eq!(next_given(&mut control), (copy.clone(), vec![[1, 2]]));
+    // Its control channel ends before it runs either, as if neither word reached it; it joins
+    // again within its grace, holding nothing, and pulls.
+    drop(control);
+    coordinating.says("`server` went without leaving");
+    let mut control = say_on(on_server.clone(), &at, &join_server(1));
+    assert_eq!(control.recv_word::<Control>().unwrap(), Control::Joined);
+    coordinating.says("`server` joined again with 1 devices, at trust owner: 1 held already");
+    // Told its work again, under the same arrangement.
+    let again = placed_of(control.recv_word::<Control>().unwrap());
+    assert_eq!(again.work[0].arrangement, work.arrangement);
+    // Given the same items again, in order: what it said it holds is what the queue holds.
+    for item in 0..4u64 {
+        let holds: Vec<u64> = (0..item).collect();
+        control
+            .send_word(&pull_holding(&work, copy.clone(), &holds))
+            .unwrap();
+        assert_eq!(
+            next_given(&mut control),
+            (copy.clone(), vec![[item, item + 1]])
+        );
+    }
+    let result = |step: u64| mag_by::Tensor {
+        from: "sum".into(),
+        to: None,
+        step,
+        arrangement: work.arrangement,
+        dtype: Dtype::F32,
+        shape: vec![],
+        bytes: 4,
+    };
+    let mut results = open_on(on_server, &at, "lost");
+    for item in 0..4 {
+        results
+            .send_tensor(&result(item), &(item as f32).to_le_bytes())
+            .unwrap();
+    }
+    coordinating.says("`lost` is done, its 4 results in");
 }
