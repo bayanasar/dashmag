@@ -1170,9 +1170,11 @@ impl Counted {
     /// as its mailbox's runner goes on. Why not, if it could not say a count: the channel has
     /// failed.
     fn push(&self, count: Count, bytes: usize) -> Result<(), String> {
-        if let Count::Ahead(mailbox, _) = &count {
-            let waiter: Weak<Counter> = Arc::downgrade(&self.counter);
-            mailbox.wait_on(waiter);
+        let waiter = || -> Weak<Counter> { Arc::downgrade(&self.counter) };
+        match &count {
+            Count::Ahead(mailbox, _) => mailbox.wait_on(waiter()),
+            Count::Written(written) => written.wait_on(waiter()),
+            Count::Now => {}
         }
         let mut state = self.counter.lock();
         if let Some(why) = &state.failed {

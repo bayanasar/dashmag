@@ -214,6 +214,8 @@ pub(crate) enum Count {
     Now,
     /// Once the mailbox's runner has reached the item, or the mailbox is closed.
     Ahead(Arc<Mailbox>, u64),
+    /// A result the coordinator took: once the ledger line that counts it is written and synced.
+    Written(Arc<Written>),
 }
 
 impl Count {
@@ -225,6 +227,40 @@ impl Count {
                 mailbox.closed.load(Ordering::SeqCst)
                     || mailbox.reached.load(Ordering::SeqCst) >= *item
             }
+            Count::Written(written) => written.done.load(Ordering::SeqCst),
+        }
+    }
+}
+
+/// A result the coordinator took, counted on the channel it came on only once the ledger line
+/// that counts it is written and synced ([`Count::Written`]), or, one it had already, once the
+/// line that first counted it is. Until then the sender's outbox holds it: a coordinator killed
+/// before that sync is sent it again once its sender joins it again, the sender's runner having
+/// passed its item and making it no more.
+#[derive(Default)]
+pub(crate) struct Written {
+    done: AtomicBool,
+    /// The counter of the channel it came on, woken when it is written.
+    waiting: Mutex<Option<Weak<dyn Waiter>>>,
+}
+
+impl Written {
+    /// Wakes `waiter` once it is written.
+    pub(crate) fn wait_on(&self, waiter: Weak<dyn Waiter>) {
+        *self.waiting.lock().unwrap_or_else(|e| e.into_inner()) = Some(waiter);
+    }
+
+    /// Its ledger line is written and synced: it may be counted.
+    pub(crate) fn done(&self) {
+        self.done.store(true, Ordering::SeqCst);
+        let waiter = self
+            .waiting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .and_then(|w| w.upgrade());
+        if let Some(waiter) = waiter {
+            waiter.wake();
         }
     }
 }
@@ -1611,6 +1647,7 @@ mod tests {
         match count {
             Count::Now => None,
             Count::Ahead(_, item) => Some(*item),
+            Count::Written(_) => panic!("a mailbox counts no result"),
         }
     }
 

@@ -88,7 +88,8 @@
 //!    keeps by hash in its store and counts once, by the part that made it and its item, as a
 //!    `mag_by::Change::Result`; each step a member says it ran (`mag_by::Control::Stepped`) it
 //!    writes as a `mag_by::Change::Step`. Those two are written and synced together once no event
-//!    waits, the results' blobs synced first, rather than each on its own; then it tells each
+//!    waits, the results' blobs synced first, rather than each on its own; then each result is
+//!    counted on the channel it came on, its sender holding it until then, and it tells each
 //!    member how many of the steps it said on its channel are written
 //!    (`mag_by::Control::Recorded`), and records a step said again once. A part whose copies
 //!    share the items ([`crate::placed::shares`]) has a queue of them here (the `queue` module):
@@ -143,7 +144,7 @@ use crate::placed::{Arrived, Deliver, Placed};
 use crate::queue::{On, Queue, STEPS_MEANT};
 use crate::store::{Store, hash_file};
 use crate::unit::Registry;
-use crate::work::{Context, Runners};
+use crate::work::{Context, Runners, Written};
 use crate::{Channel, TlsSender};
 use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsLink, TlsReceiver};
 
@@ -716,8 +717,9 @@ enum Event {
         handed: Option<Box<Handed>>,
         reply: mpsc::Sender<DoorAnswer>,
     },
-    /// A result, sent on a job's channel or made by a part on the coordinator's own devices.
-    Result(Arrived),
+    /// A result, sent on a job's channel or made by a part on the coordinator's own devices, and
+    /// what counts it on its channel once its ledger line is synced.
+    Result(Arrived, Arc<Written>),
     /// A step a part on the coordinator's own devices ran.
     Stepped(Control),
 }
@@ -1084,6 +1086,9 @@ struct Keeper {
     /// The answers to copies' pulls not yet said, each with the channel it goes on: said, or
     /// handed to its runner, after each event ([`give`]).
     answers: Vec<(On, Control)>,
+    /// The results taken since the last sync, each counted on its channel once its line is
+    /// synced ([`Keeper::sync`]).
+    written: Vec<Arc<Written>>,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -1720,9 +1725,10 @@ impl Keeper {
     /// Applies `changes` to the pool, and leaves their lines to be written later: steps and
     /// results, on which nothing is answered. The next line synced, or the coordinator's next
     /// wait for an event, writes and syncs them, after the results' blobs are synced, so that no
-    /// line on the disk names a blob that is not. A crash before then loses them, and only them:
-    /// a result lost so is run again, and still counted once, and a job is done only once its
-    /// `done` is synced, with every result before it.
+    /// line on the disk names a blob that is not. A crash before then loses them, and only them: a
+    /// result is counted to its sender only after that sync ([`crate::work::Count::Written`]),
+    /// so a result lost so is sent again once its member joins again, and still counted once; and
+    /// a job is done only once its `done` is synced, with every result before it.
     fn note(&mut self, changes: Vec<Change>) {
         for change in changes {
             let what = describe(&change);
@@ -1743,7 +1749,13 @@ impl Keeper {
         if let Some(store) = &self.store {
             store.sync().map_err(unwritten)?;
         }
-        self.ledger.write(self.pool.ledger()).map_err(unwritten)
+        self.ledger.write(self.pool.ledger()).map_err(unwritten)?;
+        // Every result taken before this is in the ledger now, or was already: each is counted to
+        // its sender, which drops it.
+        for written in self.written.drain(..) {
+            written.done();
+        }
+        Ok(())
     }
 
     /// Applies one change to the pool, and if the pool takes it, writes and syncs its line: the
@@ -2261,8 +2273,10 @@ impl Keeper {
     /// Takes a result a member sent, or that a part on the coordinator's own devices made: kept
     /// by hash in the store, and counted once, by the part that made it and its item. When the
     /// job has every result of every item, it is done: it ends, its end written to the ledger,
-    /// and its results are kept.
-    fn result(&mut self, arrived: Arrived) -> Result<(), MemberError> {
+    /// and its results are kept. It is counted on the channel it came on (`written`) once the
+    /// ledger is next synced, whether this counts it or one before it did, or it is not taken.
+    fn result(&mut self, arrived: Arrived, written: Arc<Written>) -> Result<(), MemberError> {
+        self.written.push(written);
         let Arrived {
             job,
             submission,
@@ -2754,6 +2768,7 @@ pub(crate) fn run(
         levels: BTreeMap::new(),
         levels_lost: BTreeSet::new(),
         answers: Vec::new(),
+        written: Vec::new(),
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
@@ -2913,9 +2928,12 @@ pub(crate) fn run(
         let (events, mailboxes, own) = (events_tx.clone(), mailboxes.clone(), own.clone());
         Arc::new(move |arrived: Arrived| {
             if arrived.tensor.to.is_none() {
-                // Counted at once: it goes to the store, not to a mailbox.
-                let _ = events.send(Event::Result(arrived));
-                crate::work::Count::Now
+                // Counted once the ledger line that counts it is synced, not at once: its sender
+                // holds it until then, and sends it again to a coordinator started again after a
+                // kill that lost the line.
+                let written = Arc::new(Written::default());
+                let _ = events.send(Event::Result(arrived, written.clone()));
+                crate::work::Count::Written(written)
             } else {
                 crate::work::post(&mailboxes, &own, arrived)
             }
@@ -3046,7 +3064,7 @@ pub(crate) fn run(
             &event,
             Event::Knock
                 | Event::Stepped(_)
-                | Event::Result(_)
+                | Event::Result(..)
                 | Event::Said {
                     word: Control::Stepped { .. } | Control::Pull { .. },
                     ..
@@ -3063,7 +3081,7 @@ pub(crate) fn run(
                 // are taken first, so that none is lost from the ledger.
                 while let Ok(event) = events.try_recv() {
                     match event {
-                        Event::Result(arrived) => keeper.result(arrived)?,
+                        Event::Result(arrived, written) => keeper.result(arrived, written)?,
                         Event::Stepped(Control::Stepped {
                             job,
                             part,
@@ -3485,7 +3503,7 @@ pub(crate) fn run(
                     "a part's failure said on a channel not joined: not taken",
                 ),
             },
-            Event::Result(arrived) => keeper.result(arrived)?,
+            Event::Result(arrived, written) => keeper.result(arrived, written)?,
             // Its request is on the door's queue, taken at the next turn, if not already.
             Event::Knock => {}
             Event::Said {
@@ -3908,6 +3926,7 @@ mod tests {
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
+            written: Vec::new(),
         };
         let submit = |keeper: &mut Keeper| {
             let request = DoorRequest::Submit {
@@ -4140,6 +4159,7 @@ mod tests {
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
+            written: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4183,6 +4203,7 @@ mod tests {
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
+            written: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4249,6 +4270,7 @@ mod tests {
             levels: BTreeMap::from([(owner.clone(), Trust::Owner), (site.clone(), Trust::Site)]),
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
+            written: Vec::new(),
         };
         assert_eq!(
             keeper.drops("lab"),
@@ -4330,6 +4352,7 @@ mod tests {
             levels: BTreeMap::from([(item.clone(), Trust::Owner), (other.clone(), Trust::Owner)]),
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
+            written: Vec::new(),
         };
         let submit = Change::Submit {
             graph: g.clone(),
@@ -4384,6 +4407,7 @@ mod tests {
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
+            written: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4467,7 +4491,8 @@ mod tests {
     }
 
     #[test]
-    fn a_result_sent_for_an_earlier_submission_of_the_name_is_not_counted() {
+    fn a_result_for_an_earlier_submission_is_not_counted_and_each_is_counted_to_its_sender_once_synced()
+     {
         let temp = Temp::new("submission");
         let path = temp.0.join("ledger.jsonl");
         let pool = Pool::new(vec![], vec![]);
@@ -4487,6 +4512,7 @@ mod tests {
             levels: BTreeMap::new(),
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
+            written: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4520,10 +4546,19 @@ mod tests {
             },
             bytes: vec![0; 4],
         };
-        keeper.result(arrived(7)).unwrap();
+        keeper.result(arrived(7), Arc::default()).unwrap();
         assert!(keeper.runs["tally"].results.is_empty());
-        keeper.result(arrived(0)).unwrap();
+        keeper.result(arrived(0), Arc::default()).unwrap();
         assert_eq!(keeper.runs["tally"].results.len(), 1);
+        // Each is counted to its sender only once the ledger is synced, the one not taken too:
+        // a coordinator killed before then is sent it again.
+        let written: Vec<Arc<Written>> = (0..2).map(|_| Arc::default()).collect();
+        keeper.result(arrived(0), written[0].clone()).unwrap();
+        keeper.result(arrived(7), written[1].clone()).unwrap();
+        let due = |w: &Arc<Written>| crate::work::Count::Written(w.clone()).due();
+        assert!(!written.iter().any(due));
+        keeper.sync().unwrap();
+        assert!(written.iter().all(due));
     }
 
     #[test]

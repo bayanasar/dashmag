@@ -6032,3 +6032,49 @@ fn a_copy_alone_that_lost_its_batch_with_its_channel_is_given_it_again_by_what_i
     }
     coordinating.says("`lost` is done, its 4 results in");
 }
+
+#[test]
+fn a_result_is_counted_to_its_sender_only_once_its_ledger_line_is_synced() {
+    let WithCopies {
+        coordinating: _coordinating,
+        mut control,
+        on_server,
+        at,
+        work,
+        _pool,
+    } = with_copies_on("written", "written", 3, 1);
+    let copy = device("server", 0);
+    control.send_word(&pull(&work, copy.clone())).unwrap();
+    assert_eq!(next_given(&mut control), (copy, vec![[0, 1]]));
+    let mut results = open_on(on_server, &at, "written");
+    // Each count says a result is in the ledger: one counted before then is lost with the
+    // coordinator, its sender having dropped it and its runner passed its item.
+    for item in 0..3u64 {
+        let tensor = mag_by::Tensor {
+            from: "sum".into(),
+            to: None,
+            step: item,
+            arrangement: work.arrangement,
+            dtype: Dtype::F32,
+            shape: vec![],
+            bytes: 4,
+        };
+        results
+            .send_tensor(&tensor, &(item as f32).to_le_bytes())
+            .unwrap();
+        assert_eq!(
+            results.recv_word::<Taken>().unwrap(),
+            Taken { tensors: item + 1 }
+        );
+        let written: Vec<u64> = read_ledger(&_pool)
+            .0
+            .entries
+            .iter()
+            .filter_map(|e| match &e.change {
+                Change::Result { item, .. } => Some(*item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(written, (0..=item).collect::<Vec<_>>());
+    }
+}
