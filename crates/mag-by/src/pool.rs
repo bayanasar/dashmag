@@ -448,7 +448,9 @@ pub struct Moved {
     pub items_left: u64,
     /// Its rate where it runs now, in items a second.
     pub rate_now: f64,
-    /// Its rate under the candidate, in items a second, `edge_seconds` an item included.
+    /// Its rate under the candidate, in items a second: the rate model's there, `modelled`, with
+    /// the edges that change timed on the side where they cross, `rate_now × (1 / rate_now +
+    /// crossing_stops_seconds) / (1 / modelled + crossing_begins_seconds)`.
     pub rate: f64,
     /// Seconds to fetch the weights each part moved holds to a member that does not hold them.
     pub fetch_seconds: f64,
@@ -459,10 +461,13 @@ pub struct Moved {
     /// now, half a step of the costliest of them there, since a step may have just begun or be
     /// nearly done. Its band is as much again.
     pub in_flight_seconds: f64,
-    /// Seconds an item spends on the edges between its parts that the move makes cross from one
-    /// member to another, less those it makes stop crossing: each edge's bytes over the link's
-    /// rate and a constant for the crossing, estimates both. Only the change from now.
-    pub edge_seconds: f64,
+    /// Seconds an item would spend on the edges between its parts that the move makes begin to
+    /// cross from one member to another: each edge's bytes over the link's rate and a constant
+    /// for the crossing, estimates both.
+    pub crossing_begins_seconds: f64,
+    /// Seconds an item spends now on the edges between its parts that cross from one member to
+    /// another and that the move makes stop crossing, taken as `crossing_begins_seconds` is.
+    pub crossing_stops_seconds: f64,
     /// The seconds its progress stops: `fetch_seconds`, `rerun_seconds` and `in_flight_seconds`
     /// together.
     pub stop_seconds: f64,

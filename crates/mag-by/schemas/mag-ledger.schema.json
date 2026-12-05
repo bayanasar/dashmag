@@ -1334,8 +1334,13 @@
       "additionalProperties": false,
       "description": "A running job a candidate moves on a join (J6), and the two figures the move is weighed by,\neach with its band in seconds: the seconds its progress stops, and the seconds it saves on the\nitems it has left. The candidate scores the job at its rate over what it has left,\n`items_left / (stop_seconds + items_left / rate)`, so that the move is charged once and wins,\nfor this job, only where `gain_seconds` is more than `stop_seconds`.",
       "properties": {
-        "edge_seconds": {
-          "description": "Seconds an item spends on the edges between its parts that the move makes cross from one\nmember to another, less those it makes stop crossing: each edge's bytes over the link's\nrate and a constant for the crossing, estimates both. Only the change from now.",
+        "crossing_begins_seconds": {
+          "description": "Seconds an item would spend on the edges between its parts that the move makes begin to\ncross from one member to another: each edge's bytes over the link's rate and a constant\nfor the crossing, estimates both.",
+          "format": "double",
+          "type": "number"
+        },
+        "crossing_stops_seconds": {
+          "description": "Seconds an item spends now on the edges between its parts that cross from one member to\nanother and that the move makes stop crossing, taken as `crossing_begins_seconds` is.",
           "format": "double",
           "type": "number"
         },
@@ -1369,7 +1374,7 @@
           "type": "string"
         },
         "rate": {
-          "description": "Its rate under the candidate, in items a second, `edge_seconds` an item included.",
+          "description": "Its rate under the candidate, in items a second: the rate model's there, `modelled`, with\nthe edges that change timed on the side where they cross, `rate_now × (1 / rate_now +\ncrossing_stops_seconds) / (1 / modelled + crossing_begins_seconds)`.",
           "format": "double",
           "type": "number"
         },
@@ -1402,7 +1407,8 @@
         "fetch_seconds",
         "rerun_seconds",
         "in_flight_seconds",
-        "edge_seconds",
+        "crossing_begins_seconds",
+        "crossing_stops_seconds",
         "stop_seconds",
         "stop_band_seconds",
         "gain_seconds",

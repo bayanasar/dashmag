@@ -45,10 +45,12 @@
 //!    ledger's steps say they took; and for the steps in flight, which run again too: for each
 //!    member that runs parts of the job, half a step of the costliest of them there, with a band
 //!    of the same half. The rate under the candidate counts the edges between the job's parts
-//!    that the move makes cross from one member to another: each adds to an item's seconds its
-//!    bytes at [`FETCH_BYTES_PER_SECOND`] and [`CROSSING_SECONDS`], and an edge it makes stop
-//!    crossing takes as much off, both estimates; only that difference from now is counted, so
-//!    no rate outside such a comparison changes. So the move is charged once, the score stays a
+//!    that change: each edge is timed on the side where it crosses, its bytes at
+//!    [`FETCH_BYTES_PER_SECOND`] and [`CROSSING_SECONDS`], estimates both, and the rate is the
+//!    model's rate now times the seconds an item now, with the edges that would stop crossing,
+//!    over the model's seconds under the candidate, with the edges that would begin to:
+//!    `rate_now × (1 / rate_now + stops) / (1 / modelled + begins)`. With no edge changed it is
+//!    the model's; the rate now stays the model's, so no rate outside such a comparison changes. So the move is charged once, the score stays a
 //!    rate that sums with the other jobs', and for the job alone the move wins only where the
 //!    seconds it saves on its items left are more than the seconds it stops. The record gives
 //!    both figures, each with its band ([`mag_by::Moved`]).
@@ -1427,8 +1429,7 @@ impl Pool {
                 moves.push(m);
                 moved.push(self.moved(i, &b.jobs, &rates_now));
             }
-            // A job a candidate would stop altogether, or one whose edges' credit leaves no seconds
-            // an item, is no way to move it.
+            // A job a candidate would stop altogether is no way to move it.
             if moved.iter().any(|m| m.rate <= 0.0) {
                 continue;
             }
@@ -1539,13 +1540,19 @@ impl Pool {
         let fetch_seconds = self.fetch_bytes(j, places) as f64 / FETCH_BYTES_PER_SECOND;
         let rerun_seconds: f64 = j.steps.values().sum();
         let in_flight_seconds = self.in_flight(j);
-        let edge_seconds = edge_seconds(j, places);
-        // The rate model's seconds an item under the candidate, and the edges' change beside it.
-        // A credit of as many seconds as the model gives an item or more leaves no rate to score,
-        // and the candidate is not taken.
+        let (begins, stops) = crossings(j, places);
+        // Each edge timed on the side where it crosses: the seconds an item now, the edges that
+        // stop crossing among them, against the model's seconds under the candidate, the edges
+        // that begin to cross among them, as a ratio taken to the model's rate now. Both sides'
+        // seconds are positive, so the rate is, unless the model stops the job (`rate` 0).
         let modelled = 1.0 / rate;
-        let seconds = modelled + edge_seconds;
-        let rate = if seconds > 0.0 { 1.0 / seconds } else { 0.0 };
+        let now_seconds = 1.0 / rate_now;
+        let scale = now_seconds / (now_seconds + stops);
+        let rate = if rate > 0.0 {
+            rate_now * (now_seconds + stops) / (modelled + begins)
+        } else {
+            0.0
+        };
         let left_f = left as f64;
         let (now, then) = (left_f / rate_now, left_f / rate);
         Moved {
@@ -1556,15 +1563,16 @@ impl Pool {
             fetch_seconds,
             rerun_seconds,
             in_flight_seconds,
-            edge_seconds,
+            crossing_begins_seconds: begins,
+            crossing_stops_seconds: stops,
             stop_seconds: fetch_seconds + rerun_seconds + in_flight_seconds,
             // The steps' seconds are as they ran; the fetch's are estimated, and a step in flight
             // may have just begun or be nearly done.
             stop_band_seconds: fetch_seconds * ESTIMATE_BAND + in_flight_seconds,
             gain_seconds: now - then,
             gain_band_seconds: now * band_now
-                + left_f * modelled * band
-                + left_f * edge_seconds.abs() * ESTIMATE_BAND,
+                + left_f * scale * modelled * band
+                + left_f * scale * (begins + stops) * ESTIMATE_BAND,
         }
     }
 
@@ -2090,30 +2098,29 @@ fn members_of(place: &Place) -> BTreeSet<&str> {
         .collect()
 }
 
-/// The seconds an item of job `j` gains, or loses when below 0, on the edges between its parts
-/// at `places` against where they are: for each edge whose two parts are on one member now and
-/// would not be, its bytes at [`FETCH_BYTES_PER_SECOND`] and [`CROSSING_SECONDS`], and as much
-/// less for each edge that stops crossing. Only the difference from now: the rate model times no
-/// edge.
-fn edge_seconds(j: &Live, places: &[Place]) -> f64 {
+/// The seconds an item of job `j` spends on the edges between its parts that begin to cross from
+/// one member to another with its parts at `places`, and on those that cross now and would stop:
+/// each edge's bytes at [`FETCH_BYTES_PER_SECOND`] and [`CROSSING_SECONDS`]. Only the edges that
+/// change: the rate model times no edge.
+fn crossings(j: &Live, places: &[Place]) -> (f64, f64) {
     let index = |name: &str| j.graph.parts.iter().position(|p| p.name == name);
     let local = |places: &[Place], a: usize, b: usize| {
         let (ma, mb) = (members_of(&places[a]), members_of(&places[b]));
         ma.len() == 1 && ma == mb
     };
-    let mut seconds = 0.0;
+    let (mut begins, mut stops) = (0.0, 0.0);
     for e in &j.graph.edges {
         let (Some(a), Some(b)) = (index(&e.from), e.to.as_deref().and_then(index)) else {
             continue;
         };
         let crossing = e.bytes as f64 / FETCH_BYTES_PER_SECOND + CROSSING_SECONDS;
         match (local(&j.arrangement.places, a, b), local(places, a, b)) {
-            (true, false) => seconds += crossing,
-            (false, true) => seconds -= crossing,
+            (true, false) => begins += crossing,
+            (false, true) => stops += crossing,
             _ => {}
         }
     }
-    seconds
+    (begins, stops)
 }
 
 /// The kind of device that takes the parts `set` of job `j` together: see [`Pool::wants`].

@@ -210,8 +210,8 @@ a part's tolerance and dtypes, a pin, a job's need, the devices the job's stamp 
 guard that keeps data off machines trusted below its level, scores the rest from the devices'
 measured costs and the jobs' priorities, commits the best, and records every candidate with why
 any was left out. A running job moves only when the seconds it would save on its items left are
-more than the seconds the move stops it, which the record gives with their bands. Its tests hold it to the cases it is designed for: a job on the
-fastest device that holds it, copies wherever they fit, a pinned job waiting for its backend, the
+more than the seconds the move stops it, which the record gives with their bands. Its tests hold
+it to the cases it is designed for: a job on the fastest device that holds it, copies wherever they fit, a pinned job waiting for its backend, the
 higher priority of two first, a stamped job only on its devices, and no data on a machine trusted
 below its level.
 

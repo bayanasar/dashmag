@@ -642,8 +642,8 @@ times as fast at it joining (J6): joining once one of 40 results is in, it takes
 move's gain more than its cost in the ledger, the rest of the items run on it and the coordinator's
 runner stops; joining with at most three items left and a step of 3 s in flight, the job stays,
 the candidates that move it in the ledger and not chosen, each charged the step in flight, the one
-that moves its first part alone charged the edge it makes cross, and the member runs no step. Each result is right bit for bit and counted once either way.
-Against stand-in members,
+that moves its first part alone charged the edge it makes cross, and the member runs no step.
+Each result is right bit for bit and counted once either way. Against stand-in members,
 a member is told its steps are recorded once they are written, and a step it says again is
 recorded once, and one run again, in another time, is recorded again.
 These two programs are offered a device of the build's backend, so they run in a build for `flex`,

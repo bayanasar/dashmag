@@ -357,7 +357,10 @@ mod test {
             .iter()
             .find(|(_, _, places)| laptop(&places[0]) && !places[1..].iter().any(laptop))
             .unwrap_or_else(|| panic!("no candidate moved `split` alone: {:#}", ran.join));
-        assert!(alone["edge_seconds"].as_f64().unwrap() > 0.001, "{alone:#}");
+        assert!(
+            alone["crossing_begins_seconds"].as_f64().unwrap() > 0.001,
+            "{alone:#}"
+        );
         assert!(
             alone["rate"].as_f64().unwrap() < alone["rate_now"].as_f64().unwrap(),
             "{alone:#}"

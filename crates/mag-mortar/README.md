@@ -27,11 +27,15 @@ an estimate with a band of 100%, since no member states or measures its link yet
 already run on the items without a result since the job last moved, as the ledger's steps give
 their seconds; they run again; and the steps in flight, which run again too: for each member that
 runs parts of the job, half a step of the costliest of them there, with a band of the same half.
-The job's rate there counts the edges between its parts the move makes cross from one member to
-another: each adds its bytes at that rate and 1 ms (proposed, standing in for a link's measured
-latency, which no member states) to an item's seconds, an estimate; an edge it makes stop crossing
-takes as much off. Only that difference from now is counted, so no other rate changes, and a part
-moved alone off a device that holds the rest pays for the edges it adds. So the move is charged once, and for the job alone it wins only
+The job's rate there counts the edges between its parts that the move changes, each timed on the
+side where it crosses from one member to another: its bytes at that rate and 1 ms (proposed,
+standing in for a link's measured latency, which no member states), an estimate. The rate is the
+model's rate now times the seconds an item now, with the edges that would stop crossing, over the
+model's seconds there, with the edges that would begin to: `rate_now × (1 / rate_now + stops) /
+(1 / modelled + begins)`. With no edge changed it is the model's, and the rate now stays the
+model's, so no other rate changes; a part moved alone off a device that holds the rest pays for
+the edges it adds, and two parts brought onto one member gain the edge they crossed, timed where
+it crossed. So the move is charged once, and for the job alone it wins only
 where the seconds it saves on its items left are more than the seconds it stops: a job near its
 end stays where it is. The record gives both figures with their bands (`mag_by::Moved`); a rate on
 a device the job never ran on is taken from an estimated cost, with a wide band. A job submitted

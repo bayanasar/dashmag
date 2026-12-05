@@ -169,7 +169,10 @@ fn a_move_that_pays_is_made_and_its_cost_charged_once() {
     assert!(close(m.fetch_seconds, 1.0), "{m:?}");
     assert!(close(m.rerun_seconds, 0.1), "{m:?}");
     assert!(close(m.in_flight_seconds, 0.05), "{m:?}");
-    assert_eq!(m.edge_seconds, 0.0);
+    assert_eq!(
+        (m.crossing_begins_seconds, m.crossing_stops_seconds),
+        (0.0, 0.0)
+    );
     assert!(close(m.stop_seconds, 1.15), "{m:?}");
     assert!(close(m.stop_band_seconds, ESTIMATE_BAND + 0.05), "{m:?}");
     assert!(close(m.gain_seconds, 90.0), "{m:?}");
@@ -428,26 +431,100 @@ fn the_step_in_flight_on_each_member_is_charged_and_an_edge_that_stops_crossing_
     assert!(close(m.in_flight_seconds, 0.1 + 0.15), "{m:?}");
     assert!(close(m.stop_seconds, 0.25), "{m:?}");
     assert!(close(m.stop_band_seconds, 0.25), "{m:?}");
-    // The edge from `g` to `h` stops crossing: its seconds are taken off each item's.
-    assert!(close(m.edge_seconds, -crossing()), "{m:?}");
-    assert!(close(m.rate, 1.0 / (0.03 - crossing())), "{m:?}");
-    // The gain's band: 5% of 300 s now and of the 30 s the model gives `c`, and all of the
-    // edge's seconds, an estimate.
+    // The edge from `g` to `h` stops crossing: timed now, where it crosses, 0.3 s an item and
+    // its crossing against the 0.03 s the model gives `c`.
+    assert_eq!(m.crossing_begins_seconds, 0.0);
+    assert!(close(m.crossing_stops_seconds, crossing()), "{m:?}");
+    let scale = 0.3 / (0.3 + crossing());
+    assert!(close(m.rate, (0.3 + crossing()) / 0.3 / 0.03), "{m:?}");
+    // The gain's band: 5% of 300 s now, and of the 30 s the model gives `c`, and all of the
+    // edge's seconds, an estimate, both scaled as the rate is.
     assert!(
         close(
             m.gain_band_seconds,
-            0.05 * 300.0 + 0.05 * 30.0 + 1000.0 * crossing()
+            0.05 * 300.0 + scale * (0.05 * 30.0 + 1000.0 * crossing())
         ),
         "{m:?}"
     );
     assert!(
         close(
             c.score.unwrap(),
-            1000.0 / (0.25 + 1000.0 * (0.03 - crossing())) * 0.03
+            1000.0 / (0.25 + 1000.0 * 0.03 * scale) * 0.03
         ),
         "{c:?}"
     );
     assert_eq!(run.places("three"), [on("c"), on("c"), on("c")]);
+}
+
+/// `pair`: `f` of `u` on `a` and `g` of `v` on `b`, 1.1 ms a step each, an edge of `bytes` from
+/// `f` to `g`; and `c` joining at `seconds` a step of each.
+fn reunited(bytes: u64, seconds: f64) -> Record {
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(
+                device("a", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 0.0011), ("v", 1.0)],
+            ),
+            offer(
+                device("b", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 1.0), ("v", 0.0011)],
+            ),
+        ],
+    );
+    let mut between = edge("f", Some("g"));
+    between.bytes = bytes;
+    let pair = job(
+        "pair",
+        1,
+        vec![input("x", Outside)],
+        vec![
+            part("f", "u", Mark::Atomic, 1),
+            part("g", "v", Mark::Atomic, 1),
+        ],
+        vec![edge("x", Some("f")), between, edge("g", None)],
+    );
+    run.submit(pair, Some(1000));
+    assert_eq!(run.places("pair"), [on("a"), on("b")]);
+    let r = run.join("c", &[("u", seconds), ("v", seconds)]);
+    let chosen = r.chosen.map(|c| &r.candidates[c]);
+    assert_eq!(
+        chosen.map(|c| &c.arrangements[0].places[..]),
+        Some(&[on("c"), on("c")][..]),
+        "{r:#?}"
+    );
+    r
+}
+
+#[test]
+fn two_parts_reunited_gain_the_edge_they_crossed_timed_where_it_crossed() {
+    // 1.1 ms an item in the model now and on `c`, across an edge of 1 ms now: 2.1 ms against
+    // 1.1 ms, 1.9 times as fast, and not the 10 times a credit off the candidate's side gave.
+    let r = reunited(0, 0.00055);
+    let m = &r.candidates[r.chosen.unwrap()].moved[0];
+    assert_eq!(m.crossing_begins_seconds, 0.0);
+    assert!(close(m.crossing_stops_seconds, CROSSING_SECONDS), "{m:?}");
+    assert!(close(m.rate / m.rate_now, 2.1 / 1.1), "{m:?}");
+}
+
+#[test]
+fn an_edge_stopping_to_cross_longer_than_the_models_seconds_gives_a_finite_rate() {
+    // An edge of 1 MiB, 9.4 ms an item now, against the 0.5 ms the model gives `c`: the rate is
+    // (1.1 + 9.4) / 0.5 times the rate now, finite, and the move is made.
+    let r = reunited(1 << 20, 0.00025);
+    let m = &r.candidates[r.chosen.unwrap()].moved[0];
+    assert!(crossing() > 0.0005);
+    assert!(close(m.crossing_stops_seconds, crossing()), "{m:?}");
+    assert!(m.rate.is_finite(), "{m:?}");
+    assert!(
+        close(m.rate / m.rate_now, (0.0011 + crossing()) / 0.0005),
+        "{m:?}"
+    );
 }
 
 #[test]
@@ -556,7 +633,18 @@ fn a_group_alone_moves_and_a_copy_added_is_a_spread() {
     assert_eq!(c.moves, [Move::Migrate]);
     assert_eq!(run.places("two"), [on("b"), on("a")]);
     // The edge from `f` to `g` begins to cross, and is charged an item.
-    assert!(close(c.moved[0].edge_seconds, crossing()), "{c:?}");
+    let m = &c.moved[0];
+    assert!(close(m.crossing_begins_seconds, crossing()), "{m:?}");
+    assert_eq!(m.crossing_stops_seconds, 0.0);
+    assert!(close(m.rate, 1.0 / (0.01 + crossing())), "{m:?}");
+    // The gain's band: 5% of 110 s now and of the 10 s the model gives, and all of the edge's.
+    assert!(
+        close(
+            m.gain_band_seconds,
+            0.05 * 110.0 + 0.05 * 10.0 + 1000.0 * crossing()
+        ),
+        "{m:?}"
+    );
 
     // A replicable part: a copy on `b` besides `a`'s.
     let mut run = Run::new();
