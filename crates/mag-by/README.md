@@ -100,7 +100,10 @@ the files kept in [`tests/v1`](tests/v1) show:
   ledger, so that the member knows it is in; a join it refuses it ends by closing its way of the
   channel without it, and the member does not join again. The coordinator says
   `Control::GiveBack` on it, with a device and a deadline, when the host takes that device back
-  by need, and the member answers `Control::GaveBack` once it offers the device no longer. And
+  by need, and the member answers `Control::GaveBack` once it offers the device no longer. The
+  member says each step its parts ran (`Control::Stepped`), and the coordinator says how many of
+  those said on the channel are in its ledger (`Control::Recorded`), so that the member says again,
+  when it joins again, what it was not told is recorded. And
   after each join, and whenever what is placed on a member changes, the coordinator says
   `Control::Placed`: every job with a part on its devices, as `Arrangement`s, and the members
   holding those jobs' other parts, each `Announced` with where it answers, the serial of the

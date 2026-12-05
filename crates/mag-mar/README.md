@@ -187,7 +187,12 @@ The coordinator keeps each result by hash in its store and counts it once, by th
 it and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted.
 Each step a member says it ran is written too (`Change::Step`), one entry for each step
 attempted, a step run again included; a member that leaves says every step its parts ran before
-it says it leaves. Steps and results are the many lines of a running job, and nothing is answered
+it says it leaves. Once the steps a member said on its control channel are written and synced,
+the coordinator tells it how many (`Control::Recorded`). The member keeps each step until it is
+told so, and each it ran with no joined channel to say it on, as while the coordinator is down,
+and says them all again when it joins again, before any it runs after; the coordinator records a
+step said again, the same word from the same member, once (mag.md 8.8, rule 4). What a member
+keeps so is not bounded: some tens of bytes a step, for as long as the coordinator is away. Steps and results are the many lines of a running job, and nothing is answered
 on them, so they are not synced one by one: the coordinator writes and syncs them once no event
 waits, the results' blobs synced first (on Linux with one `syncfs`), so that no line on the disk
 names a blob that is not. A crash loses only the steps and results since the last sync; such a
@@ -622,7 +627,16 @@ a pool whose coordinator runs `mag-mar` itself: a job of `split`, `square` and `
 place for `square` on the coordinator's device removed for a unit its member does not carry, until
 the program joins saying it carries `square`; then each item's result is the sum of its squares,
 bit for bit, and `square` ran on that member alone, once an item. The same program as the
-coordinator, alone, runs the job on its own device.
+coordinator, alone, runs the job on its own device. A program of one's own whose unit, `slow`,
+writes down each step it runs (`tests/restart.rs`), every part on its member and none on the
+coordinator's device: the coordinator killed once 5 of 40 results are in, and started again on
+its ledger at its address, the door answering no one meanwhile (exit 5), the member's parts run on
+while it is down, and the job to its end once it is back. Each result is right bit for bit and
+counted once across both coordinators; each item's step ran once, so no part was started again;
+each step is in the ledger once, those run while the coordinator was down among them; and a job
+that waited, its unit no member's, still waits, its time waited kept. Against stand-in members,
+a member is told its steps are recorded once they are written, and a step it says again is
+recorded once, and one run again, in another time, is recorded again.
 Built without a backend, it runs the member program as a process of its own against a stand-in
 coordinator: the member joins with its offers and leaves on SIGTERM; it exits 0 within
 its give-back time when the coordinator stops answering, and when it is still opening its channel to
@@ -730,8 +744,11 @@ sending (2026-11-25, three runs).
   the whole lease.
 - A member cut off from the coordinator for its grace stopping its parts at a step
   and writing their state, so that the pool, placing them again at the grace's end, never has a
-  part live on two devices; and the member reporting, when it joins again, what it measured
-  while the coordinator was gone.
+  part live on two devices.
+- A member saying, when it joins again, what it runs, and a coordinator started again holding
+  each job where the members say it runs, any difference in the ledger: a coordinator of this
+  version replays its arrangement and tells each member it, which is right while no member
+  restarted or stayed away past its grace.
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.

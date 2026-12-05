@@ -88,7 +88,9 @@
 //!    keeps by hash in its store and counts once, by the part that made it and its item, as a
 //!    `mag_by::Change::Result`; each step a member says it ran (`mag_by::Control::Stepped`) it
 //!    writes as a `mag_by::Change::Step`. Those two are written and synced together once no event
-//!    waits, the results' blobs synced first, rather than each on its own. A job with every
+//!    waits, the results' blobs synced first, rather than each on its own; then it tells each
+//!    member how many of the steps it said on its channel are written
+//!    (`mag_by::Control::Recorded`), and records a step said again once. A job with every
 //!    result of every item is done, and ends by itself (`mag_by::Change::Done`); one a member says
 //!    a part of failed (`mag_by::Control::Failed`) ends as failed (`mag_by::Change::Failed`), with
 //!    why, its results so far kept and none written at the door. A coordinator
@@ -768,6 +770,30 @@ struct Attached {
     reached: Option<SocketAddr>,
     /// What it was last told is placed on it on this channel: `None` until it is first told.
     told: Option<Placed>,
+    /// How many steps it has said on this channel that were taken, and how many of them it has
+    /// been told are recorded ([`Control::Recorded`]).
+    steps: u64,
+    recorded: u64,
+}
+
+/// Tells each member whose steps taken on its channel are now all written and synced, more of
+/// them than it was told before, that they are recorded ([`Control::Recorded`]). Called after a
+/// sync, which writes every step taken. A member whose channel fails to take the word is told
+/// again after the next sync, if its channel lasts; if not, it says those steps again when it
+/// joins again.
+fn recorded(members: &mut BTreeMap<u64, Attached>) {
+    for m in members.values_mut() {
+        if m.steps == m.recorded {
+            continue;
+        }
+        if let Some(sending) = m.sending.as_mut()
+            && sending
+                .send_word(&Control::Recorded { steps: m.steps })
+                .is_ok()
+        {
+            m.recorded = m.steps;
+        }
+    }
 }
 
 /// Where a member answers: the address its control channel `came_from`, with the `port` its join
@@ -993,6 +1019,9 @@ struct Run {
     of: u64,
     /// Each part's steps: how many, and their seconds in all. A step run again counts again.
     steps: BTreeMap<String, (u64, f64)>,
+    /// Each step recorded, by its part, item, member and the bits of its seconds: one said again,
+    /// the same word, as a member says again what it was not told is recorded, is recorded once.
+    recorded: BTreeSet<(String, u64, String, u64)>,
     /// Why it ended before its results were all in: a part failed.
     failed: Option<Failure>,
 }
@@ -1511,12 +1540,18 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                 );
             }
             Change::Step {
-                job, part, seconds, ..
+                job,
+                part,
+                item,
+                member,
+                seconds,
             } => {
                 if let Some(run) = runs.get_mut(job) {
                     let (count, total) = run.steps.entry(part.clone()).or_default();
                     *count += 1;
                     *total += seconds;
+                    run.recorded
+                        .insert((part.clone(), *item, member.clone(), seconds.to_bits()));
                 }
             }
             Change::Result {
@@ -1769,6 +1804,19 @@ impl Keeper {
             );
             return Ok(());
         };
+        if !run
+            .recorded
+            .insert((part.into(), item, who.into(), seconds.to_bits()))
+        {
+            say(
+                &self.name,
+                format_args!(
+                    "`{who}` says again a step of `{part}` on item {item} of `{job}`: recorded \
+                     once"
+                ),
+            );
+            return Ok(());
+        }
         let (count, total) = run.steps.entry(part.into()).or_default();
         *count += 1;
         *total += seconds;
@@ -2700,6 +2748,7 @@ pub(crate) fn run(
             Ok(event) => Some(event),
             Err(mpsc::TryRecvError::Empty) => {
                 keeper.sync()?;
+                recorded(&mut members);
                 None
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -2838,6 +2887,8 @@ pub(crate) fn run(
                         joined: None,
                         address: None,
                         told: None,
+                        steps: 0,
+                        recorded: 0,
                     },
                 );
             }
@@ -3135,9 +3186,10 @@ pub(crate) fn run(
                     },
             } => {
                 // Only a member that has joined says what it ran.
-                match members.get(&id).filter(|m| m.joined.is_some()) {
+                match members.get_mut(&id).filter(|m| m.joined.is_some()) {
                     Some(m) => {
                         let who = m.peer.member.clone();
+                        m.steps += 1;
                         keeper.stepped(&who, &job, &part, item, seconds)?;
                     }
                     None => say(
@@ -3185,7 +3237,8 @@ pub(crate) fn run(
                     word @ (Control::GiveBack { .. }
                     | Control::Joined
                     | Control::Placed { .. }
-                    | Control::Drop { .. }),
+                    | Control::Drop { .. }
+                    | Control::Recorded { .. }),
             } => {
                 let who = members.get(&id).map(|m| m.peer.member.clone());
                 say(
@@ -3844,6 +3897,59 @@ mod tests {
         // As on a notice, with no device of its own to leave: no change, and still written.
         keeper.record(vec![]).unwrap();
         assert_eq!(lines(), 3);
+    }
+
+    #[test]
+    fn a_step_said_again_is_recorded_once_and_one_run_again_is_recorded_again() {
+        let temp = Temp::new("said-again");
+        let path = temp.0.join("ledger.jsonl");
+        let path = path.to_str().unwrap();
+        let pool = Pool::new(vec![], vec![]);
+        let ledger = LedgerFile::create(path, pool.ledger()).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            ledger,
+            idle_seconds: 900.0,
+            trust: Trust::Site,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            levels_lost: BTreeSet::new(),
+        };
+        let submit = Change::Submit {
+            graph: graph(Trust::Site, None, None),
+            stamp: Default::default(),
+            items: vec![],
+        };
+        assert!(keeper.take(submit).unwrap().is_ok());
+        keeper.runs.entry("tally".into()).or_default();
+        let steps = |keeper: &Keeper| {
+            keeper
+                .pool
+                .ledger()
+                .entries
+                .iter()
+                .filter(|e| matches!(e.change, Change::Step { .. }))
+                .count()
+        };
+        // The same word twice, as a member says again a step it was not told is recorded.
+        keeper.stepped("laptop", "tally", "split", 0, 0.5).unwrap();
+        keeper.stepped("laptop", "tally", "split", 0, 0.5).unwrap();
+        assert_eq!(steps(&keeper), 1);
+        assert_eq!(keeper.runs["tally"].steps["split"], (1, 0.5));
+        // The item run again, which took another time, or on another member: each recorded.
+        keeper.stepped("laptop", "tally", "split", 0, 0.75).unwrap();
+        keeper.stepped("phone", "tally", "split", 0, 0.5).unwrap();
+        assert_eq!(steps(&keeper), 3);
+        // Taken up from the ledger, a coordinator started again knows them all.
+        keeper.record(vec![]).unwrap();
+        let (runs, _) = runs_of(keeper.pool.ledger());
+        assert_eq!(runs["tally"].recorded.len(), 3);
     }
 
     #[test]

@@ -497,6 +497,21 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         )
         .is_err()
     );
+    // The coordinator's word that the first so many steps said on the channel are recorded.
+    round_trip(
+        &Control::Recorded { steps: 7 },
+        json!({ "recorded": { "steps": 7 } }),
+    );
+    for bad in [
+        json!({ "recorded": {} }),
+        json!({ "recorded": { "steps": -1 } }),
+        json!("recorded"),
+    ] {
+        assert!(
+            serde_json::from_value::<Control>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
     // A part that failed: on an item, or before it began one.
     round_trip(
         &Control::Failed {

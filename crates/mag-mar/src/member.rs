@@ -38,7 +38,9 @@
 //!    its store holds, fetched when its trust was higher, it says it held
 //!    (`mag_by::Control::Dropped`) and removes.
 //! 7. It runs the parts placed on it (the `work` module), one item at a time, through the items
-//!    the coordinator says are pending, and says each step's time (`mag_by::Control::Stepped`).
+//!    the coordinator says are pending, and says each step's time (`mag_by::Control::Stepped`),
+//!    keeping each until the coordinator says it is recorded (`mag_by::Control::Recorded`): those
+//!    it could not say, or was not told are recorded, it says again when it joins again.
 //!    When what it is told of a job changes, its parts there stop at their step boundary and run
 //!    again on the items pending then.
 //! 8. On notice, SIGTERM from the host ([`Notice`]), it stops its parts at their step boundary,
@@ -60,6 +62,7 @@
 //! coordinator was gone, and stopping its parts once it has been cut off from the coordinator for
 //! as long as the coordinator keeps its devices for it.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::sync::mpsc;
@@ -739,6 +742,7 @@ pub fn run(
     let mut control: Option<TlsSender> = None;
     // Whether the coordinator said the join on this control channel is in.
     let mut joined = false;
+    let mut steps = Steps::default();
     // Each part's failure said, with its job's work and places as they were then, kept while
     // they are: a word lost with a channel is said again at the next join, as its runner has
     // stopped and is not started again for the same work. Once they change, its runner is
@@ -767,7 +771,17 @@ pub fn run(
                     );
                 }
                 // Its parts stopped, every step they ran is waiting here: each is said before the
-                // leaving, so that the coordinator records every step as it does every result.
+                // leaving, so that the coordinator records every step as it does every result,
+                // after those kept from while it had no joined channel.
+                if joined
+                    && let Some(sending) = control.as_mut()
+                    && let Err(e) = steps.say_kept(sending)
+                {
+                    say(
+                        &name,
+                        format_args!("steps not yet recorded were not said ({e})"),
+                    );
+                }
                 while let Ok(event) = events.try_recv() {
                     match event {
                         Event::Stepped(word) => {
@@ -825,7 +839,23 @@ pub fn run(
                     ),
                 );
                 say_failures = !failures.is_empty();
+                let kept = steps.unsaid.len();
+                if let Some(sending) = control.as_mut()
+                    && kept > 0
+                {
+                    match steps.say_kept(sending) {
+                        Ok(n) => say(&name, format_args!("says the {n} steps not yet recorded")),
+                        Err(e) => say(
+                            &name,
+                            format_args!(
+                                "could not say the {kept} steps not yet recorded ({e}): it says \
+                                 them at its next join"
+                            ),
+                        ),
+                    }
+                }
             }
+            Event::Heard(Control::Recorded { steps: n }) => steps.recorded(n),
             Event::Heard(Control::GiveBack {
                 device,
                 deadline_seconds,
@@ -984,12 +1014,18 @@ pub fn run(
                         continue;
                     }
                 }
+                if matches!(word, Control::Stepped { .. }) {
+                    if let Err(e) = steps.say(word, control.as_mut().filter(|_| joined)) {
+                        say(
+                            &name,
+                            format_args!("a step was not said ({e}): it says it at its next join"),
+                        );
+                    }
+                    continue;
+                }
                 match control.as_mut().map(|s| s.send_word(&word)) {
-                    Some(Err(e)) => say(
-                        &name,
-                        format_args!("a step's time or a part's failure was not said ({e})"),
-                    ),
-                    None if matches!(word, Control::Failed { .. }) => say(
+                    Some(Err(e)) => say(&name, format_args!("a part's failure was not said ({e})")),
+                    None => say(
                         &name,
                         "a part failed while it has no channel to the coordinator: it says so \
                          when it joins again",
@@ -1043,6 +1079,7 @@ pub fn run(
             ),
             // Closed before `Joined`: the coordinator refused the join for good.
             Event::Ended(LinkError::Closed) if !joined => {
+                steps.ended();
                 say(
                     &name,
                     "the coordinator refused its join, closing the control channel: it dials no \
@@ -1058,6 +1095,7 @@ pub fn run(
                          again"
                     ),
                 );
+                steps.ended();
                 control = None;
                 joined = false;
                 redial(REDIAL_FIRST);
@@ -1070,6 +1108,76 @@ pub fn run(
         return Ok(Ended::Alone);
     };
     Ok(leave(&name, sending, next))
+}
+
+/// The steps a member's parts ran, each kept until the coordinator says it is recorded
+/// ([`Control::Recorded`]): so that a step said as the coordinator stopped, or run while it was
+/// away, is in the ledger once it is back (mag.md 8.8, rule 4). Each is a [`Control::Stepped`].
+/// What is kept is not bounded: a step a part runs while the coordinator is away is a word of
+/// some tens of bytes, kept until it is back.
+#[derive(Debug, Default)]
+struct Steps {
+    /// Said on the control channel, in the order said, and not yet told recorded.
+    said: VecDeque<Control>,
+    /// How many said on this channel the coordinator has said are recorded.
+    recorded: u64,
+    /// Not said, there being no joined channel to say them on: said at the next join, in this
+    /// order, before any step after them.
+    unsaid: VecDeque<Control>,
+}
+
+impl Steps {
+    /// Says `step` on `sending`, the channel joined, and keeps it until it is recorded; with no
+    /// joined channel, or if it cannot be said, keeps it to say at the next join.
+    fn say<S: Sender>(&mut self, step: Control, sending: Option<&mut S>) -> Result<(), LinkError> {
+        let Some(sending) = sending else {
+            self.unsaid.push_back(step);
+            return Ok(());
+        };
+        match sending.send_word(&step) {
+            Ok(()) => {
+                self.said.push_back(step);
+                Ok(())
+            }
+            Err(e) => {
+                self.unsaid.push_back(step);
+                Err(e)
+            }
+        }
+    }
+
+    /// Joined: says each step kept, in order, until one cannot be said.
+    fn say_kept<S: Sender>(&mut self, sending: &mut S) -> Result<usize, LinkError> {
+        let mut said = 0;
+        while let Some(step) = self.unsaid.pop_front() {
+            if let Err(e) = sending.send_word(&step) {
+                self.unsaid.push_front(step);
+                return Err(e);
+            }
+            self.said.push_back(step);
+            said += 1;
+        }
+        Ok(said)
+    }
+
+    /// The coordinator says the first `steps` said on this channel are recorded.
+    fn recorded(&mut self, steps: u64) {
+        let more = steps.saturating_sub(self.recorded);
+        let more = usize::try_from(more)
+            .unwrap_or(usize::MAX)
+            .min(self.said.len());
+        self.said.drain(..more);
+        self.recorded = self.recorded.max(steps);
+    }
+
+    /// The channel ended: each step said on it and not told recorded is said again at the next
+    /// join, before those not said at all, which ran after it.
+    fn ended(&mut self) {
+        while let Some(step) = self.said.pop_back() {
+            self.unsaid.push_front(step);
+        }
+        self.recorded = 0;
+    }
 }
 
 /// Says the member leaves on its control channel's sending half, closes it, and waits, by
@@ -1168,6 +1276,101 @@ mod tests {
             matches!(ended, Ended::Unheard(LinkError::Truncated)),
             "{ended:?}"
         );
+    }
+
+    /// A control channel's sending half that takes words until it is told to fail.
+    struct Wire {
+        peer: crate::Identity,
+        sent: Vec<Control>,
+        fails: bool,
+    }
+
+    impl Wire {
+        fn new() -> Wire {
+            Wire {
+                peer: crate::Identity {
+                    member: "workstation".into(),
+                    serial: vec![1],
+                },
+                sent: vec![],
+                fails: false,
+            }
+        }
+    }
+
+    impl crate::ChannelEnd for Wire {
+        fn peer(&self) -> &crate::Identity {
+            &self.peer
+        }
+        fn job(&self) -> &str {
+            CONTROL
+        }
+        fn rate(&self) -> crate::Rate {
+            crate::Rate::default()
+        }
+    }
+
+    impl Sender for Wire {
+        fn send(&mut self, header: &[u8], _: &[u8]) -> Result<(), LinkError> {
+            if self.fails {
+                return Err(LinkError::Closed);
+            }
+            self.sent.push(serde_json::from_slice(header).unwrap());
+            Ok(())
+        }
+        fn close(self) -> Result<(), LinkError> {
+            Ok(())
+        }
+    }
+
+    fn step(item: u64) -> Control {
+        Control::Stepped {
+            job: "tally".into(),
+            part: "total".into(),
+            item,
+            seconds: 0.5,
+        }
+    }
+
+    #[test]
+    fn a_step_is_kept_until_it_is_recorded_and_said_again_on_the_next_join() {
+        let mut steps = Steps::default();
+        let mut wire = Wire::new();
+        // With no joined channel, kept; joined, said in order, before those after.
+        steps.say(step(0), None::<&mut Wire>).unwrap();
+        steps.say(step(1), None::<&mut Wire>).unwrap();
+        assert!(wire.sent.is_empty());
+        assert_eq!(steps.say_kept(&mut wire).unwrap(), 2);
+        steps.say(step(2), Some(&mut wire)).unwrap();
+        steps.say(step(3), Some(&mut wire)).unwrap();
+        assert_eq!(wire.sent, [step(0), step(1), step(2), step(3)]);
+        // Two of the four recorded, then the channel ends: the two others are kept, before one
+        // that could not be said, and one said with no channel.
+        steps.recorded(2);
+        steps.recorded(1);
+        assert_eq!(Vec::from(steps.said.clone()), [step(2), step(3)]);
+        wire.fails = true;
+        assert!(steps.say(step(4), Some(&mut wire)).is_err());
+        steps.ended();
+        steps.say(step(5), None::<&mut Wire>).unwrap();
+        // On the next channel, said again in the order run, and counted from 0 again.
+        let mut again = Wire::new();
+        assert_eq!(steps.say_kept(&mut again).unwrap(), 4);
+        assert_eq!(again.sent, [step(2), step(3), step(4), step(5)]);
+        steps.recorded(3);
+        assert_eq!(Vec::from(steps.said.clone()), [step(5)]);
+        // One that cannot be said stops the rest, kept in order.
+        steps.ended();
+        steps.say(step(6), None::<&mut Wire>).unwrap();
+        let mut failing = Wire::new();
+        failing.fails = true;
+        assert!(steps.say_kept(&mut failing).is_err());
+        assert_eq!(Vec::from(steps.unsaid.clone()), [step(5), step(6)]);
+        // More recorded than were said is taken as all of them.
+        let mut last = Wire::new();
+        steps.say_kept(&mut last).unwrap();
+        steps.recorded(10);
+        assert!(steps.said.is_empty() && steps.unsaid.is_empty());
     }
 
     #[test]

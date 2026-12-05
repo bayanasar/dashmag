@@ -72,9 +72,8 @@ pub struct Tensor {
 
 /// The words on a member's control channel to the coordinator ([`CONTROL`]): the member's,
 /// [`Control::Join`], [`Control::Leave`], [`Control::GaveBack`], [`Control::Stepped`] and
-/// [`Control::Failed`], and the
-/// coordinator's, [`Control::Joined`], [`Control::Placed`] and [`Control::GiveBack`]. Each end
-/// takes only the other's.
+/// [`Control::Failed`], and the coordinator's, [`Control::Joined`], [`Control::Placed`],
+/// [`Control::GiveBack`] and [`Control::Recorded`]. Each end takes only the other's.
 ///
 /// When its lease begins, a member dials the coordinator and joins; the host tells the
 /// coordinator nothing. The coordinator says [`Control::Joined`] once the join is in its ledger;
@@ -174,6 +173,11 @@ pub enum Control {
         item: u64,
         seconds: f64,
     },
+    /// The coordinator's word: the first `steps` [`Control::Stepped`] the member said on this
+    /// control channel are in the ledger, written and synced. A member keeps each step it has not
+    /// been told so of, and each it could not say, and says them when it joins again; the
+    /// coordinator records a step said again, the same word, once.
+    Recorded { steps: u64 },
     /// The member's word: a part placed on it failed, on the item `item` if it had begun one,
     /// and runs no more of the job's `submission`: its unit could not be made, refused a step, or
     /// made outputs its edges do not carry, or an item could not be read. `reason` says which, in

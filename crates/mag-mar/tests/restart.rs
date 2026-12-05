@@ -206,6 +206,20 @@ mod test {
         let mut ran = steps(&files);
         ran.sort_unstable();
         assert_eq!(ran, (0..ITEMS as u64).collect::<Vec<_>>());
+        // Each step in the ledger once, those run while the coordinator was down among them.
+        let mut recorded: Vec<u64> = files
+            .ledger()
+            .iter()
+            .filter_map(|e| e.pointer("/change/step"))
+            .filter(|s| s["job"] == "slows" && s["part"] == "slow")
+            .map(|s| s["item"].as_u64().unwrap())
+            .collect();
+        recorded.sort_unstable();
+        assert_eq!(
+            recorded,
+            (0..ITEMS as u64).collect::<Vec<_>>(),
+            "steps in the ledger"
+        );
         assert!(
             !laptop
                 .all_said()

@@ -4808,6 +4808,67 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
     );
 }
 
+/// The next `Recorded` the coordinator says on `channel`, past any other word.
+fn next_recorded(channel: &mut mag_mar::TlsChannel) -> u64 {
+    loop {
+        if let Control::Recorded { steps } = channel.recv_word::<Control>().unwrap() {
+            return steps;
+        }
+    }
+}
+
+#[test]
+fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_once() {
+    let pool = Pool::new("recorded");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let (on_laptop, on_server) = (pool.credentials("laptop"), pool.credentials("server"));
+    let _laptop = join_on(
+        on_laptop,
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let mut server = join_on(
+        on_server,
+        &at,
+        &join_with("server", Trust::Owner, 16 << 30, None),
+    );
+    let items = numbered_items(&pool, 3);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let step = |item: u64, seconds: f64| Control::Stepped {
+        job: "two".into(),
+        part: "sum".into(),
+        item,
+        seconds,
+    };
+    let steps_of = |pool: &Pool| -> Vec<(u64, f64)> {
+        read_ledger(pool)
+            .0
+            .entries
+            .iter()
+            .filter_map(|e| match &e.change {
+                Change::Step { item, seconds, .. } => Some((*item, *seconds)),
+                _ => None,
+            })
+            .collect()
+    };
+    // Two steps said: told both are recorded, once they are in the ledger.
+    server.send_word(&step(0, 0.25)).unwrap();
+    server.send_word(&step(1, 0.25)).unwrap();
+    assert_eq!(next_recorded(&mut server), 2);
+    assert_eq!(steps_of(&pool), [(0, 0.25), (1, 0.25)]);
+    // Said again, as a member says what it was not told is recorded: recorded once, and told so.
+    // Item 1 run again, in another time, is a step of its own.
+    server.send_word(&step(1, 0.25)).unwrap();
+    server.send_word(&step(1, 0.5)).unwrap();
+    assert_eq!(next_recorded(&mut server), 4);
+    coordinating.says("`server` says again a step of `sum` on item 1 of `two`: recorded once");
+    assert_eq!(steps_of(&pool), [(0, 0.25), (1, 0.25), (1, 0.5)]);
+}
+
 // What a receiver holds ahead of its runner: tensors for a later item, counted once it is reached.
 
 /// The pool of [`description`], with a fourth member, the phone, at `site`, offering its CPU.
