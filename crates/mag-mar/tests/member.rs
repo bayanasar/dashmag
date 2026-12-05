@@ -4809,10 +4809,21 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
 }
 
 /// The next `Recorded` the coordinator says on `channel`, past any other word.
-fn next_recorded(channel: &mut mag_mar::TlsChannel) -> u64 {
+/// Reads `channel` until the coordinator says `steps` of the member's steps are recorded. It may
+/// say fewer first, a sync falling between two steps said; it never says more, nor fewer than it
+/// said before.
+fn recorded_to(channel: &mut mag_mar::TlsChannel, steps: u64) {
+    let mut told = 0;
     loop {
-        if let Control::Recorded { steps } = channel.recv_word::<Control>().unwrap() {
-            return steps;
+        if let Control::Recorded { steps: now } = channel.recv_word::<Control>().unwrap() {
+            assert!(
+                told <= now && now <= steps,
+                "told {now} after {told}, waiting for {steps}"
+            );
+            if now == steps {
+                return;
+            }
+            told = now;
         }
     }
 }
@@ -4858,13 +4869,13 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
     // Two steps said: told both are recorded, once they are in the ledger.
     server.send_word(&step(0, 0.25)).unwrap();
     server.send_word(&step(1, 0.25)).unwrap();
-    assert_eq!(next_recorded(&mut server), 2);
+    recorded_to(&mut server, 2);
     assert_eq!(steps_of(&pool), [(0, 0.25), (1, 0.25)]);
     // Said again, as a member says what it was not told is recorded: recorded once, and told so.
     // Item 1 run again, in another time, is a step of its own.
     server.send_word(&step(1, 0.25)).unwrap();
     server.send_word(&step(1, 0.5)).unwrap();
-    assert_eq!(next_recorded(&mut server), 4);
+    recorded_to(&mut server, 4);
     coordinating.says("`server` says again a step of `sum` on item 1 of `two`: recorded once");
     assert_eq!(steps_of(&pool), [(0, 0.25), (1, 0.25), (1, 0.5)]);
 }
