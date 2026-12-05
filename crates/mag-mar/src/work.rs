@@ -554,7 +554,8 @@ impl Runners {
             _ => say(
                 &self.context.name,
                 format_args!(
-                    "is given items of `{part}` of `{job}` on {device} under the arrangement                      {arrangement}, which no copy here runs under: dropped"
+                    "is given items of `{part}` of `{job}` on {device} under the arrangement \
+                     {arrangement}, which no copy here runs under: dropped"
                 ),
             ),
         }
@@ -1028,9 +1029,15 @@ fn run_copy(
         };
         if let Some(told) = told {
             match told {
+                // Items it holds already, from a pull said again around a join whose first
+                // answer came after all, are not taken twice: each would run twice.
                 Told::Given(items) => {
                     asked = false;
-                    next.extend(items);
+                    for item in items {
+                        if !batch.contains(&item) && !next.contains(&item) {
+                            next.push(item);
+                        }
+                    }
                 }
                 // Its pull may have been said on the channel that ended, or on none.
                 Told::Joined if asked => pull(&batch, &next, &mut ran),

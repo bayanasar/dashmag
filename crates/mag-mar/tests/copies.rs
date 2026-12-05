@@ -299,6 +299,21 @@ mod test {
             .unwrap_or_else(|| panic!("{answer:#}"));
         assert_eq!(copies.len(), 2, "{answer:#}");
         let by_item = done(&files, &start, "squares", n);
+        // No copy ran an item twice: an item it finished, its result on the way, is named in
+        // its next pull and so not given back to it. (The end-game gives a copy only items it
+        // does not hold.)
+        for member in ["workstation", "laptop"] {
+            let mut ran: Vec<u64> = steps(&files, member).iter().map(|s| s.item).collect();
+            let all = ran.len();
+            ran.sort_unstable();
+            ran.dedup();
+            assert_eq!(
+                ran.len(),
+                all,
+                "{member} ran an item twice: {:?}",
+                steps(&files, member)
+            );
+        }
 
         // The faster copy ran more items, near its share of the two copies' summed speed, 3 in
         // 4; and each copy ran some.
@@ -353,7 +368,8 @@ mod test {
     pub fn a_copys_member_gone_past_its_grace_leaves_its_items_to_the_others() {
         let files = Files::new("copies", "gone");
         let mut pool = pool(1 << 30);
-        // A grace of 5 s, the least.
+        // Each member's grace (`give_back_seconds`) at 1 s, so that the other copy takes over
+        // soon after the kill.
         for member in &mut pool.members {
             member.give_back_seconds = 1.0;
         }

@@ -805,7 +805,7 @@ sending (2026-11-25, three runs).
   data handed in, and is the only holder.
 - Copies sharing the items of a part with an edge from or to another part: its first copy
   works through them all. A part after copies that share the items would wait on the slowest
-  copy's batch (issue 361, Q1).
+  copy's batch.
 - Batches sized on the three machines: 2 s and 8 steps are constants, which M-1's throughput
   run is to check.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.
