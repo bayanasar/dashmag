@@ -121,7 +121,8 @@ against each other are not tried. A step says its member and not its device, so 
 first device of its member where its part is placed: a move that gives one member two new devices
 of a part never measures the second, and its trial ends only by its time. Nor does it count the
 time of edges between machines but in weighing a move, divide a chain across devices, or move a
-running job on any change but a join, or onto any device but the one that joined; those come with the steps that measure them. A pool that follows an old ledger
-places its jobs afresh, each waiting from 0, rather than holding each where its members say it
-runs, with its time waited: no part runs on a member yet, and the ledger's words carry neither,
-so a pool begun that way could not be replayed from its own ledger.
+running job on any change but a join, or onto any device but the one that joined; those come with
+the steps that measure them. A pool that follows an old ledger places its jobs afresh, each waiting
+from 0, rather than holding each where its members say it runs, with its time waited: no part runs
+on a member yet, and the ledger's words carry neither, so a pool begun that way could not be
+replayed from its own ledger.
