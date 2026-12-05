@@ -19,27 +19,118 @@ use mag_mar::unit::Registry;
 /// Set in the environment of a test's binary started as a member's program.
 pub const AS_MEMBER: &str = "MAG_MAR_TEST_PROGRAM";
 
+/// The backend this build's members run on, as `mag-mar` takes them: `cuda` over `rocm` over Flex,
+/// and MLX on macOS. A member built for a backend takes only a device of it, so the pool offers
+/// these; a member built without one takes what is listed.
+pub const BACKEND: Backend = if cfg!(target_os = "macos") {
+    Backend::Mlx
+} else if cfg!(feature = "cuda") {
+    Backend::Cuda
+} else if cfg!(feature = "rocm") {
+    Backend::Rocm
+} else {
+    Backend::Flex
+};
+
 /// The test binary's `main`: the member program carrying `units` when started as one, and
-/// otherwise each of `tests` that no name given to `cargo test` leaves out.
+/// otherwise the `tests` its arguments choose ([`Chosen`]). An argument it does not know ends it
+/// with 2, saying which, so that a run never passes by running nothing.
 pub fn main(units: fn() -> Registry, tests: &[(&str, fn())]) -> ExitCode {
     if std::env::var_os(AS_MEMBER).is_some() {
         return mag_mar::program(units());
     }
-    let filters: Vec<String> = std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
-    let chosen: Vec<&(&str, fn())> = tests
+    let chosen = match Chosen::from(std::env::args().skip(1)) {
+        Ok(chosen) => chosen,
+        Err(why) => {
+            eprintln!("error: {why}");
+            return ExitCode::from(2);
+        }
+    };
+    let names: Vec<&str> = tests.iter().map(|(name, _)| *name).collect();
+    if chosen.list {
+        for name in chosen.of(&names) {
+            println!("{name}: test");
+        }
+        return ExitCode::SUCCESS;
+    }
+    let run: Vec<&(&str, fn())> = tests
         .iter()
-        .filter(|(name, _)| filters.is_empty() || filters.iter().any(|f| name.contains(f.as_str())))
+        .filter(|(name, _)| chosen.of(&names).contains(name))
         .collect();
-    println!("\nrunning {} tests", chosen.len());
-    for (name, test) in chosen {
+    println!("\nrunning {} tests", run.len());
+    for (name, test) in run {
         test();
         println!("test {name} ... ok");
     }
     println!();
     ExitCode::SUCCESS
+}
+
+/// What the arguments `cargo test` hands a test binary choose, read as libtest reads the few of
+/// them in use: names to filter by, `--skip NAME`, `--exact`, `--list`, and `--test-threads N`,
+/// `--nocapture` and `--quiet`, which change nothing here, the tests running one after another
+/// and saying what they say.
+#[derive(Debug, Default, PartialEq)]
+pub struct Chosen {
+    pub filters: Vec<String>,
+    pub skip: Vec<String>,
+    pub exact: bool,
+    pub list: bool,
+}
+
+impl Chosen {
+    /// Read from `args`, or why not: a flag not known, or one without the value it takes.
+    pub fn from(args: impl IntoIterator<Item = String>) -> Result<Chosen, String> {
+        let mut chosen = Chosen::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            let (flag, inline) = match arg.split_once('=') {
+                Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_string())),
+                _ => (arg.as_str(), None),
+            };
+            let mut value = |flag: &str| {
+                inline
+                    .clone()
+                    .or_else(|| args.next())
+                    .ok_or_else(|| format!("`{flag}` takes a value"))
+            };
+            match flag {
+                "--skip" => chosen.skip.push(value(flag)?),
+                "--test-threads" => {
+                    let n = value(flag)?;
+                    n.parse::<usize>()
+                        .map_err(|_| format!("`--test-threads` takes a number, not `{n}`"))?;
+                }
+                "--exact" | "--list" | "--nocapture" | "--quiet" | "-q" if inline.is_some() => {
+                    return Err(format!("`{flag}` takes no value"));
+                }
+                "--exact" => chosen.exact = true,
+                "--list" => chosen.list = true,
+                "--nocapture" | "--quiet" | "-q" => {}
+                _ if arg.starts_with('-') => return Err(format!("`{arg}` is not known here")),
+                _ => chosen.filters.push(arg),
+            }
+        }
+        Ok(chosen)
+    }
+
+    /// Those of `names` chosen: each a filter matches (all, if none is given) and no `--skip`
+    /// does, a name matching when it holds the filter, or with `--exact` when it is the filter.
+    pub fn of<'a>(&self, names: &[&'a str]) -> Vec<&'a str> {
+        let matches = |name: &str, f: &String| {
+            if self.exact {
+                name == f
+            } else {
+                name.contains(f.as_str())
+            }
+        };
+        names
+            .iter()
+            .copied()
+            .filter(|name| self.filters.is_empty() || self.filters.iter().any(|f| matches(name, f)))
+            .filter(|name| !self.skip.iter().any(|f| matches(name, f)))
+            .collect()
+    }
 }
 
 /// The pool's files in a directory of their own, removed when dropped.
@@ -143,8 +234,9 @@ impl Drop for Files {
     }
 }
 
-/// The pool `workstation` coordinates and `laptop` joins, one CPU device each, the workstation's
-/// of `workstation_memory` bytes and the laptop's of 1 GiB, every member trusted at `owner`.
+/// The pool `workstation` coordinates and `laptop` joins, one device of the build's [`BACKEND`]
+/// each, the workstation's of `workstation_memory` bytes and the laptop's of 1 GiB, every member
+/// trusted at `owner`.
 pub fn pool(workstation_memory: u64) -> Description {
     let member = |name: &str| Member {
         name: name.into(),
@@ -157,7 +249,7 @@ pub fn pool(workstation_memory: u64) -> Description {
             member: member.into(),
             index: 0,
         },
-        backend: Backend::Flex,
+        backend: BACKEND,
         memory_bytes,
         tolerances: vec![Tolerance::F32],
         dtypes: vec![Dtype::F32],
@@ -204,7 +296,10 @@ impl Program {
         let mut child = command
             .envs(env.iter().copied())
             .env("MAG_START", start)
+            // f32 products kept out of TF32 on CUDA and on MLX: a unit's bits are what the
+            // tests work out.
             .env("CUBECL_CUDA_TF32", "0")
+            .env("MLX_ENABLE_TF32", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())

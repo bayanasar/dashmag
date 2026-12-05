@@ -183,36 +183,37 @@ again, and its old runner takes none of it. A runner starts again at the first p
 whatever the one before it reached. Each step it says how long the part took
 (`mag_by::Control::Stepped`).
 
-The coordinator keeps each result by hash in its store and counts it once, by the part that made
-it and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted.
-Each step a member says it ran is written too (`Change::Step`), one entry for each step
-attempted, a step run again included; a member that leaves says every step its parts ran before
-it says it leaves. Once the steps a member said on its control channel are written and synced,
-the coordinator tells it how many (`Control::Recorded`). The member keeps each step until it is
-told so, and each it ran with no joined channel to say it on, as while the coordinator is down,
-and says them all again when it joins again, before any it runs after; the coordinator records a
-step said again, the same word from the same member, once (mag.md 8.8, rule 4). What a member
-keeps so is not bounded: some tens of bytes a step, for as long as the coordinator is away. Steps and results are the many lines of a running job, and nothing is answered
-on them, so they are not synced one by one: the coordinator writes and syncs them once no event
-waits, the results' blobs synced first (on Linux with one `syncfs`), so that no line on the disk
-names a blob that is not. A crash loses only the steps and results since the last sync; such a
-result's item runs again, and is counted once. A job is done only once its `Change::Done` is
-synced, with every result before it. When every result of every item is
-in, the job is done, and ends: `Change::Done`, its end with its reason, and the members are told
-it is no longer placed. A part that fails, its unit not made or refusing a step, its outputs not
-what its edges carry (a shape that does not fill its bytes among them), or an item it reads
-unreadable, stops its runner, and its member says so (`Control::Failed`), and again after each join, once
-told what is placed on it, while the job is placed as it was. Taken only from the member the part
-runs on now, and of a runner started on the job's arrangement now, at one of the pending items it was given
-(the word says both), the job ends as failed, `Change::Failed` with the part, the item, the member
-and why, its devices free and its results counted so far kept. `status` names it failed with the
-reason, `door result` refuses it with the reason (`DoorRefusal::Failed`), and nothing of it runs
-again unless it is submitted again. A coordinator that takes up the ledger counts the results in it: a job
-running when its coordinator stopped runs only the items without a result, and a job done before
-keeps its results for the door. When a job's arrangement changes, its pending items are worked out again, and each
-member's parts of it stop at their step boundary and run again on those. So a part placed again,
-after its member was taken back, runs the items without a result again, and only the step in
-flight is run twice, and counted once.
+The coordinator keeps each result by hash in its store and counts it once, by the part that made it
+and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted. Each
+step a member says it ran is written too (`Change::Step`), one entry for each step attempted, a step
+run again included; a member that leaves says every step its parts ran before it says it leaves.
+Once the steps a member said on its control channel are written and synced, the coordinator tells it
+how many (`Control::Recorded`). The member keeps each step until it is told so, and each it ran with
+no joined channel to say it on, as while the coordinator is down, and says them all again when it
+joins again, before any it runs after; the coordinator records a step said again, the same word from
+the same member, once (mag.md 8.8, rule 4). What a member keeps so is not bounded: some tens of
+bytes a step, for as long as the coordinator is away. The coordinator holds the steps it recorded of
+each job, to know one said again, for as long as it holds the job, as it holds its results. Steps
+and results are the many lines of a running job, and nothing is answered on them, so they are not
+synced one by one: the coordinator writes and syncs them once no event waits, the results' blobs
+synced first (on Linux with one `syncfs`), so that no line on the disk names a blob that is not. A
+crash loses only the steps and results since the last sync; such a result's item runs again, and is
+counted once. A job is done only once its `Change::Done` is synced, with every result before it.
+When every result of every item is in, the job is done, and ends: `Change::Done`, its end with its
+reason, and the members are told it is no longer placed. A part that fails, its unit not made or
+refusing a step, its outputs not what its edges carry (a shape that does not fill its bytes among
+them), or an item it reads unreadable, stops its runner, and its member says so (`Control::Failed`),
+and again after each join, once told what is placed on it, while the job is placed as it was. Taken
+only from the member the part runs on now, and of a runner started on the job's arrangement now, at
+one of the pending items it was given (the word says both), the job ends as failed, `Change::Failed`
+with the part, the item, the member and why, its devices free and its results counted so far kept.
+`status` names it failed with the reason, `door result` refuses it with the reason
+(`DoorRefusal::Failed`), and nothing of it runs again unless it is submitted again. A coordinator
+that takes up the ledger counts the results in it: a job running when its coordinator stopped runs
+only the items without a result, and a job done before keeps its results for the door. When a job's
+arrangement changes, its pending items are worked out again, and each member's parts of it stop at
+their step boundary and run again on those. So a part placed again, after its member was taken back,
+runs the items without a result again, and only the step in flight is run twice, and counted once.
 
 The door refuses a submission whose job cannot run one item at a time: edges between parts that
 make a cycle, two edges between the same two parts, a part with two results, no result, or inputs
@@ -637,6 +638,10 @@ each step is in the ledger once, those run while the coordinator was down among 
 that waited, its unit no member's, still waits, its time waited kept. Against stand-in members,
 a member is told its steps are recorded once they are written, and a step it says again is
 recorded once, and one run again, in another time, is recorded again.
+These two programs are offered a device of the build's backend, so they run in a build for `flex`,
+`cuda`, `rocm` or `mlx` as without one; their binaries read the arguments libtest reads that are in
+use, `--skip`, `--exact`, `--list`, `--test-threads` and the rest, and end with 2 on any other, so
+that a run never passes by running none of them (`tests/programs_args.rs`).
 Built without a backend, it runs the member program as a process of its own against a stand-in
 coordinator: the member joins with its offers and leaves on SIGTERM; it exits 0 within
 its give-back time when the coordinator stops answering, and when it is still opening its channel to
@@ -747,8 +752,11 @@ sending (2026-11-25, three runs).
   part live on two devices.
 - A member saying, when it joins again, what it runs, and a coordinator started again holding
   each job where the members say it runs, any difference in the ledger: a coordinator of this
-  version replays its arrangement and tells each member it, which is right while no member
-  restarted or stayed away past its grace.
+  version replays its arrangement and tells each member it, which is right while no member's
+  program started again or stayed away past its grace, and while no part on the coordinator's own
+  devices takes from another member's part. When one does, the coordinator's runner is new after
+  its start, the member upstream's is not, and what that runner sent and the dead coordinator
+  counted, the item in flight at the kill among it, is not sent again: the job never ends.
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.
