@@ -114,6 +114,18 @@ submitted again, with its graph and stamp, in the order it arrived. The new ledg
 the old one, and its entries are those submissions, so it replays by itself. A job this version
 refuses is left out and returned with why.
 
+Of the same version, the ledger wins on where parts are. A member that joins says what its
+runners run, and where that differs from what the ledger places on it the host tells the pool so,
+`Change::Differs` (ledger version 3): the loop does not run on it, and no part moves. A job the
+ledger places a part of on the member under an arrangement the member runs no runner of, as after
+its program was started again, begins its runners again: `Pool::arranged` is the place of the
+entry that last changed where the job's parts are, or that began its runners again, so its number
+becomes this entry's, and the steps run since its runners last began, lost now, are no longer what
+a move would run again. Its parts are where they were, so their measured trace and a trial go on.
+The record names the jobs begun again (`Event::Differs`), and the number is kept from the changes
+alone, so a replay gives the same. Any other difference changes nothing: a member that missed a
+word is told the ledger's arrangement again by its host.
+
 This step runs on offers given as data; `mag-mar`'s coordinator runs it on its members' joins and
 leaves, and on the steps and results they report. A measured cost stands in place of a stated
 one only in deciding a trial (step 4c brings it to the loop), and placements of waiting jobs

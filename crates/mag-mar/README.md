@@ -131,10 +131,32 @@ says so when its parts read some.
 The coordinator tells each member running a part of a job the job's work (`mag_by::Work`): its
 graph, each input's items by hash, and the items pending, those with a result still missing when
 the job's arrangement last changed, and that arrangement's number (`Work::arrangement`): the place
-in the ledger of the entry that last changed where the job's parts are, so the same on every
-member told it, greater for each later arrangement of the submission, and the same again from a
-coordinator that took up the ledger. Each part runs on the member of its device, or of its first
-copy's, but a part whose copies share the items.
+in the ledger of the entry that last changed where the job's parts are, or that began its runners
+again, so the same on every member told it, greater for each later arrangement of the submission,
+and the same again from a coordinator that took up the ledger. Each part runs on the member of its
+device, or of its first copy's, but a part whose copies share the items.
+
+**A program started again** has lost what its runners held: what they counted, the item in flight
+among it, and what the senders upstream dropped once it was counted, which nobody sends again
+within one arrangement. So a member says, as it joins, what it runs (`Control::Join`'s `runs`):
+for each job it holds a live runner of, the submission and arrangement it runs under and the parts
+it runs, none for a program just started. The coordinator weighs that against where the ledger
+places the jobs' parts on it as it joins, and the ledger wins on where parts are (mag.md 8.8):
+- a member that runs a job under an earlier arrangement missed a word, and is told the ledger's,
+  as after any join; one that runs a job the ledger does not place on it is told so, and stops it;
+- a job the ledger places a part of on the member under an arrangement it runs no runner of
+  begins its runners again: the coordinator writes an entry for it, the loop not running on it and
+  no part moving, and the job's arrangement number becomes that entry's place. Every member's
+  runner of the job is replaced, its pending items are worked out again, and each item without a
+  result runs again from its first part, its result counted once;
+- every difference is written (`Change::Differs`, ledger version 3), and only the second changes a
+  number (`Event::Differs` names the jobs it began again).
+
+So a member's program killed while its parts run and started again within its grace, its devices
+held already, has its jobs begin again under a new number, and they end. The coordinator does the
+same at its own start for each job with a part on its own devices, as its own runners are all new
+then; a job with no part there keeps its number, and no runner of it starts again. A control
+channel cut and dialled again, the program alive, says its runners live, and nothing is written.
 
 **Copies sharing a job's items** (mag.md 8.8, rule 3). A part placed as copies whose every edge
 in is from an input of the job and every edge out is a result has its copies share the items:
@@ -344,8 +366,9 @@ program (`mag_mar::coordinator`):
     lines before anything is appended.
   - Anything else at that place, a file that is no ledger, is refused and left as it is.
 
-  Its own devices then join again as a member's do (below), and every other member the ledger
-  holds a device of is awaited for its grace.
+  Its own devices then join again as a member's do (below), its runners all new (a job with a
+  part on its own devices begins its runners again, as under Running parts), and every other
+  member the ledger holds a device of is awaited for its grace.
 - **One coordinator on a ledger.** While it writes the ledger, the coordinator holds a lock on
   the ledger's path and `.lock`, a file beside it that is never removed. A second coordinator on
   the same ledger, even at another door, is refused, with exit status 2, and the ledger is left
@@ -381,8 +404,11 @@ program (`mag_mar::coordinator`):
   file lists it, at the lower of the two trusts and the shorter of the two times to give a device
   back, and with the units it says it carries; a member recorded lower than the pool holds it,
   or carrying other units, joins each device again, so that the pool lowers it, or takes its
-  units as said, and places again any job a part of which it may no longer run. A member the coordinator's start file does not list is recorded at `outside`,
-  whatever its join says (below).
+  units as said, and places again any job a part of which it may no longer run. A member the
+  coordinator's start file does not list is recorded at `outside`, whatever its join says
+  (below). What the member says it runs is then weighed against where the ledger placed the jobs'
+  parts on it as it joined, and any difference written and synced (`Change::Differs`) before
+  `Joined`, as under Running parts.
 - **A member with no offers is recorded by its report.** `Change::Join` carries one offer, so a
   member that offers none is written as `Change::Report` (ledger version 3), unless the pool
   already holds it as it reports: the pool holds the member, at the stricter of its reports.
@@ -681,7 +707,23 @@ a member that estimates `weighed` (100% band) joining with 70 of 80 items left t
 trial, the trial's seconds in the ledger, and, its steps taking 3 s, the trial ends and the job
 goes back, the ledger's record of it holding the rate measured and the choice, the door's status
 giving `weighed` on the coordinator's device predicted against measured, and a line said for it.
-Each result is right bit for bit and counted once each time. Against stand-in members,
+Each result is right bit for bit and counted once each time. The same program of one's own with
+`slow`, a program started again while its parts run (`tests/restart.rs`): a member's, `slow` and
+`sum` on it and `split` on the coordinator's device, killed once 5 of 40 results are in and started
+again at once, within its grace, writes that it runs nothing of the job, which begins its runners
+again on both members; and the coordinator's own, `slow` and `sum` on its device and `split` on the
+member, killed the same way and started again on its ledger, writes the same of its own member as it
+starts. Each job ends, each result right bit for bit and counted once. Against stand-in members, a
+member's program killed and started again within its grace, two of three results in, is written as
+running nothing of the job, which begins its runners again under that entry's place: the stand-in
+upstream is told the new number and item 2 alone pending, the new program runs item 2 alone, and the
+job ends, each result once; a member that joins again with its runner live writes nothing, one under
+an earlier number, or running a job not placed on it, is written and told the ledger's, its number
+unchanged, and one with no runner begins the job's runners again, both members told the new number,
+every item pending, and one offering another device in place of the one its part is on, the join
+placing the job anew, writes nothing; a coordinator started again with a part on its own device
+writes that it runs nothing of the job, and a member joining after with its runner of the number
+before is written and told the new one. Against stand-in members,
 a member is told its steps are recorded once they are written, and a step it says again is
 recorded once, and one run again, in another time, is recorded again.
 These two programs are offered a device of the build's backend, so they run in a build for `flex`,
@@ -798,13 +840,6 @@ sending (2026-11-25, three runs).
 - A member cut off from the coordinator for its grace stopping its parts at a step
   and writing their state, so that the pool, placing them again at the grace's end, never has a
   part live on two devices.
-- A member saying, when it joins again, what it runs, and a coordinator started again holding
-  each job where the members say it runs, any difference in the ledger: a coordinator of this
-  version replays its arrangement and tells each member it, which is right while no member's
-  program started again or stayed away past its grace, and while no part on the coordinator's own
-  devices takes from another member's part. When one does, the coordinator's runner is new after
-  its start, the member upstream's is not, and what that runner sent and the dead coordinator
-  counted, the item in flight at the kill among it, is not sent again: the job never ends.
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.
