@@ -34,9 +34,11 @@ impl Unit for Square {
         let (x, _) = unit::one_f32("square", inputs)?;
         let bytes = x
             .bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|e| {
-                let v = f32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+                let v = f32::from_le_bytes(*e);
                 (v * v).to_le_bytes()
             })
             .collect();

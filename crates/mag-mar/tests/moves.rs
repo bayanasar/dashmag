@@ -125,8 +125,10 @@ mod test {
             let (x, _) = unit::one_f32("weighed", inputs)?;
             let values: Vec<f32> = x
                 .bytes
-                .chunks_exact(4)
-                .map(|e| f32::from_le_bytes([e[0], e[1], e[2], e[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|e| f32::from_le_bytes(*e))
                 .collect();
             let long = self.long_from.is_some_and(|from| values[0] >= from);
             thread::sleep(if long { LONG } else { STEP });

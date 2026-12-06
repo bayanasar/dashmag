@@ -99,8 +99,10 @@ mod test {
             thread::sleep(SLOW);
             let values: Vec<f32> = x
                 .bytes
-                .chunks_exact(4)
-                .map(|e| f32::from_le_bytes([e[0], e[1], e[2], e[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|e| f32::from_le_bytes(*e))
                 .collect();
             writeln!(self.steps, "{}", values[0]).unwrap();
             Ok(vec![Value::Host(HostTensor {
