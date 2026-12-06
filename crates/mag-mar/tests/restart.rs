@@ -237,15 +237,25 @@ mod test {
         let mut ran = steps(&files);
         ran.sort_unstable();
         assert_eq!(ran, (0..ITEMS as u64).collect::<Vec<_>>());
-        // Each step in the ledger once, those run while the coordinator was down among them.
-        let mut recorded: Vec<u64> = files
-            .ledger()
-            .iter()
-            .filter_map(|e| e.pointer("/change/step"))
-            .filter(|s| s["job"] == "slows" && s["part"] == "slow")
-            .map(|s| s["item"].as_u64().unwrap())
-            .collect();
-        recorded.sort_unstable();
+        // Each step in the ledger once, those run while the coordinator was down among them. A
+        // step is said on the control channel, its item's result on another: the last step can
+        // reach the ledger after the job is done, so it is waited for, within 10 s.
+        let recorded = || {
+            let mut recorded: Vec<u64> = files
+                .ledger()
+                .iter()
+                .filter_map(|e| e.pointer("/change/step"))
+                .filter(|s| s["job"] == "slows" && s["part"] == "slow")
+                .map(|s| s["item"].as_u64().unwrap())
+                .collect();
+            recorded.sort_unstable();
+            recorded
+        };
+        let limit = Instant::now() + Duration::from_secs(10);
+        while recorded().len() < ITEMS && Instant::now() < limit {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let recorded = recorded();
         assert_eq!(
             recorded,
             (0..ITEMS as u64).collect::<Vec<_>>(),
