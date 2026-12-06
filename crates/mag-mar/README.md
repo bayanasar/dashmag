@@ -111,11 +111,17 @@ could not be checked, keeps nothing.
 A member keeps its store in its start file's `state_directory`, under `blobs`. Each blob its parts
 read that another member holds, as the coordinator says (`mag_by::Holding`), and that its store
 lacks, it fetches on the job's channel to the holder: dialled at the address its own start file
-gives the holder, if it gives one, and otherwise where the coordinator announced it. It asks for
-each by hash (`mag_by::Fetch`), and keeps what it is given only once the count is the one the
-coordinator said and the bytes hash to the blob's. A blob not given, or failing its check, is
-said, and asked for again after a wait that doubles from 250 ms to 2 s, for as long as what is
-placed on it names the blob. The holder gives
+gives the holder, if it gives one, and otherwise where the coordinator announced it. It fetches
+in the order its runners need the blobs: first the weights of every part placed on it, then the
+job's items as its runners will take them, the pending items in order for a part that runs
+through every item, and for a copy of a part whose copies share the items the batches given to
+its copies here, in the order given; an item no copy of the member was given is not fetched. It
+asks for each by hash (`mag_by::Fetch`), 8 asks unanswered at once, so that the link does not
+stand idle a round trip between two blobs, and keeps what it is given only once the count is the
+one the coordinator said and the bytes hash to the blob's. A blob not given, or failing its
+check, is said, and asked for again after a wait that doubles from 250 ms to 2 s, for as long as
+what is placed on it names the blob. With nothing to fetch, it waits until it is told more: what
+is placed on it, or a batch given to a copy. The holder gives
 a blob only to the member the coordinator named its reader for that job, announced at the blob's
 `keep` or above, and says why it does not. After each join the coordinator tells the member every
 blob it knows kept above the member's trust (`Control::Drop`), but one a part placed on it reads
@@ -164,7 +170,8 @@ each copy is one device, with a runner of its own on its member, which pulls a b
 the coordinator on its control channel (`Control::Pull`) and is given them as runs
 (`Control::Given`). It runs each batch in increasing order, its inputs read from its member's
 store (each copy's member is a reader of the job's inputs) and each result sent to the
-coordinator, and pulls again when one item of its batch is left. The coordinator's queue gives a
+coordinator, and pulls the next batch as soon as it begins one: it holds two, so that the next is
+given, and its items fetched, while it runs this one. The coordinator's queue gives a
 pull the first `b` items without a result that no copy holds, `b = max(1, min(⌊2 s / t⌋, ⌈free /
 (2 × copies)⌉))`, `t` the mean of the last 8 steps of the part by the copy's member, and 1 before
 its first: a slower copy takes fewer, and the batches shrink as the queue empties. With none free,

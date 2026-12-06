@@ -3397,6 +3397,251 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
     ));
 }
 
+/// A member joined to a stand-in coordinator the test speaks for, at `at`: the stand-in's link,
+/// its control channel, the member's program and its state directory.
+fn joined_to_stand_in(
+    pool: &Pool,
+    member: &str,
+) -> (TlsLink, String, mag_mar::TlsChannel, Program, PathBuf) {
+    let link = TlsLink::bind(pool.credentials("workstation"), "127.0.0.1:0")
+        .unwrap()
+        .with_silence(Some(Duration::from_secs(20)));
+    let at = link.local_addr().unwrap().to_string();
+    let start = pool.start_in(member, None, Some(&at), description());
+    let state = with_state(pool, &start);
+    let mut program = Program::start(Some(&start));
+    let mut control = link.accept(&[member]).unwrap();
+    assert!(matches!(
+        control.recv_word::<Control>().unwrap(),
+        Control::Join { .. }
+    ));
+    control.send_word(&Control::Joined).unwrap();
+    program.says("joined the pool");
+    (link, at, control, program, state)
+}
+
+/// The next channel `member` opens to the stand-in to fetch, and the blobs asked for first on it,
+/// `n` of them, read before any is answered. A channel it opens for anything else, as for a
+/// result, is kept in `others`, so that it is not closed on it.
+fn asks_on(
+    link: &TlsLink,
+    member: &str,
+    n: usize,
+    others: &mut Vec<mag_mar::TlsChannel>,
+) -> (Vec<String>, mag_mar::TlsChannel) {
+    loop {
+        let mut channel = link.accept(&[member]).unwrap();
+        let incoming = channel.recv().unwrap();
+        let Ok(Fetch::Ask { hash }) = serde_json::from_slice(&incoming.header) else {
+            others.push(channel);
+            continue;
+        };
+        let mut hashes = vec![hash];
+        while hashes.len() < n {
+            match channel.recv_word::<Fetch>().unwrap() {
+                Fetch::Ask { hash } => hashes.push(hash),
+                other => panic!("{other:?}"),
+            }
+        }
+        return (hashes, channel);
+    }
+}
+
+/// Answers each ask of `hashes` on `channel` with its bytes, in `blobs` by hash.
+fn give_each(
+    channel: &mut mag_mar::TlsChannel,
+    hashes: &[String],
+    blobs: &std::collections::BTreeMap<String, Vec<u8>>,
+) {
+    for hash in hashes {
+        let body = &blobs[hash];
+        let word = Fetch::Blob {
+            hash: hash.clone(),
+            bytes: body.len() as u64,
+        };
+        channel
+            .send(&serde_json::to_vec(&word).unwrap(), body)
+            .unwrap();
+    }
+}
+
+/// Four items of 4096 bytes, each its own, by index; and their hashes.
+fn four_items() -> (Vec<Vec<u8>>, Vec<String>) {
+    let items: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i + 1; 4096]).collect();
+    let hashes = items.iter().map(|b| mag_mar::store::hash_of(b)).collect();
+    (items, hashes)
+}
+
+/// What a stand-in coordinator says is placed on `member` for the job `job` of `graph`, at
+/// `places`: its weights `weights` and its items `items`, held by the stand-in, with `pending`.
+fn placed_with_work(
+    (job, graph): (&str, &str),
+    places: Vec<Place>,
+    at: &str,
+    (member, weights): (&str, &[(String, u64)]),
+    items: &[String],
+    pending: Vec<[u64; 2]>,
+) -> Control {
+    let graph = mag_by::Graph::from_json(graph).unwrap();
+    Control::Placed {
+        jobs: vec![Arrangement {
+            job: job.into(),
+            places,
+        }],
+        peers: vec![Announced {
+            member: "workstation".into(),
+            address: Some(at.into()),
+            serial: "01".into(),
+            trust: Trust::Owner,
+        }],
+        blobs: weights
+            .iter()
+            .map(|(hash, bytes)| Holding {
+                job: job.into(),
+                hash: hash.clone(),
+                bytes: *bytes,
+                keep: Trust::Site,
+                holder: "workstation".into(),
+                reader: member.into(),
+            })
+            .collect(),
+        items_held: vec![mag_by::ItemsHeld {
+            job: job.into(),
+            input: "numbers".into(),
+            holder: "workstation".into(),
+            reader: member.into(),
+        }],
+        work: vec![mag_by::WorkTold {
+            submission: 1,
+            arrangement: 1,
+            graph,
+            items: Some(vec![InputItems {
+                input: "numbers".into(),
+                dtype: Dtype::F32,
+                shape: vec![1024],
+                items: items.to_vec(),
+            }]),
+            pending,
+        }],
+    }
+}
+
+#[test]
+fn a_member_fetches_its_weights_first_then_its_pending_items_in_order_several_asks_at_once() {
+    let pool = Pool::new("fetch-order");
+    let (link, at, mut control, mut laptop, state) = joined_to_stand_in(&pool, "laptop");
+    let weight = b"the weights of the part".to_vec();
+    let weight_hash = mag_mar::store::hash_of(&weight);
+    let (items, hashes) = four_items();
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": "one", "priority": 1 },
+        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+        "parts": [{
+            "name": "sum",
+            "unit": { "name": "sum", "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 1 << 20,
+            "weights": [{ "hash": weight_hash, "bytes": weight.len(), "keep": "site" }],
+            "tolerance": "exact"
+        }],
+        "chains": [],
+        "edges": [
+            { "from": "numbers", "to": "sum", "dtype": "f32", "bytes": 4096 },
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    })
+    .to_string();
+    // Item 0 has its result: items 1 to 3 are pending.
+    control
+        .send_word(&placed_with_work(
+            ("one", &graph),
+            vec![Place::On(device("laptop", 0))],
+            &at,
+            ("laptop", &[(weight_hash.clone(), weight.len() as u64)]),
+            &hashes,
+            vec![[1, 4]],
+        ))
+        .unwrap();
+    // All four asked before any is answered: the weights, then the pending items in order.
+    let mut others = Vec::new();
+    let (asked, mut channel) = asks_on(&link, "laptop", 4, &mut others);
+    let order = [&weight_hash, &hashes[1], &hashes[2], &hashes[3]].map(String::clone);
+    assert_eq!(asked, order);
+    let mut blobs: std::collections::BTreeMap<String, Vec<u8>> =
+        hashes.iter().cloned().zip(items).collect();
+    blobs.insert(weight_hash.clone(), weight);
+    give_each(&mut channel, &asked, &blobs);
+    // Then it closes the channel: the item with its result is not asked for.
+    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    for hash in &order {
+        laptop.says(&format!("fetched {hash}"));
+        assert!(state.join("blobs").join(&hash[7..]).is_file());
+    }
+    assert!(!state.join("blobs").join(&hashes[0][7..]).exists());
+}
+
+#[test]
+fn a_copy_fetches_only_the_items_it_is_given_in_order_and_pulls_again_as_it_begins_a_batch() {
+    let pool = Pool::new("fetch-given");
+    let (link, at, mut control, mut laptop, state) = joined_to_stand_in(&pool, "laptop");
+    let (items, hashes) = four_items();
+    let graph = std::fs::read_to_string(copies_graph(&pool, "shared")).unwrap();
+    let laptop_copy = device("laptop", 0);
+    control
+        .send_word(&placed_with_work(
+            ("shared", &graph),
+            vec![Place::Copies(vec![
+                laptop_copy.clone(),
+                device("server", 0),
+            ])],
+            &at,
+            ("laptop", &[]),
+            &hashes,
+            vec![[0, 4]],
+        ))
+        .unwrap();
+    // Its copy pulls, holding nothing; nothing is fetched before it is given anything.
+    let pull = |control: &mut mag_mar::TlsChannel| loop {
+        match control.recv_word::<Control>().unwrap() {
+            Control::Pull { holds, .. } => return holds,
+            _ => continue,
+        }
+    };
+    assert_eq!(pull(&mut control), Vec::<[u64; 2]>::new());
+    let given = |items: Vec<[u64; 2]>| Control::Given {
+        job: "shared".into(),
+        submission: 1,
+        arrangement: 1,
+        part: "sum".into(),
+        device: laptop_copy.clone(),
+        items,
+    };
+    control.send_word(&given(vec![[3, 4], [1, 2]])).unwrap();
+    // Items 3 and 1 asked, in the order given, both before either is answered.
+    let mut others = Vec::new();
+    let (asked, mut channel) = asks_on(&link, "laptop", 2, &mut others);
+    assert_eq!(asked, [hashes[3].clone(), hashes[1].clone()]);
+    // It pulls again as it begins the batch, before any item of it is fetched: holding both.
+    assert_eq!(pull(&mut control), [[1, 2], [3, 4]]);
+    control.send_word(&given(vec![[0, 1]])).unwrap();
+    let blobs: std::collections::BTreeMap<String, Vec<u8>> =
+        hashes.iter().cloned().zip(items).collect();
+    give_each(&mut channel, &asked, &blobs);
+    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    // The next batch on a channel of its own; item 2, given to no copy here, is never asked for.
+    let (asked, mut channel) = asks_on(&link, "laptop", 1, &mut others);
+    assert_eq!(asked, [hashes[0].clone()]);
+    give_each(&mut channel, &asked, &blobs);
+    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    for i in [3, 1, 0] {
+        laptop.says(&format!("fetched {}", hashes[i]));
+    }
+    assert!(!state.join("blobs").join(&hashes[2][7..]).exists());
+}
+
 #[test]
 fn a_coordinator_started_again_knows_each_jobs_data_from_its_ledger() {
     let pool = Pool::new("restart-data");

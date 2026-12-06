@@ -3101,6 +3101,8 @@ pub(crate) fn run(
             tell: Arc::new(move |word| {
                 let _ = events.send(Event::Stepped(word));
             }),
+            // Its copies read the job's items where they are: nothing is fetched for them.
+            wants: Arc::default(),
         })
     });
     take(

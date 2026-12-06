@@ -688,6 +688,8 @@ pub fn run(
         }
         None => None,
     };
+    // What its runners want fetched besides what is placed: the items given to its copies.
+    let wants = Arc::new(crate::fetch::Wants::default());
     // Its fetches of those blobs, which look at what is placed here now each time one fails.
     let fetcher = store.clone().map(|store| crate::fetch::Fetcher {
         name: name.clone(),
@@ -695,6 +697,7 @@ pub fn run(
         peers: start.peers.clone(),
         placed: placed.clone(),
         store,
+        wants: wants.clone(),
         fetching: crate::fetch::Fetching::default(),
     });
     // What other members send this member's parts waits in each job's mailbox until they take it.
@@ -719,6 +722,7 @@ pub fn run(
             tell: Arc::new(move |word| {
                 let _ = events.send(Event::Stepped(word));
             }),
+            wants: wants.clone(),
         })
     });
     if answers_at.is_some() {

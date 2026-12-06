@@ -461,6 +461,8 @@ pub(crate) struct Context {
     pub deliver: Deliver,
     /// Says a word to the coordinator: a step's time, or a part's failure.
     pub tell: Arc<dyn Fn(Control) + Send + Sync>,
+    /// What its fetches are told of the items given to its copies, which they fetch.
+    pub wants: Arc<crate::fetch::Wants>,
 }
 
 /// A runner, until it is dropped: then it stops at its next step boundary.
@@ -549,6 +551,7 @@ impl Runners {
                 if copy.running.work.submission == submission
                     && copy.running.work.arrangement == arrangement =>
             {
+                self.context.wants.given(job, submission, &items);
                 let _ = copy.told.send(Told::Given(items));
             }
             _ => say(
@@ -977,8 +980,9 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
 /// the job's items ([`crate::placed::shares`]), until `stop`. It pulls a batch of items from the
 /// coordinator once its unit is made ([`Control::Pull`]), runs each batch it is given
 /// ([`Control::Given`], through `inbox`) in increasing order, each item's inputs read from this
-/// member's store and each result sent to the coordinator, and pulls again when one item of its
-/// batch is left, so that it does not stand idle for the answer. A pull said while its member had
+/// member's store and each result sent to the coordinator, and pulls the next batch as soon as it
+/// begins one: it holds two, so that the next is given, and its items fetched, while it runs this
+/// one, and it does not stand idle for the answer. A pull said while its member had
 /// no joined control channel, or on one that ended before it was answered, it makes again once
 /// its member has joined again ([`Runners::joined`]); a batch it holds it runs meanwhile, and then
 /// waits, holding nothing.
@@ -1054,8 +1058,8 @@ fn run_copy(
         if batch.is_empty() {
             batch.extend(next.drain(..));
         }
-        // One item left, or none: it pulls the next batch while it runs that one.
-        if batch.len() <= 1 && next.is_empty() && !asked {
+        // No batch after the one it runs: it pulls the next as soon as it begins this one.
+        if next.is_empty() && !asked {
             pull(&batch, &next, &mut ran);
             asked = true;
         }

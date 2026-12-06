@@ -490,7 +490,8 @@ same tensors as safetensors, as `dash_models::ResNet::to_safetensors` writes the
 logits, `[N, 1000]`. It holds nothing from one item to the next, so the graph marks its part
 replicable, and since the part reads the job's input and makes its results, its copies share the
 items (`mag-mar`'s README, "Copies sharing a job's items"). The checkpoint is the part's weight, a
-blob by its hash, handed in at the door and fetched once by each member that runs a copy.
+blob by its hash, handed in at the door and fetched once by each member that runs a copy, before
+any item.
 ResNet-18 is the smallest ResNet torchvision publishes and `dash-models` has.
 
 Each machine builds it for its own backend, as `mag-mar` is built:
@@ -580,9 +581,9 @@ of the first 200 images (every one a tench of ImageNet's class 0, 185 of them gi
 two members on that CPU: 18.6 items a second, 105 results from the workstation's copy and 95 from
 the laptop's, one step run twice. The three machines' run is next.
 
-**What it may meet there.** Each member that runs a copy fetches every item of the job from the
-coordinator, not only the items its copy is given: on one channel, one blob after another, in the
-order of their hashes, not of the items. 2000 items are 1.2 GB for each member, and a copy waits
-for the items of its batch to arrive. On a card that runs the unit faster than its link brings
-the items, the job's throughput is the links', not the cards'. The throughput command shows it if
-so: each member's rate of its own steps near its standalone rate, and the job's below their sum.
+**What it may meet there.** Each member that runs a copy fetches from the coordinator the
+checkpoint first, then only the items its copy is given, while it runs the batch before. A copy
+waits for the items of its batch to arrive: on a card that runs the unit faster than its link
+brings the items, the job's throughput is the links', not the cards'. The throughput command
+shows it if so: each member's rate of its own steps near its standalone rate, and the job's below
+their sum.
