@@ -19,7 +19,9 @@
 //! keeps each blob as a member's fetch does, synced (by default); unsynced, with one sync of the
 //! store at the end, counted; or not at all, its bytes read and dropped. Each blob's time is
 //! split into the wait from its ask to its answer's header, the reading of its body, and its
-//! keeping (hashing, writing, and the sync if any). Run it with `--release`.
+//! keeping (hashing, writing, and the sync if any). With several asks at once a blob's wait
+//! overlaps the reading and keeping of those asked before it, so the waits' sum is no part of the
+//! wall time; the wall time and the rate are what compare. Run it with `--release`.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -267,8 +269,9 @@ fn fetch(args: &[String]) -> Result<(), String> {
         blobs.len() as f64 / wall
     );
     println!(
-        "  waiting for an answer {wait:.3} s (median {:.2} ms a blob), reading bodies {body:.3} \
-         s ({:.2} MB/s while reading), keeping {keeping:.3} s, the last sync {sync:.3} s",
+        "  waiting for an answer {wait:.3} s (median {:.2} ms a blob; with several asks at once \
+         the waits overlap, and their sum may pass the wall time), reading bodies {body:.3} s \
+         ({:.2} MB/s while reading), keeping {keeping:.3} s, the last sync {sync:.3} s",
         median * 1e3,
         total as f64 / body.max(1e-9) / 1e6
     );

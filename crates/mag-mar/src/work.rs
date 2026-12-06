@@ -461,8 +461,9 @@ pub(crate) struct Context {
     pub deliver: Deliver,
     /// Says a word to the coordinator: a step's time, or a part's failure.
     pub tell: Arc<dyn Fn(Control) + Send + Sync>,
-    /// What its fetches are told of the items given to its copies, which they fetch.
-    pub wants: Arc<crate::fetch::Wants>,
+    /// What its fetches are told of the items given to its copies, which they fetch: none on the
+    /// coordinator, whose copies read the job's items where they are.
+    pub wants: Option<Arc<crate::fetch::Wants>>,
 }
 
 /// A runner, until it is dropped: then it stops at its next step boundary.
@@ -551,7 +552,9 @@ impl Runners {
                 if copy.running.work.submission == submission
                     && copy.running.work.arrangement == arrangement =>
             {
-                self.context.wants.given(job, submission, &items);
+                if let Some(wants) = &self.context.wants {
+                    wants.given((job, submission, arrangement), &items);
+                }
                 let _ = copy.told.send(Told::Given(items));
             }
             _ => say(

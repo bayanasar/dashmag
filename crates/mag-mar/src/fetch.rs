@@ -46,6 +46,11 @@ const IDLE: Duration = Duration::from_secs(1);
 /// longer names this member a reader of a blob of the job the holder holds.
 pub(crate) type Fetching = Arc<Mutex<BTreeSet<(String, String)>>>;
 
+/// The blobs a round asks for now, by hash, so that two fetches, of two jobs that read one blob,
+/// do not fetch it both at once: a round leaves out what another takes, and looks again once it
+/// has ended.
+pub(crate) type Taking = Arc<Mutex<BTreeSet<String>>>;
+
 /// What the runners here want fetched besides what is placed here: the items given to the copies
 /// here, by job and submission, in the order given; and a count of every change to it or to what
 /// is placed, which a fetch with nothing to fetch waits on.
@@ -58,29 +63,33 @@ pub(crate) struct Wants {
 #[derive(Default)]
 struct WantsState {
     told: u64,
-    given: BTreeMap<(String, u64), Vec<u64>>,
+    /// By job, submission and arrangement.
+    given: BTreeMap<(String, u64, u64), Vec<u64>>,
 }
 
 impl Wants {
-    /// The copies here were given `items` of `job`'s submission `submission`.
-    pub(crate) fn given(&self, job: &str, submission: u64, items: &[u64]) {
+    /// The copies here were given `items` of `job`'s submission `submission`, under its
+    /// arrangement `arrangement`.
+    pub(crate) fn given(&self, (job, submission, arrangement): (&str, u64, u64), items: &[u64]) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .given
-            .entry((job.to_string(), submission))
+            .entry((job.to_string(), submission, arrangement))
             .or_default()
             .extend_from_slice(items);
         state.told += 1;
         self.changed.notify_all();
     }
 
-    /// What is placed here changed: what was given for a submission not placed here now is
-    /// dropped.
+    /// What is placed here changed: what was given under an arrangement of a job's work that is
+    /// not its work here now is dropped, since its copies began again.
     fn placed(&self, placed: &Placed) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .given
-            .retain(|(job, submission), _| placed.submission(job) == Some(*submission));
+        state.given.retain(|(job, submission, arrangement), _| {
+            placed
+                .work(job)
+                .is_some_and(|w| w.submission == *submission && w.arrangement == *arrangement)
+        });
         state.told += 1;
         self.changed.notify_all();
     }
@@ -97,11 +106,11 @@ impl Wants {
             .wait_timeout_while(state, IDLE, |s| s.told == told);
     }
 
-    fn given_items(&self, job: &str, submission: u64) -> Vec<u64> {
+    fn given_items(&self, job: &str, submission: u64, arrangement: u64) -> Vec<u64> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .given
-            .get(&(job.to_string(), submission))
+            .get(&(job.to_string(), submission, arrangement))
             .cloned()
             .unwrap_or_default()
     }
@@ -120,6 +129,7 @@ pub(crate) struct Fetcher {
     pub(crate) store: Arc<Store>,
     pub(crate) wants: Arc<Wants>,
     pub(crate) fetching: Fetching,
+    pub(crate) taking: Taking,
 }
 
 /// Starts a fetch, on a thread of its own, for each job and holder of which what is placed here
@@ -156,6 +166,7 @@ fn follow(fetcher: &Fetcher, job: &str, holder: &str) {
     loop {
         let told = fetcher.wants.told();
         let (wanted, address) = wanted(fetcher, job, holder);
+        let wanted = take(fetcher, wanted);
         for holding in failed.drain(..) {
             let hash = &holding.hash;
             if fetcher.store.path(hash).is_none() && !wanted.iter().any(|w| w.hash == *hash) {
@@ -208,6 +219,12 @@ fn follow(fetcher: &Fetcher, job: &str, holder: &str) {
                 false
             }
         };
+        {
+            let mut taking = fetcher.taking.lock().unwrap_or_else(|e| e.into_inner());
+            for holding in &wanted {
+                taking.remove(&holding.hash);
+            }
+        }
         if fetched {
             wait = REDIAL_FIRST;
         } else {
@@ -216,6 +233,15 @@ fn follow(fetcher: &Fetcher, job: &str, holder: &str) {
             failed = wanted;
         }
     }
+}
+
+/// Of `wanted`, those no other round asks for now, taken for this one.
+fn take(fetcher: &Fetcher, wanted: Vec<Holding>) -> Vec<Holding> {
+    let mut taking = fetcher.taking.lock().unwrap_or_else(|e| e.into_inner());
+    wanted
+        .into_iter()
+        .filter(|h| taking.insert(h.hash.clone()))
+        .collect()
 }
 
 /// Whether what is placed here names this member a reader of a blob of `job` that `holder` holds.
@@ -248,12 +274,21 @@ fn wanted(fetcher: &Fetcher, job: &str, holder: &str) -> (Vec<Holding>, Option<S
                     .iter()
                     .flat_map(|i| i.items.iter().map(String::as_str))
                     .collect();
+                let graph = &work.graph;
+                // A part's weight first, even one whose bytes are also an item's: a copy makes
+                // its unit, which reads them, before it pulls any item.
+                let weights: BTreeSet<&str> = graph
+                    .parts
+                    .iter()
+                    .flat_map(|p| p.weights.iter().map(|w| w.hash.as_str()))
+                    .collect();
                 let mut ordered: Vec<&Holding> = holdings
                     .values()
-                    .filter(|h| !items.contains(h.hash.as_str()))
+                    .filter(|h| {
+                        weights.contains(h.hash.as_str()) || !items.contains(h.hash.as_str())
+                    })
                     .copied()
                     .collect();
-                let graph = &work.graph;
                 let places = &arrangement.places;
                 let parts = crate::placed::parts_run(graph, places, me);
                 let shared = |p: usize| crate::placed::shares(graph, p, &places[p]);
@@ -262,9 +297,13 @@ fn wanted(fetcher: &Fetcher, job: &str, holder: &str) -> (Vec<Holding>, Option<S
                     order.extend(&work.pending);
                 }
                 if parts.iter().any(|&p| shared(p)) {
-                    order.extend(fetcher.wants.given_items(job, work.submission));
+                    order.extend(
+                        fetcher
+                            .wants
+                            .given_items(job, work.submission, work.arrangement),
+                    );
                 }
-                let mut seen: BTreeSet<&str> = BTreeSet::new();
+                let mut seen: BTreeSet<&str> = ordered.iter().map(|h| h.hash.as_str()).collect();
                 for item in order {
                     let Ok(i) = usize::try_from(item) else {
                         continue;

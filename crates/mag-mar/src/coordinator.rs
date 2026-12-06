@@ -3102,7 +3102,7 @@ pub(crate) fn run(
                 let _ = events.send(Event::Stepped(word));
             }),
             // Its copies read the job's items where they are: nothing is fetched for them.
-            wants: Arc::default(),
+            wants: None,
         })
     });
     take(

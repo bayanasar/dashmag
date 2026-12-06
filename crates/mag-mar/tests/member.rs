@@ -3402,10 +3402,11 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
 fn joined_to_stand_in(
     pool: &Pool,
     member: &str,
-) -> (TlsLink, String, mag_mar::TlsChannel, Program, PathBuf) {
+) -> (Arc<TlsLink>, String, mag_mar::TlsChannel, Program, PathBuf) {
     let link = TlsLink::bind(pool.credentials("workstation"), "127.0.0.1:0")
         .unwrap()
         .with_silence(Some(Duration::from_secs(20)));
+    let link = Arc::new(link);
     let at = link.local_addr().unwrap().to_string();
     let start = pool.start_in(member, None, Some(&at), description());
     let state = with_state(pool, &start);
@@ -3420,17 +3421,25 @@ fn joined_to_stand_in(
     (link, at, control, program, state)
 }
 
-/// The next channel `member` opens to the stand-in to fetch, and the blobs asked for first on it,
-/// `n` of them, read before any is answered. A channel it opens for anything else, as for a
-/// result, is kept in `others`, so that it is not closed on it.
+/// The next channel `member` opens to the stand-in to fetch, within 20 s, and the blobs asked for
+/// first on it, `n` of them, read before any is answered. A channel it opens for anything else,
+/// as for a result, is kept in `others`, so that it is not closed on it.
 fn asks_on(
-    link: &TlsLink,
+    link: &Arc<TlsLink>,
     member: &str,
     n: usize,
     others: &mut Vec<mag_mar::TlsChannel>,
 ) -> (Vec<String>, mag_mar::TlsChannel) {
     loop {
-        let mut channel = link.accept(&[member]).unwrap();
+        let (sent, accepted) = mpsc::channel();
+        let (link, from) = (link.clone(), member.to_string());
+        thread::spawn(move || {
+            let _ = sent.send(link.accept(&[from.as_str()]));
+        });
+        let mut channel = accepted
+            .recv_timeout(Duration::from_secs(20))
+            .expect("a channel opened within 20 s")
+            .unwrap();
         let incoming = channel.recv().unwrap();
         let Ok(Fetch::Ask { hash }) = serde_json::from_slice(&incoming.header) else {
             others.push(channel);
@@ -3640,6 +3649,44 @@ fn a_copy_fetches_only_the_items_it_is_given_in_order_and_pulls_again_as_it_begi
         laptop.says(&format!("fetched {}", hashes[i]));
     }
     assert!(!state.join("blobs").join(&hashes[2][7..]).exists());
+}
+
+#[test]
+fn a_copys_weight_whose_bytes_are_also_an_item_is_fetched_before_any_item_is_given() {
+    let pool = Pool::new("fetch-weight-item");
+    let (link, at, mut control, _laptop, _state) = joined_to_stand_in(&pool, "laptop");
+    let (items, hashes) = four_items();
+    // The part's weight is item 2's bytes. Its copy makes its unit, which reads the weight,
+    // before it pulls: the weight is fetched though no copy here is given item 2.
+    let graph = std::fs::read_to_string(copies_graph(&pool, "same"))
+        .unwrap()
+        .replace(
+            r#""weights": []"#,
+            &format!(
+                r#""weights": [{{ "hash": "{}", "bytes": 4096, "keep": "site" }}]"#,
+                hashes[2]
+            ),
+        );
+    control
+        .send_word(&placed_with_work(
+            ("same", &graph),
+            vec![Place::Copies(vec![
+                device("laptop", 0),
+                device("server", 0),
+            ])],
+            &at,
+            ("laptop", &[(hashes[2].clone(), 4096)]),
+            &hashes,
+            vec![[0, 4]],
+        ))
+        .unwrap();
+    let mut others = Vec::new();
+    let (asked, mut channel) = asks_on(&link, "laptop", 1, &mut others);
+    assert_eq!(asked, [hashes[2].clone()]);
+    let blobs: std::collections::BTreeMap<String, Vec<u8>> =
+        hashes.iter().cloned().zip(items).collect();
+    give_each(&mut channel, &asked, &blobs);
+    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
 }
 
 #[test]

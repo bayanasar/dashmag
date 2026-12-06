@@ -699,6 +699,7 @@ pub fn run(
         store,
         wants: wants.clone(),
         fetching: crate::fetch::Fetching::default(),
+        taking: crate::fetch::Taking::default(),
     });
     // What other members send this member's parts waits in each job's mailbox until they take it.
     let mailboxes = crate::work::Mailboxes::default();
@@ -722,7 +723,7 @@ pub fn run(
             tell: Arc::new(move |word| {
                 let _ = events.send(Event::Stepped(word));
             }),
-            wants: wants.clone(),
+            wants: Some(wants.clone()),
         })
     });
     if answers_at.is_some() {
