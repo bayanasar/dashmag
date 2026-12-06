@@ -3652,6 +3652,78 @@ fn a_copy_fetches_only_the_items_it_is_given_in_order_and_pulls_again_as_it_begi
 }
 
 #[test]
+fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
+    let pool = Pool::new("pull-unsent");
+    let (link, at, mut control, _laptop, state) = joined_to_stand_in(&pool, "laptop");
+    let items: Vec<Vec<u8>> = (0..24u8).map(|i| vec![i + 1; 4096]).collect();
+    let hashes: Vec<String> = items.iter().map(|b| mag_mar::store::hash_of(b)).collect();
+    // The items are kept here already: nothing is fetched, and the one channel the copy opens is
+    // the one its results go on.
+    for (hash, bytes) in hashes.iter().zip(&items) {
+        std::fs::write(state.join("blobs").join(&hash[7..]), bytes).unwrap();
+    }
+    let graph = std::fs::read_to_string(copies_graph(&pool, "unsent")).unwrap();
+    let laptop_copy = device("laptop", 0);
+    control
+        .send_word(&placed_with_work(
+            ("unsent", &graph),
+            vec![Place::Copies(vec![
+                laptop_copy.clone(),
+                device("server", 0),
+            ])],
+            &at,
+            ("laptop", &[]),
+            &hashes,
+            vec![[0, 24]],
+        ))
+        .unwrap();
+    let pull = |control: &mut mag_mar::TlsChannel| loop {
+        match control.recv_word::<Control>().unwrap() {
+            Control::Pull { holds, .. } => return holds,
+            _ => continue,
+        }
+    };
+    let given = |items: Vec<[u64; 2]>| Control::Given {
+        job: "unsent".into(),
+        submission: 1,
+        arrangement: 1,
+        part: "sum".into(),
+        device: laptop_copy.clone(),
+        items,
+    };
+    let read = |channel: &mut mag_mar::TlsChannel, items: std::ops::Range<u64>| {
+        for item in items {
+            let tensor = channel.recv_tensor().unwrap();
+            assert_eq!(tensor.step, item);
+            channel
+                .read_body(&mut vec![0; tensor.bytes as usize])
+                .unwrap();
+        }
+    };
+    assert_eq!(pull(&mut control), Vec::<[u64; 2]>::new());
+    control.send_word(&given(vec![[0, 20]])).unwrap();
+    assert_eq!(pull(&mut control), [[0, 20]]);
+    // It runs items 0 to 19. Its outbox sends 16 results, none said taken, and holds them: those
+    // of 16 to 19 wait for room at the copy's sender.
+    let mut results = accept_within(&link, &["laptop"]);
+    read(&mut results, 0..16);
+    control.send_word(&given(vec![[20, 21]])).unwrap();
+    assert_eq!(pull(&mut control), [[0, 21]]);
+    control.send_word(&given(vec![[21, 22]])).unwrap();
+    // Item 20 began since its last pull, and the results of 16 to 20 still wait unsent: all
+    // named, though 16 to 19 were named as begun before.
+    assert_eq!(pull(&mut control), [[16, 22]]);
+    // The 16 said taken: the results of 16 to 21 are handed to the outbox and sent.
+    results.send_word(&Taken { tensors: 16 }).unwrap();
+    read(&mut results, 16..22);
+    thread::sleep(Duration::from_millis(200));
+    control.send_word(&given(vec![[22, 23]])).unwrap();
+    // Item 21 began since its last pull, and the results of 16 to 21 were sent since: all named,
+    // so that none is given again while its result may not have reached the ledger.
+    assert_eq!(pull(&mut control), [[16, 23]]);
+}
+
+#[test]
 fn a_copys_weight_whose_bytes_are_also_an_item_is_fetched_before_any_item_is_given() {
     let pool = Pool::new("fetch-weight-item");
     let (link, at, mut control, _laptop, _state) = joined_to_stand_in(&pool, "laptop");

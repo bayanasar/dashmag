@@ -983,7 +983,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
 /// the job's items ([`crate::placed::shares`]), until `stop`. It pulls a batch of items from the
 /// coordinator once its unit is made ([`Control::Pull`]), runs each batch it is given
 /// ([`Control::Given`], through `inbox`) in increasing order, each item's inputs read from this
-/// member's store and each result sent to the coordinator, and pulls the next batch as soon as it
+/// member's store and each result sent to the coordinator, the next item's read and the last
+/// one's sent on threads of their own while its unit steps, and pulls the next batch as soon as it
 /// begins one: it holds two, so that the next is given, and its items fetched, while it runs this
 /// one, and it does not stand idle for the answer. A pull said while its member had
 /// no joined control channel, or on one that ended before it was answered, it makes again once
@@ -1015,11 +1016,13 @@ fn run_copy(
         }
         None => return,
     };
-    // Each pull says what the copy holds: the items given it that it has not finished, and those
-    // it finished since it last pulled, whose results may not have reached the coordinator yet
-    // (an outbox holds a result until its line is in the ledger, and then the item leaves the
-    // queue). Named, they are not given again, to it or to another copy, while their results
-    // are on the way.
+    // Each pull says what the copy holds: the items given it that it has not finished, those it
+    // began since it last pulled, those whose results its sender has not sent yet, and those whose
+    // results it sent since then, which may not have reached the coordinator yet (an outbox holds
+    // a result until its line is in the ledger, and then the item leaves the queue). Named, they
+    // are not given again, to it or to another copy, while their results are on the way.
+    let sending = Mutex::new(Sending::default());
+    let sending = &sending;
     let pull = |batch: &VecDeque<u64>, next: &[u64], ran: &mut Vec<u64>| {
         let mut holds: Vec<u64> = batch
             .iter()
@@ -1028,6 +1031,11 @@ fn run_copy(
             .copied()
             .collect();
         ran.clear();
+        {
+            let mut sending = sending.lock().unwrap_or_else(|e| e.into_inner());
+            holds.extend(sending.queued.iter().copied());
+            holds.append(&mut sending.sent);
+        }
         holds.sort_unstable();
         holds.dedup();
         (context.tell)(Control::Pull {
@@ -1046,68 +1054,129 @@ fn run_copy(
             part.name
         ),
     );
-    let mut outboxes = Outboxes::default();
     // The batch it runs, and the one given to it while it ran that one.
     let (mut batch, mut next): (VecDeque<u64>, Vec<u64>) = Default::default();
     // The items it began since it last pulled.
     let mut ran: Vec<u64> = Vec::new();
     pull(&batch, &next, &mut ran);
     let mut asked = true;
-    loop {
-        // A step boundary: stopped, it begins no step.
-        if stop.load(Ordering::Relaxed) {
-            return;
-        }
-        if batch.is_empty() {
-            batch.extend(next.drain(..));
-        }
-        // No batch after the one it runs: it pulls the next as soon as it begins this one.
-        if next.is_empty() && !asked {
-            pull(&batch, &next, &mut ran);
-            asked = true;
-        }
-        let told = if batch.is_empty() {
-            match inbox.recv_timeout(LOOK) {
-                Ok(told) => Some(told),
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+    // The device is kept fed: the next item's inputs are read, and each step's results sent, on
+    // threads of their own while the unit steps. A device fed one step at a time with a pause
+    // between them may run them at a lower clock: on an Apple M6, a pause of 0.3 ms after each
+    // step, the time reading an item and sending a result took here, made its steps 2.5 times
+    // as long.
+    let (halt, unsent) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (halt, unsent) = (&halt, &unsent);
+    thread::scope(|scope| {
+        // However the copy ends, its reader stops waiting for an item's blob.
+        let _halt = Raise(halt);
+        let (ask, asked_for) = mpsc::channel::<u64>();
+        let (read, reads) = mpsc::channel::<(u64, Read)>();
+        scope.spawn(move || {
+            for item in asked_for {
+                if read
+                    .send((item, read_inputs(context, halt, work, part, item)))
+                    .is_err()
+                {
+                    return;
+                }
             }
-        } else {
-            inbox.try_recv().ok()
-        };
-        if let Some(told) = told {
-            match told {
-                // Items it holds already, from a pull said again around a join whose first
-                // answer came after all, are not taken twice: each would run twice.
-                Told::Given(items) => {
-                    asked = false;
-                    for item in items {
-                        if !batch.contains(&item) && !next.contains(&item) {
-                            next.push(item);
-                        }
+        });
+        // The sender holds the outboxes, which it drops, flushing them, before the copy ends.
+        let (made, to_send) = mpsc::channel::<(u64, Vec<(usize, HostTensor)>)>();
+        scope.spawn(move || {
+            let mut outboxes = Outboxes::default();
+            for (item, outputs) in to_send {
+                for (k, value) in outputs {
+                    let edge = &graph.edges[k];
+                    let tensor = Tensor {
+                        from: part.name.clone(),
+                        to: None,
+                        step: item,
+                        arrangement: work.arrangement,
+                        dtype: value.dtype,
+                        shape: value.shape,
+                        bytes: edge.bytes,
+                    };
+                    if !send(
+                        context,
+                        stop,
+                        &mut outboxes.0,
+                        (job, (work.submission, work.arrangement), places),
+                        k,
+                        tensor,
+                        value.bytes,
+                    ) {
+                        unsent.store(true, Ordering::Relaxed);
+                        return;
                     }
                 }
-                // Its pull may have been said on the channel that ended, or on none.
-                Told::Joined if asked => pull(&batch, &next, &mut ran),
-                Told::Joined => {}
+                let mut sending = sending.lock().unwrap_or_else(|e| e.into_inner());
+                sending.queued.remove(&item);
+                sending.sent.push(item);
             }
-            continue;
-        }
-        let Some(item) = batch.pop_front() else {
-            continue;
-        };
-        ran.push(item);
-        let mut inputs = Vec::new();
-        for edge in graph
-            .edges
-            .iter()
-            .filter(|e| e.to.as_deref() == Some(part.name.as_str()))
-        {
-            let Some(items) = work.items.iter().find(|i| i.input == edge.from) else {
+        });
+        // The item whose inputs the reader was asked for last, not yet taken.
+        let mut reading: Option<u64> = None;
+        loop {
+            // A step boundary: stopped, or a result it made not sent, it begins no step.
+            if stop.load(Ordering::Relaxed) || unsent.load(Ordering::Relaxed) {
+                return;
+            }
+            if batch.is_empty() {
+                batch.extend(next.drain(..));
+            }
+            // No batch after the one it runs: it pulls the next as soon as it begins this one.
+            if next.is_empty() && !asked {
+                pull(&batch, &next, &mut ran);
+                asked = true;
+            }
+            let told = if batch.is_empty() {
+                match inbox.recv_timeout(LOOK) {
+                    Ok(told) => Some(told),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                inbox.try_recv().ok()
+            };
+            if let Some(told) = told {
+                match told {
+                    // Items it holds already, from a pull said again around a join whose first
+                    // answer came after all, are not taken twice: each would run twice.
+                    Told::Given(items) => {
+                        asked = false;
+                        for item in items {
+                            if !batch.contains(&item) && !next.contains(&item) {
+                                next.push(item);
+                            }
+                        }
+                    }
+                    // Its pull may have been said on the channel that ended, or on none.
+                    Told::Joined if asked => pull(&batch, &next, &mut ran),
+                    Told::Joined => {}
+                }
+                continue;
+            }
+            let Some(item) = batch.pop_front() else {
                 continue;
             };
-            match read_item(context, stop, items, item, edge.dtype) {
-                Some(Ok(value)) => inputs.push(Value::Host(value)),
+            ran.push(item);
+            if reading != Some(item) && ask.send(item).is_err() {
+                return;
+            }
+            let Some(inputs) = taken(&reads, stop, item) else {
+                return;
+            };
+            // The next item's inputs read while this one steps.
+            reading = batch.front().copied();
+            if let Some(next_item) = reading
+                && ask.send(next_item).is_err()
+            {
+                return;
+            }
+            let inputs = match inputs {
+                Some(Ok(inputs)) => inputs,
                 Some(Err(why)) => {
                     return fail(
                         context,
@@ -1115,40 +1184,92 @@ fn run_copy(
                         places,
                         &part.name,
                         Some(item),
-                        format!("its input `{}` could not be read: {why}", edge.from),
+                        why,
                     );
                 }
                 None => return,
-            }
-        }
-        let Some(outputs) = step_part(context, work, places, p, unit.as_mut(), item, &inputs)
-        else {
-            return;
-        };
-        for (k, value) in outputs {
-            let edge = &graph.edges[k];
-            let tensor = Tensor {
-                from: part.name.clone(),
-                to: None,
-                step: item,
-                arrangement: work.arrangement,
-                dtype: value.dtype,
-                shape: value.shape,
-                bytes: edge.bytes,
             };
-            if !send(
-                context,
-                stop,
-                &mut outboxes.0,
-                (job, (work.submission, work.arrangement), places),
-                k,
-                tensor,
-                value.bytes,
-            ) {
+            let Some(outputs) = step_part(context, work, places, p, unit.as_mut(), item, &inputs)
+            else {
+                return;
+            };
+            sending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .queued
+                .insert(item);
+            if made.send((item, outputs)).is_err() {
                 return;
             }
         }
+    })
+}
+
+/// A copy's results on the way to its sender: the items whose results it has not sent yet, and
+/// those whose results it sent since the copy last pulled.
+#[derive(Default)]
+struct Sending {
+    queued: BTreeSet<u64>,
+    sent: Vec<u64>,
+}
+
+/// An item's inputs as [`read_inputs`] gives them.
+type Read = Option<Result<Vec<Value>, String>>;
+
+/// Raises its flag when dropped.
+struct Raise<'a>(&'a AtomicBool);
+
+impl Drop for Raise<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
+}
+
+/// The inputs the reader read for `item`, once it has: those it read for an item asked for
+/// before, which the copy no longer runs next, are passed over. `None` if stopped first, or if
+/// the reader has ended.
+fn taken(reads: &mpsc::Receiver<(u64, Read)>, stop: &AtomicBool, item: u64) -> Option<Read> {
+    loop {
+        match reads.recv_timeout(LOOK) {
+            Ok((read, inputs)) if read == item => return Some(inputs),
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) if stop.load(Ordering::Relaxed) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+/// The inputs of item `item` of the copy's part, each read from the store once it is fetched;
+/// why not, if one could not be read; `None` if stopped first.
+fn read_inputs(
+    context: &Context,
+    stop: &AtomicBool,
+    work: &Work,
+    part: &mag_by::Part,
+    item: u64,
+) -> Read {
+    let mut inputs = Vec::new();
+    for edge in work
+        .graph
+        .edges
+        .iter()
+        .filter(|e| e.to.as_deref() == Some(part.name.as_str()))
+    {
+        let Some(items) = work.items.iter().find(|i| i.input == edge.from) else {
+            continue;
+        };
+        match read_item(context, stop, items, item, edge.dtype)? {
+            Ok(value) => inputs.push(Value::Host(value)),
+            Err(why) => {
+                return Some(Err(format!(
+                    "its input `{}` could not be read: {why}",
+                    edge.from
+                )));
+            }
+        }
+    }
+    Some(Ok(inputs))
 }
 
 /// The unit of `part`, made with its weights once they are fetched; why not, if it could not be
