@@ -1578,8 +1578,19 @@ mod tests {
             class as u32
         };
         let initiated = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
-        assert_ne!(thread::spawn(class).join().unwrap(), initiated);
-        assert_eq!(spawn_feeding(class).join().unwrap(), initiated);
+        // Spawned from a thread of a lower class, which a plain thread inherits: so that the class
+        // it is spawned at is its own doing.
+        thread::spawn(move || {
+            // SAFETY: it sets the class of the calling thread, and is handed no pointer.
+            let set = unsafe {
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0)
+            };
+            assert_eq!(set, 0);
+            assert_ne!(thread::spawn(class).join().unwrap(), initiated);
+            assert_eq!(spawn_feeding(class).join().unwrap(), initiated);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

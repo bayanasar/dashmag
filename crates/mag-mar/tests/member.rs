@@ -5100,13 +5100,13 @@ fn a_tensor_refused_until_its_receiver_is_told_otherwise_is_sent_again_and_its_r
 
 #[test]
 fn a_member_given_notice_leaves_only_once_its_receiver_has_counted_what_it_sent() {
-    let mut t = with_stand_in("flush-on-notice", 20);
-    // The laptop sends all 20, fewer than its outbox holds: none is counted.
+    let mut t = with_stand_in("flush-on-notice", 130);
+    // The laptop sends as many as its outbox holds, and its part waits: none is counted.
     let mut channel = accept_within(&t.answering, &["laptop"]);
-    for item in 0..20u64 {
+    for item in 0..128u64 {
         assert_eq!(next_step(&mut channel), item);
     }
-    // Its notice comes while all 20 are held. For 300 ms the count does not come, and the
+    // Its notice comes while all 128 are held. For 300 ms the count does not come, and the
     // laptop does not leave: it waits for the count before it gives its devices back.
     t.laptop.notice();
     t.laptop.says("has its notice");
@@ -5117,7 +5117,7 @@ fn a_member_given_notice_leaves_only_once_its_receiver_has_counted_what_it_sent(
         t.coordinating.said
     );
     // The last count, late: the laptop closes the channel, all it sent counted, and leaves.
-    channel.send_word(&Taken { tensors: 20 }).unwrap();
+    channel.send_word(&Taken { tensors: 128 }).unwrap();
     closed(&mut channel);
     t.coordinating.says("`laptop` left");
     let (status, _) = t.laptop.exits(Duration::from_secs(20));
