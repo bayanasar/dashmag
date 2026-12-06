@@ -3655,7 +3655,7 @@ fn a_copy_fetches_only_the_items_it_is_given_in_order_and_pulls_again_as_it_begi
 fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
     let pool = Pool::new("pull-unsent");
     let (link, at, mut control, _laptop, state) = joined_to_stand_in(&pool, "laptop");
-    let items: Vec<Vec<u8>> = (0..24u8).map(|i| vec![i + 1; 4096]).collect();
+    let items: Vec<Vec<u8>> = (0..136u8).map(|i| vec![i + 1; 4096]).collect();
     let hashes: Vec<String> = items.iter().map(|b| mag_mar::store::hash_of(b)).collect();
     // The items are kept here already: nothing is fetched, and the one channel the copy opens is
     // the one its results go on.
@@ -3674,7 +3674,7 @@ fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
             &at,
             ("laptop", &[]),
             &hashes,
-            vec![[0, 24]],
+            vec![[0, 136]],
         ))
         .unwrap();
     let pull = |control: &mut mag_mar::TlsChannel| loop {
@@ -3693,35 +3693,35 @@ fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
     };
     // Each pull, as the copy begins a batch, is answered with the batch after it.
     assert_eq!(pull(&mut control), Vec::<[u64; 2]>::new());
-    control.send_word(&given([0, 16])).unwrap();
-    assert_eq!(pull(&mut control), [[0, 16]]);
-    control.send_word(&given([16, 17])).unwrap();
-    // Items 0 to 15 run, and their results fill its outbox, sent and none said taken.
+    control.send_word(&given([0, 128])).unwrap();
+    assert_eq!(pull(&mut control), [[0, 128]]);
+    control.send_word(&given([128, 129])).unwrap();
+    // Items 0 to 127 run, and their results fill its outbox, sent and none said taken.
     let mut results = accept_within(&link, &["laptop"]);
-    for item in 0..16u64 {
+    for item in 0..128u64 {
         let tensor = results.recv_tensor().unwrap();
         assert_eq!(tensor.step, item);
         results
             .read_body(&mut vec![0; tensor.bytes as usize])
             .unwrap();
     }
-    assert_eq!(pull(&mut control), [[0, 17]]);
-    control.send_word(&given([17, 18])).unwrap();
-    // Item 16's result waits for room in the outbox, at the copy's sender. (Each pull may also
+    assert_eq!(pull(&mut control), [[0, 129]]);
+    control.send_word(&given([129, 130])).unwrap();
+    // Item 128's result waits for room in the outbox, at the copy's sender. (Each pull may also
     // name items before it whose results were sent since the last one.)
-    let from_16 = |holds: Vec<[u64; 2]>, to: u64| {
+    let from_128 = |holds: Vec<[u64; 2]>, to: u64| {
         assert!(
-            matches!(holds.as_slice(), [[from, end]] if *from <= 16 && *end == to),
+            matches!(holds.as_slice(), [[from, end]] if *from <= 128 && *end == to),
             "{holds:?}"
         );
     };
-    from_16(pull(&mut control), 18);
-    control.send_word(&given([18, 19])).unwrap();
-    // Item 16 ran before the last pull, and its result is not sent yet: named still, so that it
+    from_128(pull(&mut control), 130);
+    control.send_word(&given([130, 131])).unwrap();
+    // Item 128 ran before the last pull, and its result is not sent yet: named still, so that it
     // is not given again while its result is on the way.
-    from_16(pull(&mut control), 19);
-    control.send_word(&given([19, 20])).unwrap();
-    // Item 18 runs, and its results wait while the sender holds 16's and 17's: the copy runs no
+    from_128(pull(&mut control), 131);
+    control.send_word(&given([131, 132])).unwrap();
+    // Item 130 runs, and its results wait while the sender holds 128's and 129's: the copy runs no
     // further, and does not pull, until they are sent.
     let (pulled, waiting) = mpsc::channel();
     let waiter = thread::spawn(move || {
@@ -3730,10 +3730,10 @@ fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
         holds
     });
     assert!(waiting.recv_timeout(Duration::from_millis(500)).is_err());
-    // The 16 said taken: 16's result is sent before the copy goes on to item 19, and named in its
-    // pull though item 16 ran two pulls ago.
-    results.send_word(&Taken { tensors: 16 }).unwrap();
-    from_16(waiter.join().unwrap(), 20);
+    // The 128 said taken: 128's result is sent before the copy goes on to item 131, and named in
+    // its pull though item 128 ran two pulls ago.
+    results.send_word(&Taken { tensors: 128 }).unwrap();
+    from_128(waiter.join().unwrap(), 132);
 }
 
 #[test]
@@ -5101,12 +5101,12 @@ fn a_tensor_refused_until_its_receiver_is_told_otherwise_is_sent_again_and_its_r
 #[test]
 fn a_member_given_notice_leaves_only_once_its_receiver_has_counted_what_it_sent() {
     let mut t = with_stand_in("flush-on-notice", 20);
-    // The laptop sends as many as its outbox holds, and its part waits: none is counted.
+    // The laptop sends all 20, fewer than its outbox holds: none is counted.
     let mut channel = accept_within(&t.answering, &["laptop"]);
-    for item in 0..16u64 {
+    for item in 0..20u64 {
         assert_eq!(next_step(&mut channel), item);
     }
-    // Its notice comes while all 16 are held. For 300 ms the count does not come, and the
+    // Its notice comes while all 20 are held. For 300 ms the count does not come, and the
     // laptop does not leave: it waits for the count before it gives its devices back.
     t.laptop.notice();
     t.laptop.says("has its notice");
@@ -5117,7 +5117,7 @@ fn a_member_given_notice_leaves_only_once_its_receiver_has_counted_what_it_sent(
         t.coordinating.said
     );
     // The last count, late: the laptop closes the channel, all it sent counted, and leaves.
-    channel.send_word(&Taken { tensors: 16 }).unwrap();
+    channel.send_word(&Taken { tensors: 20 }).unwrap();
     closed(&mut channel);
     t.coordinating.says("`laptop` left");
     let (status, _) = t.laptop.exits(Duration::from_secs(20));
@@ -5707,25 +5707,25 @@ fn held_by_phone(name: &str, n: usize, bytes: usize) -> HeldByPhone {
 }
 
 #[test]
-fn a_sender_to_a_receiver_held_at_an_item_holds_16_tensors_uncounted_and_goes_on_as_it_does() {
-    let mut t = held_by_phone("ahead-16", 40, 4096);
-    // The server held at item 0, the laptop's runner makes items 0 to 17 of `a` and waits: item
-    // 0's counted, 16 held uncounted, and the 18th made and not yet handed to its outbox.
-    assert_eq!(steps_after(&t.pool, "a", 18), 18);
-    // Items 0 to 4 of `b`: the server's runner goes on to item 5, and the laptop's to item 22.
+fn a_sender_to_a_receiver_held_at_an_item_holds_128_tensors_uncounted_and_goes_on_as_it_does() {
+    let mut t = held_by_phone("ahead-128", 150, 4096);
+    // The server held at item 0, the laptop's runner makes items 0 to 129 of `a` and waits: item
+    // 0's counted, 128 held uncounted, and the 130th made and not yet handed to its outbox.
+    assert_eq!(steps_after(&t.pool, "a", 130), 130);
+    // Items 0 to 4 of `b`: the server's runner goes on to item 5, and the laptop's to item 134.
     for item in 0..5 {
         send_split(&mut t.from_phone, ("b", "x"), item, 4096);
     }
-    assert_eq!(steps_after(&t.pool, "a", 23), 23);
+    assert_eq!(steps_after(&t.pool, "a", 135), 135);
     // The rest, as an outbox sends it: both run through every item.
-    for item in 5..40 {
+    for item in 5..150 {
         let phone = (&mut t.from_phone, &t.phone_heard, &mut t.phone_counted);
         send_as_outbox(phone, ("b", "x"), item);
     }
-    t.coordinating.says("`held` is done, its 80 results in");
+    t.coordinating.says("`held` is done, its 300 results in");
     t.laptop
-        .says("ran its parts of the job `held` through its 40 pending items");
-    assert_eq!(results_in(&t.pool), every_result(&["x", "y"], 40));
+        .says("ran its parts of the job `held` through its 150 pending items");
+    assert_eq!(results_in(&t.pool), every_result(&["x", "y"], 150));
 }
 
 #[test]

@@ -394,7 +394,7 @@ pub enum Fetch {
 ///   refuses it until it is ([`Refused`]), and the sender sends it again.
 ///
 /// A result it counts at once, whatever its arrangement. A channel on which more is sent
-/// uncounted than a sender holds, 16 tensors and 64 MiB of them unless one alone, it refuses for
+/// uncounted than a sender holds, 128 tensors and 64 MiB of them unless one alone, it refuses for
 /// good. One count may cover more than one tensor. The member that sends holds each tensor until a
 /// count covers it, and sends it again on a new channel if this one ends first: a tensor refused,
 /// or lost with its channel, is not lost with it.

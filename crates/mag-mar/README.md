@@ -224,9 +224,9 @@ and its item runs again when the job is placed again. A refusal no word lifts, j
 submission the sender runs, fails the part that made the tensor refused, the one sent after the
 `taken` it names, at its item (`Control::Failed`, below). What the sender holds for that member is
 dropped, rather than sent for ever; a refusal judged by another submission, by a receiver told of
-the sender's later, is sent again. A sender holding 16 tensors, or 64 MiB of them, for one member
+the sender's later, is sent again. A sender holding 128 tensors, or 64 MiB of them, for one member
 waits before its part makes more; a tensor larger than 64 MiB is held alone. So what a receiver
-holds ahead of its runner is bounded by its senders' outboxes, 16 tensors or 64 MiB from each: a
+holds ahead of its runner is bounded by its senders' outboxes, 128 tensors or 64 MiB from each: a
 channel on which more is sent uncounted than an outbox holds is refused for good. Nothing the item
 at hand needs is held back, however large: two tensors of one item larger together than 64 MiB both
 arrive, in whatever order they are sent. The bound holds across a change of the job's arrangement

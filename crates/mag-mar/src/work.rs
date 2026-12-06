@@ -21,7 +21,7 @@
 //! refused until it is, the sender sending it again. Of its own arrangement, it is counted on its
 //! channel (`mag_by::Taken`) at once only if its item is the one the runner is on, or an earlier
 //! one; one for a later item is kept uncounted until the runner reaches that item. So what a
-//! member holds ahead of its runner is bounded by its senders' outboxes, each holding 16 tensors
+//! member holds ahead of its runner is bounded by its senders' outboxes, each holding 128 tensors
 //! or 64 MiB, a larger tensor alone, a channel on which more is sent uncounted being refused for
 //! good ([`crate::placed`]), and nothing the item at hand needs is held back, however large.
 //!
