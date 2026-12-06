@@ -3,6 +3,11 @@
 //! is lost or counted twice, the door answers no one while it is down, and a job that was waiting
 //! still waits, its time waited kept.
 //!
+//! A program that is started again has lost what its runners held: a member's, killed while its
+//! parts run and started again within its grace, or the coordinator's own, whose part takes what
+//! another member's part makes. Either way the job's runners begin again, on every member, under
+//! a new arrangement number, no part moving, and the job ends, each result counted once.
+//!
 //! The member is this test's binary as a program of one's own, carrying `slow`, a unit whose
 //! steps take long enough for the coordinator to be killed among them, and which writes down
 //! each step it runs. The test runs without libtest's harness, so that its binary is also that
@@ -15,10 +20,20 @@ fn main() -> std::process::ExitCode {
     #[cfg(unix)]
     return programs::main(
         test::units,
-        &[(
-            "a_coordinator_killed_while_parts_run_takes_them_up_where_they_are",
-            test::a_coordinator_killed_while_parts_run_takes_them_up_where_they_are,
-        )],
+        &[
+            (
+                "a_coordinator_killed_while_parts_run_takes_them_up_where_they_are",
+                test::a_coordinator_killed_while_parts_run_takes_them_up_where_they_are,
+            ),
+            (
+                "a_members_program_killed_while_its_parts_run_and_started_again_ends_its_job",
+                test::a_members_program_killed_while_its_parts_run_and_started_again_ends_its_job,
+            ),
+            (
+                "a_coordinator_killed_while_its_own_part_takes_from_another_member_ends_its_job",
+                test::a_coordinator_killed_while_its_own_part_takes_from_another_member_ends_its_job,
+            ),
+        ],
     );
     #[cfg(not(unix))]
     std::process::ExitCode::SUCCESS
@@ -33,6 +48,22 @@ mod test {
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
 
     use super::programs::{Files, Program, door, free_address, graph, pool, results, submit};
+
+    /// The graph of the job `job`, as [`graph`] makes it of `slow`, each of `split`, `slow` and
+    /// `sum` pinned to the member `on` names for it, in that order. Written in the directory; its
+    /// path.
+    fn pinned(files: &Files, job: &str, on: [&str; 3]) -> std::path::PathBuf {
+        let path = graph(files, job, "slow", ELEMENTS);
+        let mut graph: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for (part, member) in graph["parts"].as_array_mut().unwrap().iter_mut().zip(on) {
+            part["pin"] = serde_json::json!({ "member": member });
+        }
+        let text = serde_json::to_string_pretty(&graph).unwrap();
+        mag_by::Graph::from_json(&text).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
 
     /// The file each step of `slow` is written down in, a line each: its item's first element.
     const STEPS: &str = "MAG_MAR_TEST_STEPS";
@@ -228,6 +259,14 @@ mod test {
             "{:#?}",
             laptop.said
         );
+        // The laptop joined again saying its runners, live, as the ledger places them: nothing
+        // of it differs, and nothing is written for it.
+        let differs: Vec<_> = files
+            .ledger()
+            .into_iter()
+            .filter(|e| e.pointer("/change/differs").is_some())
+            .collect();
+        assert!(differs.is_empty(), "{differs:#?}");
 
         // The job that waited waits still, its time waited kept.
         let after = status(&start);
@@ -245,6 +284,114 @@ mod test {
             "waited {waited} s before, {cubes_now:#} after"
         );
 
+        assert!(laptop.terminate().success(), "{:#?}", laptop.said);
+        assert!(again.terminate().success(), "{:#?}", again.said);
+    }
+
+    /// The results of `job` once it is done, each item's against what `slow` and `sum` make of
+    /// it, bit for bit; and each item's result counted once in the ledger.
+    fn each_result_once(files: &Files, start: &std::path::Path, job: &str) {
+        let results = results(files, start, job, ITEMS);
+        for (i, (got, item)) in results.iter().zip(items()).enumerate() {
+            let want: f32 = item.iter().map(|v| v * v).sum();
+            assert_eq!(got.to_bits(), want.to_bits(), "item {i}: {got}");
+        }
+        let mut counted = counted(files, job);
+        counted.sort_unstable();
+        assert_eq!(counted, (0..ITEMS as u64).collect::<Vec<_>>());
+    }
+
+    /// The jobs whose runners the ledger's entries of `member`'s runs against it began again.
+    fn began(files: &Files, member: &str) -> Vec<String> {
+        files
+            .ledger()
+            .iter()
+            .filter_map(|e| e.pointer("/record/event/differs"))
+            .filter(|d| d["member"] == member)
+            .flat_map(|d| d["began"].as_array().unwrap().clone())
+            .map(|j| j.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Waits until the ledger counts `n` results of `job`, within 60 s.
+    fn counted_to(files: &Files, job: &str, n: usize, who: &mut Program) {
+        let limit = Instant::now() + Duration::from_secs(60);
+        while counted(files, job).len() < n {
+            assert!(Instant::now() < limit, "no results: {:#?}", who.all_said());
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub fn a_members_program_killed_while_its_parts_run_and_started_again_ends_its_job() {
+        let files = Files::new("restart", "member-again");
+        // `split` on the workstation, which coordinates; `slow` and `sum` on the laptop, so that
+        // the laptop's runner takes an edge from another member's part.
+        let pool = pool(1 << 30);
+        let at = free_address();
+        let start = files.start(&pool, "workstation", &at, None);
+        let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
+        let mut workstation = Program::start(&start, false, &[]);
+        workstation.says("serves the door");
+        let steps_file = files.path("steps");
+        let mut laptop = Program::start(&laptop_start, true, &[(STEPS, &steps_file)]);
+        laptop.says("joined the pool");
+        let graph = pinned(&files, "member", ["workstation", "laptop", "laptop"]);
+        let (code, said, _) = submit(&files, &start, &graph, &items());
+        assert_eq!(code, Some(0), "{said}");
+
+        // Killed among its steps, a few results counted, and started again at once, within its
+        // grace: its devices are held already, and nothing of its runners is.
+        counted_to(&files, "member", 5, &mut laptop);
+        laptop.kill();
+        let at_kill = steps(&files).len();
+        assert!(
+            at_kill < ITEMS,
+            "every step ran before the kill: make `slow` slower"
+        );
+        let mut again = Program::start(&laptop_start, true, &[(STEPS, &steps_file)]);
+        again.says("joined the pool");
+        workstation.says("`laptop` joined again with 1 devices, at trust owner: 1 held already");
+        workstation.says("`laptop` runs nothing of `member`");
+
+        // The job's runners began again, on both members, and it ends.
+        each_result_once(&files, &start, "member");
+        assert_eq!(began(&files, "laptop"), ["member"]);
+        again.says("runs `slow`, `sum` of the job `member`");
+        assert!(again.terminate().success(), "{:#?}", again.said);
+        assert!(workstation.terminate().success(), "{:#?}", workstation.said);
+    }
+
+    pub fn a_coordinator_killed_while_its_own_part_takes_from_another_member_ends_its_job() {
+        let files = Files::new("restart", "own-part");
+        // `split` on the laptop; `slow` and `sum` on the workstation, which coordinates.
+        let pool = pool(1 << 30);
+        let at = free_address();
+        let start = files.start(&pool, "workstation", &at, None);
+        let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
+        let steps_file = files.path("steps");
+        let mut workstation = Program::start(&start, true, &[(STEPS, &steps_file)]);
+        workstation.says("serves the door");
+        let mut laptop = Program::start(&laptop_start, false, &[]);
+        laptop.says("joined the pool");
+        let graph = pinned(&files, "own", ["laptop", "workstation", "workstation"]);
+        let (code, said, _) = submit(&files, &start, &graph, &items());
+        assert_eq!(code, Some(0), "{said}");
+
+        // Killed among its own steps, a few results counted, and started again on its ledger at
+        // its address: its own runners are all new.
+        counted_to(&files, "own", 5, &mut workstation);
+        workstation.kill();
+        assert!(
+            steps(&files).len() < ITEMS,
+            "every step ran before the kill: make `slow` slower"
+        );
+        let mut again = Program::start(&start, true, &[(STEPS, &steps_file)]);
+        again.says("serves the door");
+        again.says("`workstation` runs nothing of `own`");
+
+        // The job's runners began again, the laptop's too, and it ends.
+        each_result_once(&files, &start, "own");
+        assert_eq!(began(&files, "workstation"), ["own"]);
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
         assert!(again.terminate().success(), "{:#?}", again.said);
     }
