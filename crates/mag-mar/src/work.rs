@@ -1082,8 +1082,11 @@ fn run_copy(
                 }
             }
         });
-        // The sender holds the outboxes, which it drops, flushing them, before the copy ends.
-        let (made, to_send) = mpsc::channel::<(u64, Vec<(usize, HostTensor)>)>();
+        // The sender holds the outboxes, which it drops, flushing them, before the copy ends. It
+        // takes one item's results while it sends another's: a copy whose results cannot be sent
+        // stops stepping two items later, as one that sent them itself stopped at a full outbox,
+        // rather than holding the results of all it is given.
+        let (made, to_send) = mpsc::sync_channel::<(u64, Vec<(usize, HostTensor)>)>(1);
         scope.spawn(move || {
             let mut outboxes = Outboxes::default();
             for (item, outputs) in to_send {

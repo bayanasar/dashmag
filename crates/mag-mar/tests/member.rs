@@ -3683,44 +3683,57 @@ fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
             _ => continue,
         }
     };
-    let given = |items: Vec<[u64; 2]>| Control::Given {
+    let given = |items: [u64; 2]| Control::Given {
         job: "unsent".into(),
         submission: 1,
         arrangement: 1,
         part: "sum".into(),
         device: laptop_copy.clone(),
-        items,
+        items: vec![items],
     };
-    let read = |channel: &mut mag_mar::TlsChannel, items: std::ops::Range<u64>| {
-        for item in items {
-            let tensor = channel.recv_tensor().unwrap();
-            assert_eq!(tensor.step, item);
-            channel
-                .read_body(&mut vec![0; tensor.bytes as usize])
-                .unwrap();
-        }
-    };
+    // Each pull, as the copy begins a batch, is answered with the batch after it.
     assert_eq!(pull(&mut control), Vec::<[u64; 2]>::new());
-    control.send_word(&given(vec![[0, 20]])).unwrap();
-    assert_eq!(pull(&mut control), [[0, 20]]);
-    // It runs items 0 to 19. Its outbox sends 16 results, none said taken, and holds them: those
-    // of 16 to 19 wait for room at the copy's sender.
+    control.send_word(&given([0, 16])).unwrap();
+    assert_eq!(pull(&mut control), [[0, 16]]);
+    control.send_word(&given([16, 17])).unwrap();
+    // Items 0 to 15 run, and their results fill its outbox, sent and none said taken.
     let mut results = accept_within(&link, &["laptop"]);
-    read(&mut results, 0..16);
-    control.send_word(&given(vec![[20, 21]])).unwrap();
-    assert_eq!(pull(&mut control), [[0, 21]]);
-    control.send_word(&given(vec![[21, 22]])).unwrap();
-    // Item 20 began since its last pull, and the results of 16 to 20 still wait unsent: all
-    // named, though 16 to 19 were named as begun before.
-    assert_eq!(pull(&mut control), [[16, 22]]);
-    // The 16 said taken: the results of 16 to 21 are handed to the outbox and sent.
+    for item in 0..16u64 {
+        let tensor = results.recv_tensor().unwrap();
+        assert_eq!(tensor.step, item);
+        results
+            .read_body(&mut vec![0; tensor.bytes as usize])
+            .unwrap();
+    }
+    assert_eq!(pull(&mut control), [[0, 17]]);
+    control.send_word(&given([17, 18])).unwrap();
+    // Item 16's result waits for room in the outbox, at the copy's sender. (Each pull may also
+    // name items before it whose results were sent since the last one.)
+    let from_16 = |holds: Vec<[u64; 2]>, to: u64| {
+        assert!(
+            matches!(holds.as_slice(), [[from, end]] if *from <= 16 && *end == to),
+            "{holds:?}"
+        );
+    };
+    from_16(pull(&mut control), 18);
+    control.send_word(&given([18, 19])).unwrap();
+    // Item 16 ran before the last pull, and its result is not sent yet: named still, so that it
+    // is not given again while its result is on the way.
+    from_16(pull(&mut control), 19);
+    control.send_word(&given([19, 20])).unwrap();
+    // Item 18 runs, and its results wait while the sender holds 16's and 17's: the copy runs no
+    // further, and does not pull, until they are sent.
+    let (pulled, waiting) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let holds = pull(&mut control);
+        pulled.send(()).unwrap();
+        holds
+    });
+    assert!(waiting.recv_timeout(Duration::from_millis(500)).is_err());
+    // The 16 said taken: 16's result is sent before the copy goes on to item 19, and named in its
+    // pull though item 16 ran two pulls ago.
     results.send_word(&Taken { tensors: 16 }).unwrap();
-    read(&mut results, 16..22);
-    thread::sleep(Duration::from_millis(200));
-    control.send_word(&given(vec![[22, 23]])).unwrap();
-    // Item 21 began since its last pull, and the results of 16 to 21 were sent since: all named,
-    // so that none is given again while its result may not have reached the ledger.
-    assert_eq!(pull(&mut control), [[16, 23]]);
+    from_16(waiter.join().unwrap(), 20);
 }
 
 #[test]
