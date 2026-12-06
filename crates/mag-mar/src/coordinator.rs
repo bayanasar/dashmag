@@ -22,8 +22,10 @@
 //!      cut back to its whole lines before anything is appended. A ledger refused otherwise is
 //!      left as it is, and the coordinator does not start.
 //!
-//!    Its own devices then join again as a member's do (4), and every other member the pool holds
-//!    a device of is awaited for its grace (6).
+//!    Its own devices then join again as a member's do (4), its runners all new: for each job with
+//!    a part on them it writes that its member runs nothing of it, which begins the job's runners
+//!    again ([`differs`]). Every other member the pool holds a device of is awaited for its grace
+//!    (6).
 //! 2. **It takes a control channel from any member of the pool** (`Link::accept_any`): whoever
 //!    holds a certificate the pool's authority signed naming one member, since a member that joins
 //!    later is named by nothing the coordinator was told. A channel for a job is taken as what is
@@ -48,6 +50,14 @@
 //!    blobs it knows kept above the member's trust (`mag_by::Control::Drop`); those the member says
 //!    its store held (`mag_by::Control::Dropped`), fetched when its trust was higher, it records
 //!    as `mag_by::Change::Dropped`, and the member removes them.
+//!
+//!    What the join says the member runs (`mag_by::Runs`) it weighs against where the ledger
+//!    placed the jobs' parts on it as it joined ([`differs`]): the ledger wins on where parts are,
+//!    and every difference is written (`mag_by::Change::Differs`) before `Joined`. A member that
+//!    runs an earlier arrangement, or a job not placed on it, is told the ledger's, as after any
+//!    join. A job placed on it that it runs no runner of, still under that arrangement, begins its
+//!    runners again: its arrangement number becomes the entry's place, every member's runner of it
+//!    is replaced, and its pending items are worked out again (9).
 //! 5. **It records a leave**: on `mag_by::Control::Leave`, one `mag_by::Change::Leave` per device
 //!    the member joined with, the lines written and synced, and only then the coordinator closes
 //!    its way of the channel. That close is the acknowledgement the member waits for, within its
@@ -135,7 +145,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mag_by::{
     Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
     DoorRequest, Dtype, Failure, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer,
-    Place, Progress, Record, ResultFile, TakeBack, Trust, Work,
+    Place, Progress, Record, ResultFile, Runs, TakeBack, Trust, Work,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
@@ -328,6 +338,30 @@ pub fn join_changes(pool: &Description, member: &Member, offers: &[Offer]) -> Ve
         member: member.clone(),
     });
     gone.chain(new).chain(report).collect()
+}
+
+/// Where what `member` said it runs at its join, `said`, differs from what the ledger places on
+/// it, `placed` ([`Keeper::placed_runs`]): a `Change::Differs` naming, for each job that differs,
+/// the ledger's side and the member's, each if it has one; `None` if nothing differs. A job
+/// differs where the two sides are not the same submission, arrangement and parts.
+pub fn differs(member: &str, placed: &[Runs], said: &[Runs]) -> Option<Change> {
+    let find = |runs: &[Runs], job: &str| runs.iter().find(|r| r.job == job).cloned();
+    let mut jobs: Vec<&str> = placed.iter().chain(said).map(|r| r.job.as_str()).collect();
+    jobs.sort_unstable();
+    jobs.dedup();
+    let (mut ledger, mut member_said) = (Vec::new(), Vec::new());
+    for job in jobs {
+        let (p, s) = (find(placed, job), find(said, job));
+        if p != s {
+            ledger.extend(p);
+            member_said.extend(s);
+        }
+    }
+    (!ledger.is_empty() || !member_said.is_empty()).then(|| Change::Differs {
+        member: member.into(),
+        placed: ledger,
+        said: member_said,
+    })
 }
 
 /// The devices of `member` the pool holds.
@@ -1787,6 +1821,93 @@ impl Keeper {
         Ok(Ok(record))
     }
 
+    /// What the ledger places on `member` for it to run, for each job whose data it holds: the
+    /// job's submission and arrangement number ([`Pool::arranged`]), and the parts `member` runs
+    /// ([`crate::placed::parts_run`]), as its runners would say them at a join (`mag_by::Runs`).
+    /// None for a job of which it runs no part.
+    fn placed_runs(&self, member: &str) -> Vec<Runs> {
+        let mut runs = Vec::new();
+        for (job, data) in &self.data {
+            let (Some(graph), Some(arrangement), Some(arranged), Some(&submission)) = (
+                &data.graph,
+                self.pool.arrangement(job),
+                self.pool.arranged(job),
+                self.submissions.get(job),
+            ) else {
+                continue;
+            };
+            let parts = crate::placed::parts_run(graph, &arrangement.places, member);
+            if !parts.is_empty() {
+                runs.push(Runs {
+                    job: job.clone(),
+                    submission,
+                    arrangement: arranged,
+                    parts: parts.iter().map(|&p| graph.parts[p].name.clone()).collect(),
+                });
+            }
+        }
+        runs
+    }
+
+    /// Writes where what `member` said it runs, `said`, differs from what the ledger placed on it
+    /// when it joined, `placed` ([`differs`]), and says each difference. A job the ledger places
+    /// a part of on it that it runs nothing of, still under that arrangement, begins its runners
+    /// again, under this entry's place ([`Pool::arranged`]); nothing else changes. Synced before
+    /// the member is told it joined.
+    fn compare(&mut self, member: &str, placed: &[Runs], said: &[Runs]) -> Result<(), MemberError> {
+        let Some(change) = differs(member, placed, said) else {
+            return Ok(());
+        };
+        let entry = self.pool.ledger().entries.len() as u64;
+        let began = match self.take(change)? {
+            Ok(Record {
+                event: mag_by::Event::Differs { began, .. },
+                ..
+            }) => began,
+            Ok(_) => Vec::new(),
+            Err(e) => {
+                say(
+                    &self.name,
+                    format_args!("the pool refused what `{member}` runs, against the ledger ({e})"),
+                );
+                return Ok(());
+            }
+        };
+        let find = |runs: &[Runs], job: &str| runs.iter().find(|r| r.job == job).cloned();
+        let differs = |job: &str| find(placed, job) != find(said, job);
+        let mut jobs: Vec<&str> = placed.iter().chain(said).map(|r| r.job.as_str()).collect();
+        jobs.sort_unstable();
+        jobs.dedup();
+        for job in jobs.into_iter().filter(|job| differs(job)) {
+            let what = match (find(placed, job), find(said, job)) {
+                (Some(p), None) if began.iter().any(|b| b == job) => format!(
+                    "runs nothing of `{job}`, placed on it under the arrangement {}: what it held \
+                     of it is gone, and the job's runners begin again, under {entry}",
+                    p.arrangement
+                ),
+                (Some(p), None) => format!(
+                    "runs nothing of `{job}`, placed on it under the arrangement {}, which its \
+                     join changed: written",
+                    p.arrangement
+                ),
+                (Some(p), Some(s)) => format!(
+                    "runs `{job}` under the arrangement {} of the submission {}, its parts {:?}, \
+                     where the ledger places it under {} of {}, its parts {:?}: written, and it is \
+                     told the ledger's",
+                    s.arrangement, s.submission, s.parts, p.arrangement, p.submission, p.parts
+                ),
+                (None, Some(s)) => format!(
+                    "runs `{job}` under the arrangement {}, which the ledger does not place on \
+                     it: written, and it is told so, and stops it",
+                    s.arrangement
+                ),
+                (None, None) => continue,
+            };
+            say(&self.name, format_args!("`{member}` {what}"));
+        }
+        Ok(())
+    }
+
     /// Works out again the pending items of each job whose arrangement changed since they were
     /// last worked out ([`Pool::arranged`]): the items with a result still missing. So a part
     /// placed again after its member was taken back or stayed gone runs those again, and nothing
@@ -2625,6 +2746,9 @@ fn describe(change: &Change) -> String {
         Change::Dropped { member, blobs, .. } => {
             format!("`{member}`'s {} blobs above its trust", blobs.len())
         }
+        Change::Differs { member, .. } => {
+            format!("what `{member}` runs, against the ledger")
+        }
     }
 }
 
@@ -2854,7 +2978,9 @@ pub(crate) fn run(
         );
     }
     // Its own devices join again, as a member's do: nothing is written for a device the pool holds
-    // as offered.
+    // as offered. Its runners are all new: a job with a part on its own devices begins its runners
+    // again, on every member, as one whose member's program was started again does.
+    let placed = keeper.placed_runs(&name);
     let own = join_changes(&keeper.pool.describe(), &me, &offers);
     if !own.is_empty() {
         say(
@@ -2866,6 +2992,7 @@ pub(crate) fn run(
         );
     }
     keeper.record(own)?;
+    keeper.compare(&name, &placed, &[])?;
     // Every other member the pool holds a device of is awaited for its grace.
     let mut away: BTreeMap<String, Option<Instant>> = BTreeMap::new();
     let described = keeper.pool.describe();
@@ -3182,6 +3309,7 @@ pub(crate) fn run(
                         member,
                         offers,
                         port,
+                        runs,
                     },
             } => {
                 let Some(m) = members.get(&id) else { continue };
@@ -3234,6 +3362,8 @@ pub(crate) fn run(
                 let recorded = recorded_member(&start.pool.members, &member);
                 let devices: Vec<DeviceId> = offers.iter().map(|o| o.device.clone()).collect();
                 let back = away.remove(&who).is_some() || !held_by(&keeper.pool, &who).is_empty();
+                // What the ledger places on it as it joins, which what it runs is weighed against.
+                let placed = keeper.placed_runs(&who);
                 let changes = join_changes(&keeper.pool.describe(), &recorded, &offers);
                 let joins = changes
                     .iter()
@@ -3245,6 +3375,7 @@ pub(crate) fn run(
                     .count();
                 let reported = changes.iter().any(|c| matches!(c, Change::Report { .. }));
                 keeper.record(changes)?;
+                keeper.compare(&who, &placed, &runs)?;
                 if back {
                     say(
                         &name,

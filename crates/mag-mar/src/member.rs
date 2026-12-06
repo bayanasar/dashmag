@@ -9,8 +9,9 @@
 //!    it only dials, as a member behind address translation does.
 //! 3. Unless it is the coordinator, it dials the coordinator and opens a control channel, for no
 //!    job (`mag_by::CONTROL`), and joins: `mag_by::Control::Join`, with itself as its start file
-//!    describes it, what each of its devices offers, and the port it answers at, if it answers;
-//!    the coordinator announces it at the address the channel came from. The coordinator says
+//!    describes it, what each of its devices offers, the port it answers at, if it answers, and
+//!    what its runners run, none for a program just started; the coordinator announces it at the
+//!    address the channel came from. The coordinator says
 //!    `mag_by::Control::Joined` once the join is in its ledger. While the coordinator cannot be
 //!    reached it dials again, after [`REDIAL_FIRST`] and then twice as long each time, up to
 //!    [`REDIAL`]; the host tells the coordinator nothing, so the join is this member's to make.
@@ -806,10 +807,17 @@ pub fn run(
             }
             Event::Dialled(channel) => {
                 let (mut sending, receiving) = (*channel).split();
+                // What its runners run: none for a program just started, whose runners are all
+                // new. Where the ledger places a part on it that none runs, the coordinator
+                // begins the job's runners again.
                 let join = Control::Join {
                     member: me.clone(),
                     offers: offers.clone(),
                     port: answers_at,
+                    runs: runners
+                        .as_ref()
+                        .map(crate::work::Runners::runs)
+                        .unwrap_or_default(),
                 };
                 match sending.send_word(&join) {
                     Ok(()) => {

@@ -33,9 +33,10 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// ([`Change::Result`]), a job that ended because it was done ([`Change::Done`]) and one that ended
 /// because a part failed ([`Change::Failed`]); the blobs a member held above its trust and drops
 /// ([`Change::Dropped`]); the units a member carries ([`Member::units`]) and a
-/// candidate removed for a unit ([`Removal::Unit`]); and a running job a candidate moves on a
-/// join ([`Candidate::moved`], [`Move::Migrate`]). It stays open until M-1 is accepted or the
-/// crates are published, whichever comes first, and takes what is recorded before then.
+/// candidate removed for a unit ([`Removal::Unit`]); a running job a candidate moves on a
+/// join ([`Candidate::moved`], [`Move::Migrate`]); and what a member said it runs at its join,
+/// where it differs from the ledger ([`Change::Differs`]). It stays open until M-1 is accepted
+/// or the crates are published, whichever comes first, and takes what is recorded before then.
 pub const LEDGER_VERSION: u64 = 3;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -253,6 +254,11 @@ pub enum Event {
     /// A member held blobs above its trust, and drops them: the loop does not run on it
     /// (version 3).
     Dropped { member: String },
+    /// What a member said it runs at its join differs from the ledger ([`Change::Differs`]): the
+    /// loop does not run on it, and no part moves. `began` is the jobs whose runners begin again,
+    /// under this entry's place as their arrangement number, in the order the change names them
+    /// (version 3).
+    Differs { member: String, began: Vec<String> },
 }
 
 /// A device the pool weighed giving up for a need, and the score it loses by it: see
@@ -764,6 +770,24 @@ pub enum Change {
         member: String,
         trust: Trust,
         blobs: Vec<String>,
+    },
+    /// What `member` said it runs at its join differs from where the ledger places the jobs'
+    /// parts on it, as the ledger stood when it joined (version 3): `placed` is, for each job
+    /// that differs, what the ledger places of it on the member, if anything, and `said` what the
+    /// member said it runs of it, if anything ([`crate::Runs`]). The coordinator writes one for
+    /// its own member when it starts, saying nothing, as its runners there are all new.
+    ///
+    /// The ledger wins on where parts are, and no part moves. A job that `placed` names and `said`
+    /// does not, still under the arrangement `placed` gives, begins its runners again: what the
+    /// member's runners held of it is gone, so its arrangement number becomes this entry's place,
+    /// every member's runner of it is replaced, and each item without a result runs again from its
+    /// first part ([`Event::Differs`]). Any other difference changes nothing: a member running an
+    /// earlier arrangement missed a word, and is told the ledger's, and one running a job the
+    /// ledger does not place on it is told so, and stops it.
+    Differs {
+        member: String,
+        placed: Vec<crate::Runs>,
+        said: Vec<crate::Runs>,
     },
 }
 

@@ -52,7 +52,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mag_by::{Control, DeviceId, Dtype, Graph, Peer, Place, Tensor, Work};
+use mag_by::{Control, DeviceId, Dtype, Graph, Peer, Place, Runs, Tensor, Work};
 
 use crate::TlsLink;
 use crate::member::say;
@@ -559,6 +559,47 @@ impl Runners {
                 ),
             ),
         }
+    }
+
+    /// What its runners run, as its member says at its join ([`Control::Join`]): for each job it
+    /// holds a runner of, the submission and arrangement it runs under, and the parts its runners
+    /// run, the job's runner's and each copy's, in the graph's order. In order of the job's name;
+    /// empty for a program that has just started.
+    pub(crate) fn runs(&self) -> Vec<Runs> {
+        let mut runs: BTreeMap<&str, (&Work, BTreeSet<usize>)> = BTreeMap::new();
+        for (job, running) in &self.running {
+            let shared = |p: usize| {
+                running
+                    .places
+                    .get(p)
+                    .is_some_and(|place| crate::placed::shares(&running.work.graph, p, place))
+            };
+            let parts =
+                crate::placed::parts_run(&running.work.graph, &running.places, &self.context.name)
+                    .into_iter()
+                    .filter(|&p| !shared(p));
+            runs.entry(job)
+                .or_insert_with(|| (&running.work, BTreeSet::new()))
+                .1
+                .extend(parts);
+        }
+        for ((job, part, _), copy) in &self.copies {
+            let work = &copy.running.work;
+            let index = work.graph.parts.iter().position(|p| p.name == *part);
+            let (_, parts) = runs.entry(job).or_insert_with(|| (work, BTreeSet::new()));
+            parts.extend(index);
+        }
+        runs.into_iter()
+            .map(|(job, (work, parts))| Runs {
+                job: job.into(),
+                submission: work.submission,
+                arrangement: work.arrangement,
+                parts: parts
+                    .into_iter()
+                    .map(|p| work.graph.parts[p].name.clone())
+                    .collect(),
+            })
+            .collect()
     }
 
     /// Its member joined again, on a new control channel: each copy whose pull was not answered

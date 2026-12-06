@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use common::*;
 use mag_by::{
-    Backend, Change, DeviceKind, Dtype, Event, Failure, InputItems, Ledger, Mark, Removal,
+    Backend, Change, DeviceKind, Dtype, Event, Failure, InputItems, Ledger, Mark, Removal, Runs,
 };
 use mag_mortar::{Pool, VERSION};
 
@@ -24,7 +24,7 @@ fn kept() -> PathBuf {
 
 /// The changes the kept ledger was written from: each kind of change, and the loop's decisions
 /// that a change of this milestone altered among them (the guard, units, a lowered trust, an
-/// offer of less memory, the steps and results of a job done).
+/// offer of less memory, the steps and results of a job done, a job's runners begun again).
 fn written() -> Pool {
     let mut pool = Pool::new(
         vec![member("house", Owner), member("rented", Outside)],
@@ -255,6 +255,22 @@ fn written() -> Pool {
             shape: vec![1],
         },
     );
+    // `house`'s program was started again, its runner of `scan` gone: the job's runners begin
+    // again where they are.
+    let scan = pool.arranged("scan").unwrap();
+    next(
+        &mut pool,
+        Change::Differs {
+            member: "house".into(),
+            placed: vec![Runs {
+                job: "scan".into(),
+                submission: scan,
+                arrangement: scan,
+                parts: vec!["read".into()],
+            }],
+            said: vec![],
+        },
+    );
     next(
         &mut pool,
         Change::Join {
@@ -314,6 +330,7 @@ fn the_kept_ledger_holds_the_decisions_it_is_kept_for() {
         |e: &Event| matches!(e, Event::Result { .. }),
         |e: &Event| matches!(e, Event::Done { .. }),
         |e: &Event| matches!(e, Event::GivenUp { .. }),
+        |e: &Event| matches!(e, Event::Differs { began, .. } if !began.is_empty()),
     ] {
         assert!(records.iter().any(|r| event(&r.event)));
     }

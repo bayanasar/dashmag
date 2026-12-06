@@ -626,6 +626,27 @@ pub fn shares(graph: &Graph, part: usize, place: &Place) -> bool {
         })
 }
 
+/// The parts of a job of `graph`, placed at `places`, that `member` runs, by their index in the
+/// graph, in its order: each it runs through every item, on its device or its first copy's
+/// ([`runs_on`]), and each whose copies share the items ([`shares`]) with a copy on its devices.
+/// What a member says it runs at its join (`mag_by::Runs`), and what the coordinator holds the
+/// ledger places on it.
+pub(crate) fn parts_run(graph: &Graph, places: &[Place], member: &str) -> Vec<usize> {
+    places
+        .iter()
+        .enumerate()
+        .filter(|&(p, place)| {
+            if shares(graph, p, place) {
+                devices(place).any(|d| d.member == member)
+            } else {
+                runs_on(place) == Some(member)
+            }
+        })
+        .map(|(p, _)| p)
+        .filter(|&p| p < graph.parts.len())
+        .collect()
+}
+
 /// A part's name, or a result's, for what is said.
 pub(crate) fn to_name(to: Option<&str>) -> String {
     match to {

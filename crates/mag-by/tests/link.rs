@@ -2,8 +2,8 @@
 
 use mag_by::{
     Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Fetch, Graph, Holding,
-    InputItems, ItemsHeld, Member, Offer, Open, Place, Refusal, Refused, Taken, Tensor, Tolerance,
-    Trust, WIRE_VERSION, Work, WorkTold,
+    InputItems, ItemsHeld, Member, Offer, Open, Place, Refusal, Refused, Runs, Taken, Tensor,
+    Tolerance, Trust, WIRE_VERSION, Work, WorkTold,
 };
 use serde_json::{Value, json};
 
@@ -119,6 +119,7 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
             costs: vec![],
         }],
         port: None,
+        runs: vec![],
     };
     round_trip(
         &join,
@@ -139,15 +140,41 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
         unreachable!()
     };
     let answers = Control::Join {
-        member,
-        offers,
+        member: member.clone(),
+        offers: offers.clone(),
         port: Some(7070),
+        runs: vec![],
     };
     let mut written = serde_json::to_value(&join).unwrap();
     written["join"]["port"] = json!(7070);
     round_trip(&answers, written.clone());
     for bad in [Value::Null, json!(70000), json!("192.0.2.7:7070")] {
         written["join"]["port"] = bad;
+        assert!(serde_json::from_value::<Control>(written.clone()).is_err());
+    }
+    // A member whose runners run a job says, for each, its submission, its arrangement and the
+    // parts they run; one that runs none says nothing, as a program just started.
+    let running = Control::Join {
+        member,
+        offers,
+        port: None,
+        runs: vec![Runs {
+            job: "two".into(),
+            submission: 4,
+            arrangement: 9,
+            parts: vec!["sum".into()],
+        }],
+    };
+    let mut written = serde_json::to_value(&join).unwrap();
+    written["join"]["runs"] =
+        json!([{ "job": "two", "submission": 4, "arrangement": 9, "parts": ["sum"] }]);
+    round_trip(&running, written.clone());
+    for bad in [
+        Value::Null,
+        json!([{ "job": "two", "submission": 4, "parts": ["sum"] }]),
+        json!([{ "job": "two", "submission": 4, "arrangement": 9, "parts": ["sum"], "at": 1 }]),
+    ] {
+        written["join"]["runs"] = bad;
         assert!(serde_json::from_value::<Control>(written.clone()).is_err());
     }
     // Where it answers is the coordinator's to say: a join naming an address is refused.

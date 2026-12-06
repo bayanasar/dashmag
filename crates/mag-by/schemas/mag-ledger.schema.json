@@ -506,6 +506,42 @@
             "dropped"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What `member` said it runs at its join differs from where the ledger places the jobs'\nparts on it, as the ledger stood when it joined (version 3): `placed` is, for each job\nthat differs, what the ledger places of it on the member, if anything, and `said` what the\nmember said it runs of it, if anything ([`crate::Runs`]). The coordinator writes one for\nits own member when it starts, saying nothing, as its runners there are all new.\n\nThe ledger wins on where parts are, and no part moves. A job that `placed` names and `said`\ndoes not, still under the arrangement `placed` gives, begins its runners again: what the\nmember's runners held of it is gone, so its arrangement number becomes this entry's place,\nevery member's runner of it is replaced, and each item without a result runs again from its\nfirst part ([`Event::Differs`]). Any other difference changes nothing: a member running an\nearlier arrangement missed a word, and is told the ledger's, and one running a job the\nledger does not place on it is told so, and stops it.",
+          "properties": {
+            "differs": {
+              "additionalProperties": false,
+              "properties": {
+                "member": {
+                  "type": "string"
+                },
+                "placed": {
+                  "items": {
+                    "$ref": "#/$defs/Runs"
+                  },
+                  "type": "array"
+                },
+                "said": {
+                  "items": {
+                    "$ref": "#/$defs/Runs"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "member",
+                "placed",
+                "said"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "differs"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -1029,6 +1065,35 @@
           },
           "required": [
             "dropped"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "What a member said it runs at its join differs from the ledger ([`Change::Differs`]): the\nloop does not run on it, and no part moves. `began` is the jobs whose runners begin again,\nunder this entry's place as their arrangement number, in the order the change names them\n(version 3).",
+          "properties": {
+            "differs": {
+              "additionalProperties": false,
+              "properties": {
+                "began": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "member": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "member",
+                "began"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "differs"
           ],
           "type": "object"
         }
@@ -1955,6 +2020,38 @@
           "type": "object"
         }
       ]
+    },
+    "Runs": {
+      "additionalProperties": false,
+      "description": "What a member runs of one job, as it says at its join ([`Control::Join`]), or as the ledger\nplaces it there ([`crate::Change::Differs`]): the job's submission and arrangement its runners\nrun under ([`Work::submission`], [`Work::arrangement`]), and the parts they run, in the\ngraph's order: each part it runs through every item, on its device or its first copy's, and\neach part whose copies share the items with a copy on its devices.",
+      "properties": {
+        "arrangement": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "job": {
+          "type": "string"
+        },
+        "parts": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "submission": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "job",
+        "submission",
+        "arrangement",
+        "parts"
+      ],
+      "type": "object"
     },
     "Stamp": {
       "additionalProperties": false,

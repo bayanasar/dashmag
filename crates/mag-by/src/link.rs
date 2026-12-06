@@ -104,6 +104,14 @@ pub enum Control {
     /// members, or `None` for a member that only dials. It names no host: a `listen` on every
     /// interface has none another member could dial. The coordinator announces the member at
     /// the address its control channel came from, with this port.
+    ///
+    /// `runs` is what it runs, one [`Runs`] for each job it holds a live runner of, in order of
+    /// the job's name: none for a program that has just started, whose runners are all new. The
+    /// ledger wins on where parts are: a member that runs a job under an earlier arrangement than
+    /// the ledger's, or one the ledger does not place on it, is told the ledger's, as after any
+    /// join. Where the ledger places a part of a job on the member under an arrangement it runs
+    /// no runner of, what its runners held of it is gone, and the coordinator writes an entry
+    /// that begins the job's runners again, on every member ([`crate::Change::Differs`]).
     Join {
         member: Member,
         offers: Vec<Offer>,
@@ -116,6 +124,11 @@ pub enum Control {
             )
         )]
         port: Option<u16>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        runs: Vec<Runs>,
     },
     /// The coordinator's word: the join is in the ledger, or was already, and the member is in
     /// the pool with the devices it offered.
@@ -242,6 +255,24 @@ pub enum Control {
     Dropped { blobs: Vec<String> },
 }
 
+/// What a member runs of one job, as it says at its join ([`Control::Join`]), or as the ledger
+/// places it there ([`crate::Change::Differs`]): the job's submission and arrangement its runners
+/// run under ([`Work::submission`], [`Work::arrangement`]), and the parts they run, in the
+/// graph's order: each part it runs through every item, on its device or its first copy's, and
+/// each part whose copies share the items with a copy on its devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Runs {
+    pub job: String,
+    pub submission: u64,
+    pub arrangement: u64,
+    pub parts: Vec<String>,
+}
+
 /// The most hashes one [`Control::Drop`] names: about 0.7 MiB, so that the word fits a header.
 pub const DROP_AT_ONCE: usize = 10_000;
 
@@ -269,12 +300,12 @@ pub struct Work {
     /// sent for the one is not taken for the other.
     pub submission: u64,
     /// Which arrangement of the submission's work this is: the place among the coordinator's
-    /// ledger's entries of the one that last changed where the job's parts are. The same on every
-    /// member told it, greater for each later arrangement of the submission, and the same again
-    /// when a coordinator that takes up its ledger tells it again. A runner runs under one
-    /// arrangement, and says it on every [`Tensor`] it sends: so a receiver tells a tensor sent
-    /// anew by a runner that started again from one sent again by the same runner after a count
-    /// was lost.
+    /// ledger's entries of the one that last changed where the job's parts are, or that began its
+    /// runners again ([`crate::Change::Differs`]). The same on every member told it, greater for
+    /// each later arrangement of the submission, and the same again when a coordinator that takes
+    /// up its ledger tells it again. A runner runs under one arrangement, and says it on every
+    /// [`Tensor`] it sends: so a receiver tells a tensor sent anew by a runner that started again
+    /// from one sent again by the same runner after a count was lost.
     pub arrangement: u64,
     pub graph: Graph,
     /// Each input's items, by hash, in order: every input has as many.

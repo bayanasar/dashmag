@@ -1048,6 +1048,7 @@ fn a_join_whose_names_are_not_its_certificates_or_whose_member_is_held_is_refuse
         member: member(name, Trust::Owner, GIVE_BACK),
         offers: devices.iter().map(|(m, i)| offer(m, *i, 1 << 30)).collect(),
         port: None,
+        runs: vec![],
     };
 
     // Refused for good, each closed without `Joined`. The server's certificate, joining as the
@@ -2147,6 +2148,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
             member: member("server", Trust::Owner, GIVE_BACK),
             offers: vec![offer("server", 0, 16 << 30)],
             port: None,
+            runs: vec![],
         },
     );
     ledger_of(&pool, 1);
@@ -2208,6 +2210,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
             member: member("laptop", Trust::Site, GIVE_BACK),
             offers: vec![offer("laptop", 0, 16 << 30), offer("laptop", 1, 16 << 30)],
             port: None,
+            runs: vec![],
         },
     );
     ledger_of(&pool, 4);
@@ -2508,6 +2511,7 @@ fn a_member_that_joins_again_within_its_grace_keeps_its_devices_and_one_gone_pas
             .map(|&i| offer("laptop", i, 4 << 30))
             .collect(),
         port: None,
+        runs: vec![],
     };
     let laptop = join_as(&pool, "laptop", &at, &join(&[0]));
     assert_eq!(read_ledger(&pool).0.entries.len(), 1);
@@ -2819,12 +2823,38 @@ fn join_on(credentials: Credentials, at: &str, word: &Control) -> mag_mar::TlsCh
     channel
 }
 
+/// `join`, saying the runner of `work` it holds live, running `parts`: what a member whose
+/// program was not started again says when it joins again.
+fn running(join: Control, work: &mag_by::Work, parts: &[&str]) -> Control {
+    let Control::Join {
+        member,
+        offers,
+        port,
+        ..
+    } = join
+    else {
+        panic!("not a join: {join:?}");
+    };
+    Control::Join {
+        member,
+        offers,
+        port,
+        runs: vec![mag_by::Runs {
+            job: work.graph.job.name.clone(),
+            submission: work.submission,
+            arrangement: work.arrangement,
+            parts: parts.iter().map(|p| p.to_string()).collect(),
+        }],
+    }
+}
+
 /// `name`'s join with its device 0, of `memory_bytes`, answering at `port` if given.
 fn join_with(name: &str, trust: Trust, memory_bytes: u64, port: Option<u16>) -> Control {
     Control::Join {
         member: member(name, trust, GIVE_BACK),
         offers: vec![offer(name, 0, memory_bytes)],
         port,
+        runs: vec![],
     }
 }
 
@@ -3624,6 +3654,7 @@ fn a_member_told_its_jobs_work_again_without_its_items_runs_on_with_those_it_was
             member: member("server", Trust::Owner, GIVE_BACK),
             offers: vec![offer("server", 0, 16 << 30), offer("server", 1, 24 << 30)],
             port: Some(port),
+            runs: vec![],
         },
     );
     let items = numbered_items(&pool, 3);
@@ -5561,6 +5592,7 @@ fn a_receiver_told_late_refuses_what_is_made_under_a_later_arrangement_until_tol
             })
             .collect(),
         port: None,
+        runs: vec![],
     };
     let mut laptop = join_on(on_laptop.clone(), &at, &laptop_join);
     let items = numbered_items(&pool, 3);
@@ -5692,14 +5724,16 @@ fn a_coordinator_started_again_tells_an_arrangement_by_the_same_number_and_no_ru
         thread::sleep(Duration::from_millis(20));
     }
 
-    // Killed mid-run, and started again on its ledger: the members join again, each told the
-    // job's arrangement by the number it had, and the server's runner goes on.
+    // Killed mid-run, and started again on its ledger: the members join again, each saying its
+    // runner, live, each told the job's arrangement by the number it had, and the server's runner
+    // goes on.
     kill(&mut first);
     drop(laptop);
     server.says("the control channel ended");
     let mut second = Program::spawn(Program::command(Some(&start)));
     second.says("takes up the ledger");
-    let mut laptop = say_on(on_laptop, &at, &laptop_join);
+    let laptop_again = running(laptop_join, &placed.work[0], &["split"]);
+    let mut laptop = say_on(on_laptop, &at, &laptop_again);
     assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
     let told = work_placed(&mut laptop);
     assert_eq!(told.work[0].arrangement, placed.work[0].arrangement);
@@ -5718,6 +5752,355 @@ fn a_coordinator_started_again_tells_an_arrangement_by_the_same_number_and_no_ru
         .count();
     assert_eq!(started, 1, "{:#?}", server.said);
     assert_eq!(results_in(&pool), every_result(&["sum"], 3));
+}
+
+// What a member runs, said as it joins, weighed against where the ledger places the jobs' parts.
+
+/// The record of the last entry of `pool`'s ledger that says what `member` runs against it: the
+/// change, the jobs whose runners it began again, and its place.
+fn last_differs(pool: &Pool, member: &str) -> (Change, Vec<String>, u64) {
+    let (ledger, text) = read_ledger(pool);
+    let (place, entry) = ledger
+        .entries
+        .iter()
+        .enumerate()
+        .rfind(|(_, e)| matches!(&e.change, Change::Differs { member: m, .. } if m == member))
+        .unwrap_or_else(|| panic!("nothing of `{member}` runs against the ledger: {text}"));
+    let Event::Differs { began, .. } = &entry.record.event else {
+        panic!("{:?}", entry.record);
+    };
+    (entry.change.clone(), began.clone(), place as u64)
+}
+
+/// How many entries of `pool`'s ledger say what a member runs against it.
+fn differing(pool: &Pool) -> usize {
+    read_ledger(pool)
+        .0
+        .entries
+        .iter()
+        .filter(|e| matches!(e.change, Change::Differs { .. }))
+        .count()
+}
+
+/// What a member runs of `job`, under `arrangement` of `submission`, running `parts`.
+fn runs(job: &str, (submission, arrangement): (u64, u64), parts: &[&str]) -> mag_by::Runs {
+    mag_by::Runs {
+        job: job.into(),
+        submission,
+        arrangement,
+        parts: parts.iter().map(|p| p.to_string()).collect(),
+    }
+}
+
+/// `join`, saying it runs `said`.
+fn saying(join: &Control, said: Vec<mag_by::Runs>) -> Control {
+    let Control::Join {
+        member,
+        offers,
+        port,
+        ..
+    } = join.clone()
+    else {
+        panic!("not a join: {join:?}");
+    };
+    Control::Join {
+        member,
+        offers,
+        port,
+        runs: said,
+    }
+}
+
+/// The next word on `control` that places `job`'s work on it under an arrangement other than
+/// `not`, read against `before`.
+fn placed_anew(
+    control: &mut mag_mar::TlsChannel,
+    before: &mag_mar::placed::Placed,
+    job: &str,
+    not: u64,
+) -> mag_mar::placed::Placed {
+    let mut before = before.clone();
+    loop {
+        let word = control.recv_word::<Control>().unwrap();
+        if matches!(word, Control::Placed { .. }) {
+            before = placed_after(word, &before);
+            if before
+                .work
+                .iter()
+                .any(|w| w.graph.job.name == job && w.arrangement != not)
+            {
+                return before;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_member_killed_and_started_again_within_its_grace_begins_its_jobs_runners_again() {
+    let pool = Pool::new("member-again");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_at = steady_address();
+    let server_start = pool.start_in("server", Some(&server_at), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    // A stand-in laptop, which runs `split`: the test speaks for it.
+    let on_laptop = pool.credentials("laptop");
+    let laptop_join = join_with("laptop", Trust::Site, 4 << 30, None);
+    let mut laptop = join_on(on_laptop.clone(), &at, &laptop_join);
+    let items = numbered_items(&pool, 3);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    let first = placed.work[0].arrangement;
+    server.says("runs `sum` of the job `two` on 3 items");
+    // Items 0 and 1, sent and counted, and their results in the ledger.
+    let (mut sending, words) = dial_announced(on_laptop.clone(), &placed, "server", "two");
+    send_split(&mut sending, ("split", "sum"), 0, 4096);
+    assert_eq!(counts_to(&words, 1), [1]);
+    send_split(&mut sending, ("split", "sum"), 1, 4096);
+    assert_eq!(counts_to(&words, 2), [2]);
+    let limit = Instant::now() + Duration::from_secs(20);
+    while results_in(&pool).len() < 2 {
+        assert!(Instant::now() < limit, "the results are not in the ledger");
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // The server's program killed, and started again on the same start file and address within
+    // its grace: its devices are held already, and its runner, with what it counted, is gone.
+    kill(&mut server);
+    let mut again = Program::start(Some(&server_start));
+    again.says("joined the pool");
+    coordinating.says("`server` joined again with 2 devices, at trust owner: 2 held already");
+    coordinating.says(&format!(
+        "`server` runs nothing of `two`, placed on it under the arrangement {first}: what it held \
+         of it is gone, and the job's runners begin again"
+    ));
+    let (change, began, entry) = last_differs(&pool, "server");
+    assert_eq!(
+        change,
+        Change::Differs {
+            member: "server".into(),
+            placed: vec![runs("two", (placed.work[0].submission, first), &["sum"])],
+            said: vec![],
+        }
+    );
+    assert_eq!(began, ["two"]);
+    // Every runner of the job begins again under the entry's place, on the items without a
+    // result: the laptop's, which the test stands in for, is told so, and the server's begins at
+    // item 2.
+    let told = placed_anew(&mut laptop, &placed, "two", first);
+    assert_eq!(told.work[0].arrangement, entry);
+    assert_eq!(told.work[0].pending, [2]);
+    again.says("runs `sum` of the job `two` on 1 items");
+    let (mut sending, _words) = dial_announced(on_laptop, &told, "server", "two");
+    send_split(&mut sending, ("split", "sum"), 2, 4096);
+    assert!(
+        coordinating.says_within("`two` is done, its 3 results in", Duration::from_secs(12)),
+        "the job did not end within 12 s of the restart: {:#?}",
+        coordinating.said
+    );
+    assert_eq!(results_in(&pool), every_result(&["sum"], 3));
+}
+
+#[test]
+fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_runners_again() {
+    let pool = Pool::new("weighed");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    // Two stand-ins, the test speaking for each.
+    let (on_server, on_laptop) = (pool.credentials("server"), pool.credentials("laptop"));
+    let mut server = join_on(
+        on_server,
+        &at,
+        &join_with("server", Trust::Owner, 16 << 30, Some(7070)),
+    );
+    let laptop_join = join_with("laptop", Trust::Site, 4 << 30, None);
+    let mut laptop = join_on(on_laptop.clone(), &at, &laptop_join);
+    let items = numbered_items(&pool, 3);
+    let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    let server_placed = placed_of(server.recv_word::<Control>().unwrap());
+    let (submission, first) = (placed.work[0].submission, placed.work[0].arrangement);
+    let live = runs("two", (submission, first), &["split"]);
+    // 1. Its runner live, of the ledger's arrangement: nothing is written.
+    drop(laptop);
+    coordinating.says("`laptop` went without leaving");
+    let mut laptop = say_on(
+        on_laptop.clone(),
+        &at,
+        &saying(&laptop_join, vec![live.clone()]),
+    );
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(work_placed(&mut laptop).work[0].arrangement, first);
+    assert_eq!(differing(&pool), 0);
+
+    // 2. Its runner of an earlier arrangement: it missed a word. Written, no number changes, and
+    // it is told the ledger's.
+    drop(laptop);
+    coordinating.says_times("`laptop` went without leaving", 2);
+    let earlier = runs("two", (submission, first - 1), &["split"]);
+    let mut laptop = say_on(
+        on_laptop.clone(),
+        &at,
+        &saying(&laptop_join, vec![earlier.clone()]),
+    );
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(work_placed(&mut laptop).work[0].arrangement, first);
+    let (change, began, _) = last_differs(&pool, "laptop");
+    assert_eq!(
+        change,
+        Change::Differs {
+            member: "laptop".into(),
+            placed: vec![live.clone()],
+            said: vec![earlier],
+        }
+    );
+    assert!(began.is_empty());
+    coordinating.says(&format!(
+        "`laptop` runs `two` under the arrangement {}",
+        first - 1
+    ));
+
+    // 3. A job the ledger does not place on it, beside its runner live: written, and it is told
+    // what is placed, which does not hold that job.
+    drop(laptop);
+    coordinating.says_times("`laptop` went without leaving", 3);
+    let gone = runs("gone", (1, 1), &["split"]);
+    let mut laptop = say_on(
+        on_laptop.clone(),
+        &at,
+        &saying(&laptop_join, vec![gone.clone(), live.clone()]),
+    );
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    let told = work_placed(&mut laptop);
+    assert_eq!(
+        told.jobs.iter().map(|a| a.job.as_str()).collect::<Vec<_>>(),
+        ["two"]
+    );
+    assert_eq!(told.work[0].arrangement, first);
+    let (change, began, _) = last_differs(&pool, "laptop");
+    assert_eq!(
+        change,
+        Change::Differs {
+            member: "laptop".into(),
+            placed: vec![],
+            said: vec![gone],
+        }
+    );
+    assert!(began.is_empty());
+    coordinating
+        .says("`laptop` runs `gone` under the arrangement 1, which the ledger does not place");
+    assert_eq!(differing(&pool), 2);
+
+    // 4. No runner: what its program held of the job is gone. The job's runners begin again, on
+    // every member, under the entry's place, no part moving.
+    drop(laptop);
+    coordinating.says_times("`laptop` went without leaving", 4);
+    let mut laptop = say_on(on_laptop.clone(), &at, &saying(&laptop_join, vec![]));
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    let (change, began, entry) = last_differs(&pool, "laptop");
+    assert_eq!(
+        change,
+        Change::Differs {
+            member: "laptop".into(),
+            placed: vec![live],
+            said: vec![],
+        }
+    );
+    assert_eq!(began, ["two"]);
+    let told = work_placed(&mut laptop);
+    assert_eq!(told.work[0].arrangement, entry);
+    assert_eq!(told.jobs, placed.jobs);
+    assert_eq!(told.work[0].pending, [0, 1, 2]);
+    let told = placed_anew(&mut server, &server_placed, "two", first);
+    assert_eq!(told.work[0].arrangement, entry);
+    assert_eq!(differing(&pool), 3);
+
+    // 5. Its runner live, of the ledger's arrangement as it joins, offering another device in
+    // place of the one `split` is on: the join places the job anew, which begins its runners
+    // anyway, and what it runs is weighed against the ledger as it joined: nothing is written.
+    drop(laptop);
+    coordinating.says_times("`laptop` went without leaving", 5);
+    let elsewhere = Control::Join {
+        member: member("laptop", Trust::Site, GIVE_BACK),
+        offers: vec![offer("laptop", 1, 4 << 30)],
+        port: None,
+        runs: vec![runs("two", (submission, entry), &["split"])],
+    };
+    let mut laptop = say_on(on_laptop, &at, &elsewhere);
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    let told = work_placed(&mut laptop);
+    assert!(told.work[0].arrangement > entry, "{told:?}");
+    assert_eq!(
+        told.jobs[0].places[0],
+        Place::On(device("laptop", 1)),
+        "{told:?}"
+    );
+    assert_eq!(differing(&pool), 3);
+}
+
+#[test]
+fn a_coordinator_started_again_begins_the_runners_of_a_job_with_a_part_on_its_own_devices() {
+    let pool = Pool::new("restart-own");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    with_state(&pool, &start);
+    let (mut first, at) = coordinator_from(Program::command(Some(&start)));
+    // A stand-in laptop, which runs `split`; `sum` runs on the coordinator's own device.
+    let on_laptop = pool.credentials("laptop");
+    let laptop_join = join_with("laptop", Trust::Site, 4 << 30, None);
+    let laptop = join_on(on_laptop.clone(), &at, &laptop_join);
+    let items = numbered_items(&pool, 3);
+    let graph = two_parts_on(&pool, "two", ["laptop", "workstation"]);
+    let taken = submit_with(&start, &graph, &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    first.says("runs `sum` of the job `two` on 3 items");
+    let (submission, arranged) = {
+        let mut laptop = laptop;
+        let placed = work_placed(&mut laptop);
+        drop(laptop);
+        (placed.work[0].submission, placed.work[0].arrangement)
+    };
+
+    // Killed, and started again on its ledger: its own runners are all new, so the job's begin
+    // again, written before any member joins.
+    kill(&mut first);
+    let mut second = Program::spawn(Program::command(Some(&start)));
+    second.says("takes up the ledger");
+    second.says("`workstation` runs nothing of `two`");
+    let (change, began, entry) = last_differs(&pool, "workstation");
+    assert_eq!(
+        change,
+        Change::Differs {
+            member: "workstation".into(),
+            placed: vec![runs("two", (submission, arranged), &["sum"])],
+            said: vec![],
+        }
+    );
+    assert_eq!(began, ["two"]);
+    second.says("runs `sum` of the job `two` on 3 items");
+    // The laptop joins again, its runner live under the arrangement before: written, and it is
+    // told the new one, under which its runner is replaced.
+    let live = runs("two", (submission, arranged), &["split"]);
+    let mut laptop = say_on(on_laptop, &at, &saying(&laptop_join, vec![live.clone()]));
+    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(work_placed(&mut laptop).work[0].arrangement, entry);
+    let (change, began, _) = last_differs(&pool, "laptop");
+    assert_eq!(
+        change,
+        Change::Differs {
+            member: "laptop".into(),
+            placed: vec![runs("two", (submission, entry), &["split"])],
+            said: vec![live],
+        }
+    );
+    assert!(began.is_empty());
 }
 
 // Copies that share a job's items: each copy's runner pulls batches of them from the coordinator.
@@ -5781,6 +6164,7 @@ fn join_server(devices: u32) -> Control {
             .map(|i| offer("server", i, (16 + 8 * u64::from(i)) << 30))
             .collect(),
         port: None,
+        runs: vec![],
     }
 }
 
@@ -5995,10 +6379,14 @@ fn a_copy_alone_that_lost_its_batch_with_its_channel_is_given_it_again_by_what_i
         .unwrap();
     assert_eq!(next_given(&mut control), (copy.clone(), vec![[1, 2]]));
     // Its control channel ends before it runs either, as if neither word reached it; it joins
-    // again within its grace, holding nothing, and pulls.
+    // again within its grace, its copy's runner live, holding nothing, and pulls.
     drop(control);
     coordinating.says("`server` went without leaving");
-    let mut control = say_on(on_server.clone(), &at, &join_server(1));
+    let mut control = say_on(
+        on_server.clone(),
+        &at,
+        &running(join_server(1), &work, &["sum"]),
+    );
     assert_eq!(control.recv_word::<Control>().unwrap(), Control::Joined);
     coordinating.says("`server` joined again with 1 devices, at trust owner: 1 held already");
     // Told its work again, under the same arrangement.
@@ -6146,6 +6534,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
             member: member("server", Trust::Owner, GIVE_BACK),
             offers: vec![offer_of_sum("server", 16 << 30, 1.0, false)],
             port: None,
+            runs: vec![],
         },
     );
     let items = numbered_items(&pool, 200);
@@ -6162,6 +6551,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
             member: member("laptop", Trust::Site, GIVE_BACK),
             offers: vec![offer_of_sum("laptop", 4 << 30, 0.5, true)],
             port: None,
+            runs: vec![],
         },
     );
     assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);

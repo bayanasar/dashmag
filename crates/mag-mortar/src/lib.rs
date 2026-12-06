@@ -103,6 +103,12 @@
 //! change the pool is then told, [`Change::GiveUp`], which it takes as the device's leave and
 //! records with the devices weighed again, as they were when the host asked.
 //!
+//! A member that joins says what its runners run; where that differs from the ledger, the host
+//! tells the pool so, [`Change::Differs`], and the ledger wins on where parts are: the loop does
+//! not run on it, and no part moves. A job the ledger places a part of on the member under an
+//! arrangement the member runs no runner of begins its runners again where they are, its number
+//! ([`Pool::arranged`]) that entry's place.
+//!
 //! The pool does no I/O. Every change reaches it through [`Pool::apply`], which adds the change
 //! and the record of the loop's run to its [`Ledger`]. The pool is deterministic, so the ledger
 //! is all its host need keep: [`Pool::replay`] applies the changes again to a pool begun the same
@@ -327,8 +333,8 @@ struct Live {
     stamp: Stamp,
     keeps: Keeps,
     arrangement: Arrangement,
-    /// The place in the ledger of the entry that last changed `arrangement`'s places: see
-    /// [`Pool::arranged`].
+    /// The place in the ledger of the entry that last changed `arrangement`'s places, or that
+    /// began its runners again: see [`Pool::arranged`].
     arranged: u64,
     waited: f64,
     best_alone: f64,
@@ -340,10 +346,10 @@ struct Live {
     /// The items every part with an edge out of the job has a result for.
     done: u64,
     /// For each item without a result, the seconds the steps run on it took since the job's
-    /// arrangement last changed: what a move would run again.
+    /// runners last began: what a move would run again.
     steps: BTreeMap<u64, f64>,
-    /// The steps of each part on each device since the job's arrangement last changed: its
-    /// runners' live trace.
+    /// The steps of each part on each device since the job's parts were last placed where they
+    /// are: its runners' live trace, kept when they begin again in place.
     trace: BTreeMap<(usize, DeviceId), Tally>,
     /// The trial of the move that placed it, while it lasts.
     trial: Option<OnTrial>,
@@ -657,7 +663,10 @@ impl Pool {
                     jobs.retain(|(g, _, _)| &g.job.name != job)
                 }
                 // What ran of a job is this coordinator's to know, not the pool's.
-                Change::Step { .. } | Change::Result { .. } | Change::Dropped { .. } => {}
+                Change::Step { .. }
+                | Change::Result { .. }
+                | Change::Dropped { .. }
+                | Change::Differs { .. } => {}
                 Change::Ended { .. } => ended.push(e.change.clone()),
             }
         }
@@ -705,13 +714,17 @@ impl Pool {
             .map(|j| &j.arrangement)
     }
 
-    /// The place in the ledger of the entry that last changed where a job's parts are, its
-    /// submission's if none since, if the pool holds it: the number its host gives that
-    /// arrangement of the job's work. It only grows while the pool holds the job, a job submitted
-    /// again under a name starts above every number of the one before, and [`Pool::replay`] gives
-    /// the same, since it is kept from the changes alone. A step or a result changes it only
-    /// where it ends the job's trial by going back ([`Record::trials`]); a change that places the
-    /// job where it was does not.
+    /// The place in the ledger of the entry that last changed where a job's parts are, or that
+    /// began its runners again, its submission's if none since, if the pool holds it: the number
+    /// its host gives that arrangement of the job's work. It only grows while the pool holds the
+    /// job, a job submitted again under a name starts above every number of the one before, and
+    /// [`Pool::replay`] gives the same, since it is kept from the changes alone. A step or a
+    /// result changes it only where it ends the job's trial by going back ([`Record::trials`]); a
+    /// change that places the job where it was does not. A [`Change::Differs`] changes it, no
+    /// part moving, for each job it begins the runners of again ([`Event::Differs`]): a member
+    /// whose runners of the job are gone, as when its program was started again, lost what they
+    /// held, so every runner of the job begins again, and each item without a result runs again
+    /// from its first part.
     pub fn arranged(&self, job: &str) -> Option<u64> {
         self.jobs
             .iter()
@@ -1131,6 +1144,24 @@ impl Pool {
                     trials: vec![],
                 }
             }
+            Change::Differs {
+                member,
+                placed,
+                said,
+            } => {
+                self.advance(at);
+                Record {
+                    event: Event::Differs {
+                        member: member.clone(),
+                        began: self.begins(placed, said),
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                    trials: vec![],
+                }
+            }
             Change::Result {
                 job, part, item, ..
             } => {
@@ -1182,10 +1213,37 @@ impl Pool {
                 if job.trial.as_ref().is_some_and(|t| t.entry != entry) {
                     job.trial = None;
                 }
+            } else if let Event::Differs { began, .. } = &record.event
+                && began.contains(&job.graph.job.name)
+            {
+                // Its runners begin again where they are: the steps they ran are lost, but its
+                // parts are where its trace measured them, and a trial goes on.
+                job.arranged = entry;
+                job.steps.clear();
             }
         }
         self.ledger.entries.push(Entry { at, change, record });
         Ok(&self.ledger.entries.last().expect("just pushed").record)
+    }
+
+    /// The jobs whose runners a [`Change::Differs`] begins again, in the order `placed` names
+    /// them: each the ledger places a part of on the member, that the member said it runs nothing
+    /// of, and that the pool still holds under the arrangement `placed` gives. One the member runs
+    /// under another arrangement, or another submission, missed a word and is told again; one
+    /// placed otherwise since, by the member's own join, begins its runners again anyway.
+    fn begins(&self, placed: &[mag_by::Runs], said: &[mag_by::Runs]) -> Vec<String> {
+        let mut began: Vec<String> = Vec::new();
+        for p in placed {
+            let runs = said.iter().any(|s| s.job == p.job);
+            let still = self
+                .jobs
+                .iter()
+                .any(|j| j.graph.job.name == p.job && j.arranged == p.arrangement);
+            if !runs && still && !began.contains(&p.job) {
+                began.push(p.job.clone());
+            }
+        }
+        began
     }
 
     /// A job arrives at `at` seconds, with the host's stamp: it is placed only on the devices the
