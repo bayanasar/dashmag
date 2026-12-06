@@ -724,7 +724,7 @@ impl Runners {
             );
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let p = places.clone();
-            let thread = Some(thread::spawn(move || run(&context, &w, &p, &mailbox, &s)));
+            let thread = Some(spawn_feeding(move || run(&context, &w, &p, &mailbox, &s)));
             self.running.insert(
                 job,
                 Running {
@@ -743,7 +743,7 @@ impl Runners {
             let (told, inbox) = mpsc::channel();
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let (pl, device) = (places.clone(), key.2.clone());
-            let thread = Some(thread::spawn(move || {
+            let thread = Some(spawn_feeding(move || {
                 run_copy(&context, &w, &pl, (p, &device), &inbox, &s);
             }));
             self.copies.insert(
@@ -977,6 +977,24 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             work.pending.len()
         ),
     );
+}
+
+/// Spawns a thread that feeds a device, its runner's: on Apple's systems at the quality of
+/// service of work a user waits for (`QOS_CLASS_USER_INITIATED`). A thread spawned at the default
+/// class there may run on the efficiency cores: on an Apple M5, a copy of ResNet-18 run so took 10
+/// ms a step, the host's half of it, encoding the step's kernels, alone longer than the whole step
+/// of the same unit run on the process's main thread (3.9 ms); at this class, 4 ms.
+fn spawn_feeding<T: Send + 'static>(
+    run: impl FnOnce() -> T + Send + 'static,
+) -> thread::JoinHandle<T> {
+    thread::spawn(move || {
+        #[cfg(target_vendor = "apple")]
+        // SAFETY: it sets the class of the calling thread, and is handed no pointer.
+        unsafe {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
+        }
+        run()
+    })
 }
 
 /// Runs the copy on `device` of the part of index `p` in `work`'s graph, one whose copies share
@@ -1546,6 +1564,23 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_thread_that_feeds_a_device_runs_at_the_class_of_work_a_user_waits_for() {
+        let class = || {
+            let (mut class, mut priority) = (libc::qos_class_t::QOS_CLASS_UNSPECIFIED, 0);
+            // SAFETY: it reads the class of the calling thread into the two places given.
+            let read = unsafe {
+                libc::pthread_get_qos_class_np(libc::pthread_self(), &mut class, &mut priority)
+            };
+            assert_eq!(read, 0);
+            class as u32
+        };
+        let initiated = libc::qos_class_t::QOS_CLASS_USER_INITIATED as u32;
+        assert_ne!(thread::spawn(class).join().unwrap(), initiated);
+        assert_eq!(spawn_feeding(class).join().unwrap(), initiated);
+    }
 
     #[test]
     fn an_item_is_read_as_a_tensor_of_the_shape_it_was_handed_in_with() {
