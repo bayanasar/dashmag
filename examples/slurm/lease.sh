@@ -29,7 +29,10 @@ fi
 # The step: each line the program says is written with the time it was said, so that its notice
 # and its end can be timed, and its own status is the step's. Slurm sends SIGTERM to every process
 # of the step: the program takes it as its notice, and the shell and the loop that times its lines
-# ignore it, so that they last as long as the program does.
+# ignore it, so that they last as long as the program does. A signal ignored here is ignored in
+# the program too as it starts: `mag-mar` has its notice only because it sets its own handler for
+# SIGTERM. A program run here in its place that keeps a SIGTERM it starts with ignored, as
+# programs written for `nohup` do, would never have its notice.
 member=$2
 trap '' TERM
 set +e

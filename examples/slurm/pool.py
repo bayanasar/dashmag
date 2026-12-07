@@ -214,6 +214,7 @@ def check(dir, items, member):
     counted = Counter()
     steps = defaultdict(Counter)
     done, gone, before, after = [], None, defaultdict(Counter), defaultdict(Counter)
+    leaves = []  # (entry, member) for each leave, of any member
     for n, e in enumerate(entries):
         ((kind, change),) = e["change"].items()
         if kind == "result":
@@ -223,9 +224,11 @@ def check(dir, items, member):
             when = before if gone is None else after
             when[(change["job"], change["part"])][change["member"]] += 1
         elif kind == "done":
-            done.append(change["job"])
-        elif kind == "leave" and change["device"]["member"] == member and gone is None:
-            gone = n
+            done.append((n, change["job"]))
+        elif kind == "leave":
+            leaves.append((n, change["device"]["member"]))
+            if change["device"]["member"] == member and gone is None:
+                gone = n
     jobs = [f"tally-{j}" for j in JOBS]
     want = {(job, "sum", i) for job in jobs for i in range(items)}
     assert set(counted) == want, "the results in the ledger are not one for each item"
@@ -240,8 +243,14 @@ def check(dir, items, member):
             + (f"; {again} run again)" if again else ")")
         )
         assert ran >= items
-    assert sorted(done) == sorted(jobs), f"done: {done}"
+    assert sorted(j for _, j in done) == sorted(jobs), f"done: {done}"
     assert gone is not None, f"{member}'s leave is not in the ledger"
+    # Slurm may preempt more than the urgent job asks for: until both jobs were done, the only
+    # member to leave was the one meant.
+    both_done = max(n for n, _ in done)
+    left = sorted({m for n, m in leaves if n < both_done})
+    assert left == [member], f"left before both jobs were done: {left}, not [{member!r}]"
+    print(f"ledger: until both jobs were done, {member} alone left")
     ran = [part for part, by in before.items() if member in by]
     assert ran, f"{member} ran no step before it left"
     print(f"ledger: both jobs done; {member} ran steps, then left")

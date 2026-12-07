@@ -6,7 +6,7 @@
 #
 # `cluster.sh` builds it and runs it.
 
-FROM rust:1.97.1-slim-bookworm AS build
+FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --locked --release -p mag-mar --features flex \

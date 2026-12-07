@@ -66,8 +66,10 @@ minutes, two of them waiting for the preempted lease to start again.
 5. **The checks.**
    - Each result is checked bit for bit against the sum worked out in `pool.py`.
    - The ledger holds one result for each part and item.
-   - The member's leave is in the ledger. Its lease's log has each line its program said, with
-     the time, from its notice to its end, and that end's status.
+   - The member's leave is in the ledger, and until both jobs are done no other member's is:
+     Slurm may preempt more than a job asks for.
+   - Its lease's log has each line its program said, with the time, from its notice to its end,
+     and that end's status.
 6. **The lease comes back.** Slurm queued it again. Once the urgent job ends, and once the
    BeginTime Slurm gives a job it queues again has passed, the lease starts again. It issues its
    member a new certificate and joins again.
@@ -104,6 +106,11 @@ a tenth of a CPU (so that a part is still running when its lease is preempted):
 - **The members' names are written by a person**, in the pool's description, as on a list of
   machines. A member the coordinator's description does not name is taken at `outside`.
 - **Costs are written, not measured.**
+- **The pool's authority key is on the shared storage**, readable by the user who submits the
+  leases, so that each lease can issue its member a certificate as it starts. Anyone with that
+  account, or root on any node that mounts the storage, can make a member of the pool. In Docker
+  that is fine. On a shared cluster, where to keep the key and who issues the certificates are
+  the operator's to decide, beside GPUs under Slurm; this recipe is not the way to do it there.
 - **GPUs under Slurm are not tried**: GRES, and a device plugin's view of a node.
 - **The door's take-back by need is not tried here.** It is the same command as on a list of
   machines.
