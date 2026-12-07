@@ -19,7 +19,7 @@ into `mag-mar`, `split` and `sum`, and a small MLP of `linear` and `relu`, the u
 card, one with a ROCm card and a Mac with MLX, run a small MLP with each of its layers pinned to
 one of the three, the Mac taken back while it runs (below). M-1's inference job, ResNet-18 in a
 copy on each of the three machines, the copies sharing the job's images, runs in a program of its
-own over `mag-mar`'s library (below); so far on one machine.
+own over `mag-mar`'s library (below), at 96.7% of the sum of the three machines' own rates.
 
 ## The files
 
@@ -514,15 +514,16 @@ out of the repository, where data goes on your machine:
     curl -LO https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-320.tgz
     tar -xzf imagenette2-320.tgz imagenette2-320/val
 
-`machine-list-infer items OUT [IMAGE...]` makes each image an item, `OUT/00000.safetensors` and
-on in the order given (with none given, the paths on standard input, a line each), one `f32` tensor `[1, 3, 224, 224]` each (602,112 bytes): decoded to RGB,
-resized so that the shorter side is 256 by Pillow's bilinear resize byte for byte, cropped to 224
-at the centre with torchvision's offsets, scaled to [0, 1] and normalised by ImageNet's mean and
-standard deviation, as torchvision's `Resize(256)`, `CenterCrop(224)`, `ToTensor()` and
-`Normalize` do on a PIL image. Decoding is the one step not the same: `dash-image` decodes in pure
-Rust and Pillow with libjpeg-turbo, a few levels apart on some pixels (on the Samoyed of
-dash-models' tests, every value within three levels in the channel of the smallest deviation of
-torchvision's, held by an ignored test of the crate). For 2000 items:
+`machine-list-infer items OUT [IMAGE...]` makes each image an item, `OUT/00000.safetensors` and on
+in the order given (with none given, the paths on standard input, a line each), one `f32` tensor
+`[1, 3, 224, 224]` each (602,112 bytes): decoded to RGB, resized so that the shorter side is 256 by
+Pillow's bilinear resize byte for byte, cropped to 224 at the centre with torchvision's offsets,
+scaled to [0, 1] and normalised by ImageNet's mean and standard deviation, as torchvision's
+`Resize(256)`, `CenterCrop(224)`, `ToTensor()` and `Normalize` do on a PIL image. Decoding is the
+one step not the same: `dash-image` decodes in pure Rust and Pillow with libjpeg-turbo, a few levels
+apart on some pixels (on the Samoyed of dash-models' tests, every value within three levels in the
+channel of the smallest deviation of torchvision's, held by an ignored test of the crate). For 2000
+items:
 
     find imagenette2-320/val -name '*.JPEG' | sort | head -n 2000 | machine-list-infer items DIR/items
     machine-list-infer graph resnet18-f37072fd.pth DIR/items/00000.safetensors infer > DIR/infer.json
@@ -597,12 +598,12 @@ others could run.
 
 Four things held it under 90% before they were changed, each on one kind of machine. On an Apple
 GPU, a step begun after a pause of a fraction of a millisecond runs at a lower clock, so a copy
-reads its next items and sends its results on threads of its own while it steps. On Apple's
-systems a thread spawned at the default quality of service may run on the efficiency cores, so a
-runner's thread runs at user-initiated service. On a link whose counts come back in 60 to 290
-ms, an outbox of 16 tensors held a copy of 250 items a second to about 160, so it holds 128. And a store
-on a spinning disk whose items are not all in the page cache reads one in 4 to 15 ms, against a
-step of 8.5 on the workstation's card, so a copy reads four items ahead.
+reads its next items and sends its results on threads of its own while it steps. On Apple's systems
+a thread spawned at the default quality of service may run on the efficiency cores, so a runner's
+thread runs at user-initiated service. On a link whose counts come back in 60 to 290 ms, an outbox
+of 16 tensors held a copy of 250 items a second to about 160, so it holds 128. And a store on a
+spinning disk whose items are not all in the page cache reads one in 4 to 15 ms, against a step of
+8.5 on the workstation's card, so a copy reads four items ahead.
 
 **What it may meet there.** Each member that runs a copy fetches from the coordinator the
 checkpoint first, then only the items its copy is given, while it runs the batch before. A copy

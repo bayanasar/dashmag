@@ -36,6 +36,12 @@ use crate::{Link, Receiver, Sender, TlsChannel, TlsLink};
 /// The asks a fetch keeps unanswered at once on its channel. One a round trip leaves the link
 /// idle between two blobs: on a link of 16 MB/s and 7 ms, 300 blobs of 0.6 MB came at 6.8 MB/s
 /// one at a time, and at 18.0 with 8 at once, the rate of one blob of 1 GB on that link.
+///
+/// Not bounded in bytes as well, though the designer's answer asked for 64 MiB of blobs asked and
+/// not yet kept: the holder answers one ask at a time, in order, and this end reads and keeps one
+/// answer at a time, so what an ask holds here is its place in the line, not its bytes. What the
+/// count alone costs is after a failure, when the round drops up to 7 blobs already on the way,
+/// which may be checkpoints, and asks for them again.
 pub(crate) const AHEAD: usize = 8;
 
 /// How long a fetch with nothing to fetch waits before it looks again unasked.

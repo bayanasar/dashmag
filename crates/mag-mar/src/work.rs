@@ -1235,6 +1235,9 @@ fn run_copy(
 /// longer than a step now and then does not hold the device up. A copy of ResNet-18 on a CUDA card
 /// whose 36000 items, 21 GB, were not all in the page cache waited for its one item read ahead for
 /// 3% to 30% of its steps' time; its reads took 4 to 15 ms an item where its steps took 8.5.
+/// It reads ahead within the batch it runs, not into the next it holds: the first item of each
+/// batch, one every 2 s of steps, is read as it comes. Four items' inputs are held at once, with
+/// no bound in bytes: items of 100 MB hold 400 MB.
 const READ_AHEAD: usize = 4;
 
 /// The items of `batch` a copy asks its reader for next, `reading` being those it asked for and has

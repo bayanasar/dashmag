@@ -15,11 +15,11 @@
 //! START is a member's start file: its credentials are the ones used, and in `hold` the address
 //! it listens at. The store is `fetch-time-<member>` beside the start file, emptied first.
 //!
-//! `--ahead N` keeps N asks unanswered at once (1, as a member's fetch, by default). `--keep`
-//! keeps each blob as a member's fetch does, synced (by default); unsynced, with one sync of the
-//! store at the end, counted; or not at all, its bytes read and dropped. Each blob's time is
-//! split into the wait from its ask to its answer's header, the reading of its body, and its
-//! keeping (hashing, writing, and the sync if any). With several asks at once a blob's wait
+//! `--ahead N` keeps N asks unanswered at once (1 by default, as a member's fetch was before it
+//! kept 8). `--keep` keeps each blob as a member's fetch does, synced (by default); unsynced, with
+//! one sync of the store at the end, counted; or not at all, its bytes read and dropped. Each
+//! blob's time is split into the wait from its ask to its answer's header, the reading of its body,
+//! and its keeping (hashing, writing, and the sync if any). With several asks at once a blob's wait
 //! overlaps the reading and keeping of those asked before it, so the waits' sum is no part of the
 //! wall time; the wall time and the rate are what compare. Run it with `--release`.
 
