@@ -81,6 +81,15 @@ second thread under both: two take 0.89 of one's time under WSL2 and 0.95 native
 thread Flex takes 1.21 times its WSL2 time natively, which has not been looked into (its frame's
 14,700 or so allocations go to Windows' heap there).
 
+More threads than that lose on a small frame, under WSL2 above all. Each Flex operation that splits
+its work over the pool wakes the pool's threads and waits for them, and `examples/pool_region.rs`
+times that with nothing to compute: on the AMD Ryzen 9 9900X one region of a 20-thread pool takes
+1.5 ms under WSL2, and of a 24-thread pool 14 to 102 us natively on Windows on the same machine
+(`PROGRESS.md`, 2026-12-07). The face models' frames, a few milliseconds on one thread, take 2.8
+to 6.3 times as long on 20 under WSL2. The plain session (`Session::run`) and dash-models' `frame_bench`
+compute on rayon's global pool, a thread per CPU: give it `RAYON_NUM_THREADS` (1 or 2 under WSL2,
+2 to 4 natively) before the first operation.
+
 MobileNetV3-Small is the one architecture the table times on Flex. The face models (BlazeFace, Face
 Mesh) cannot be bound here yet: dash-models has them as types of their own
 (`dash_models::BlazeFace`, `dash_models::FaceMesh`), for inference on their published weights, and
