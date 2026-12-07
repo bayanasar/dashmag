@@ -631,6 +631,22 @@ workstation ran 27975 of the items, its own in its store. On such links the job 
 below; and a batch is sized by its copy's step rate alone, so a copy on a slow link holds items the
 others could run.
 
+**With an atomic job, a member leaving and joining again, each result bit for bit.** On the same
+three machines, 2026-12-07, each card idle before it: the standalone rates measured first (129.1,
+20.6 and 299.7 items a second) written into the offers as the cost of `resnet18`, and two jobs
+submitted together, the items fetched inside the clock: `infer` over all 3925 images of
+Imagenette's validation set, and `atomic`, the same graph with its part marked atomic, over the
+first 200. `atomic` was placed on the laptop, the device of the best rate, and `infer` in copies
+on all three. With 1031 of `infer`'s results in, the server was sent SIGTERM: it stopped its part
+at its step boundary and its leave was in the ledger, its process gone 0.24 s after the signal (10
+s allowed). Ten seconds on it was started again on a new certificate (`certs add`: a member whose
+lease ended is refused on its old one), joined, had its copy again, and ran 433 more steps. Each
+result once in the ledger, 3925 and 200, `infer`'s from the workstation (3397), the server (505)
+and the laptop (23), `atomic`'s from the laptop; and each result bit for bit the output of
+`reference` run alone on the device whose member made it, 4125 of 4125. Each step against its
+offer's cost: the workstation 8.4% slower than predicted, the server 10.8%, and the laptop 268.7%,
+its copy fed over a relayed link, a step after each pause (below).
+
 Four things held it under 90% before they were changed, each on one kind of machine. On an Apple
 GPU, a step begun after a pause of a fraction of a millisecond runs at a lower clock, so a copy
 reads its next items and sends its results on threads of its own while it steps. On Apple's systems

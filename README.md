@@ -251,9 +251,11 @@ the one logged, and goes on; its members join it again.
 Not built yet, as plainly as what is:
 
 - **Measuring.** A device's costs and tolerance classes are the pool file's, written by hand; no
-  member measures its own, and the loop does not try candidates on a job's own steps. Throughput
-  has not been measured: the parts of the jobs that ran are too small to say anything of a real
-  unit's.
+  member measures its own before a job runs. The steps a job runs are measured, each on the device
+  that ran it, but a measured cost stands in place of a written one only in deciding a move on
+  trial. Throughput was measured by hand, on the three machines of the machine-list recipe: the
+  inference job at 96.7% and 94.4% of the sum of each machine's standalone rate, its blobs staged
+  in each member's store before the clock (2026-12-07; that recipe's README).
 - **Your own unit, at run time.** A unit of yours is compiled into a program of your own, so a
   new unit is a new build on each machine that is to run it; handing a running pool a unit's
   code is not built, nor decided.

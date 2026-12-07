@@ -131,9 +131,8 @@ word is told the ledger's arrangement again by its host.
 This step runs on offers given as data; `mag-mar`'s coordinator runs it on its members' joins and
 leaves, and on the steps and results they report. A measured cost stands in place of a stated
 one only in deciding a trial (step 4c brings it to the loop), and placements of waiting jobs
-against each other are not tried. A step says its member and not its device, so it is put on the
-first device of its member where its part is placed: a move that gives one member two new devices
-of a part never measures the second, and its trial ends only by its time. Nor does it count the
+against each other are not tried. A step says the device that ran it and the arrangement it ran
+under, and is measured on that device only where its part is placed there. Nor does it count the
 time of edges between machines but in weighing a move, divide a chain across devices, or move a
 running job on any change but a join, or onto any device but the one that joined; those come with
 the steps that measure them. A pool that follows an old ledger places its jobs afresh, each waiting
