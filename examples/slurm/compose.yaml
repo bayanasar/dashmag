@@ -1,0 +1,31 @@
+# The Slurm recipe's cluster: `cluster.sh` brings it up. Every node is the image `mag-slurm`; the
+# volume `shared` is the cluster's shared storage, where the pool's files and its ledger go.
+name: mag-slurm
+x-node: &node
+  image: mag-slurm
+  volumes: [shared:/shared]
+  command: [compute]
+services:
+  slurmctld:
+    <<: *node
+    hostname: slurmctld
+    command: [controller]
+  coord:
+    <<: *node
+    hostname: coord
+  # The members' nodes are held to a tenth of a CPU each: the units here take microseconds an
+  # item, and a part on a node that fast has sent every result before its lease is preempted.
+  node1:
+    <<: *node
+    hostname: node1
+    cpus: 0.1
+  node2:
+    <<: *node
+    hostname: node2
+    cpus: 0.1
+  node3:
+    <<: *node
+    hostname: node3
+    cpus: 0.1
+volumes:
+  shared:
