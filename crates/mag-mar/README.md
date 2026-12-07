@@ -244,12 +244,14 @@ whatever the one before it reached. Each step it says how long the part took
 The coordinator keeps each result by hash in its store and counts it once, by the part that made it
 and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted. Each
 step a member says it ran is written too (`Change::Step`), one entry for each step attempted, a step
-run again included; a member that leaves says every step its parts ran before it says it leaves.
+run again included, with the device that ran it and the arrangement its runner ran under, so that
+the pool measures a part's rate on the device that ran it; a step said of a device its member does
+not hold is dropped; a member that leaves says every step its parts ran before it says it leaves.
 Once the steps a member said on its control channel are written and synced, the coordinator tells it
 how many (`Control::Recorded`). The member keeps each step until it is told so, and each it ran with
 no joined channel to say it on, as while the coordinator is down, and says them all again when it
-joins again, before any it runs after; the coordinator records a step said again, the same word from
-the same member, once (mag.md 8.8, rule 4). What a member keeps so is not bounded: some tens of
+joins again, before any it runs after; the coordinator records a step said again, the same word of
+the same device under the same arrangement, once (mag.md 8.8, rule 4). What a member keeps so is not bounded: some tens of
 bytes a step, for as long as the coordinator is away. The coordinator holds the steps it recorded of
 each job, to know one said again, for as long as it holds the job, as it holds its results. Steps
 and results are the many lines of a running job, and nothing is answered on them, so they are not

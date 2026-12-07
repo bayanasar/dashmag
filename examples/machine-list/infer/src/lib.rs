@@ -386,7 +386,10 @@ pub mod throughput {
             }
             if let Some(step) = change.get("step").filter(|s| s["job"] == job) {
                 let seconds = step["seconds"].as_f64().unwrap_or(0.0);
-                let member = step["member"].as_str().unwrap_or_default().to_string();
+                let member = step["device"]["member"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
                 let m = run.members.entry(member).or_default();
                 m.steps += 1;
                 m.seconds += seconds;
@@ -420,7 +423,8 @@ mod tests {
 
     fn step(job: &str, item: u64, member: &str, seconds: f64) -> serde_json::Value {
         serde_json::json!({ "step": {
-            "job": job, "part": UNIT, "item": item, "member": member, "seconds": seconds
+            "job": job, "part": UNIT, "item": item,
+            "device": { "member": member, "index": 0 }, "arrangement": 0, "seconds": seconds
         }})
     }
 

@@ -4605,33 +4605,45 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
         &e.change,
         mag_by::Change::Done { job } if job == "two"
     )));
-    // Each step in the ledger, from the member that ran it, though some are said after the job
-    // is done: three of `split` from the laptop, three of `sum` from the server.
+    // Each step in the ledger, from the device that ran it, under the arrangement the job ran
+    // under, though some are said after the job is done: three of `split` on the laptop's device,
+    // three of `sum` on the server's. The job was placed once, at its submission.
     let limit = Instant::now() + Duration::from_secs(10);
-    let steps = loop {
-        let mut steps: Vec<(String, String, u64)> = read_ledger(&pool)
-            .0
-            .entries
+    let (steps, submitted) = loop {
+        let entries = read_ledger(&pool).0.entries;
+        let mut steps: Vec<(String, String, u64, u64)> = entries
             .iter()
             .filter_map(|e| match &e.change {
                 Change::Step {
-                    part, member, item, ..
-                } => Some((part.clone(), member.clone(), *item)),
+                    part,
+                    device,
+                    arrangement,
+                    item,
+                    ..
+                } => Some((part.clone(), device.to_string(), *arrangement, *item)),
                 _ => None,
             })
             .collect();
         steps.sort();
+        let submitted = entries
+            .iter()
+            .position(
+                |e| matches!(&e.change, Change::Submit { graph, .. } if graph.job.name == "two"),
+            )
+            .unwrap() as u64;
         if steps.len() >= 6 || Instant::now() > limit {
-            break steps;
+            break (steps, submitted);
         }
         thread::sleep(Duration::from_millis(50));
     };
-    let ran = |part: &str, member: &str| -> Vec<(String, String, u64)> {
-        (0..3).map(|i| (part.into(), member.into(), i)).collect()
+    let ran = |part: &str, device: &str| -> Vec<(String, String, u64, u64)> {
+        (0..3)
+            .map(|i| (part.into(), device.into(), submitted, i))
+            .collect()
     };
     assert_eq!(
         steps,
-        [ran("split", "laptop"), ran("sum", "server")].concat()
+        [ran("split", "laptop/0"), ran("sum", "server/0")].concat()
     );
     assert!(status_at(&start).jobs.is_empty());
     // The status says it is done; its results are written out at the door, each to its file.
@@ -5269,10 +5281,16 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let on = |member: &str| mag_by::DeviceId {
+        member: member.into(),
+        index: 0,
+    };
     let step = |item: u64, seconds: f64| Control::Stepped {
         job: "two".into(),
         part: "sum".into(),
         item,
+        device: on("server"),
+        arrangement: 0,
         seconds,
     };
     let steps_of = |pool: &Pool| -> Vec<(u64, f64)> {
@@ -5297,6 +5315,25 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
     server.send_word(&step(1, 0.5)).unwrap();
     recorded_to(&mut server, 4);
     coordinating.says("`server` says again a step of `sum` on item 1 of `two`: recorded once");
+    assert_eq!(steps_of(&pool), [(0, 0.25), (1, 0.25), (1, 0.5)]);
+    // A step it says of a device it does not hold is told recorded, and not written.
+    let Control::Stepped { job, part, .. } = step(2, 0.25) else {
+        unreachable!()
+    };
+    let elsewhere = Control::Stepped {
+        job,
+        part,
+        item: 2,
+        device: on("laptop"),
+        arrangement: 0,
+        seconds: 0.25,
+    };
+    server.send_word(&elsewhere).unwrap();
+    recorded_to(&mut server, 5);
+    coordinating.says(
+        "drops a step of `sum` on item 2 of `two` on laptop/0: said by `server`, which does not \
+         hold the device",
+    );
     assert_eq!(steps_of(&pool), [(0, 0.25), (1, 0.25), (1, 0.5)]);
 }
 
@@ -7104,6 +7141,11 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
                 job: "tried".into(),
                 part: "sum".into(),
                 item,
+                device: mag_by::DeviceId {
+                    member: "laptop".into(),
+                    index: 0,
+                },
+                arrangement: 0,
                 seconds: 5.0,
             })
             .unwrap();

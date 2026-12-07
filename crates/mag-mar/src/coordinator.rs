@@ -1142,9 +1142,10 @@ struct Run {
     of: u64,
     /// Each part's steps: how many, and their seconds in all. A step run again counts again.
     steps: BTreeMap<String, (u64, f64)>,
-    /// Each step recorded, by its part, item, member and the bits of its seconds: one said again,
-    /// the same word, as a member says again what it was not told is recorded, is recorded once.
-    recorded: BTreeSet<(String, u64, String, u64)>,
+    /// Each step recorded, by its part, item, device, arrangement and the bits of its seconds: one
+    /// said again, the same word, as a member says again what it was not told is recorded, is
+    /// recorded once.
+    recorded: BTreeSet<(String, u64, DeviceId, u64, u64)>,
     /// The seconds of the last [`STEPS_MEANT`] steps of each part by each member: a copy's step
     /// time, which sizes the batches it is given ([`crate::queue::batch`]).
     recent: BTreeMap<(String, String), VecDeque<f64>>,
@@ -1672,16 +1673,22 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                 job,
                 part,
                 item,
-                member,
+                device,
+                arrangement,
                 seconds,
             } => {
                 if let Some(run) = runs.get_mut(job) {
                     let (count, total) = run.steps.entry(part.clone()).or_default();
                     *count += 1;
                     *total += seconds;
-                    run.recorded
-                        .insert((part.clone(), *item, member.clone(), seconds.to_bits()));
-                    run.timed(part, member, *seconds);
+                    run.recorded.insert((
+                        part.clone(),
+                        *item,
+                        device.clone(),
+                        *arrangement,
+                        seconds.to_bits(),
+                    ));
+                    run.timed(part, &device.member, *seconds);
                 }
             }
             Change::Result {
@@ -2158,16 +2165,31 @@ impl Keeper {
             .collect()
     }
 
-    /// A step `who` ran, of a job running or done, written to the ledger: one entry for each step
-    /// attempted.
-    fn stepped(
-        &mut self,
-        who: &str,
-        job: &str,
-        part: &str,
-        item: u64,
-        seconds: f64,
-    ) -> Result<(), MemberError> {
+    /// A step `who` said it ran ([`Control::Stepped`]), of a job running or done, written to the
+    /// ledger: one entry for each step attempted. A step on a device not `who`'s is dropped.
+    fn stepped(&mut self, who: &str, word: Control) -> Result<(), MemberError> {
+        let Control::Stepped {
+            job,
+            part,
+            item,
+            device,
+            arrangement,
+            seconds,
+        } = word
+        else {
+            return Ok(());
+        };
+        let (job, part) = (job.as_str(), part.as_str());
+        if device.member != who {
+            say(
+                &self.name,
+                format_args!(
+                    "drops a step of `{part}` on item {item} of `{job}` on {device}: said by \
+                     `{who}`, which does not hold the device"
+                ),
+            );
+            return Ok(());
+        }
         // A step said after its job was done, on another channel than its result, is recorded too.
         let Some(run) = self.runs.get_mut(job).or_else(|| self.done.get_mut(job)) else {
             say(
@@ -2176,10 +2198,13 @@ impl Keeper {
             );
             return Ok(());
         };
-        if !run
-            .recorded
-            .insert((part.into(), item, who.into(), seconds.to_bits()))
-        {
+        if !run.recorded.insert((
+            part.into(),
+            item,
+            device.clone(),
+            arrangement,
+            seconds.to_bits(),
+        )) {
             say(
                 &self.name,
                 format_args!(
@@ -2197,7 +2222,8 @@ impl Keeper {
             job: job.into(),
             part: part.into(),
             item,
-            member: who.into(),
+            device,
+            arrangement,
             seconds,
         }]);
         Ok(())
@@ -3231,25 +3257,16 @@ pub(crate) fn run(
                 while let Ok(event) = events.try_recv() {
                     match event {
                         Event::Result(arrived, written) => keeper.result(arrived, written)?,
-                        Event::Stepped(Control::Stepped {
-                            job,
-                            part,
-                            item,
-                            seconds,
-                        }) => keeper.stepped(&name, &job, &part, item, seconds)?,
+                        Event::Stepped(word @ Control::Stepped { .. }) => {
+                            keeper.stepped(&name, word)?
+                        }
                         Event::Said {
                             id,
-                            word:
-                                Control::Stepped {
-                                    job,
-                                    part,
-                                    item,
-                                    seconds,
-                                },
+                            word: word @ Control::Stepped { .. },
                         } => {
                             if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
                                 let who = m.peer.member.clone();
-                                keeper.stepped(&who, &job, &part, item, seconds)?;
+                                keeper.stepped(&who, word)?;
                             }
                         }
                         Event::Stepped(word @ Control::Failed { .. }) => {
@@ -3593,33 +3610,28 @@ pub(crate) fn run(
             }
             Event::Said {
                 id,
-                word:
-                    Control::Stepped {
-                        job,
-                        part,
-                        item,
-                        seconds,
-                    },
+                word: word @ Control::Stepped { .. },
             } => {
                 // Only a member that has joined says what it ran.
                 match members.get_mut(&id).filter(|m| m.joined.is_some()) {
                     Some(m) => {
                         let who = m.peer.member.clone();
                         m.steps += 1;
-                        keeper.stepped(&who, &job, &part, item, seconds)?;
+                        keeper.stepped(&who, word)?;
                     }
-                    None => say(
-                        &name,
-                        format_args!("a step of `{job}` said on a channel not joined: not taken"),
-                    ),
+                    None => {
+                        if let Control::Stepped { job, .. } = &word {
+                            say(
+                                &name,
+                                format_args!(
+                                    "a step of `{job}` said on a channel not joined: not taken"
+                                ),
+                            );
+                        }
+                    }
                 }
             }
-            Event::Stepped(Control::Stepped {
-                job,
-                part,
-                item,
-                seconds,
-            }) => keeper.stepped(&name, &job, &part, item, seconds)?,
+            Event::Stepped(word @ Control::Stepped { .. }) => keeper.stepped(&name, word)?,
             Event::Stepped(word @ Control::Failed { .. }) => keeper.failed(&name, word)?,
             // A pull by a copy on its own devices, answered to its runner directly.
             Event::Stepped(word @ Control::Pull { .. }) => keeper.pull(&name, None, word),
@@ -4333,7 +4345,11 @@ mod tests {
             job: "tally".into(),
             part: "split".into(),
             item: 0,
-            member: "laptop".into(),
+            device: DeviceId {
+                member: "laptop".into(),
+                index: 0,
+            },
+            arrangement: 0,
             seconds: 0.5,
         }]);
         let lines = || std::fs::read_to_string(path).unwrap().lines().count();
@@ -4384,19 +4400,38 @@ mod tests {
                 .filter(|e| matches!(e.change, Change::Step { .. }))
                 .count()
         };
+        let step = |member: &str, index: u32, arrangement: u64, seconds: f64| Control::Stepped {
+            job: "tally".into(),
+            part: "split".into(),
+            item: 0,
+            device: DeviceId {
+                member: member.into(),
+                index,
+            },
+            arrangement,
+            seconds,
+        };
         // The same word twice, as a member says again a step it was not told is recorded.
-        keeper.stepped("laptop", "tally", "split", 0, 0.5).unwrap();
-        keeper.stepped("laptop", "tally", "split", 0, 0.5).unwrap();
+        keeper.stepped("laptop", step("laptop", 0, 7, 0.5)).unwrap();
+        keeper.stepped("laptop", step("laptop", 0, 7, 0.5)).unwrap();
         assert_eq!(steps(&keeper), 1);
         assert_eq!(keeper.runs["tally"].steps["split"], (1, 0.5));
-        // The item run again, which took another time, or on another member: each recorded.
-        keeper.stepped("laptop", "tally", "split", 0, 0.75).unwrap();
-        keeper.stepped("phone", "tally", "split", 0, 0.5).unwrap();
-        assert_eq!(steps(&keeper), 3);
+        // The item run again, which took another time, on another member, on another device of
+        // the same member, or under another arrangement in the same time: each recorded.
+        keeper
+            .stepped("laptop", step("laptop", 0, 7, 0.75))
+            .unwrap();
+        keeper.stepped("phone", step("phone", 0, 7, 0.5)).unwrap();
+        keeper.stepped("laptop", step("laptop", 1, 7, 0.5)).unwrap();
+        keeper.stepped("laptop", step("laptop", 0, 9, 0.5)).unwrap();
+        assert_eq!(steps(&keeper), 5);
+        // A step said of a device its member does not hold is not recorded.
+        keeper.stepped("laptop", step("phone", 0, 7, 0.25)).unwrap();
+        assert_eq!(steps(&keeper), 5);
         // Taken up from the ledger, a coordinator started again knows them all.
         keeper.record(vec![]).unwrap();
         let (runs, _) = runs_of(keeper.pool.ledger());
-        assert_eq!(runs["tally"].recorded.len(), 3);
+        assert_eq!(runs["tally"].recorded.len(), 5);
     }
 
     #[test]

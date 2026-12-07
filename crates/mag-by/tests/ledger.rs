@@ -589,7 +589,11 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
                 job: "label".into(),
                 part: "b0".into(),
                 item: 2,
-                member: "laptop".into(),
+                device: DeviceId {
+                    member: "laptop".into(),
+                    index: 0,
+                },
+                arrangement: 0,
                 seconds: 0.25,
             },
             quiet(Event::Step {
@@ -597,7 +601,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
                 part: "b0".into(),
                 item: 2,
             }),
-            r#""change":{"step":{"job":"label","part":"b0","item":2,"member":"laptop","seconds":0.25}}"#,
+            r#""change":{"step":{"job":"label","part":"b0","item":2,"device":{"member":"laptop","index":0},"arrangement":0,"seconds":0.25}}"#,
         ),
         (
             Change::Result {

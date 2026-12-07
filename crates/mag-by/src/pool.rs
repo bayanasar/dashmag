@@ -732,14 +732,16 @@ pub enum Change {
     /// when it left: a join on that certificate is refused for the pool's life, by any coordinator
     /// that takes up the ledger (version 3). Its devices' leaves are entries of their own.
     Ended { member: String, serial: String },
-    /// `member` ran the part `part` of `job` on the item `item`, in `seconds`, as it said: one
-    /// entry for each step attempted, a step run again after its part was placed again included
-    /// (version 3). The pool's arrangement is unchanged.
+    /// The part `part` of `job` ran a step on the item `item` on `device`, under the arrangement
+    /// `arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the
+    /// device's member said: one entry for each step attempted, a step run again after its part
+    /// was placed again included (version 3). The pool's arrangement is unchanged.
     Step {
         job: String,
         part: String,
         item: u64,
-        member: String,
+        device: DeviceId,
+        arrangement: u64,
         seconds: f64,
     },
     /// The result of `part` for the item `item` of `job`, from `member`, kept by `hash`: written

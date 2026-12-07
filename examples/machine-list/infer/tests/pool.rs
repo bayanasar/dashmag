@@ -406,7 +406,7 @@ fn run(files: &Files, job: &str, weight: &Path, images: &[Vec<f32>], shape: [usi
         .filter(|s| s["job"] == job)
     {
         *steps
-            .entry(step["member"].as_str().unwrap().into())
+            .entry(step["device"]["member"].as_str().unwrap().into())
             .or_insert(0) += 1;
     }
     let mut gifts = BTreeMap::new();

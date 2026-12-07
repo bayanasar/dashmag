@@ -334,20 +334,25 @@
         },
         {
           "additionalProperties": false,
-          "description": "`member` ran the part `part` of `job` on the item `item`, in `seconds`, as it said: one\nentry for each step attempted, a step run again after its part was placed again included\n(version 3). The pool's arrangement is unchanged.",
+          "description": "The part `part` of `job` ran a step on the item `item` on `device`, under the arrangement\n`arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the\ndevice's member said: one entry for each step attempted, a step run again after its part\nwas placed again included (version 3). The pool's arrangement is unchanged.",
           "properties": {
             "step": {
               "additionalProperties": false,
               "properties": {
+                "arrangement": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "device": {
+                  "$ref": "#/$defs/DeviceId"
+                },
                 "item": {
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
                 },
                 "job": {
-                  "type": "string"
-                },
-                "member": {
                   "type": "string"
                 },
                 "part": {
@@ -362,7 +367,8 @@
                 "job",
                 "part",
                 "item",
-                "member",
+                "device",
+                "arrangement",
                 "seconds"
               ],
               "type": "object"

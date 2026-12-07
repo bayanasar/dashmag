@@ -296,7 +296,7 @@ def check(dir, items, member):
         if kind == "result":
             counted[(change["job"], change["part"], change["item"])] += 1
         elif kind == "step":
-            steps[(change["job"], change["part"])][change["member"]] += 1
+            steps[(change["job"], change["part"])][change["device"]["member"]] += 1
         elif kind == "leave" and change["device"]["member"] == member and left is None:
             left, before = len(joined), len(counted)
         elif kind == "join":

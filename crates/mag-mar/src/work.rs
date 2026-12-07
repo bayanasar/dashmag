@@ -860,6 +860,29 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             .filter(|&p| placed.runs(job, &graph.parts[p].name) == Some(me))
             .collect()
     };
+    // The device each of its parts runs on, which its steps name.
+    let mut devices: BTreeMap<usize, &DeviceId> = BTreeMap::new();
+    for &p in &mine {
+        // A part whose copies do not share the items runs on the first of them.
+        let device = match places.get(p) {
+            Some(Place::On(device)) => Some(device),
+            Some(Place::Copies(devices)) => devices.first(),
+            _ => None,
+        };
+        match device {
+            Some(device) if device.member == me => {
+                devices.insert(p, device);
+            }
+            _ => {
+                let part = &graph.parts[p].name;
+                return failed(
+                    part,
+                    None,
+                    "it is not placed on one of this member's devices".into(),
+                );
+            }
+        }
+    }
     // Each part's unit, made with its weights once they are fetched.
     let mut units: BTreeMap<usize, Box<dyn Unit>> = BTreeMap::new();
     for &p in &mine {
@@ -929,8 +952,16 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 inputs.push(Value::Host(value));
             }
             let unit = units.get_mut(&p).expect("made above");
-            let Some(outputs) = step_part(context, work, places, p, unit.as_mut(), item, &inputs)
-            else {
+            let device = devices[&p];
+            let Some(outputs) = step_part(
+                context,
+                work,
+                places,
+                (p, device),
+                unit.as_mut(),
+                item,
+                &inputs,
+            ) else {
                 return;
             };
             for (k, value) in outputs {
@@ -1215,8 +1246,15 @@ fn run_copy(
                 }
                 None => return,
             };
-            let Some(outputs) = step_part(context, work, places, p, unit.as_mut(), item, &inputs)
-            else {
+            let Some(outputs) = step_part(
+                context,
+                work,
+                places,
+                (p, device),
+                unit.as_mut(),
+                item,
+                &inputs,
+            ) else {
                 return;
             };
             sending
@@ -1347,16 +1385,16 @@ fn make_unit(
     )
 }
 
-/// Runs one step of the part of index `p` in `work`'s graph, its unit `unit`, on the item `item`
-/// with `inputs`, and says how long it took ([`Control::Stepped`]): what it made, by the index of
-/// the edge out that carries each, in the order of its edges out. `None` once the part has failed,
-/// its unit refusing the step or making outputs its edges do not carry, which is said
-/// ([`fail`]).
+/// Runs one step of the part of index `p` in `work`'s graph, its unit `unit` on `device`, on the
+/// item `item` with `inputs`, and says how long it took ([`Control::Stepped`]): what it made, by
+/// the index of the edge out that carries each, in the order of its edges out. `None` once the
+/// part has failed, its unit refusing the step or making outputs its edges do not carry, which is
+/// said ([`fail`]).
 fn step_part(
     context: &Context,
     work: &Work,
     places: &[Place],
-    p: usize,
+    (p, device): (usize, &DeviceId),
     unit: &mut dyn Unit,
     item: u64,
     inputs: &[Value],
@@ -1387,6 +1425,8 @@ fn step_part(
         job: job.into(),
         part: part.name.clone(),
         item,
+        device: device.clone(),
+        arrangement: work.arrangement,
         seconds,
     });
     let out: Vec<usize> = (0..graph.edges.len())

@@ -1108,25 +1108,26 @@ impl Pool {
                 job,
                 part,
                 item,
-                member,
+                device,
                 seconds,
+                ..
             } => {
                 self.advance(at);
                 if let Some(j) = self.jobs.iter_mut().find(|j| &j.graph.job.name == job) {
                     j.step(*item, *seconds);
                     if let Some(p) = j.graph.parts.iter().position(|p| &p.name == part) {
-                        let held = self.holds.entry(member.clone()).or_default();
+                        let held = self.holds.entry(device.member.clone()).or_default();
                         held.extend(j.graph.parts[p].weights.iter().map(|w| w.hash.clone()));
-                        // On the device of its member where the part is placed, if it is: the
-                        // first, as a step says its member and not its device.
-                        let device = devices_of(&j.arrangement.places[p])
-                            .into_iter()
-                            .find(|d| &d.member == member)
-                            .cloned();
-                        if let Some(d) = device {
+                        // Measured on the device that ran it, if the part is placed there: a step
+                        // said under an arrangement before, from a device the part has left, is
+                        // not this placement's.
+                        if devices_of(&j.arrangement.places[p]).contains(&device) {
                             let unit = &j.graph.parts[p].unit;
-                            j.trace.entry((p, d.clone())).or_default().add(*seconds);
-                            let key = (d, unit.name.clone(), unit.version);
+                            j.trace
+                                .entry((p, device.clone()))
+                                .or_default()
+                                .add(*seconds);
+                            let key = (device.clone(), unit.name.clone(), unit.version);
                             self.measured.entry(key).or_default().add(*seconds);
                         }
                     }

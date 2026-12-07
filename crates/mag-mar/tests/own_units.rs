@@ -103,7 +103,7 @@ mod test {
             .filter(|s| s["part"] == "square")
             .map(|s| {
                 (
-                    s["member"].as_str().unwrap().into(),
+                    s["device"]["member"].as_str().unwrap().into(),
                     s["item"].as_u64().unwrap(),
                 )
             })

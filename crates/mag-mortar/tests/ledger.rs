@@ -515,7 +515,11 @@ fn a_jobs_arrangement_is_the_entry_that_last_placed_it_and_replays_the_same() {
             job: "j0".into(),
             part: "p".into(),
             item: 0,
-            member: "a".into(),
+            device: mag_by::DeviceId {
+                member: "a".into(),
+                index: 0,
+            },
+            arrangement: 0,
             seconds: 0.5,
         },
         Change::Result {

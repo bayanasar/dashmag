@@ -62,7 +62,11 @@ impl Run {
                 job: job.into(),
                 part: part.into(),
                 item,
-                member: member.into(),
+                device: mag_by::DeviceId {
+                    member: member.into(),
+                    index: 0,
+                },
+                arrangement: 0,
                 seconds: s,
             });
         }

@@ -514,14 +514,33 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             job: "tally".into(),
             part: "total".into(),
             item: 2,
+            device: DeviceId {
+                member: "laptop".into(),
+                index: 1,
+            },
+            arrangement: 7,
             seconds: 0.25,
         },
-        json!({ "stepped": { "job": "tally", "part": "total", "item": 2, "seconds": 0.25 } }),
+        json!({ "stepped": {
+            "job": "tally",
+            "part": "total",
+            "item": 2,
+            "device": { "member": "laptop", "index": 1 },
+            "arrangement": 7,
+            "seconds": 0.25,
+        } }),
     );
     assert!(
         serde_json::from_value::<Control>(
             json!({ "stepped": { "job": "tally", "part": "total", "seconds": 0.25 } })
         )
+        .is_err()
+    );
+    // A step that does not say its device and arrangement, as one before them did, is refused.
+    assert!(
+        serde_json::from_value::<Control>(json!({ "stepped": {
+            "job": "tally", "part": "total", "item": 2, "seconds": 0.25
+        } }))
         .is_err()
     );
     // The coordinator's word that the first so many steps said on the channel are recorded.

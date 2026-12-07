@@ -178,13 +178,16 @@ pub enum Control {
         items_held: Vec<ItemsHeld>,
         work: Vec<WorkTold>,
     },
-    /// The member's word: a part placed on it ran one step, on the item `item` (counted from 0),
-    /// in `seconds`, from its inputs being there to its outputs being made. What the pool measures
-    /// a part's rate by.
+    /// The member's word: a part placed on its device `device` ran one step, on the item `item`
+    /// (counted from 0), under the arrangement `arrangement` its runner runs under
+    /// ([`Work::arrangement`]), in `seconds`, from its inputs being there to its outputs being
+    /// made. What the pool measures a part's rate by, on the device that ran it.
     Stepped {
         job: String,
         part: String,
         item: u64,
+        device: DeviceId,
+        arrangement: u64,
         seconds: f64,
     },
     /// The coordinator's word: the first `steps` [`Control::Stepped`] the member said on this

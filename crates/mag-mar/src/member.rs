@@ -1380,6 +1380,11 @@ mod tests {
             job: "tally".into(),
             part: "total".into(),
             item,
+            device: mag_by::DeviceId {
+                member: "laptop".into(),
+                index: 0,
+            },
+            arrangement: 0,
             seconds: 0.5,
         }
     }

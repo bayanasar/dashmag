@@ -205,7 +205,11 @@ fn a_job_done_ends_and_its_steps_and_results_change_no_arrangement() {
             job: "tally".into(),
             part: "p".into(),
             item: 0,
-            member: "a".into(),
+            device: mag_by::DeviceId {
+                member: "a".into(),
+                index: 0,
+            },
+            arrangement: 0,
             seconds: 0.5,
         },
         2.0,
@@ -320,4 +324,36 @@ fn a_pool_following_a_ledger_holds_each_member_at_the_units_it_said_last() {
     assert_eq!(pool.describe().members, [carrying(&["sum"])]);
     let (followed, _) = Pool::follow(pool.ledger(), "old", 7.0);
     assert_eq!(followed.ledger().members, [carrying(&["sum"])]);
+}
+
+#[test]
+fn a_step_is_measured_on_the_device_that_ran_it_and_only_where_its_part_is_placed() {
+    // Two devices of one member; the part, of 16 GiB, fits only on the second.
+    let mut pool = Pool::new(
+        vec![member("b", Owner)],
+        vec![cuda("b", 0, 8), cuda("b", 1, 32)],
+    );
+    pool.apply(submit(one_part("tally", 16)), 1.0).unwrap();
+    assert_eq!(
+        pool.arrangement("tally").unwrap().places,
+        [Place::On(device("b", 1))]
+    );
+    let step = |index: u32, item: u64| Change::Step {
+        job: "tally".into(),
+        part: "p".into(),
+        item,
+        device: device("b", index),
+        arrangement: 1,
+        seconds: 0.5,
+    };
+    // A step said of the member's other device, where the part is not placed, as one of an
+    // arrangement before would be: not this placement's rate.
+    pool.apply(step(0, 0), 2.0).unwrap();
+    assert_eq!(pool.measured(), []);
+    // On the device it is placed on: measured there.
+    pool.apply(step(1, 1), 3.0).unwrap();
+    let measured = pool.measured();
+    assert_eq!(measured.len(), 1);
+    assert_eq!(measured[0].device, device("b", 1));
+    assert_eq!(measured[0].count, 1);
 }

@@ -220,9 +220,9 @@ def check(dir, items, member):
         if kind == "result":
             counted[(change["job"], change["part"], change["item"])] += 1
         elif kind == "step":
-            steps[(change["job"], change["part"])][change["member"]] += 1
+            steps[(change["job"], change["part"])][change["device"]["member"]] += 1
             when = before if gone is None else after
-            when[(change["job"], change["part"])][change["member"]] += 1
+            when[(change["job"], change["part"])][change["device"]["member"]] += 1
         elif kind == "done":
             done.append((n, change["job"]))
         elif kind == "leave":

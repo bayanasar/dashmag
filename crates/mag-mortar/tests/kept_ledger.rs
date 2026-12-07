@@ -149,7 +149,11 @@ fn written() -> Pool {
             job: "sweep".into(),
             part: "try".into(),
             item: 0,
-            member: "lab".into(),
+            device: mag_by::DeviceId {
+                member: "lab".into(),
+                index: 0,
+            },
+            arrangement: 0,
             seconds: 0.02,
         },
     );
@@ -238,7 +242,11 @@ fn written() -> Pool {
                 job: "scan".into(),
                 part: "read".into(),
                 item,
-                member: "house".into(),
+                device: mag_by::DeviceId {
+                    member: "house".into(),
+                    index: 0,
+                },
+                arrangement: 0,
                 seconds: 0.05,
             },
         );

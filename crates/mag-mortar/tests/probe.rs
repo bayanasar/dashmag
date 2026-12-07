@@ -61,7 +61,11 @@ impl Run {
                     job: "map".into(),
                     part: "f".into(),
                     item,
-                    member: member.into(),
+                    device: mag_by::DeviceId {
+                        member: member.into(),
+                        index: 0,
+                    },
+                    arrangement: 0,
                     seconds,
                 })
             })

@@ -334,11 +334,11 @@ def check(dir, items, member):
     for n, e in enumerate(entries):
         (kind, change), = e["change"].items()
         if kind == "step" and gone is not None:
-            after[(change["job"], change["part"])][change["member"]] += 1
+            after[(change["job"], change["part"])][change["device"]["member"]] += 1
         if kind == "result":
             counted[(change["job"], change["part"], change["item"])] += 1
         elif kind == "step":
-            steps[(change["job"], change["part"])][change["member"]] += 1
+            steps[(change["job"], change["part"])][change["device"]["member"]] += 1
         elif kind == "done":
             done.append(change["job"])
         elif kind == "leave":

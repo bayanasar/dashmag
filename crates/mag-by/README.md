@@ -64,8 +64,8 @@ the files kept in [`tests/v1`](tests/v1) show:
   by hash; the end of a member's lease on a certificate, by its serial; and a device given up for a
   need (`Change::GiveUp`: the kind, the deadline and the coordinator), its record weighing every
   device that met the need with its loss (`Event::GivenUp`); a member's report with no device
-  (`Change::Report`); each step a part ran, by job, part, item and member, with its seconds
-  (`Change::Step`); each result counted, once for each part and item, with its hash and the tensor
+  (`Change::Report`); each step a part ran, by job, part, item, the device that ran it and the
+  arrangement its runner ran under, with its seconds (`Change::Step`); each result counted, once for each part and item, with its hash and the tensor
   it is (`Change::Result`); a job that ended because every result was in (`Change::Done`); and a
   candidate that moves a running job on a join (`Move::Migrate`, `Candidate::moved`), with what the
   move costs and gains, each with its band (`Moved`), and the seconds of its trial where the bands
@@ -106,7 +106,7 @@ the files kept in [`tests/v1`](tests/v1) show:
   channel without it, and the member does not join again. The coordinator says
   `Control::GiveBack` on it, with a device and a deadline, when the host takes that device back
   by need, and the member answers `Control::GaveBack` once it offers the device no longer. The
-  member says each step its parts ran (`Control::Stepped`), and the coordinator says how many of
+  member says each step its parts ran, with its device and arrangement (`Control::Stepped`), and the coordinator says how many of
   those said on the channel are in its ledger (`Control::Recorded`), so that the member says again,
   when it joins again, what it was not told is recorded. The runner of one copy of a part whose
   copies share a job's items asks for a batch of them (`Control::Pull`), saying the items it
