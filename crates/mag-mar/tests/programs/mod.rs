@@ -237,14 +237,28 @@ impl Files {
         path
     }
 
-    /// The ledger's entries, after its header.
+    /// The ledger's entries, after its header, every line whole. A read may land while the
+    /// coordinator writes a line, between its bytes and its newline, as the tests that poll the
+    /// ledger read it: a last line cut short is read again until it is whole, and the test fails
+    /// only if it is still cut short after 2 s, as a line the coordinator left so would be.
     pub fn ledger(&self) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(self.dir.join("ledger.jsonl"))
-            .unwrap()
-            .lines()
-            .skip(1)
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let text = std::fs::read_to_string(self.dir.join("ledger.jsonl")).unwrap();
+            let lines: Vec<&str> = text.lines().skip(1).collect();
+            let read: Result<Vec<serde_json::Value>, _> =
+                lines.iter().map(|l| serde_json::from_str(l)).collect();
+            match read {
+                Ok(entries) => return entries,
+                // Only the last line may be cut short, and only while no newline ends it.
+                Err(e) if !text.ends_with('\n') => assert!(
+                    std::time::Instant::now() < limit,
+                    "a last line cut short for 2 s ({e}): {text}"
+                ),
+                Err(e) => panic!("a ledger line is not JSON ({e}): {text}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 }
 
