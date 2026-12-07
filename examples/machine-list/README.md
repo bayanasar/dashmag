@@ -574,12 +574,35 @@ batch. Ignored by default, as dash-models' checkpoint tests are: the same on tor
 checkpoint as published, the Samoyed and its mirror image class 258 through the pool; and the
 Samoyed's JPEG made an item within decoding's levels of torchvision's own input.
 
-**Measured.** On one machine only, so far, an AMD Ryzen 9 9900X shared with other work (load
+**Measured.** On one machine only first, an AMD Ryzen 9 9900X shared with other work (load
 average about 12), the build on Flex, 2026-12-05: indicative, and not M-1's figure, since two
 members on one CPU share it. The unit alone: 9.2 items a second, the median step 107 ms. The job
 of the first 200 images (every one a tench of ImageNet's class 0, 185 of them given class 0) on
 two members on that CPU: 18.6 items a second, 105 results from the workstation's copy and 95 from
-the laptop's, one step run twice. The three machines' run is next.
+the laptop's, one step run twice.
+
+On the three machines, 2026-12-07, the workstation an RTX 5070 Ti, the server a Radeon 890M (an
+integrated GPU, gfx1150) and the laptop an Apple M6 Mac mini reached over a relay, each card idle
+before each run: 36000 synthetic items of the same shape (random values: the unit's work does
+not depend on them), the job's blobs staged in each member's store before the clock
+starts, as Bayanasar ruled on 2026-12-06. Alone, 60 s each: 113.6, 20.3 and 299.8 items a second,
+433.7 in all. The job: 419.4 and 409.3 items a second in two runs, 96.7% and 94.4% of that sum,
+each member's own steps near its standalone rate, 74 and 73 of 36000 items run twice. With the
+items fetched inside the clock instead, the members' stores empty at the start: 115.7 items a
+second, 26.7%. Each item is 602,112 bytes; the server's link brought 13.1 MB a second (22 items,
+about its own rate), the laptop's, relayed, 2.8 (4.7 items, against 300 it could run), and the
+workstation ran 27975 of the items, its own in its store. On such links the job is its links', as
+below; and a batch is sized by its copy's step rate alone, so a copy on a slow link holds items the
+others could run.
+
+Four things held it under 90% before they were changed, each on one kind of machine. On an Apple
+GPU, a step begun after a pause of a fraction of a millisecond runs at a lower clock, so a copy
+reads its next items and sends its results on threads of its own while it steps. On Apple's
+systems a thread spawned at the default quality of service may run on the efficiency cores, so a
+runner's thread runs at user-initiated service. On a link whose counts come back in 60 to 290
+ms, an outbox of 16 tensors held a copy of 250 items a second to about 160, so it holds 128. And a store
+on a spinning disk whose items are not all in the page cache reads one in 4 to 15 ms, against a
+step of 8.5 on the workstation's card, so a copy reads four items ahead.
 
 **What it may meet there.** Each member that runs a copy fetches from the coordinator the
 checkpoint first, then only the items its copy is given, while it runs the batch before. A copy
