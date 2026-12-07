@@ -713,12 +713,24 @@ fn a_member_does_not_start_with_a_give_back_time_it_cannot_wait() {
     }
 }
 
-/// The coordinator's ledger, read from its file, every line whole.
+/// The coordinator's ledger, read from its file, every line whole. A read may land while the
+/// coordinator writes a line, between its bytes and its newline, as the tests that poll the
+/// ledger read it: a last line cut short is read again until it is whole, and the test fails
+/// only if it is still cut short after 2 s, as a line the coordinator left so would be.
 fn read_ledger(pool: &Pool) -> (Ledger, String) {
-    let text = std::fs::read_to_string(pool.dir.join("ledger.jsonl")).unwrap();
-    let read = Ledger::from_lines(&text).unwrap();
-    assert_eq!(read.dropped, None, "{text}");
-    (read.ledger, text)
+    let limit = Instant::now() + Duration::from_secs(2);
+    loop {
+        let text = std::fs::read_to_string(pool.dir.join("ledger.jsonl")).unwrap();
+        let read = Ledger::from_lines(&text).unwrap();
+        if read.dropped.is_none() {
+            return (read.ledger, text);
+        }
+        assert!(
+            Instant::now() < limit,
+            "a last line cut short for 2 s: {text}"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Waits until the coordinator's ledger holds `entries` entries, and returns it.
@@ -5447,11 +5459,11 @@ fn send_split(sending: &mut Sending, (from, to): (&str, &str), item: u64, bytes:
 }
 
 /// Sends on a channel what the part `from` made for `to` at `item`, as [`send_split`] does, the
-/// channel's tensors sent in the order of their items from item 0, once fewer than 16 of those
-/// before it are uncounted: fewer than an outbox holds, 128, past which a receiver refuses the
-/// channel. It
-/// waits for counts in what the other end says on the channel, the last heard in `counted`, within
-/// 20 s; the test fails if none comes.
+/// channel's tensors sent in the order of their items from item 0, each once fewer than 16 of
+/// those before it are uncounted. It keeps to 16, not to the 128 an outbox holds and a receiver
+/// refuses a channel past, so that the tests that use it hold little ahead. It waits for counts
+/// in what the other end says on the channel, the last heard in `counted`, within 20 s; the test
+/// fails if none comes.
 fn send_as_outbox(
     (sending, words, counted): (&mut Sending, &mpsc::Receiver<serde_json::Value>, &mut u64),
     (from, to): (&str, &str),
