@@ -142,8 +142,28 @@ pub struct Files {
 impl Files {
     /// For the test `test` of the binary `binary`.
     pub fn new(binary: &str, test: &str) -> Files {
-        let dir =
-            std::env::temp_dir().join(format!("mag-mar-{binary}-{test}-{}", std::process::id()));
+        Files::under(&std::env::temp_dir(), binary, test)
+    }
+
+    /// For the test `test` of the binary `binary`, in memory where the system keeps a directory
+    /// there (`/dev/shm`) and lets this process write in it, and otherwise as [`Files::new`]: for
+    /// a test that holds the pool to a time. The coordinator writes each ledger line, and syncs
+    /// it, before it goes on, and a sync on a busy disk took up to 2.6 s on the machine CI runs
+    /// on, in which the coordinator answered nothing: the test failed its time though the pool did
+    /// what it should.
+    pub fn in_memory(binary: &str, test: &str) -> Files {
+        let shm = Path::new("/dev/shm");
+        let dir = shm.join(format!("mag-mar-{binary}-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Made alone, not with its parents: where there is no `/dev/shm`, none is made.
+        match std::fs::create_dir(&dir) {
+            Ok(()) => Files::under(shm, binary, test),
+            Err(_) => Files::new(binary, test),
+        }
+    }
+
+    fn under(base: &Path, binary: &str, test: &str) -> Files {
+        let dir = base.join(format!("mag-mar-{binary}-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Files {

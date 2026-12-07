@@ -288,7 +288,7 @@ mod test {
     }
 
     pub fn copies_at_different_speeds_share_the_items_each_result_counted_once() {
-        let files = Files::new("copies", "speeds");
+        let files = Files::in_memory("copies", "speeds");
         // The laptop's copy three times as fast as the workstation's.
         let (slow_ms, fast_ms, n) = (120, 40, 60);
         let (mut workstation, mut laptop, start) = two_copies(&files, slow_ms, fast_ms);
@@ -349,7 +349,7 @@ mod test {
     }
 
     pub fn an_idle_copy_takes_over_what_a_slower_copy_holds_at_the_end() {
-        let files = Files::new("copies", "end");
+        let files = Files::in_memory("copies", "end");
         // The workstation's copy holds two items from its start, each 1.5 s of steps; the
         // laptop's runs the rest at 20 ms a step, and then those two.
         let (slow_ms, fast_ms, n) = (1500, 20, 40);
