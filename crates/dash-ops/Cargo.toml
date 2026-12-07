@@ -38,11 +38,13 @@ cubecl = ["dep:burn-cubecl", "dep:cubecl"]
 # runs, and the comparisons elsewhere in this workspace are made without it.
 fusion = ["burn/fusion"]
 # Burn's autotune: each kernel chosen by timing the candidates on the device the first time a
-# shape runs, again in every new process (the tuning cache does not persist). Off by default for
-# the reason fusion is: it changes which kernels, and so which low bits, every Burn crate in the
-# same build runs. Matmul-heavy work wants it: on an RTX 5070 Ti, Burn's bf16
-# [6144x3584]x[3584x1024] runs at 6 TFLOPS without it and 75 with it.
-autotune = ["burn/autotune"]
+# shape runs. Off by default for the reason fusion is: it changes which kernels, and so which low
+# bits, every Burn crate in the same build runs. Matmul-heavy work wants it: on an RTX 5070 Ti,
+# Burn's bf16 [6144x3584]x[3584x1024] runs at 6 TFLOPS without it and 75 with it.
+# With CubeCL's persistence, which the workspace's entries leave off, so that a later process
+# reads the choices back from the environment's file instead of tuning again: runs that read one
+# file run the same kernels and repeat bit for bit (dash-mag's README, "Autotune on CUDA").
+autotune = ["burn/autotune", "burn/persistence"]
 
 [dependencies]
 burn = { workspace = true, features = ["autodiff", "extension"] }

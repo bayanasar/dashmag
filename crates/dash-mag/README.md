@@ -47,6 +47,39 @@ for 0.11.4. Checked on 2026-11-21 with an application that depends on dash-mag a
 `cuda`: from the lock file Cargo first wrote, this gives every CubeCL crate the version this workspace
 locks, and the application builds and runs a matmul on an RTX 5070 Ti both ways.
 
+## Autotune on CUDA
+
+`--features cuda,autotune`. Burn's autotune picks each kernel by timing its candidates on the device
+the first time a shape runs. A training step of MobileNetV3-Small at batch 128 takes about a third
+of the time it takes without it (`PROGRESS.md`). Which kernel wins depends on timing, so two
+processes that tune can run different kernels and end on different low bits.
+
+`autotune` also turns on CubeCL's persistence, so what one process tuned the next reads back from a
+file instead of tuning again. The file is the environment's, `<name>.db`, beside its `-wal` and
+`-tshm` files, named by `CUBECL_ENVIRONMENT` (`default` without it). It lives in
+`target/environment/` of the outermost Cargo workspace above the working directory, or, outside any
+workspace, in the user's cache directory (`~/.cache/cubecl/` on Linux).
+
+To train so that every run repeats bit for bit:
+
+```sh
+export CUBECL_CUDA_TF32=0 CUBECL_ENVIRONMENT=mytraining
+# Once: tune every shape the training runs, and keep what it chose.
+<the training, a few steps>
+cp ~/.cache/cubecl/mytraining.db* kept/
+# Every run: start from the kept copy, and from nothing else of the environment's.
+rm -f ~/.cache/cubecl/mytraining.db* && cp kept/mytraining.db* ~/.cache/cubecl/ && <the training>
+```
+
+Runs that start from one kept copy run the same kernels. On an RTX 5070 Ti three such runs of
+`examples/train_step_bench.rs` in dash-models ended on the same parameters as the run that tuned,
+and left the file as it was (2026-12-07).
+
+A shape the file does not hold is tuned when it first runs and added to the file: that run is not
+fixed by the copy, and neither are runs from the file it leaves. The entries are kept per device, and
+each is checked against a checksum of its candidates when first used, so another device, or another
+version of CubeCL whose candidates differ, tunes again rather than read an entry made for others.
+
 ## On ROCm
 
 `--features rocm`, built against ROCm 6.2 to 7.2 (found through `ROCM_PATH` or `HIP_PATH`). Under WSL2 the

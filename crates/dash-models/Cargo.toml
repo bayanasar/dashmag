@@ -32,3 +32,6 @@ dash-tract = { workspace = true }
 
 [[example]]
 name = "frame_bench"
+
+[[example]]
+name = "train_step_bench"

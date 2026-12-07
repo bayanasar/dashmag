@@ -63,9 +63,11 @@ on Burn. See the repository for the full picture.
 
 `fusion` and `autotune` are off by default. They change which kernels every Burn crate in the
 same build runs, and with `autotune` which kernel runs depends on timing: a process tunes each
-new shape when it first meets it (the results do not persist), and threads that ask for a shape
-while it is being tuned run an untuned candidate meanwhile. Results then differ in their last
-bits from run to run, and between two passes of one computation in one process.
+new shape when it first meets it, and threads that ask for a shape while it is being tuned run an
+untuned candidate meanwhile. Results then differ in their last bits from run to run, and between
+two passes of one computation in one process. `autotune` brings CubeCL's persistence with it, so
+a process reads back what an earlier one tuned, and runs that start from one kept file of
+choices run the same kernels (dash-mag's README, "Autotune on CUDA").
 Before its first tuning, autotune measures the device's memory bandwidth with two 512 MiB
 buffers of its own, returned to the driver afterwards; a process that has filled the card by
 then leaves it no room.
