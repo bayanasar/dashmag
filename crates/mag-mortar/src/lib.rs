@@ -34,8 +34,14 @@
 //! 3. **Predict** each remaining candidate's score: the sum over jobs of their priority times
 //!    their rate, each rate divided by the job's best rate alone on the pool as it now is. A
 //!    job's priority is its graph's, held to its stamp's ceiling. A waiting job's priority is
-//!    that times `1 + waited / AGING_SECONDS`: 2 at 60 s, 3 at 120 s, so that no job starves,
-//!    whatever its ceiling. Once placed, its waiting time starts again from 0.
+//!    that times `1 + waited / AGING_SECONDS`: 2 at 60 s, 3 at 120 s. Once placed, its waiting
+//!    time starts again from 0. So of two jobs that want the same devices, of priorities p and
+//!    q that have waited w and v seconds, the first goes first exactly when `p × (60 + w) > q ×
+//!    (60 + v)` (J14): a job passes one of twice its priority that has just arrived once it has
+//!    waited 60 s. Aging only orders the jobs that wait when devices come free: nothing takes a
+//!    device from a running job for one that waits, so a job waiting on devices a running job
+//!    holds waits for that job's run, however long, and starts in the run of the loop on its end.
+//!    Nor does a lower job's lead grow as both wait: the higher's grows q / p times as fast.
 //!
 //!    A running job a candidate moves is scored at its rate over what it has left: `items_left
 //!    / (stop + items_left / rate)`, its rate under the candidate. A move is a new arrangement,

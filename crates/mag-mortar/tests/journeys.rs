@@ -281,6 +281,69 @@ fn j14_a_waiting_job_s_priority_grows_until_it_passes_a_newer_higher_one() {
     ));
 }
 
+/// Which of two jobs that want the same devices is placed when they come free at `free`: `low`,
+/// of priority 1, waiting since 0, or `high`, of priority 2, since 300 s. `low` goes first exactly
+/// when `1 × (60 + free) > 2 × (60 + free − 300)`: while `free` is below 540 s.
+fn which_goes_first(free: f64) -> &'static str {
+    let mut pool = three_cards();
+    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+        .unwrap();
+    pool.submit(wants_everything("low", 1), Stamp::default(), 0.0)
+        .unwrap();
+    pool.submit(wants_everything("high", 2), Stamp::default(), 300.0)
+        .unwrap();
+    pool.end("blocker", free).unwrap();
+    let placed = |job: &str| !matches!(pool.arrangement(job).unwrap().places[0], Place::Waiting);
+    match (placed("low"), placed("high")) {
+        (true, false) => "low",
+        (false, true) => "high",
+        other => panic!("both or neither placed at {free} s: {other:?}"),
+    }
+}
+
+#[test]
+fn j14_a_lower_job_goes_first_exactly_while_its_aged_priority_is_the_greater() {
+    // Waiting jobs are ranked by `priority × (1 + waited / AGING_SECONDS)`: of two, the one of
+    // priority p that has waited w goes before the one of priority q that has waited v exactly
+    // when p × (60 + w) > q × (60 + v). Both waits grow alike, and the higher's ranking grows
+    // q / p times as fast: a lower job that leads a higher one loses the lead if they both wait
+    // on. So aging bounds no wait by itself; it orders the jobs that wait when devices come free.
+    assert_eq!(mag_mortar::AGING_SECONDS, 60.0);
+    // Freed when the newer higher job has just come, `low`'s 300 s more pass it: 360 > 120.
+    assert_eq!(which_goes_first(300.0), "low");
+    // Either side of 540 s, where 60 + 540 = 2 × (60 + 240).
+    assert_eq!(which_goes_first(539.0), "low");
+    assert_eq!(which_goes_first(541.0), "high");
+}
+
+#[test]
+fn j14_aging_takes_no_device_from_a_running_job() {
+    // `high` runs on every device. However long `low` waits, aging only orders the jobs that
+    // wait: nothing preempts a running job, so `low`'s wait is bounded by `high`'s run, not by
+    // aging. Once `high` ends, `low` starts in the same run of the loop.
+    let mut pool = three_cards();
+    pool.submit(wants_everything("high", 2), Stamp::default(), 0.0)
+        .unwrap();
+    pool.submit(wants_everything("low", 1), Stamp::default(), 1.0)
+        .unwrap();
+    let held = pool.arrangement("high").unwrap().clone();
+    assert!(matches!(held.places[0], Place::Copies(_)));
+    // A million seconds on, the loop runs again on an arrival that can be placed nowhere.
+    let mut nowhere = wants_everything("nowhere", 1);
+    nowhere.parts[0].pin = Some(Pin::Member("absent".into()));
+    pool.submit(nowhere, Stamp::default(), 1e6).unwrap();
+    assert_eq!(pool.arrangement("high"), Some(&held));
+    assert!(matches!(
+        pool.arrangement("low").unwrap().places[0],
+        Place::Waiting
+    ));
+    pool.end("high", 1e6 + 1.0).unwrap();
+    assert!(matches!(
+        pool.arrangement("low").unwrap().places[0],
+        Place::Copies(_)
+    ));
+}
+
 /// A card of the owner's, slower, and a rented one, faster, on a member trusted only at outside.
 fn house_and_rented() -> Pool {
     Pool::new(
