@@ -26,19 +26,17 @@ if [ "${1:-}" != --step ]; then
     exec srun --ntasks=1 "$0" --step "$member"
 fi
 
-# The step: the program runs as a child, so that the step can say when it was told to stop and
-# how the program ended. Slurm sends SIGTERM to every process of the step, the program among them.
+# The step: each line the program says is written with the time it was said, so that its notice
+# and its end can be timed, and its own status is the step's. Slurm sends SIGTERM to every process
+# of the step: the program takes it as its notice, and the shell and the loop that times its lines
+# ignore it, so that they last as long as the program does.
 member=$2
-MAG_START="$dir/$member.json" mag-mar &
-program=$!
-trap 'echo "$(now) $member: SIGTERM"' TERM
-code=0
-wait "$program" || code=$?
-# A wait the trap cut short returns past 128; waiting again gives the program's own status, which
-# the shell keeps once the program has ended.
-if [ "$code" -gt 128 ]; then
-    code=0
-    wait "$program" || code=$?
-fi
+trap '' TERM
+set +e
+MAG_START="$dir/$member.json" mag-mar 2>&1 | while IFS= read -r line; do
+    printf '%s %s\n' "$(now)" "$line"
+done
+code=${PIPESTATUS[0]}
+set -e
 echo "$(now) $member: mag-mar exited $code"
 exit "$code"

@@ -33,11 +33,14 @@ cleanup
 say "building mag-slurm"
 docker build -q -f "$here/Dockerfile" -t mag-slurm . >/dev/null
 "${compose[@]}" up -d --quiet-pull 2>/dev/null
+# Up once the controller answers and every node is idle.
 for _ in $(seq 60); do
-    as_pool sinfo -h -o '%T' 2>/dev/null | grep -qvx idle || break
+    states=$(as_pool sinfo -h -o '%T' 2>/dev/null || true)
+    [ -n "$states" ] && ! grep -qvx idle <<<"$states" && break
     sleep 1
 done
 as_pool sinfo
+[ -n "$states" ] && ! grep -qvx idle <<<"$states"
 
 say "the pool's authority, its description, the graphs and the items, in $dir"
 as_pool mkdir -p "$dir/logs"
@@ -55,12 +58,14 @@ door() {
     as_pool srun --jobid="$coordinator" --overlap --quiet \
         env MAG_START="$dir/coordinator.json" mag-mar door "$@"
 }
+# The coordinator and the three members, each member's device offered.
 for _ in $(seq 120); do
     said=$(door status 2>&1 >/dev/null || true)
-    case $said in *'3 members, 3 devices'*) break ;; esac
+    case $said in *'4 members, 3 devices'*) break ;; esac
     sleep 1
 done
 echo "$said" | head -1
+case $said in *'4 members, 3 devices'*) ;; *) exit 1 ;; esac
 as_pool squeue -o '%.12i %.12P %.12j %.8T %N'
 
 # Submits the job tally-JOB with its items. A job the pool has no device for now waits (exit 3).

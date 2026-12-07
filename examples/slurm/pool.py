@@ -213,15 +213,15 @@ def check(dir, items, member):
     entries = [json.loads(l) for l in lines[1:]]
     counted = Counter()
     steps = defaultdict(Counter)
-    done, gone, after = [], None, defaultdict(Counter)
+    done, gone, before, after = [], None, defaultdict(Counter), defaultdict(Counter)
     for n, e in enumerate(entries):
         ((kind, change),) = e["change"].items()
         if kind == "result":
             counted[(change["job"], change["part"], change["item"])] += 1
         elif kind == "step":
             steps[(change["job"], change["part"])][change["member"]] += 1
-            if gone is not None:
-                after[(change["job"], change["part"])][change["member"]] += 1
+            when = before if gone is None else after
+            when[(change["job"], change["part"])][change["member"]] += 1
         elif kind == "done":
             done.append(change["job"])
         elif kind == "leave" and change["device"]["member"] == member and gone is None:
@@ -242,10 +242,12 @@ def check(dir, items, member):
         assert ran >= items
     assert sorted(done) == sorted(jobs), f"done: {done}"
     assert gone is not None, f"{member}'s leave is not in the ledger"
-    assert any(member in by for by in steps.values()), f"{member} ran no step before it left"
+    ran = [part for part, by in before.items() if member in by]
+    assert ran, f"{member} ran no step before it left"
     print(f"ledger: both jobs done; {member} ran steps, then left")
-    held = [part for part, by in after.items() if part in steps and member in steps[part]]
-    assert held, f"no part {member} ran went on after it left"
+    # Its parts went on on other members: the ones it ran before it left, run after by another.
+    went_on = [p for p in ran if any(m != member for m in after.get(p, {}))]
+    assert went_on, f"no part {member} ran went on on another member after it left"
     for (job, part), by in sorted(after.items()):
         print(
             f"ledger: after it left, {job} {part} ran on "
@@ -254,13 +256,14 @@ def check(dir, items, member):
 
 
 def gave(dir, log, member):
-    """From the lease's log: the first SIGTERM its member was sent, and its program's end after it,
-    with status 0, within the member's give_back_seconds; and its leave in the ledger."""
+    """From the lease's log: the first notice its member had, SIGTERM from Slurm, and its program's
+    end after it, with status 0, within the member's give_back_seconds; and its leave in the
+    ledger."""
     from datetime import datetime
 
     at = lambda line: datetime.strptime(line.split()[0], "%Y-%m-%dT%H:%M:%S.%fZ")
     lines = open(log).read().splitlines()
-    told = next(n for n, l in enumerate(lines) if l.endswith(f"{member}: SIGTERM"))
+    told = next(n for n, l in enumerate(lines) if f"mag-mar {member}: has its notice" in l)
     ended = next(l for l in lines[told:] if f"{member}: mag-mar exited" in l)
     took = (at(ended) - at(lines[told])).total_seconds()
     allowed = MEMBERS[member]

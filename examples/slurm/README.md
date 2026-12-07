@@ -66,8 +66,8 @@ minutes, two of them waiting for the preempted lease to start again.
 5. **The checks.**
    - Each result is checked bit for bit against the sum worked out in `pool.py`.
    - The ledger holds one result for each part and item.
-   - The member's leave is in the ledger, and its lease's log has the seconds from SIGTERM to the
-     program's end.
+   - The member's leave is in the ledger. Its lease's log has each line its program said, with
+     the time, from its notice to its end, and that end's status.
 6. **The lease comes back.** Slurm queued it again. Once the urgent job ends, and once the
    BeginTime Slurm gives a job it queues again has passed, the lease starts again. It issues its
    member a new certificate and joins again.
@@ -90,12 +90,12 @@ a tenth of a CPU (so that a part is still running when its lease is preempted):
 
 - **The placement.** `tally-a` was placed with `split` on member-3 and `sum` on member-2.
   `tally-b`, submitted while it ran, was placed with both parts on member-1.
-- **The preemption.** member-2's lease was preempted with 466 of `tally-a`'s 3000 results in.
-  - Slurm sent its step SIGTERM 1.3 s after the urgent job was submitted.
-  - Its program exited 0 0.40 s after that, its leave in the ledger.
-  - The other 2231 of `tally-a`'s `sum` steps ran on member-3.
+- **The preemption.** member-2's lease was preempted with 356 of `tally-a`'s 3000 results in.
+  - Its program had its notice, SIGTERM from Slurm, 0.7 s after the urgent job was submitted.
+  - It exited 0 0.06 s after its notice, its leave in the ledger.
+  - The other 2538 of `tally-a`'s `sum` steps ran on member-3.
 - **The results.** 6000 results, each the sum worked out here bit for bit, and each in the ledger
-  once. 11 of `split`'s steps ran a second time.
+  once. One of `split`'s steps ran a second time.
 - **The lease came back.** Queued again, it started again 147 s after its program exited, and
   joined again with a new certificate.
 
