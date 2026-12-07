@@ -570,6 +570,14 @@ then steps over the items given in turn until 60 seconds have passed, each step 
 the image made a tensor on the device and the logits brought back, as in the job. It prints the
 items a second, and the median step. Copy those 32 items to the other two machines for it.
 
+**What each result is held to.** On each machine, the unit alone again, each item once:
+
+    machine-list-infer reference resnet18-f37072fd.pth DIR/reference DIR/items/*.safetensors
+
+writes the unit's output for each item given, `DIR/reference/resnet18-I.safetensors` in the
+order given, as `door result` names a result. A result of the pool is held to the reference of the
+machine whose member made it, as the ledger's `result` entry names it: bit for bit, as M-1 asks.
+
 **The pool.** The start files are those of the three machines above (`three-machines.py write DIR
 2000 ADDRESS`; its `mlp` is not used here): the pool offers each card at 1 GiB, room for one copy
 of the 512 MiB part. Start `machine-list-infer` in place of `mag-mar` in each member's directory,

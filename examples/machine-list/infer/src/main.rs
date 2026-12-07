@@ -8,6 +8,10 @@
 //!     machine-list-infer graph WEIGHT ITEM [JOB] the job's graph, on standard output
 //!     machine-list-infer standalone WEIGHT ITEM... [--device N] [--seconds S]
 //!                                                the unit alone on one device: items a second
+//!     machine-list-infer reference WEIGHT OUT ITEM... [--device N]
+//!                                                the unit alone on one device: its output for
+//!                                                each item, `OUT/resnet18-I.safetensors` in the
+//!                                                order given, as `door result` names a result
 //!     machine-list-infer throughput LEDGER JOB [MEMBER=RATE]...
 //!                                                the job's items a second, from the ledger, and
 //!                                                against the sum of its members' standalone rates
@@ -22,6 +26,7 @@ const USAGE: &str = "usage: machine-list-infer, with MAG_START naming the member
        machine-list-infer items OUT [IMAGE.jpg...]
        machine-list-infer graph WEIGHT ITEM [JOB]
        machine-list-infer standalone WEIGHT ITEM... [--device N] [--seconds S]
+       machine-list-infer reference WEIGHT OUT ITEM... [--device N]
        machine-list-infer throughput LEDGER JOB [MEMBER=RATE]...";
 
 const NO_BACKEND: &str = "machine-list-infer: built without a backend, so it runs no unit over \
@@ -33,6 +38,7 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "items" => items(rest),
         Some((first, rest)) if first == "graph" => write_graph(rest),
         Some((first, rest)) if first == "standalone" => run_standalone(rest),
+        Some((first, rest)) if first == "reference" => write_reference(rest),
         Some((first, rest)) if first == "throughput" => read_throughput(rest),
         Some((first, _)) if first == "door" => return mag_mar::program(units()),
         _ if !BACKEND => {
@@ -211,6 +217,56 @@ fn read_throughput(args: &[String]) -> Result<(), String> {
         "{job}: {:.3} items/s against the sum of the standalone rates, {sum:.3}: {:.1}%",
         run.rate(),
         100.0 * run.rate() / sum
+    );
+    Ok(())
+}
+
+/// `reference WEIGHT OUT ITEM... [--device N]`: the unit's output for each item, run alone.
+fn write_reference(args: &[String]) -> Result<(), String> {
+    if !BACKEND {
+        return Err(NO_BACKEND.trim_start_matches("machine-list-infer: ").into());
+    }
+    let mut device = 0usize;
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--device" => {
+                device = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .ok_or("`--device` takes an index")?;
+            }
+            _ => files.push(arg.into()),
+        }
+    }
+    let [weight, out, items @ ..] = files.as_slice() else {
+        return usage();
+    };
+    if items.is_empty() {
+        return usage();
+    }
+    let items = items
+        .iter()
+        .map(|p| item::read(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let outputs = standalone::outputs(weight, &items, device)?;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    for (i, t) in outputs.iter().enumerate() {
+        let path = out.join(format!("{}-{i}.safetensors", machine_list_infer::UNIT));
+        let shape: Vec<usize> = t.shape.iter().map(|&n| n as usize).collect();
+        let view = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, shape, &t.bytes)
+            .map_err(|e| format!("output {i}: {e}"))?;
+        let bytes = safetensors::serialize([(machine_list_infer::UNIT, view)], None)
+            .map_err(|e| format!("output {i}: {e}"))?;
+        std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    println!(
+        "reference: {} outputs of {} on {} in {}",
+        outputs.len(),
+        machine_list_infer::UNIT,
+        dash_mag::describe(),
+        out.display()
     );
     Ok(())
 }

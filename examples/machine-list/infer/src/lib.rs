@@ -265,6 +265,49 @@ pub mod standalone {
         }
     }
 
+    /// `resnet18` made with the weight at `weight` on the device `device` of the build's backend,
+    /// chosen as a member chooses it, through the registry a member makes its units from.
+    fn make(weight: &Path, device: usize) -> Result<Box<dyn Unit>, String> {
+        dash_mag::use_device(device).map_err(|e| e.0)?;
+        Tensor::from_bytes(&[0; 4], &[1], DType::F32).map_err(|e| e.0)?;
+        let bytes = std::fs::read(weight).map_err(|e| format!("{}: {e}", weight.display()))?;
+        let blob = blob(&bytes);
+        drop(bytes);
+        let name = mag_by::Unit {
+            name: UNIT.into(),
+            version: VERSION,
+        };
+        let weights = [Weight {
+            blob: &blob,
+            path: weight,
+        }];
+        units().make(&name, &weights).map_err(|e| e.to_string())
+    }
+
+    /// What `resnet18` gives each of `items` run alone, one step each in turn, on the device
+    /// `device`, made as [`run`] makes it: the reference a pool's results on that device are
+    /// held to, bit for bit.
+    pub fn outputs(
+        weight: &Path,
+        items: &[HostTensor],
+        device: usize,
+    ) -> Result<Vec<HostTensor>, String> {
+        let mut unit = make(weight, device)?;
+        items
+            .iter()
+            .map(|item| {
+                let out = unit
+                    .step(&[Value::Host(item.clone())])
+                    .map_err(|e| e.to_string())?;
+                match <[Value; 1]>::try_from(out) {
+                    Ok([Value::Host(t)]) => Ok(t),
+                    Ok(_) => Err("an output not in host memory".into()),
+                    Err(out) => Err(format!("{} outputs, not one", out.len())),
+                }
+            })
+            .collect()
+    }
+
     /// Runs `resnet18` with the weight at `weight` on the device `device` of the build's backend,
     /// chosen as a member chooses it, over `items` in turn, again and again: `warm` steps untimed,
     /// then steps until `seconds` have passed and every item has run once timed. Each step is the
@@ -279,20 +322,7 @@ pub mod standalone {
         if items.is_empty() {
             return Err("no items to run".into());
         }
-        dash_mag::use_device(device).map_err(|e| e.0)?;
-        Tensor::from_bytes(&[0; 4], &[1], DType::F32).map_err(|e| e.0)?;
-        let bytes = std::fs::read(weight).map_err(|e| format!("{}: {e}", weight.display()))?;
-        let blob = blob(&bytes);
-        drop(bytes);
-        let name = mag_by::Unit {
-            name: UNIT.into(),
-            version: VERSION,
-        };
-        let weights = [Weight {
-            blob: &blob,
-            path: weight,
-        }];
-        let mut unit = units().make(&name, &weights).map_err(|e| e.to_string())?;
+        let mut unit = make(weight, device)?;
         let inputs: Vec<Value> = items.iter().cloned().map(Value::Host).collect();
         let mut step = |i: usize| -> Result<f64, String> {
             let began = Instant::now();
