@@ -3,7 +3,9 @@
 //!
 //! Runs the `dash` binary on the five-head fixture (`fixtures/mh5.onnx`, random weights,
 //! the attribute model's head widths 3, 3, 3, 2, 2) through tract. Its top-1 indices on
-//! the fixture input are 0, 2, 2, 1, 1 (`mh5_reference.json`).
+//! the fixture input are 0, 2, 2, 1, 1 (`mh5_reference.json`). The fixture is not kept in the
+//! repository: the tests that run the model are ignored, and run with `--ignored` once
+//! `tools/export_multihead.py` has written it (at `DASH_FIXTURES`, by default `fixtures/`).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -70,6 +72,7 @@ fn with_meta(when_class: &str, tag: &str) -> (String, Vec<u8>) {
 }
 
 #[test]
+#[ignore = "needs fixtures/mh5.onnx, which tools/export_multihead.py writes"]
 fn outputs_are_named_and_the_undefined_one_is_not_answered() {
     let (_, plain) = dash(
         &[
@@ -139,6 +142,7 @@ fn outputs_are_named_and_the_undefined_one_is_not_answered() {
 }
 
 #[test]
+#[ignore = "needs fixtures/mh5.onnx, which tools/export_multihead.py writes"]
 fn a_flag_that_contradicts_the_recorded_preprocessing_is_warned_about() {
     let meta = tmp("pre.json");
     let text = description("night").replace(
@@ -217,6 +221,7 @@ fn values_description(when_class: &str) -> String {
 }
 
 #[test]
+#[ignore = "needs fixtures/mh5.onnx, which tools/export_multihead.py writes"]
 fn a_head_of_values_prints_its_values_with_their_names_and_units() {
     let meta = tmp("values.json");
     fs::write(&meta, values_description("night")).unwrap();
@@ -276,6 +281,7 @@ fn a_head_of_values_prints_its_values_with_their_names_and_units() {
 /// image's luma three times, normalised by the recorded mean and std.
 #[cfg(feature = "image")]
 #[test]
+#[ignore = "needs fixtures/mh5.onnx, which tools/export_multihead.py writes"]
 fn a_gray_image_is_fed_as_the_description_says() {
     let dir = fixtures_dir();
     let (mean, std) = ([0.5f32, 0.4, 0.3], [0.2f32, 0.25, 0.3]);

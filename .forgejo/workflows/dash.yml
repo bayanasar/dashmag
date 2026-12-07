@@ -1,0 +1,98 @@
+name: dash
+
+# The dash crates' own tests, lints and docs, on Flex, the CPU: what a Sealed result in PROGRESS
+# rests on, run on every PR and every push to main. `mag-by.yml` builds dash-mag and dash-models
+# as mag's dependencies and runs none of their tests; this runs them, one crate at a time, each
+# with its default features, which pick Flex where a crate needs a backend.
+#
+# Left out of the tests, each for its reason:
+# - dash-mlx: it builds on macOS alone, against MLX; its tests are run there by hand.
+# Tests that need a checkpoint, a record, a fixture not kept in the repository, or a GPU are
+# ignored in their crates, each with what it needs, and do not run here.
+#
+# The lints are the workspace's, as they are run locally: clippy on every target of every crate
+# but dash-mlx, rustfmt, and rustdoc with its warnings as errors. The comment width is checked in
+# `commit-identity.yml`, over every tracked file.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  tests:
+    runs-on: linux-docker
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustc --version
+
+      - name: dash-contract
+        run: cargo test --locked -p dash-contract
+      - name: dash-conformance
+        run: cargo test --locked -p dash-conformance
+      - name: dash-core
+        run: cargo test --locked -p dash-core
+      - name: dash-image
+        run: cargo test --locked -p dash-image
+      - name: dash-ops, on Flex
+        run: cargo test --locked -p dash-ops
+      - name: dash-mag, on Flex
+        run: cargo test --locked -p dash-mag
+      - name: dash-models, on Flex
+        run: cargo test --locked -p dash-models
+      - name: dash-burn, on Flex
+        run: cargo test --locked -p dash-burn
+      - name: dash-tract
+        run: cargo test --locked -p dash-tract
+      - name: dash-cli
+        run: cargo test --locked -p dash-cli
+      - name: dash-tensorrt
+        run: cargo test --locked -p dash-tensorrt
+      - name: dash-edgetpu
+        run: cargo test --locked -p dash-edgetpu
+      - name: dash-iree
+        run: cargo test --locked -p dash-iree
+
+  lints:
+    runs-on: linux-docker
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup component add clippy rustfmt
+          rustc --version
+
+      - name: rustfmt
+        run: cargo fmt --all --check
+
+      - name: clippy, every target of every crate but dash-mlx
+        run: cargo clippy --locked --workspace --exclude dash-mlx --all-targets -- -D warnings
+
+      - name: rustdoc, its warnings as errors
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --workspace --exclude dash-mlx

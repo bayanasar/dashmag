@@ -341,9 +341,9 @@ pub fn join_changes(pool: &Description, member: &Member, offers: &[Offer]) -> Ve
 }
 
 /// Where what `member` said it runs at its join, `said`, differs from what the ledger places on
-/// it, `placed` ([`Keeper::placed_runs`]): a `Change::Differs` naming, for each job that differs,
-/// the ledger's side and the member's, each if it has one; `None` if nothing differs. A job
-/// differs where the two sides are not the same submission, arrangement and parts.
+/// it, `placed` (the coordinator's `Keeper::placed_runs`): a `Change::Differs` naming, for each
+/// job that differs, the ledger's side and the member's, each if it has one; `None` if nothing
+/// differs. A job differs where the two sides are not the same submission, arrangement and parts.
 pub fn differs(member: &str, placed: &[Runs], said: &[Runs]) -> Option<Change> {
     let find = |runs: &[Runs], job: &str| runs.iter().find(|r| r.job == job).cloned();
     let mut jobs: Vec<&str> = placed.iter().chain(said).map(|r| r.job.as_str()).collect();
