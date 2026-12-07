@@ -17,31 +17,33 @@ every job a part of which is no longer eligible where it is off its devices, to 
 in the same run: a part never stays where it may no longer be.
 
 A device that joins may also take a running job (J6). On a join, and only then, each running job
-whose end the pool knows (its submission handed in its items) may move one or more of its parts
-onto the device that joined, its other parts where they are, or add a copy of a replicable part
-there. A move begins every runner of the job again, so a candidate that makes one scores the job
-at its rate over what it has left: its items without a result, over the seconds its progress
-stops plus the seconds those items take at its rate there. The seconds stopped are the fetch, to
-the member it moves to, of the weights that member does not hold (at 125 MB a second, proposed,
-an estimate with a band of 100%, since no member states or measures its link yet), and the steps
-already run on the items without a result since the job last moved, as the ledger's steps give
-their seconds; they run again; and the steps in flight, which run again too: for each member that
-runs parts of the job, half a step of the costliest of them there, with a band of the same half.
-The job's rate there counts the edges between its parts that the move changes, each timed on the
-side where it crosses from one member to another: its bytes at that rate and 1 ms (proposed,
-standing in for a link's measured latency, which no member states), an estimate. The rate is the
-model's rate now times the seconds an item now, with the edges that would stop crossing, over the
-model's seconds there, with the edges that would begin to: `rate_now × (1 / rate_now + stops) /
-(1 / modelled + begins)`. With no edge changed it is the model's, and the rate now stays the
-model's, so no other rate changes; a part moved alone off a device that holds the rest pays for
-the edges it adds, and two parts brought onto one member gain the edge they crossed, timed where
-it crossed. So the move is charged once, and for the job alone it wins only
-where the seconds it saves on its items left are more than the seconds it stops: a job near its
-end stays where it is. The record gives both figures with their bands (`mag_by::Moved`); a rate on
-a device the job never ran on is taken from an estimated cost, with a wide band. A job submitted
-with no items has no end the pool knows, as a service has none, and is not moved. A member is
-taken to hold a part's weights once it has run a step of that part, and not once it says it
-dropped them.
+whose end the pool knows (its submission handed in its items) may move one or more of its parts onto
+the device that joined, its other parts where they are, or add a copy of a replicable part there. A
+move begins every runner of the job again, so a candidate that makes one scores the job at its rate
+over what it has left: its items without a result, over the seconds its progress stops plus the
+seconds those items take at its rate there. The seconds stopped are the fetch, to the member it
+moves to, of the weights that member does not hold, at the rate that member said it fetched at when
+it joined (`Member::fetch_bytes_per_second`), or at 125 MB a second, proposed, where it said none;
+an estimate either way, with a band of 100%, since a member's rate is one figure for every link it
+fetches on. The rate each member was priced at is in the record (`Moved::fetch_rates`). The seconds
+stopped are also the steps already run on the items without a result since the job last moved, as
+the ledger's steps give their seconds; they run again; and the steps in flight, which run again too:
+for each member that runs parts of the job, half a step of the costliest of them there, with a band
+of the same half. The job's rate there counts the edges between its parts that the move changes,
+each timed on the side where it crosses from one member to another: its bytes at the slowest rate of
+the members that take its tensors, as a fetch's, and 1 ms (proposed, standing in for a link's
+measured latency, which no member states), an estimate. The rate is the model's rate now times the
+seconds an item now, with the edges that would stop crossing, over the model's seconds there, with
+the edges that would begin to: `rate_now × (1 / rate_now + stops) / (1 / modelled + begins)`. With
+no edge changed it is the model's, and the rate now stays the model's, so no other rate changes; a
+part moved alone off a device that holds the rest pays for the edges it adds, and two parts brought
+onto one member gain the edge they crossed, timed where it crossed. So the move is charged once, and
+for the job alone it wins only where the seconds it saves on its items left are more than the
+seconds it stops: a job near its end stays where it is. The record gives both figures with their
+bands (`mag_by::Moved`); a rate on a device the job never ran on is taken from an estimated cost,
+with a wide band. A job submitted with no items has no end the pool knows, as a service has none,
+and is not moved. A member is taken to hold a part's weights once it has run a step of that part,
+and not once it says it dropped them.
 
 Where a move's gain and stop overlap in their bands, the prediction cannot say that it pays, and
 the move is made on trial (`Moved::trial_seconds`). The trial may take 5% of the job's remaining

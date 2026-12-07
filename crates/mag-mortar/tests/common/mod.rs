@@ -18,6 +18,7 @@ pub fn member(name: &str, trust: Trust) -> Member {
         trust,
         give_back_seconds: 5.0,
         units: None,
+        fetch_bytes_per_second: None,
     }
 }
 

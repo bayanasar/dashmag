@@ -180,12 +180,14 @@ pub fn recorded_member(listed: &[Member], said: &Member) -> Member {
             trust: known.trust.min(said.trust),
             give_back_seconds: known.give_back_seconds.min(said.give_back_seconds),
             units: said.units.clone(),
+            fetch_bytes_per_second: said.fetch_bytes_per_second,
         },
         None => Member {
             name: said.name.clone(),
             trust: Trust::Outside,
             give_back_seconds: said.give_back_seconds,
             units: said.units.clone(),
+            fetch_bytes_per_second: said.fetch_bytes_per_second,
         },
     }
 }
@@ -306,16 +308,20 @@ pub fn check_join(certificate: &str, member: &Member, offers: &[Offer]) -> Resul
 /// `offers`. A `Change::Leave` for each device of the member the pool holds that the join does not
 /// offer, then a `Change::Join` for each device offered that the pool does not hold as offered;
 /// for every device offered, if the member is recorded at a lower trust or a shorter time to give
-/// a device back than the pool holds it at, so that the pool lowers it. Offering none, a
+/// a device back than the pool holds it at, so that the pool lowers it, or carrying other units
+/// or stating another fetch rate, which the later report changes. Offering none, a
 /// `Change::Report` of the member, if the pool does not know it or knows it laxer (ledger version
 /// 3). A member coming back as it was changes nothing, and its devices do not join twice.
 pub fn join_changes(pool: &Description, member: &Member, offers: &[Offer]) -> Vec<Change> {
     let known = pool.members.iter().find(|m| m.name == member.name);
-    // Stricter than the pool holds it, or carrying other units, which a later report changes.
+    // Stricter than the pool holds it, or carrying other units or stating another fetch rate,
+    // which a later report changes.
     let stricter = known.is_none_or(|k| {
         member.trust < k.trust
             || member.give_back_seconds < k.give_back_seconds
             || (member.units.is_some() && member.units != k.units)
+            || (member.fetch_bytes_per_second.is_some()
+                && member.fetch_bytes_per_second != k.fetch_bytes_per_second)
     });
     let held = pool
         .offers
@@ -4443,6 +4449,7 @@ mod tests {
             trust,
             give_back_seconds: 30.0,
             units: None,
+            fetch_bytes_per_second: None,
         };
         let pool = Pool::new(
             vec![member("lab", Trust::Site), member("home", Trust::Owner)],
@@ -5166,6 +5173,7 @@ mod tests {
             trust,
             give_back_seconds,
             units: None,
+            fetch_bytes_per_second: None,
         }
     }
 
@@ -5309,6 +5317,37 @@ mod tests {
         assert_eq!(
             join_changes(&held, &other, &[offer("laptop", 0)]),
             [leave(1)]
+        );
+        // A member coming back stating a fetch rate the pool does not hold it at is written, so
+        // that the pool takes the rate; stating the same one, or none, it is not.
+        let fast = Member {
+            fetch_bytes_per_second: Some(16e6),
+            ..other.clone()
+        };
+        assert_eq!(
+            join_changes(&held, &fast, &[offer("laptop", 0)]),
+            [leave(1), join(&fast, &offer("laptop", 0))]
+        );
+        let holds_fast = Description {
+            members: vec![fast.clone()],
+            ..pool.clone()
+        };
+        assert_eq!(
+            join_changes(&holds_fast, &fast, &[offer("laptop", 0)]),
+            [leave(1)]
+        );
+        assert_eq!(
+            join_changes(&holds_fast, &other, &[offer("laptop", 0)]),
+            [leave(1)]
+        );
+        // The rate a member says is the one recorded, whether the coordinator lists it or not.
+        assert_eq!(
+            recorded_member(&pool.members, &fast).fetch_bytes_per_second,
+            Some(16e6)
+        );
+        assert_eq!(
+            recorded_member(&[], &fast).fetch_bytes_per_second,
+            Some(16e6)
         );
     }
 

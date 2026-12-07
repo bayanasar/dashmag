@@ -121,7 +121,10 @@ stand idle a round trip between two blobs, and keeps what it is given only once 
 one the coordinator said and the bytes hash to the blob's. A blob not given, or failing its
 check, is said, and asked for again after a wait that doubles from 250 ms to 2 s, for as long as
 what is placed on it names the blob. With nothing to fetch, it waits until it is told more: what
-is placed on it, or a batch given to a copy. The holder gives
+is placed on it, or a batch given to a copy. The member times each round of asks from its first
+ask to the last blob it kept, and says the bytes kept over those seconds, across every round, as
+its fetch rate each time it joins (`mag_by::Member::fetch_bytes_per_second`); having fetched
+nothing yet, it says none. The pool prices a move that has it fetch at that rate. The holder gives
 a blob only to the member the coordinator named its reader for that job, announced at the blob's
 `keep` or above, and says why it does not. After each join the coordinator tells the member every
 blob it knows kept above the member's trust (`Control::Drop`), but one a part placed on it reads

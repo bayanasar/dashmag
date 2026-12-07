@@ -19,6 +19,7 @@ fn a_member_and_its_offer() {
         trust: Trust::Site,
         give_back_seconds: 5.0,
         units: None,
+        fetch_bytes_per_second: None,
     };
     let offer = Offer {
         device: device(&m.name, 0),

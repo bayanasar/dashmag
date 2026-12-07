@@ -40,13 +40,15 @@
 //!    A running job a candidate moves is scored at its rate over what it has left: `items_left
 //!    / (stop + items_left / rate)`, its rate under the candidate. A move is a new arrangement,
 //!    so every runner of the job begins again, and its progress stops for the time to fetch to
-//!    the members it moves to the weights they do not hold, at [`FETCH_BYTES_PER_SECOND`]; for
+//!    the members it moves to the weights they do not hold, at the rate each states, or
+//!    [`FETCH_BYTES_PER_SECOND`] where it states none (`Moved::fetch_rates`); for
 //!    the steps already run on its items without a result, which run again: the seconds the
 //!    ledger's steps say they took; and for the steps in flight, which run again too: for each
 //!    member that runs parts of the job, half a step of the costliest of them there, with a band
 //!    of the same half. The rate under the candidate counts the edges between the job's parts
-//!    that change: each edge is timed on the side where it crosses, its bytes at
-//!    [`FETCH_BYTES_PER_SECOND`] and [`CROSSING_SECONDS`], estimates both, and the rate is the
+//!    that change: each edge is timed on the side where it crosses, its bytes at the slowest
+//!    rate of the members that take them, as a fetch's, and [`CROSSING_SECONDS`], estimates
+//!    both, and the rate is the
 //!    model's rate now times the seconds an item now, with the edges that would stop crossing,
 //!    over the model's seconds under the candidate, with the edges that would begin to:
 //!    `rate_now × (1 / rate_now + stops) / (1 / modelled + begins)`. With no edge changed it is
@@ -146,7 +148,7 @@ use std::fmt;
 
 use mag_by::{
     Arrangement, Asks, Backend, Candidate, Change, Cost, Description, DeviceId, DeviceKind, Dtype,
-    Entry, Event, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held, InputItems, Keeps,
+    Entry, Event, FetchRate, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held, InputItems, Keeps,
     LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark, Measured, Member, Move, Moved, Offer, POOL_FORMAT,
     POOL_VERSION, Pin, Place, Record, Refusal, Removal, Stamp, Trial, Trust, Unit, Weighed,
 };
@@ -163,8 +165,9 @@ use mag_by::{
 /// Loop 1 is the loop before parts ran; loop 2 takes off its devices a job the pool may no longer
 /// hold where it runs (`unplace_unsound`), and removes a device for a unit its member does not
 /// carry; loop 3 moves a running job onto a device that joins when the move pays (J6); loop 4
-/// tries a move whose gain and stop overlap in their bands, and goes back if it loses.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.4");
+/// tries a move whose gain and stop overlap in their bands, and goes back if it loses; loop 5
+/// prices a move's fetches and crossings at the rate each member states, and records the rates.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.5");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -175,15 +178,17 @@ pub const AGING_SECONDS: f64 = 60.0;
 /// The band given to an estimated cost, relative: wide, so that it is probed and not trusted.
 pub const ESTIMATE_BAND: f64 = 1.0;
 
-/// The rate a member fetches a weight at, in bytes a second, for the seconds a move stops a job
-/// (proposed: gigabit Ethernet's). No member states or measures its link to the pool yet, so a
-/// fetch's time is an estimate, with [`ESTIMATE_BAND`].
+/// The rate a member fetches a weight at, in bytes a second, for the seconds a move stops a job,
+/// where the member states none ([`mag_by::Member::fetch_bytes_per_second`]): gigabit Ethernet's,
+/// proposed. A fetch's time is an estimate, with [`ESTIMATE_BAND`], at a rate stated too: a
+/// member's rate is one figure for every link it fetches on, and the links measured differ by
+/// more than five times.
 pub const FETCH_BYTES_PER_SECOND: f64 = 125_000_000.0;
 
 /// The seconds an item of a running job spends on an edge between two of its parts that a move
-/// makes cross from one member to another, beside its bytes at [`FETCH_BYTES_PER_SECOND`]
-/// (proposed: 1 ms). It stands in for a link's measured latency, which no member states yet, and
-/// is an estimate, with [`ESTIMATE_BAND`].
+/// makes cross from one member to another, beside its bytes at the rate of the member that takes
+/// them (proposed: 1 ms). It stands in for a link's measured latency, which no member states yet,
+/// and is an estimate, with [`ESTIMATE_BAND`].
 pub const CROSSING_SECONDS: f64 = 0.001;
 
 /// The steps of a part on a device from which their mean is its measured cost: before a move,
@@ -627,9 +632,13 @@ impl Pool {
             Some(known) => {
                 known.trust = known.trust.min(m.trust);
                 known.give_back_seconds = known.give_back_seconds.min(m.give_back_seconds);
-                // The later report's units stand, as in the pool that wrote the ledger.
+                // The later report's units and fetch rate stand, each where it states one, as in
+                // the pool that wrote the ledger.
                 if m.units.is_some() {
                     known.units = m.units.clone();
+                }
+                if m.fetch_bytes_per_second.is_some() {
+                    known.fetch_bytes_per_second = m.fetch_bytes_per_second;
                 }
             }
             None => members.push(m.clone()),
@@ -1451,6 +1460,9 @@ impl Pool {
                 if m.units.is_some() {
                     known.units = m.units;
                 }
+                if m.fetch_bytes_per_second.is_some() {
+                    known.fetch_bytes_per_second = m.fetch_bytes_per_second;
+                }
                 if lowered { vec![m.name] } else { Vec::new() }
             }
             None => {
@@ -1528,6 +1540,7 @@ impl Pool {
             trust: kind.trust.unwrap_or(Trust::Outside),
             give_back_seconds: 0.0,
             units: None,
+            fetch_bytes_per_second: None,
         });
         trial.offers.insert(
             place,
@@ -1808,9 +1821,29 @@ impl Pool {
     ) -> Moved {
         let name = j.graph.job.name.as_str();
         let left = j.items_left().unwrap_or(0);
-        let fetch_seconds = self.fetch_bytes(j, places) as f64 / FETCH_BYTES_PER_SECOND;
+        // Each member's fetches and the edges it would take from another member, at its rate.
+        let fetches = self.fetch_bytes(j, places);
+        // Folded from 0.0: a sum of none is -0.0, and the record would say so.
+        let fetch_seconds = fetches
+            .iter()
+            .map(|(m, bytes)| *bytes as f64 / self.fetch_rate(m).0)
+            .fold(0.0, |a, b| a + b);
         let rerun_seconds: f64 = j.steps.values().sum();
-        let (begins, stops) = crossings(j, places);
+        let rate_of = |m: &str| self.fetch_rate(m).0;
+        let (begins, stops, takers) = crossings(j, places, &rate_of);
+        let mut priced: BTreeSet<&str> = fetches.keys().copied().collect();
+        priced.extend(takers);
+        let fetch_rates = priced
+            .into_iter()
+            .map(|m| {
+                let (bytes_per_second, stated) = self.fetch_rate(m);
+                FetchRate {
+                    member: m.into(),
+                    bytes_per_second,
+                    stated,
+                }
+            })
+            .collect();
         // Each edge timed on the side where it crosses: the seconds an item now, the edges that
         // stop crossing among them, against the model's seconds under the candidate, the edges
         // that begin to cross among them, as a ratio taken to the model's rate now. Both sides'
@@ -1831,6 +1864,7 @@ impl Pool {
             rate_now,
             rate,
             fetch_seconds,
+            fetch_rates,
             rerun_seconds,
             in_flight_seconds,
             crossing_begins_seconds: begins,
@@ -1994,10 +2028,10 @@ impl Pool {
     }
 
     /// The bytes of the weights a job's parts, placed at `places`, hold that a member they would
-    /// move to does not: each blob once for each member.
-    fn fetch_bytes(&self, j: &Live, places: &[Place]) -> u64 {
+    /// move to does not, by that member: each blob once for each member.
+    fn fetch_bytes<'a>(&'a self, j: &'a Live, places: &'a [Place]) -> BTreeMap<&'a str, u64> {
         let mut fetched: BTreeSet<(&str, &str)> = BTreeSet::new();
-        let mut bytes: u64 = 0;
+        let mut bytes: BTreeMap<&str, u64> = BTreeMap::new();
         for (p, (was, will)) in j.arrangement.places.iter().zip(places).enumerate() {
             let before = devices_of(was);
             for d in devices_of(will).into_iter().filter(|d| !before.contains(d)) {
@@ -2006,12 +2040,26 @@ impl Pool {
                     if !held.is_some_and(|h| h.contains(&w.hash))
                         && fetched.insert((d.member.as_str(), w.hash.as_str()))
                     {
-                        bytes = bytes.saturating_add(w.bytes);
+                        let b = bytes.entry(d.member.as_str()).or_insert(0);
+                        *b = b.saturating_add(w.bytes);
                     }
                 }
             }
         }
         bytes
+    }
+
+    /// The rate `member` fetches at, in bytes a second, and whether it stated it: the rate it
+    /// said when it joined ([`Member::fetch_bytes_per_second`]), or [`FETCH_BYTES_PER_SECOND`]
+    /// where it said none, or one not above 0 or not finite.
+    fn fetch_rate(&self, member: &str) -> (f64, bool) {
+        let stated = (self.members.iter())
+            .find(|m| m.name == member)
+            .and_then(|m| m.fetch_bytes_per_second);
+        match stated {
+            Some(rate) if rate.is_finite() && rate > 0.0 => (rate, true),
+            _ => (FETCH_BYTES_PER_SECOND, false),
+        }
     }
 
     /// Every combination of the touched jobs' choices, waiting first, devices in order; with
@@ -2531,28 +2579,42 @@ fn members_of(place: &Place) -> BTreeSet<&str> {
 }
 
 /// The seconds an item of job `j` spends on the edges between its parts that begin to cross from
-/// one member to another with its parts at `places`, and on those that cross now and would stop:
-/// each edge's bytes at [`FETCH_BYTES_PER_SECOND`] and [`CROSSING_SECONDS`]. Only the edges that
+/// one member to another with its parts at `places`, and on those that cross now and would stop,
+/// and the members that take those edges' tensors: each edge's bytes at the slowest `rate` of the
+/// members its tensors go to, where it crosses, and [`CROSSING_SECONDS`]. Only the edges that
 /// change: the rate model times no edge.
-fn crossings(j: &Live, places: &[Place]) -> (f64, f64) {
+fn crossings<'a>(
+    j: &'a Live,
+    places: &'a [Place],
+    rate: &dyn Fn(&str) -> f64,
+) -> (f64, f64, BTreeSet<&'a str>) {
     let index = |name: &str| j.graph.parts.iter().position(|p| p.name == name);
     let local = |places: &[Place], a: usize, b: usize| {
         let (ma, mb) = (members_of(&places[a]), members_of(&places[b]));
         ma.len() == 1 && ma == mb
     };
-    let (mut begins, mut stops) = (0.0, 0.0);
+    let (mut begins, mut stops, mut takers) = (0.0, 0.0, BTreeSet::new());
+    let mut crossing = |places: &'a [Place], b: usize, bytes: u64| {
+        let to = members_of(&places[b]);
+        // A part waiting takes on no member: the estimate.
+        let slowest = (to.iter())
+            .map(|m| rate(m))
+            .reduce(f64::min)
+            .unwrap_or(FETCH_BYTES_PER_SECOND);
+        takers.extend(to);
+        bytes as f64 / slowest + CROSSING_SECONDS
+    };
     for e in &j.graph.edges {
         let (Some(a), Some(b)) = (index(&e.from), e.to.as_deref().and_then(index)) else {
             continue;
         };
-        let crossing = e.bytes as f64 / FETCH_BYTES_PER_SECOND + CROSSING_SECONDS;
         match (local(&j.arrangement.places, a, b), local(places, a, b)) {
-            (true, false) => begins += crossing,
-            (false, true) => stops += crossing,
+            (true, false) => begins += crossing(places, b, e.bytes),
+            (false, true) => stops += crossing(&j.arrangement.places, b, e.bytes),
             _ => {}
         }
     }
-    (begins, stops)
+    (begins, stops, takers)
 }
 
 /// The kind of device that takes the parts `set` of job `j` together: see [`Pool::wants`].
@@ -2715,6 +2777,7 @@ mod tests {
             trust: Trust::Owner,
             give_back_seconds: 1.0,
             units: None,
+            fetch_bytes_per_second: None,
         };
         let offer = Offer {
             device: DeviceId {

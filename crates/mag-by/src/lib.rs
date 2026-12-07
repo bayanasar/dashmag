@@ -82,7 +82,7 @@ pub use link::{
     Taken, Tensor, WIRE_VERSION, Work, WorkTold,
 };
 pub use pool::{
-    Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Failure, Format,
-    Held, InputItems, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Measured, Member, Move, Moved, Offer,
-    POOL_FORMAT, POOL_VERSION, Place, Record, Removal, Trial, Weighed, is_member_name,
+    Arrangement, Candidate, Change, Cost, Description, DeviceId, Entry, Event, Failure, FetchRate,
+    Format, Held, InputItems, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Measured, Member, Move, Moved,
+    Offer, POOL_FORMAT, POOL_VERSION, Place, Record, Removal, Trial, Weighed, is_member_name,
 };

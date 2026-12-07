@@ -133,6 +133,7 @@ fn pool() -> Description {
         trust: Trust::Owner,
         give_back_seconds: 10.0,
         units: None,
+        fetch_bytes_per_second: None,
     };
     let offer = |member: &str| Offer {
         device: DeviceId {

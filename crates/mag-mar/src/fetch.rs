@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mag_by::{Blob, Fetch, Holding, Peer, Refused};
 
@@ -56,6 +56,31 @@ pub(crate) type Fetching = Arc<Mutex<BTreeSet<(String, String)>>>;
 /// do not fetch it both at once: a round leaves out what another takes, and looks again once it
 /// has ended.
 pub(crate) type Taking = Arc<Mutex<BTreeSet<String>>>;
+
+/// The bytes this member has fetched and the seconds it took, from asking for a blob to keeping
+/// it: its fetch rate, which it says when it joins ([`mag_by::Member::fetch_bytes_per_second`]).
+/// A round is timed from its first ask to the last blob it kept, so that blobs asked for
+/// [`AHEAD`] at once are not timed twice; a round that ends without a blob kept adds nothing.
+#[derive(Clone, Default)]
+pub(crate) struct Fetched(Arc<Mutex<(u64, f64)>>);
+
+impl Fetched {
+    /// Adds a round's bytes kept and seconds.
+    fn add(&self, bytes: u64, seconds: f64) {
+        if bytes == 0 || !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        let mut tally = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        tally.0 = tally.0.saturating_add(bytes);
+        tally.1 += seconds;
+    }
+
+    /// Its rate in bytes a second, or none before a blob is kept.
+    pub(crate) fn rate(&self) -> Option<f64> {
+        let (bytes, seconds) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (bytes > 0 && seconds > 0.0).then(|| bytes as f64 / seconds)
+    }
+}
 
 /// What the runners here want fetched besides what is placed here: the items given to the copies
 /// here, by job and submission, in the order given; and a count of every change to it or to what
@@ -136,6 +161,7 @@ pub(crate) struct Fetcher {
     pub(crate) wants: Arc<Wants>,
     pub(crate) fetching: Fetching,
     pub(crate) taking: Taking,
+    pub(crate) fetched: Fetched,
 }
 
 /// Starts a fetch, on a thread of its own, for each job and holder of which what is placed here
@@ -200,7 +226,7 @@ fn follow(fetcher: &Fetcher, job: &str, holder: &str) {
         }
         let fetched = match address {
             Some(address) => match fetcher.link.open(holder, &address, job) {
-                Ok(channel) => ask(name, channel, holder, &wanted, &fetcher.store),
+                Ok(channel) => ask(name, channel, holder, &wanted, fetcher),
                 Err(e) => {
                     say(
                         name,
@@ -355,17 +381,21 @@ pub(crate) fn address(peers: &[Peer], placed: &Placed, member: &str) -> Option<S
 }
 
 /// Asks `holder` for each blob `wanted` on `channel`, in order, [`AHEAD`] at once, keeping each it
-/// is given; then closes it. Whether it got every one: it stops at the first it does not get.
+/// is given, and adds what it kept to `fetcher`'s rate ([`Fetched`]); then closes it. Whether it
+/// got every one: it stops at the first it does not get.
 fn ask(
     name: &str,
     mut channel: TlsChannel,
     holder: &str,
     wanted: &[Holding],
-    store: &Store,
+    fetcher: &Fetcher,
 ) -> bool {
+    let store = &fetcher.store;
+    let began = Instant::now();
+    let (mut kept, mut until) = (0u64, 0.0);
     let mut asked: VecDeque<&Holding> = VecDeque::new();
     let mut next = wanted.iter();
-    loop {
+    let got = 'round: loop {
         while asked.len() < AHEAD {
             let Some(holding) = next.next() else { break };
             if let Err(e) = channel.send_word(&Fetch::Ask {
@@ -375,33 +405,40 @@ fn ask(
                     name,
                     format_args!("did not fetch {} from `{holder}`: {e}", holding.hash),
                 );
-                return false;
+                break 'round false;
             }
             asked.push_back(holding);
         }
         let Some(holding) = asked.pop_front() else {
-            break;
+            break true;
         };
         let hash = &holding.hash;
         match receive(&mut channel, holding, store) {
-            Ok(()) => say(
-                name,
-                format_args!(
-                    "fetched {hash}, {} bytes, for the job `{}` from `{holder}`",
-                    holding.bytes, holding.job
-                ),
-            ),
+            Ok(()) => {
+                kept = kept.saturating_add(holding.bytes);
+                until = began.elapsed().as_secs_f64();
+                say(
+                    name,
+                    format_args!(
+                        "fetched {hash}, {} bytes, for the job `{}` from `{holder}`",
+                        holding.bytes, holding.job
+                    ),
+                )
+            }
             Err(why) => {
                 say(
                     name,
                     format_args!("did not fetch {hash} from `{holder}`: {why}"),
                 );
-                return false;
+                break false;
             }
         }
+    };
+    fetcher.fetched.add(kept, until);
+    if got {
+        let _ = channel.close();
     }
-    let _ = channel.close();
-    true
+    got
 }
 
 /// Receives the holder's answer to one ask, and keeps the blob if given and checked.
@@ -441,5 +478,25 @@ fn receive(channel: &mut TlsChannel, holding: &Holding, store: &Store) -> Result
             Err(format!("not given: {reason}"))
         }
         other => Err(format!("it answered {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fetch_rate_is_the_bytes_kept_over_the_rounds_seconds_and_none_before_any() {
+        let fetched = Fetched::default();
+        assert_eq!(fetched.rate(), None);
+        // A round that kept nothing, or took no time, adds nothing.
+        fetched.add(0, 1.0);
+        fetched.add(1000, 0.0);
+        fetched.add(1000, f64::NAN);
+        assert_eq!(fetched.rate(), None);
+        // Two rounds: 3 MB over 2 s, whatever each round's own rate.
+        fetched.add(1_000_000, 1.5);
+        fetched.add(2_000_000, 0.5);
+        assert_eq!(fetched.rate(), Some(1_500_000.0));
     }
 }

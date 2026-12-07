@@ -279,6 +279,20 @@ mod test {
             .filter(|e| e.pointer("/change/differs").is_some())
             .collect();
         assert!(differs.is_empty(), "{differs:#?}");
+        // It joined first having fetched nothing, and said no fetch rate; it joined again having
+        // fetched the job's items, and said the rate it fetched them at.
+        let rates: Vec<Option<f64>> = files
+            .ledger()
+            .iter()
+            .filter_map(|e| e.pointer("/change/join/member"))
+            .filter(|m| m["name"] == "laptop")
+            .map(|m| m.get("fetch_bytes_per_second").map(|r| r.as_f64().unwrap()))
+            .collect();
+        assert_eq!(rates.first(), Some(&None), "{rates:?}");
+        assert!(
+            rates.last().copied().flatten().is_some_and(|r| r > 0.0),
+            "{rates:?}"
+        );
 
         // The job that waited waits still, its time waited kept.
         let after = status(&start);

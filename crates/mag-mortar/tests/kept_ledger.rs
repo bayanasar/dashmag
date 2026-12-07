@@ -24,7 +24,8 @@ fn kept() -> PathBuf {
 
 /// The changes the kept ledger was written from: each kind of change, and the loop's decisions
 /// that a change of this milestone altered among them (the guard, units, a lowered trust, an
-/// offer of less memory, the steps and results of a job done, a job's runners begun again).
+/// offer of less memory, the steps and results of a job done, a job's runners begun again, a move
+/// priced at the fetch rate a member said).
 fn written() -> Pool {
     let mut pool = Pool::new(
         vec![member("house", Owner), member("rented", Outside)],
@@ -87,9 +88,11 @@ fn written() -> Pool {
             items: vec![],
         },
     );
-    // A member that carries only `u` joins: `c` is removed from its device.
+    // A member that carries only `u` joins, saying the rate it fetched at: `c` is removed from
+    // its device.
     let mut lab = member("lab", Site);
     lab.units = Some(vec![unit("u")]);
+    lab.fetch_bytes_per_second = Some(16e6);
     next(
         &mut pool,
         Change::Join {
@@ -214,12 +217,19 @@ fn written() -> Pool {
         },
     );
     // A job handed its items runs on `house`, one step run and one result in; `lab` joins again,
-    // fifty times as fast, and the job moves to it (J6).
+    // fifty times as fast, and the job moves to it (J6), its weights fetched at the rate `lab`
+    // said.
+    let mut read = part("read", "u", Mark::Atomic, 1);
+    read.weights = vec![mag_by::Blob {
+        hash: "sha256:read".into(),
+        bytes: 1_000_000,
+        keep: Outside,
+    }];
     let scan = job(
         "scan",
         1,
         vec![input("pages", Outside)],
-        vec![part("read", "u", Mark::Atomic, 1)],
+        vec![read],
         vec![edge("pages", Some("read")), edge("read", None)],
     );
     next(
@@ -333,6 +343,14 @@ fn the_kept_ledger_holds_the_decisions_it_is_kept_for() {
             .iter()
             .any(|r| r.chosen.is_some_and(|c| !r.candidates[c].moved.is_empty()))
     );
+    // The move made is priced at the rate `lab` said.
+    assert!(records.iter().any(|r| r.chosen.is_some_and(|c| {
+        r.candidates[c].moved.iter().any(|m| {
+            m.fetch_rates
+                .iter()
+                .any(|f| f.member == "lab" && f.stated && f.bytes_per_second == 16e6)
+        })
+    })));
     for event in [
         |e: &Event| matches!(e, Event::Step { .. }),
         |e: &Event| matches!(e, Event::Result { .. }),

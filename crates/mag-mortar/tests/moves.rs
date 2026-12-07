@@ -723,3 +723,109 @@ fn a_pool_that_moved_a_running_job_replays_from_its_lines() {
     assert_eq!(again.ledger(), run.pool.ledger());
     assert_eq!(again.arranged("map"), run.pool.arranged("map"));
 }
+
+#[test]
+fn a_move_is_priced_at_the_fetch_rate_its_member_states() {
+    // 1000 items at 10 a second where they run, 100 on `b`: 90 s saved. The weights, 500 MB, take
+    // 4 s at the estimate, and 179 s at the 2.8 MB/s a member fetched at through a relay.
+    let joined = |rate: Option<f64>| {
+        let mut run = Run::new();
+        run.submit(map(Some(fetched_in(4.0))), Some(1000));
+        run.steps("map", "f", "a", 0..1, 0.1);
+        let r = run.apply(Change::Join {
+            member: Some(mag_by::Member {
+                fetch_bytes_per_second: rate,
+                ..member("b", Owner)
+            }),
+            offer: offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+        });
+        (run, r)
+    };
+    let rate = |member: &str, bytes_per_second: f64, stated: bool| mag_by::FetchRate {
+        member: member.into(),
+        bytes_per_second,
+        stated,
+    };
+
+    // Stating none, `b` is priced at the estimate, and the move is made.
+    let (run, r) = joined(None);
+    let m = placing(&r, "map", &[on("b")]);
+    assert!(close(m.fetch_seconds, 4.0), "{m:?}");
+    assert_eq!(m.fetch_rates, [rate("b", FETCH_BYTES_PER_SECOND, false)]);
+    assert_eq!(run.places("map"), [on("b")]);
+
+    // Stating 2.8 MB/s, it is priced at that: the move costs more than it saves, and is not made.
+    let (run, r) = joined(Some(2.8e6));
+    let m = placing(&r, "map", &[on("b")]);
+    assert!(
+        close(m.fetch_seconds, fetched_in(4.0) as f64 / 2.8e6),
+        "{m:?}"
+    );
+    assert_eq!(m.fetch_rates, [rate("b", 2.8e6, true)]);
+    assert!(m.stop_seconds > m.gain_seconds, "{m:?}");
+    assert_eq!(run.places("map"), [on("a")]);
+
+    // A rate not above 0, or not finite, is taken as none stated.
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let (run, r) = joined(Some(bad));
+        let m = placing(&r, "map", &[on("b")]);
+        assert_eq!(m.fetch_rates, [rate("b", FETCH_BYTES_PER_SECOND, false)]);
+        assert_eq!(run.places("map"), [on("b")]);
+    }
+}
+
+#[test]
+fn an_edge_is_priced_at_the_rate_of_the_member_that_takes_its_tensors() {
+    // `f` on `a` sends `g` on `b` an edge of 1 MiB an item; `c` joining takes both, and the edge
+    // stops crossing. It crosses to `b`, so it is timed at the rate `b` states, if it states one.
+    for (stated, bytes_per_second) in [(None, FETCH_BYTES_PER_SECOND), (Some(2.8e6), 2.8e6)] {
+        let mut run = Run::new();
+        let b = mag_by::Member {
+            fetch_bytes_per_second: stated,
+            ..member("b", Owner)
+        };
+        run.pool = Pool::new(
+            vec![member("a", Owner), b, member("c", Owner)],
+            vec![
+                offer(
+                    device("a", 0),
+                    Backend::Cuda,
+                    16,
+                    &[("u", 0.0011), ("v", 1.0)],
+                ),
+                offer(
+                    device("b", 0),
+                    Backend::Cuda,
+                    16,
+                    &[("u", 1.0), ("v", 0.0011)],
+                ),
+            ],
+        );
+        let mut between = edge("f", Some("g"));
+        between.bytes = 1 << 20;
+        let pair = job(
+            "pair",
+            1,
+            vec![input("x", Outside)],
+            vec![
+                part("f", "u", Mark::Atomic, 1),
+                part("g", "v", Mark::Atomic, 1),
+            ],
+            vec![edge("x", Some("f")), between, edge("g", None)],
+        );
+        run.submit(pair, Some(1000));
+        assert_eq!(run.places("pair"), [on("a"), on("b")]);
+        let r = run.join("c", &[("u", 0.00025), ("v", 0.00025)]);
+        let m = placing(&r, "pair", &[on("c"), on("c")]);
+        let want = (1 << 20) as f64 / bytes_per_second + CROSSING_SECONDS;
+        assert!(close(m.crossing_stops_seconds, want), "{m:?}");
+        assert_eq!(
+            m.fetch_rates,
+            [mag_by::FetchRate {
+                member: "b".into(),
+                bytes_per_second,
+                stated: stated.is_some(),
+            }]
+        );
+    }
+}

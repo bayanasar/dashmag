@@ -198,6 +198,11 @@
       "additionalProperties": false,
       "description": "A machine in the pool, running `mag-mar`: one lease of the host's.",
       "properties": {
+        "fetch_bytes_per_second": {
+          "description": "The rate its program fetched blobs from the pool's other members at, in bytes a second,\nas it said when it joined: what a move that has it fetch a weight, or take an edge's\ntensors from another member, is priced at. Measured by the program from the fetches it\nmade, the bytes kept over the seconds from asking to keeping; left out by a program that\nhas fetched nothing yet, by a pool file written by hand and by every ledger before it, when\nthe loop takes an estimate (`mag_mortar::FETCH_BYTES_PER_SECOND`). Of two reports for one\nmember, the later's stands where it states one. The loop takes a rate not above 0, or not\nfinite, as none stated.",
+          "format": "double",
+          "type": "number"
+        },
         "give_back_seconds": {
           "description": "Seconds within which the member gives a device back when the host takes it back. Finite,\nand not below 0: a member given 0 gives its devices back at once, with no time to say it\nleaves, as a host that takes them back without warning allows.",
           "format": "double",

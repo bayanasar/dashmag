@@ -690,6 +690,8 @@ pub fn run(
     };
     // What its runners want fetched besides what is placed: the items given to its copies.
     let wants = Arc::new(crate::fetch::Wants::default());
+    // The rate its fetches keep blobs at, which it says each time it joins.
+    let fetched = crate::fetch::Fetched::default();
     // Its fetches of those blobs, which look at what is placed here now each time one fails.
     let fetcher = store.clone().map(|store| crate::fetch::Fetcher {
         name: name.clone(),
@@ -700,6 +702,7 @@ pub fn run(
         wants: wants.clone(),
         fetching: crate::fetch::Fetching::default(),
         taking: crate::fetch::Taking::default(),
+        fetched: fetched.clone(),
     });
     // What other members send this member's parts waits in each job's mailbox until they take it.
     let mailboxes = crate::work::Mailboxes::default();
@@ -816,7 +819,10 @@ pub fn run(
                 // new. Where the ledger places a part on it that none runs, the coordinator
                 // begins the job's runners again.
                 let join = Control::Join {
-                    member: me.clone(),
+                    member: mag_by::Member {
+                        fetch_bytes_per_second: fetched.rate(),
+                        ..me.clone()
+                    },
                     offers: offers.clone(),
                     port: answers_at,
                     runs: runners

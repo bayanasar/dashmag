@@ -277,6 +277,7 @@ pub fn pool(workstation_memory: u64) -> Description {
         trust: Trust::Owner,
         give_back_seconds: 10.0,
         units: None,
+        fetch_bytes_per_second: None,
     };
     let offer = |member: &str, memory_bytes: u64| Offer {
         device: DeviceId {

@@ -165,6 +165,7 @@ fn member(name: &str, trust: Trust, give_back_seconds: f64) -> Member {
         trust,
         give_back_seconds,
         units: None,
+        fetch_bytes_per_second: None,
     }
 }
 

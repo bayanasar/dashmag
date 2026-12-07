@@ -111,6 +111,7 @@ impl Files {
                     trust: Trust::Owner,
                     give_back_seconds: 10.0,
                     units: None,
+                    fetch_bytes_per_second: None,
                 }],
                 offers,
                 jobs: vec![],

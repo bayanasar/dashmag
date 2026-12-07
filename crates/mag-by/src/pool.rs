@@ -88,6 +88,23 @@ pub struct Member {
         )
     )]
     pub units: Option<Vec<Unit>>,
+    /// The rate its program fetched blobs from the pool's other members at, in bytes a second,
+    /// as it said when it joined: what a move that has it fetch a weight, or take an edge's
+    /// tensors from another member, is priced at. Measured by the program from the fetches it
+    /// made, the bytes kept over the seconds from asking to keeping; left out by a program that
+    /// has fetched nothing yet, by a pool file written by hand and by every ledger before it, when
+    /// the loop takes an estimate (`mag_mortar::FETCH_BYTES_PER_SECOND`). Of two reports for one
+    /// member, the later's stands where it states one. The loop takes a rate not above 0, or not
+    /// finite, as none stated.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub fetch_bytes_per_second: Option<f64>,
 }
 
 /// Whether `name` may name a member: a DNS name in lower case, since the member's certificate
@@ -467,8 +484,16 @@ pub struct Moved {
     /// the edges that change timed on the side where they cross, `rate_now × (1 / rate_now +
     /// crossing_stops_seconds) / (1 / modelled + crossing_begins_seconds)`.
     pub rate: f64,
-    /// Seconds to fetch the weights each part moved holds to a member that does not hold them.
+    /// Seconds to fetch the weights each part moved holds to a member that does not hold them,
+    /// each member's bytes at its rate in `fetch_rates`.
     pub fetch_seconds: f64,
+    /// The rate each member was priced at that would fetch a weight, or take an edge's tensors
+    /// from another member, under the candidate or now: by name. Left out with none.
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub fetch_rates: Vec<FetchRate>,
     /// Seconds the steps run on its items without a result took, since its runners last began:
     /// those steps run again.
     pub rerun_seconds: f64,
@@ -507,6 +532,22 @@ pub struct Moved {
         )
     )]
     pub trial_seconds: Option<f64>,
+}
+
+/// The rate a move was priced at for a member's fetches: see [`Moved::fetch_rates`].
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct FetchRate {
+    pub member: String,
+    /// In bytes a second.
+    pub bytes_per_second: f64,
+    /// Whether the member stated it ([`Member::fetch_bytes_per_second`]); if not, it is the
+    /// loop's estimate, with its band.
+    pub stated: bool,
 }
 
 impl Moved {

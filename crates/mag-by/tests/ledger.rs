@@ -25,6 +25,7 @@ fn member(name: &str, trust: Trust) -> Member {
         trust,
         give_back_seconds: 5.0,
         units: None,
+        fetch_bytes_per_second: None,
     }
 }
 
@@ -761,6 +762,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
             rate_now: 10.0,
             rate: 100.0,
             fetch_seconds: 1.0,
+            fetch_rates: vec![],
             rerun_seconds: 0.1,
             in_flight_seconds: 0.05,
             crossing_begins_seconds: 0.0,
