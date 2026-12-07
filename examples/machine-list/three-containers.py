@@ -5,6 +5,7 @@
     three-containers.py back STATUS                the member to take back, or nothing yet
     three-containers.py progress STATUS            prints each job's results in
     three-containers.py check DIR ITEMS MEMBER     the results and the ledger, or it fails
+    three-containers.py released DIR ITEMS         `release` and `reuse`, with `rented`, or it fails
 """
 
 import hashlib
@@ -16,6 +17,9 @@ import sys
 from collections import Counter, defaultdict
 
 MEMBERS = {"workstation": 5.0, "server": 10.0, "laptop": 2.0}
+# A fourth machine, rented, trusted only at `outside`, that joins once the three jobs are done.
+RENTED = "rented"
+RENTED_GIVE_BACK_SECONDS = 5.0
 JOBS = {"a": 7, "b": 11}
 # Seconds a step of each unit takes on each machine's CPU, as if timed: the laptop splits
 # fastest, the server sums fastest, so each job's two parts are placed on two machines.
@@ -23,7 +27,13 @@ COSTS = {
     "workstation": {"split": 0.002, "sum": 0.002, "linear": 0.002, "relu": 0.001},
     "server": {"split": 0.004, "sum": 0.001, "linear": 0.003, "relu": 0.001},
     "laptop": {"split": 0.001, "sum": 0.004, "linear": 0.001, "relu": 0.001},
+    # The fastest at both: only the guard keeps `site` data off it.
+    RENTED: {"split": 0.0005, "sum": 0.0005},
 }
+# `release`: `split` reads `site` data and releases what it gives to `outside`, and `sum`, pinned to
+# `rented`, takes it there. Its items are of their own, above every tally's, so no result of it is
+# a blob the pool already keeps at `site`.
+RELEASE_ITEMS = 200
 # The MLP job, `mlp`: `split`, then three layers, each `linear` and the first two `relu` after
 # it, then `sum`, over items of MLP_ELEMENTS f32. Its weights are random from SEED, small
 # integers, and so are its items: every product and every sum along the way is an integer below
@@ -54,9 +64,10 @@ def offer(member):
 
 
 def item(job, i, elements):
-    """Item `i` of `job`: multiples of 1/8, so every sum is exact in f64."""
-    m = JOBS[job]
-    return [((k * m + i * 13) % 1000) / 8.0 for k in range(elements)]
+    """Item `i` of `job`: multiples of 1/8, so every sum is exact in f64. `release`'s are each
+    1000 more, and the one of `reuse` 2000 more."""
+    m, above = {"release": (13, 1000.0), "reuse": (17, 2000.0)}.get(job, (JOBS.get(job), 0.0))
+    return [((k * m + i * 13) % 1000) / 8.0 + above for k in range(elements)]
 
 
 def safetensors(name, dtype, shape, data):
@@ -179,12 +190,20 @@ def write(dir, items, elements):
         "at": 0.0,
         "members": [
             {"name": m, "trust": "owner", "give_back_seconds": s} for m, s in MEMBERS.items()
+        ]
+        + [
+            {
+                "name": RENTED,
+                "trust": "outside",
+                "give_back_seconds": RENTED_GIVE_BACK_SECONDS,
+            }
         ],
-        "offers": [offer(m) for m in sorted(MEMBERS)],
+        "offers": [offer(m) for m in sorted([*MEMBERS, RENTED])],
         "jobs": [],
         "formats": [],
     }
-    for member in MEMBERS:
+    everyone = [*MEMBERS, RENTED]
+    for member in everyone:
         start = {
             "format": "mag-start",
             "version": 1,
@@ -194,7 +213,7 @@ def write(dir, items, elements):
             "authority": authority,
             "peers": [
                 {"member": m, **({"address": "workstation:7340"} if m == "workstation" else {})}
-                for m in MEMBERS
+                for m in everyone
                 if m != member
             ],
             "coordinator": "workstation",
@@ -239,6 +258,63 @@ def write(dir, items, elements):
                 data = struct.pack(f"<{elements}f", *item(job, i, elements))
                 f.write(safetensors("numbers", "F32", [elements], data))
     write_mlp(dir, items)
+    write_release(dir, elements)
+
+
+def write_release(dir, elements):
+    """`release`'s graph and items, and `reuse`'s graph and its one item."""
+    bytes = elements * 4
+    part = lambda name, unit, weights, pin: {
+        "name": name,
+        "unit": {"name": unit, "version": 1},
+        "mark": "atomic",
+        "step": "item",
+        "memory_bytes": 1 << 24,
+        "weights": weights,
+        "tolerance": "exact",
+        **({"pin": {"member": pin}} if pin else {}),
+    }
+    release = {
+        "format": "mag-graph",
+        "version": 2,
+        "job": {"name": "release", "priority": 1},
+        "inputs": [{"name": "numbers", "bytes": bytes, "keep": "site"}],
+        "parts": [part("split", "split", [], None), part("sum", "sum", [], RENTED)],
+        "chains": [],
+        "edges": [
+            {"from": "numbers", "to": "split", "dtype": "f32", "bytes": bytes},
+            {"from": "split", "to": "sum", "dtype": "f32", "bytes": bytes, "release": "outside"},
+            {"from": "sum", "dtype": "f32", "bytes": 4},
+        ],
+    }
+    # `reuse` names as a weight `tally-a`'s first result, computed from `site` data and never
+    # released, and is pinned to `rented`: it waits, as the guard keeps it off. Its item is kept
+    # at `outside`, so the weight alone keeps it off. It never runs: `sum` takes no weights.
+    weight = {
+        "hash": "sha256:" + hashlib.sha256(expected("a", 0, elements)).hexdigest(),
+        "bytes": 4,
+        "keep": "site",
+    }
+    reuse = {
+        "format": "mag-graph",
+        "version": 2,
+        "job": {"name": "reuse", "priority": 1},
+        "inputs": [{"name": "numbers", "bytes": bytes, "keep": "outside"}],
+        "parts": [part("use", "sum", [weight], RENTED)],
+        "chains": [],
+        "edges": [
+            {"from": "numbers", "to": "use", "dtype": "f32", "bytes": bytes},
+            {"from": "use", "dtype": "f32", "bytes": 4},
+        ],
+    }
+    for name, graph in [("release", release), ("reuse", reuse)]:
+        with open(os.path.join(dir, f"{name}.json"), "w") as f:
+            json.dump(graph, f, indent=2)
+    for job, n in [("release", RELEASE_ITEMS), ("reuse", 1)]:
+        for i in range(n):
+            with open(os.path.join(dir, "items", f"{job}-{i:04}"), "wb") as f:
+                data = struct.pack(f"<{elements}f", *item(job, i, elements))
+                f.write(safetensors("numbers", "F32", [elements], data))
 
 
 def where(place):
@@ -372,6 +448,75 @@ def check(dir, items, member):
         )
 
 
+def released(dir, items):
+    """`release` ran its `sum` on `rented` alone and its `split` never there, its results bit for
+    bit; `reuse` was held off `rented` by the guard, for its weight, and never ran."""
+    [elements] = tensor(open(os.path.join(dir, "items", "a-0000"), "rb").read())[2]
+    results = os.path.join(dir, "results-release")
+    assert len(os.listdir(results)) == items, f"release: not {items} result files"
+    for i in range(items):
+        got = tensor(open(os.path.join(results, f"sum-{i}.safetensors"), "rb").read())
+        want = ("sum", "F32", [], expected("release", i, elements))
+        assert got == want, f"release item {i}: {got!r}"
+    print(f"release: {items} results, each the sum worked out here, bit for bit")
+
+    lines = open(os.path.join(dir, "ledger.jsonl")).read().splitlines()
+    entries = [json.loads(l) for l in lines[1:]]
+    joined = None
+    steps = defaultdict(Counter)
+    counted = Counter()
+    guarded = False
+    for e in entries:
+        (kind, change), = e["change"].items()
+        if kind == "join" and change["offer"]["device"]["member"] == RENTED:
+            joined = change.get("member")
+        elif kind == "submit" and change["graph"]["job"]["name"] == "release":
+            [edge] = [x for x in change["graph"]["edges"] if x["from"] == "split"]
+            assert edge.get("release") == "outside", f"release's edge out of split: {edge}"
+            print("ledger: release's submission releases split's output to outside")
+        elif kind == "submit" and change["graph"]["job"]["name"] == "reuse":
+            removed = [c.get("removed") for c in e["record"]["candidates"]]
+            guarded = any(
+                r
+                and "guard" in r
+                and r["guard"]["part"] == "use"
+                and r["guard"]["device"]["member"] == RENTED
+                and (r["guard"]["keep"], r["guard"]["trust"]) == ("site", "outside")
+                for r in removed
+            )
+            assert all(p == "waiting" for p in arrangement(e["record"], "reuse")), "reuse placed"
+        elif kind == "step" and change["job"] in ("release", "reuse"):
+            steps[(change["job"], change["part"])][change["device"]["member"]] += 1
+        elif kind == "result" and change["job"] == "release":
+            assert change["member"] == RENTED, f"a result of release from {change['member']}"
+            counted[change["item"]] += 1
+    assert joined is not None, f"{RENTED}'s join is not in the ledger"
+    assert joined["trust"] == "outside", f"{RENTED} recorded at {joined['trust']}"
+    print(f"ledger: {RENTED} joined, recorded at outside")
+    assert set(steps[("release", "sum")]) == {RENTED}, f"release sum: {steps[('release', 'sum')]}"
+    assert RENTED not in steps[("release", "split")], "release split ran on rented"
+    assert sum(steps[("release", "split")].values()) >= items
+    print(
+        "ledger: release split ran on "
+        + ", ".join(f"{m} ({n})" for m, n in sorted(steps[("release", "split")].items()))
+        + f"; sum on {RENTED} alone ({steps[('release', 'sum')][RENTED]})"
+    )
+    assert set(counted) == set(range(items)) and all(n == 1 for n in counted.values())
+    print(f"ledger: {items} results of release, each once, from {RENTED}")
+    assert guarded, "no record removes rented for reuse's weight, by the guard"
+    assert not any(job == "reuse" for job, _ in steps), "reuse ran a step"
+    print(f"ledger: reuse held off {RENTED} by the guard, for its weight kept at site; never ran")
+
+
+def arrangement(record, job):
+    """The places the chosen candidate of `record` gives `job`: none when none is chosen."""
+    if record.get("chosen") is None:
+        return []
+    chosen = record["candidates"][record["chosen"]]
+    [places] = [a["places"] for a in chosen["arrangements"] if a["job"] == job] or [[]]
+    return places
+
+
 if __name__ == "__main__":
     command, args = sys.argv[1], sys.argv[2:]
     if command == "write":
@@ -384,5 +529,7 @@ if __name__ == "__main__":
         progress(args[0])
     elif command == "check":
         check(args[0], int(args[1]), args[2])
+    elif command == "released":
+        released(args[0], int(args[1]))
     else:
         sys.exit(__doc__)

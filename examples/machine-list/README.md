@@ -259,7 +259,7 @@ repository's root:
 
 It needs Docker, bash and python3, builds the image, makes the pool's certificates with `certs`
 in the image, and writes in DIR (a new directory under `/tmp` by default) a start file for each
-machine, a CPU device each (`flex`), and three graphs, each with no pin
+machine, a CPU device each (`flex`), and three graphs, each with no pin, and two more for step 4
 ([`three-containers.py`](three-containers.py) writes them and makes every check):
 
 - `tally-a` and `tally-b`, each `split` then `sum` over 3000 items of 64 KiB, each a safetensors
@@ -284,7 +284,19 @@ result before it can be taken back. Then:
    safetensors file of one tensor named `sum`, checks each against the result worked out in
    Python, bit for bit, and checks the ledger: one result for each part and item, the three jobs
    done, the member taken back's leave, and no step it ran after it.
-4. It stops the other two with SIGTERM, and removes the containers and the network. `KEEP=1`
+4. A fourth machine, `rented`, joins, listed at `outside` and the fastest at `split` and `sum`.
+   It submits two more graphs:
+   - `release`, `split` over 200 items of its own kept at `site`, its output released to
+     `outside`, then `sum` pinned to `rented`. `split` stays off `rented` for the data it reads,
+     and `sum` runs there, on what was released. Its results are checked bit for bit, and the
+     ledger: the release in its submission, `rented` recorded at `outside`, every step of `sum`
+     and every result on `rented`, each once, and no step of `split` there.
+   - `reuse`, pinned to `rented`, naming as a weight `tally-a`'s first result, kept at `site`
+     as it was computed from `site` data and never released. It waits (`submit` exits 3), the
+     guard's removal of `rented` in its record, and is ended without having run.
+5. It checks each file the run wrote that has a schema against it, with `mag-by`'s `validate`:
+   the ledger, the four start files and the five graphs.
+6. It stops the others with SIGTERM, and removes the containers and the network. `KEEP=1`
    leaves the containers when a check fails, to read their logs.
 
 What it printed on 2026-12-04 (UTC), on one x86 machine under WSL2 with Docker 26, shortened:
@@ -317,6 +329,21 @@ What it printed on 2026-12-04 (UTC), on one x86 machine under WSL2 with Docker 2
     ledger: tally-b sum: 3000 steps (server 505, workstation 2495)
     ledger: the three jobs done; server ran steps, then left, and ran none after
     ledger: after it left, tally-b split ran on laptop (2495), workstation (438)
+
+and on 2026-12-07, its steps 4 and 5:
+
+    release: split on laptop/0, sum on rented/0
+    mag-mar door: `reuse` waits
+    release: 200 results, each the sum worked out here, bit for bit
+    ledger: release's submission releases split's output to outside
+    ledger: rented joined, recorded at outside
+    ledger: release split ran on laptop (200); sum on rented alone (200)
+    ledger: 200 results of release, each once, from rented
+    ledger: reuse held off rented by the guard, for its weight kept at site; never ran
+    /w/ledger.jsonl: valid
+    /w/workstation.json: valid
+    ...
+    /w/reuse.json: valid
 
 - Each member says as it starts what its units over tensors run on and which device it runs on,
   `runs its units over tensors on Burn, Device<Flex(Cpu)>, its device workstation/0, which

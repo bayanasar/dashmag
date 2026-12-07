@@ -3,7 +3,9 @@
 # coordinator's door and placed against each other, two sums and a small MLP over dash-mag's
 # Flex, and one machine taken back with SIGTERM while they run. Each job's results are checked
 # bit for bit against the same results worked out here, and the ledger against one result for
-# each part and item.
+# each part and item. Then a fourth machine, `rented`, trusted only at `outside`, joins: a job
+# whose `split` reads `site` data releases its output to `outside`, and its `sum` runs on
+# `rented`; another, naming the first tally's unreleased result as a weight, waits, pinned to it.
 #
 #   examples/machine-list/three-containers.sh [DIR]
 #
@@ -15,6 +17,7 @@ set -euo pipefail
 
 ITEMS=${ITEMS:-3000}        # items of each job
 ELEMENTS=${ELEMENTS:-16384} # f32 elements of each item: 64 KiB
+RELEASE_ITEMS=200           # items of `release`, as three-containers.py writes them
 IMAGE=mag-member
 NET=mag-three-containers
 MEMBERS=(workstation server laptop)
@@ -31,7 +34,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 say() { printf '\n== %s\n' "$*"; }
 
 cleanup() {
-    for m in "${MEMBERS[@]}"; do docker rm -f "mag-$m" >/dev/null 2>&1 || true; done
+    for m in "${MEMBERS[@]}" rented; do docker rm -f "mag-$m" >/dev/null 2>&1 || true; done
     docker network rm "$NET" >/dev/null 2>&1 || true
 }
 # KEEP=1 leaves the containers when a check fails, to read their logs.
@@ -44,7 +47,7 @@ docker build -q -f "$here/Dockerfile.member" -t "$IMAGE" . >/dev/null
 run() { docker run --rm --user "$(id -u):$(id -g)" -v "$dir:/w" --entrypoint "$@"; }
 
 say "the pool's authority and a certificate for each machine"
-run certs "$IMAGE" new /w/certs "${MEMBERS[@]}"
+run certs "$IMAGE" new /w/certs "${MEMBERS[@]}" rented
 
 say "start files, graphs and items in $dir"
 python3 -I "$here/three-containers.py" write "$dir" "$ITEMS" "$ELEMENTS"
@@ -137,10 +140,45 @@ door result mlp /w/results-mlp 2>&1 >/dev/null
 say "checking the results and the ledger"
 python3 -I "$here/three-containers.py" check "$dir" "$ITEMS" "$back"
 
-for m in laptop server workstation; do
+say "rented, trusted only at outside, joins"
+docker run -d --name mag-rented --hostname rented --network "$NET" --network-alias rented \
+    --user "$(id -u):$(id -g)" -v "$dir:/w" -w /w -e MAG_START=/w/rented.json \
+    "$IMAGE" >/dev/null
+for _ in $(seq 100); do
+    joined rented && break
+    sleep 0.2
+done
+joined rented || { docker logs mag-rented; exit 1; }
+
+say "release: split's output released to outside, sum pinned to rented"
+args=()
+for i in $(seq -f '%04g' 0 $((RELEASE_ITEMS - 1))); do
+    args+=(--item numbers "/w/items/release-$i")
+done
+door submit /w/release.json "${args[@]}" >"$dir/submitted-release.json"
+python3 -I "$here/three-containers.py" placed "$dir/submitted-release.json" "$dir/release.json"
+for _ in $(seq 600); do
+    said=$(door status 2>&1 >/dev/null)
+    case $said in *'`release` done'*) break ;; esac
+    sleep 0.1
+done
+door result release /w/results-release 2>&1 >/dev/null
+
+say "reuse: tally-a's unreleased result as a weight, pinned to rented, waits"
+code=0
+door submit /w/reuse.json --item numbers /w/items/reuse-0000 >"$dir/submitted-reuse.json" || code=$?
+[ "$code" = 3 ] || { echo "reuse: door submit exited $code, not 3 (waits)"; exit 1; }
+door end reuse 2>&1 >/dev/null
+
+python3 -I "$here/three-containers.py" released "$dir" "$RELEASE_ITEMS"
+# Every file the run wrote that has a schema: the ledger, each start file and each graph.
+run validate "$IMAGE" /w/ledger.jsonl /w/{workstation,server,laptop,rented}.json \
+    /w/tally-{a,b}.json /w/mlp.json /w/release.json /w/reuse.json
+
+for m in laptop server workstation rented; do
     [ "$m" = "$back" ] || docker kill --signal TERM "mag-$m" >/dev/null
 done
-for m in laptop server workstation; do
+for m in laptop server workstation rented; do
     [ "$m" = "$back" ] || echo "$m exited $(docker wait "mag-$m")"
 done
 docker logs mag-workstation >"$dir/workstation.log" 2>&1
