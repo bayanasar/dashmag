@@ -50,10 +50,10 @@ use crate::{Channel, Link, Receiver, Sender, TlsReceiver, TlsSender};
 /// How many tensors an outbox holds, sent or not, before a runner that hands it another waits:
 /// so that a member that cannot take them holds back the part that makes them, as a full socket
 /// did. Enough that small tensors are not held back by the time a count takes to come back: a
-/// copy on an Apple M5 makes 250 results of 4 KiB a second, and its counts came back over Wi-Fi in
-/// 60 to 290 ms; at 16 the copy sent at most about 160 a second, and with the pauses its device
-/// ran at a lower clock, its steps 2.5 times as long. Tensors larger than [`WINDOW_BYTES`] over this
-/// are bounded by that.
+/// copy on an Apple M5 makes 250 results of 4 KiB a second, and its counts came back over Wi-Fi
+/// in 60 to 290 ms; at 16 the copy sent at most about 160 a second, and with the pauses its
+/// device ran at a lower clock, its steps 2.5 times as long. Tensors larger than
+/// [`WINDOW_BYTES`] over this are bounded by that.
 pub(crate) const WINDOW: usize = 128;
 
 /// How many bytes of tensors an outbox holds, sent or not, before a runner that hands it another

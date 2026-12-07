@@ -1002,12 +1002,12 @@ fn spawn_feeding<T: Send + 'static>(
 /// coordinator once its unit is made ([`Control::Pull`]), runs each batch it is given
 /// ([`Control::Given`], through `inbox`) in increasing order, each item's inputs read from this
 /// member's store and each result sent to the coordinator, the next items' read ([`READ_AHEAD`])
-/// and the last one's sent on threads of their own while its unit steps, and pulls the next batch as soon as it
-/// begins one: it holds two, so that the next is given, and its items fetched, while it runs this
-/// one, and it does not stand idle for the answer. A pull said while its member had
-/// no joined control channel, or on one that ended before it was answered, it makes again once
-/// its member has joined again ([`Runners::joined`]); a batch it holds it runs meanwhile, and then
-/// waits, holding nothing.
+/// and the last one's sent on threads of their own while its unit steps, and pulls the next
+/// batch as soon as it begins one: it holds two, so that the next is given, and its items
+/// fetched, while it runs this one, and it does not stand idle for the answer. A pull said while
+/// its member had no joined control channel, or on one that ended before it was answered, it
+/// makes again once its member has joined again ([`Runners::joined`]); a batch it holds it runs
+/// meanwhile, and then waits, holding nothing.
 fn run_copy(
     context: &Context,
     work: &Work,
