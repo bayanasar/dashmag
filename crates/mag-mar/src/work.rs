@@ -1001,8 +1001,8 @@ fn spawn_feeding<T: Send + 'static>(
 /// the job's items ([`crate::placed::shares`]), until `stop`. It pulls a batch of items from the
 /// coordinator once its unit is made ([`Control::Pull`]), runs each batch it is given
 /// ([`Control::Given`], through `inbox`) in increasing order, each item's inputs read from this
-/// member's store and each result sent to the coordinator, the next item's read and the last
-/// one's sent on threads of their own while its unit steps, and pulls the next batch as soon as it
+/// member's store and each result sent to the coordinator, the next items' read ([`READ_AHEAD`])
+/// and the last one's sent on threads of their own while its unit steps, and pulls the next batch as soon as it
 /// begins one: it holds two, so that the next is given, and its items fetched, while it runs this
 /// one, and it does not stand idle for the answer. A pull said while its member had
 /// no joined control channel, or on one that ended before it was answered, it makes again once
@@ -1137,8 +1137,8 @@ fn run_copy(
                 sending.sent.push(item);
             }
         });
-        // The item whose inputs the reader was asked for last, not yet taken.
-        let mut reading: Option<u64> = None;
+        // The items whose inputs the reader was asked for, not yet taken: the first of the batch.
+        let mut reading: VecDeque<u64> = VecDeque::new();
         loop {
             // A step boundary: stopped, or a result it made not sent, it begins no step.
             if stop.load(Ordering::Relaxed) || unsent.load(Ordering::Relaxed) {
@@ -1183,18 +1183,23 @@ fn run_copy(
                 continue;
             };
             ran.push(item);
-            if reading != Some(item) && ask.send(item).is_err() {
-                return;
+            if reading.front() == Some(&item) {
+                reading.pop_front();
+            } else {
+                // Asked for none, or for others, whose inputs are dropped as they come.
+                reading.clear();
+                if ask.send(item).is_err() {
+                    return;
+                }
             }
             let Some(inputs) = taken(&reads, stop, item) else {
                 return;
             };
-            // The next item's inputs read while this one steps.
-            reading = batch.front().copied();
-            if let Some(next_item) = reading
-                && ask.send(next_item).is_err()
-            {
-                return;
+            // The next items' inputs read while this one steps.
+            for next_item in to_read(&batch, &mut reading) {
+                if ask.send(next_item).is_err() {
+                    return;
+                }
             }
             let inputs = match inputs {
                 Some(Ok(inputs)) => inputs,
@@ -1224,6 +1229,25 @@ fn run_copy(
             }
         }
     })
+}
+
+/// How many items a copy has its reader read ahead of the one it steps: so that a read that takes
+/// longer than a step now and then does not hold the device up. A copy of ResNet-18 on a CUDA card
+/// whose 36000 items, 21 GB, were not all in the page cache waited for its one item read ahead for
+/// 3% to 30% of its steps' time; its reads took 4 to 15 ms an item where its steps took 8.5.
+const READ_AHEAD: usize = 4;
+
+/// The items of `batch` a copy asks its reader for next, `reading` being those it asked for and has
+/// not taken, the first of `batch`: up to [`READ_AHEAD`] in all, added to `reading`.
+fn to_read(batch: &VecDeque<u64>, reading: &mut VecDeque<u64>) -> Vec<u64> {
+    let more: Vec<u64> = batch
+        .iter()
+        .skip(reading.len())
+        .take(READ_AHEAD.saturating_sub(reading.len()))
+        .copied()
+        .collect();
+    reading.extend(&more);
+    more
 }
 
 /// A copy's results on the way to its sender: the items whose results it has not sent yet, and
@@ -1564,6 +1588,26 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_reads_up_to_four_items_ahead_of_the_one_it_steps_in_its_batch() {
+        let batch: VecDeque<u64> = (10..20).collect();
+        let mut reading = VecDeque::new();
+        assert_eq!(to_read(&batch, &mut reading), [10, 11, 12, 13]);
+        // Two taken: two more asked for, in the batch's order.
+        let batch: VecDeque<u64> = (12..20).collect();
+        reading.drain(..2);
+        assert_eq!(to_read(&batch, &mut reading), [14, 15]);
+        assert_eq!(reading, [12, 13, 14, 15]);
+        // Nothing past the batch's end.
+        let batch: VecDeque<u64> = (18..20).collect();
+        let mut reading = VecDeque::from([18]);
+        assert_eq!(to_read(&batch, &mut reading), [19]);
+        assert_eq!(
+            to_read(&VecDeque::new(), &mut VecDeque::new()),
+            Vec::<u64>::new()
+        );
+    }
 
     #[cfg(target_vendor = "apple")]
     #[test]
