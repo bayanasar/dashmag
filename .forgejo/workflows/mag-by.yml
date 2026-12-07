@@ -98,3 +98,17 @@ jobs:
           cargo run --locked -q -p mag-mortar --features files --example mag -- plan \
             examples/machine-list/pool.json crates/mag-by/graphs/example.json > recipe-plan.txt
           diff examples/machine-list/plan.txt recipe-plan.txt
+
+      # The recipes check every file a run wrote with it; here, the kept ones pass, and a ledger
+      # with a line changed or cut short does not.
+      - name: The validator takes the kept files and refuses a broken ledger
+        run: |
+          cargo build --locked -q -p mag-by --features graph --example validate
+          validate=target/debug/examples/validate
+          $validate crates/mag-by/graphs/example.json crates/mag-by/pools/example.json \
+            crates/mag-mortar/tests/kept/ledger.jsonl examples/machine-list/pool.json
+          sed '3s/"at":/"when":/' crates/mag-mortar/tests/kept/ledger.jsonl > changed.jsonl
+          head -c -40 crates/mag-mortar/tests/kept/ledger.jsonl > cut.jsonl
+          for broken in changed.jsonl cut.jsonl; do
+            if $validate "$broken"; then echo "$broken was taken"; exit 1; fi
+          done

@@ -10,7 +10,8 @@ FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1d
 WORKDIR /src
 COPY . .
 RUN cargo build --locked --release -p mag-mar --features flex \
- && cargo build --locked --release -p mag-mar --features issue --example certs
+ && cargo build --locked --release -p mag-mar --features issue --example certs \
+ && cargo build --locked --release -p mag-by --features graph --example validate
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN apt-get update \
@@ -29,6 +30,7 @@ RUN useradd --uid 1000 --create-home pool \
  && chown munge:munge /etc/munge/munge.key /run/munge && chmod 400 /etc/munge/munge.key
 COPY --from=build /src/target/release/mag-mar /usr/local/bin/mag-mar
 COPY --from=build /src/target/release/examples/certs /usr/local/bin/certs
+COPY --from=build /src/target/release/examples/validate /usr/local/bin/validate
 COPY examples/slurm/slurm.conf examples/slurm/cgroup.conf /etc/slurm/
 COPY examples/slurm/node.sh /usr/local/bin/node
 COPY examples/slurm/pool.py examples/slurm/lease.sh /usr/local/lib/mag-slurm/

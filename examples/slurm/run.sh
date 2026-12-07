@@ -124,6 +124,10 @@ for job in a b; do door result "tally-$job" "$dir/results-$job" >/dev/null 2>&1;
 say "checking the results and the ledger"
 as_pool python3 -I "$lib/pool.py" check "$dir" "$ITEMS" "$back"
 as_pool python3 -I "$lib/pool.py" gave "$dir" "$log" "$back"
+# Every file the run wrote that has a schema: the ledger, each start file and each graph. (Its
+# `pool.json` is the pool each start file holds, not a pool file, and is checked there.)
+as_pool validate "$dir/ledger.jsonl" "$dir"/{coordinator,member-1,member-2,member-3}.json \
+    "$dir"/tally-{a,b}.json
 
 # A job queued again is held for its BeginTime, which Slurm sets about two minutes on.
 say "$back's lease, queued again, starts once the urgent job ends, and joins again"

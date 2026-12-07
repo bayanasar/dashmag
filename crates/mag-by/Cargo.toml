@@ -34,3 +34,8 @@ jsonschema = { version = "0.63.0", default-features = false }
 [[example]]
 name = "dot"
 required-features = ["graph"]
+
+# The recipes' checks: files a run wrote, against the kept schemas.
+[[example]]
+name = "validate"
+required-features = ["graph"]

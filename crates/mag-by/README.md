@@ -145,4 +145,11 @@ To print a graph file's DOT, or why the file is refused:
 
     cargo run -p mag-by --features graph --example dot -- crates/mag-by/graphs/example.json
 
+To check files a pool's run wrote against the schemas in [`schemas/`](schemas): each by the format
+it names, a ledger line by line, and read whole by `Ledger::from_lines`, a last line cut short
+an error. The recipes' checks run it on the ledger, the start files and the graphs of each run;
+it exits 0 when every file is valid, and 1 saying each error:
+
+    cargo run -p mag-by --features graph --example validate -- ledger.jsonl workstation.json
+
 The author decides what a part is and where the graph may be divided; mag never divides a part.

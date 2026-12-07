@@ -4,15 +4,18 @@
 #   docker build -f examples/machine-list/Dockerfile.member -t mag-member .
 #
 # `three-containers.sh` builds it and runs it. The member is built with `flex`: its units over
-# tensors, `linear`, `relu` and `add`, run on dash-mag's Flex, the CPU.
+# tensors, `linear`, `relu` and `add`, run on dash-mag's Flex, the CPU. `validate` checks the
+# files a run wrote against mag-by's kept schemas.
 
 FROM rust:1.97.1-slim-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --locked --release -p mag-mar --features flex \
- && cargo build --locked --release -p mag-mar --features issue --example certs
+ && cargo build --locked --release -p mag-mar --features issue --example certs \
+ && cargo build --locked --release -p mag-by --features graph --example validate
 
 FROM debian:bookworm-slim
 COPY --from=build /src/target/release/mag-mar /usr/local/bin/mag-mar
 COPY --from=build /src/target/release/examples/certs /usr/local/bin/certs
+COPY --from=build /src/target/release/examples/validate /usr/local/bin/validate
 ENTRYPOINT ["mag-mar"]
