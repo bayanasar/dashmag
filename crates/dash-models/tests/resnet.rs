@@ -35,8 +35,10 @@ fn tensors(bytes: &[u8]) -> BTreeMap<String, (Vec<usize>, Vec<f32>)> {
         .map(|(name, view)| {
             let values = view
                 .data()
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect();
             (name, (view.shape().to_vec(), values))
         })
@@ -510,8 +512,10 @@ mod torchvision {
     fn read_f32(name: &str) -> Vec<f32> {
         let path = record_dir().join(name);
         let raw = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        raw.chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect()
     }
 
@@ -545,7 +549,9 @@ mod torchvision {
         let x448 = read_f32("input_1x3x448x448.f32");
         let odd = crop(&x448, [1, 3, 448, 448], 13..210, 29..280);
         let mirrored: Vec<f32> = x224
-            .chunks_exact(224)
+            .as_chunks::<224>()
+            .0
+            .iter()
             .flat_map(|row| row.iter().rev().copied())
             .collect();
         let batch2 = [x224.clone(), mirrored].concat();
@@ -575,8 +581,10 @@ mod torchvision {
 
     fn top1(logits: &[f32]) -> Vec<usize> {
         logits
-            .chunks_exact(1000)
-            .map(|row| dash_core::argmax(row).unwrap().0)
+            .as_chunks::<1000>()
+            .0
+            .iter()
+            .map(|row| dash_core::argmax(&row[..]).unwrap().0)
             .collect()
     }
 
