@@ -85,8 +85,8 @@ More threads than that lose on a small frame, under WSL2 above all. Each Flex op
 its work over the pool wakes the pool's threads and waits for them, and `examples/pool_region.rs`
 times that with nothing to compute: on the AMD Ryzen 9 9900X one region of a 20-thread pool takes
 1.5 ms under WSL2, and of a 24-thread pool 14 to 102 us natively on Windows on the same machine
-(`PROGRESS.md`, 2026-12-07). The face models' frames, a few milliseconds on one thread, take 2.8
-to 6.3 times as long on 20 under WSL2. The plain session (`Session::run`) and dash-models' `frame_bench`
+(`PROGRESS.md`, 2026-12-07). The face models' frames, up to 28 ms on one thread, take 2.8 to 6.3
+times as long on 20 under WSL2. The plain session (`Session::run`) and dash-models' `frame_bench`
 compute on rayon's global pool, a thread per CPU: give it `RAYON_NUM_THREADS` (1 or 2 under WSL2,
 2 to 4 natively) before the first operation.
 
