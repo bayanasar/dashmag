@@ -99,16 +99,35 @@ jobs:
             examples/machine-list/pool.json crates/mag-by/graphs/example.json > recipe-plan.txt
           diff examples/machine-list/plan.txt recipe-plan.txt
 
-      # The recipes check every file a run wrote with it; here, the kept ones pass, and a ledger
-      # with a line changed or cut short does not.
-      - name: The validator takes the kept files and refuses a broken ledger
+      # The recipes check every file a run wrote with it; here, the kept ones pass, and each
+      # broken file is refused, by the check that alone refuses it:
+      # - by the schema alone: a start file, a pool and a graph each with one field of the wrong
+      #   type or out of its range, and a ledger whose fourth line names a member outside the
+      #   names' pattern, which the reader takes;
+      # - by the reader alone: a ledger line with a key twice, which JSON takes, the last
+      #   standing; a ledger whose last line is whole JSON with no newline after it, as a
+      #   coordinator stopped mid-write leaves it;
+      # - by both: a ledger with a field renamed;
+      # - by the parse of each line as JSON, before either: a ledger cut short inside its last line.
+      - name: The validator takes the kept files and refuses each broken one
         run: |
           cargo build --locked -q -p mag-by --features graph --example validate
           validate=target/debug/examples/validate
+          ledger=crates/mag-mortar/tests/kept/ledger.jsonl
           $validate crates/mag-by/graphs/example.json crates/mag-by/pools/example.json \
-            crates/mag-mortar/tests/kept/ledger.jsonl examples/machine-list/pool.json
-          sed '3s/"at":/"when":/' crates/mag-mortar/tests/kept/ledger.jsonl > changed.jsonl
-          head -c -40 crates/mag-mortar/tests/kept/ledger.jsonl > cut.jsonl
-          for broken in changed.jsonl cut.jsonl; do
-            if $validate "$broken"; then echo "$broken was taken"; exit 1; fi
+            crates/mag-by/starts/example.json $ledger examples/machine-list/pool.json
+          sed 's/"listen": "0.0.0.0:7340"/"listen": 7340/' crates/mag-by/starts/example.json \
+            > start-field.json
+          sed '0,/"give_back_seconds": 5.0/s//"give_back_seconds": -5.0/' \
+            crates/mag-by/pools/example.json > pool-field.json
+          sed 's/"priority": 2/"priority": "high"/' crates/mag-by/graphs/example.json \
+            > graph-field.json
+          sed '4s/"name":"lab"/"name":"Lab"/' $ledger > name.jsonl
+          sed '2s/^{"at":1.0,/{"at":1.0,"at":1.0,/' $ledger > twice.jsonl
+          head -c -1 $ledger > unended.jsonl
+          sed '3s/"at":/"when":/' $ledger > changed.jsonl
+          head -c -40 $ledger > cut.jsonl
+          for broken in start-field.json pool-field.json graph-field.json name.jsonl \
+            twice.jsonl unended.jsonl changed.jsonl cut.jsonl; do
+            if $validate "$broken"; then echo "the validator took $broken"; exit 1; fi
           done
