@@ -28,15 +28,16 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 ///
 /// Version 3 only adds to version 2, so that every line of version 2 is a line of version 3: a
 /// submission's data, by hash ([`InputItems`]); the end of a member's lease on a certificate
-/// ([`Change::Ended`]); a take-back by need ([`Change::GiveUp`]); a member's report with no device
-/// ([`Change::Report`]); each step a part ran ([`Change::Step`]), each result counted
-/// ([`Change::Result`]), a job that ended because it was done ([`Change::Done`]) and one that ended
-/// because a part failed ([`Change::Failed`]); the blobs a member held above its trust and drops
-/// ([`Change::Dropped`]); the units a member carries ([`Member::units`]) and a
-/// candidate removed for a unit ([`Removal::Unit`]); a running job a candidate moves on a
-/// join ([`Candidate::moved`], [`Move::Migrate`]); and what a member said it runs at its join,
-/// where it differs from the ledger ([`Change::Differs`]). It stays open until M-1 is accepted
-/// or the crates are published, whichever comes first, and takes what is recorded before then.
+/// ([`Change::Ended`]); a take-back by need ([`Change::GiveUp`]); a member's report with no device,
+/// or of the rate it fetches at ([`Change::Report`]); each step a part ran ([`Change::Step`]),
+/// each result counted ([`Change::Result`]), a job that ended because it was done
+/// ([`Change::Done`]) and one that ended because a part failed ([`Change::Failed`]); the blobs a
+/// member held above its trust and drops ([`Change::Dropped`]); the units a member carries
+/// ([`Member::units`]) and a candidate removed for a unit ([`Removal::Unit`]); a running job a
+/// candidate moves on a join ([`Candidate::moved`], [`Move::Migrate`]); and what a member said it
+/// runs at its join, where it differs from the ledger ([`Change::Differs`]). It stays open until
+/// M-1 is accepted or the crates are published, whichever comes first, and takes what is recorded
+/// before then.
 pub const LEDGER_VERSION: u64 = 3;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -243,7 +244,8 @@ pub enum Event {
     DeadlineAtRisk { job: String },
     /// A member's lease ended on a certificate: the loop does not run on it.
     LeaseEnded { member: String },
-    /// A member reported itself offering no device (version 3).
+    /// A member reported itself offering no device, or the rate it fetches at while joined: no
+    /// running job is weighed for a move on it, as on [`Event::Join`] (version 3).
     Reported { member: String },
     /// The host took a device back by need, and the pool gave up `device`: then it is as
     /// [`Event::Leave`]. `weighed` is every device that met the need, with the score the pool
@@ -766,8 +768,11 @@ pub enum Change {
         deadline_seconds: f64,
         coordinator: String,
     },
-    /// A member's report, with no device: it joined offering none. The pool holds the member at
-    /// the stricter of its reports, as it holds a join's (version 3).
+    /// A member's report, with no device: it joined offering none, or, joined, it said the rate
+    /// it fetches at ([`crate::Control::FetchRate`]), its member as the pool holds it with that
+    /// rate. The pool holds the member at the stricter of its reports, as it holds a join's, and
+    /// at the later's units and fetch rate, each where it states one (version 3). Unlike a join,
+    /// it weighs no move of a running job ([`Event::Reported`]).
     Report { member: Member },
     /// A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said
     /// when it left: a join on that certificate is refused for the pool's life, by any coordinator

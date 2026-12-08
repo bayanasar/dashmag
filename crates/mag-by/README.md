@@ -63,8 +63,9 @@ the files kept in [`tests/v1`](tests/v1) show:
   reads back to its bits. Version 3 only adds to version 2: a submission's data, each input's items
   by hash; the end of a member's lease on a certificate, by its serial; and a device given up for a
   need (`Change::GiveUp`: the kind, the deadline and the coordinator), its record weighing every
-  device that met the need with its loss (`Event::GivenUp`); a member's report with no device
-  (`Change::Report`); each step a part ran, by job, part, item, the device that ran it and the
+  device that met the need with its loss (`Event::GivenUp`); a member's report with no device,
+  or of the rate it fetches at while joined (`Change::Report`); each step a part ran, by job, part,
+  item, the device that ran it and the
   arrangement its runner ran under, with its seconds (`Change::Step`); each result counted, once for each part and item, with its hash and the tensor
   it is (`Change::Result`); a job that ended because every result was in (`Change::Done`); and a
   candidate that moves a running job on a join (`Move::Migrate`, `Candidate::moved`), with what the
@@ -110,7 +111,10 @@ the files kept in [`tests/v1`](tests/v1) show:
   those said on the channel are in its ledger (`Control::Recorded`), so that the member says again,
   when it joins again, what it was not told is recorded. The runner of one copy of a part whose
   copies share a job's items asks for a batch of them (`Control::Pull`), saying the items it
-  holds, and the coordinator answers with the items, as runs (`Control::Given`). And
+  holds, and the coordinator answers with the items, as runs (`Control::Given`). A member says
+  the rate its fetches keep blobs at while joined (`Control::FetchRate`), after a round of
+  fetches, when it is its first or has moved by more than a factor from the one it last said,
+  and the coordinator writes it as the member's report, which weighs no move. And
   after each join, and whenever what is placed on a member changes, the coordinator says
   `Control::Placed`: every job with a part on its devices, as `Arrangement`s, and the members
   holding those jobs' other parts, each `Announced` with where it answers, the serial of the

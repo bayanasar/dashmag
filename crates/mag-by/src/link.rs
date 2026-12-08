@@ -71,8 +71,9 @@ pub struct Tensor {
 }
 
 /// The words on a member's control channel to the coordinator ([`CONTROL`]): the member's,
-/// [`Control::Join`], [`Control::Leave`], [`Control::GaveBack`], [`Control::Stepped`] and
-/// [`Control::Failed`] and [`Control::Pull`], and the coordinator's, [`Control::Joined`],
+/// [`Control::Join`], [`Control::Leave`], [`Control::GaveBack`], [`Control::Stepped`],
+/// [`Control::Failed`], [`Control::Pull`], [`Control::Dropped`] and [`Control::FetchRate`], and
+/// the coordinator's, [`Control::Joined`],
 /// [`Control::Placed`], [`Control::GiveBack`], [`Control::Recorded`] and [`Control::Given`]. Each
 /// end takes only the other's.
 ///
@@ -256,6 +257,18 @@ pub enum Control {
     /// The member's answer to [`Control::Drop`]: the blobs of it its store held, which it removes
     /// once this is said. The coordinator records that it held them.
     Dropped { blobs: Vec<String> },
+    /// The member's word, while joined: the rate its fetches keep blobs at now, in bytes a
+    /// second, the rate a join states ([`Member::fetch_bytes_per_second`]). Said after a round of
+    /// fetches that kept bytes, when it is the first rate the member's program says, or when it
+    /// has moved from the one the program last said, here or at a join, by more than a factor
+    /// the program states (`mag-mar`'s `RESTATE_FACTOR`). So a member that had fetched nothing
+    /// when it joined, and one that stays joined, still states the rate it fetches at.
+    ///
+    /// The coordinator records it as the member's report ([`crate::Change::Report`]): the member
+    /// as the pool holds it, with this rate, when the pool holds another. A report weighs no move
+    /// of a running job, as a join does: the rate prices the moves weighed after it. A rate not
+    /// above 0, or not finite, it does not take.
+    FetchRate { bytes_per_second: f64 },
 }
 
 /// What a member runs of one job, as it says at its join ([`Control::Join`]), or as the ledger

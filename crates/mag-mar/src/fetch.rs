@@ -58,26 +58,45 @@ pub(crate) type Fetching = Arc<Mutex<BTreeSet<(String, String)>>>;
 pub(crate) type Taking = Arc<Mutex<BTreeSet<String>>>;
 
 /// The bytes this member has fetched and the seconds it took, from asking for a blob to keeping
-/// it: its fetch rate, which it says when it joins ([`mag_by::Member::fetch_bytes_per_second`]).
-/// A round is timed from its first ask to the last blob it kept, so that blobs asked for
-/// [`AHEAD`] at once are not timed twice; a round that ends without a blob kept adds nothing.
+/// it: its fetch rate, which it says when it joins ([`mag_by::Member::fetch_bytes_per_second`]),
+/// and while joined once it has moved ([`crate::member::RESTATE_FACTOR`]). A round is timed from
+/// its first ask to the last blob it kept, so that blobs asked for [`AHEAD`] at once are not timed
+/// twice; a round that ends without a blob kept adds nothing.
 #[derive(Clone, Default)]
-pub(crate) struct Fetched(Arc<Mutex<(u64, f64)>>);
+pub(crate) struct Fetched {
+    tally: Arc<Mutex<(u64, f64)>>,
+    /// Called after each round that kept blobs, its bytes and seconds added: the member program
+    /// looks then whether its rate has moved enough to say it.
+    kept: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl Fetched {
+    /// A tally that calls `kept` after each round that kept blobs, its bytes and seconds added.
+    pub(crate) fn telling(kept: impl Fn() + Send + Sync + 'static) -> Fetched {
+        Fetched {
+            tally: Arc::default(),
+            kept: Some(Arc::new(kept)),
+        }
+    }
+
     /// Adds a round's bytes kept and seconds.
     fn add(&self, bytes: u64, seconds: f64) {
         if bytes == 0 || !seconds.is_finite() || seconds <= 0.0 {
             return;
         }
-        let mut tally = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        tally.0 = tally.0.saturating_add(bytes);
-        tally.1 += seconds;
+        {
+            let mut tally = self.tally.lock().unwrap_or_else(|e| e.into_inner());
+            tally.0 = tally.0.saturating_add(bytes);
+            tally.1 += seconds;
+        }
+        if let Some(kept) = &self.kept {
+            kept();
+        }
     }
 
     /// Its rate in bytes a second, or none before a blob is kept.
     pub(crate) fn rate(&self) -> Option<f64> {
-        let (bytes, seconds) = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (bytes, seconds) = *self.tally.lock().unwrap_or_else(|e| e.into_inner());
         (bytes > 0 && seconds > 0.0).then(|| bytes as f64 / seconds)
     }
 }
@@ -487,17 +506,27 @@ mod tests {
 
     #[test]
     fn the_fetch_rate_is_the_bytes_kept_over_the_rounds_seconds_and_none_before_any() {
-        let fetched = Fetched::default();
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // The member program is told of each round that kept blobs, and of no other.
+        let told = Arc::new(AtomicUsize::new(0));
+        let fetched = {
+            let told = told.clone();
+            Fetched::telling(move || {
+                told.fetch_add(1, Ordering::SeqCst);
+            })
+        };
         assert_eq!(fetched.rate(), None);
         // A round that kept nothing, or took no time, adds nothing.
         fetched.add(0, 1.0);
         fetched.add(1000, 0.0);
         fetched.add(1000, f64::NAN);
         assert_eq!(fetched.rate(), None);
+        assert_eq!(told.load(Ordering::SeqCst), 0);
         // Two rounds: 3 MB over 2 s, whatever each round's own rate.
         fetched.add(1_000_000, 1.5);
         fetched.add(2_000_000, 0.5);
         assert_eq!(fetched.rate(), Some(1_500_000.0));
+        assert_eq!(told.load(Ordering::SeqCst), 2);
     }
 
     /// A round's rate is held from both sides: its bytes are every byte kept, and its seconds no

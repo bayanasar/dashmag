@@ -423,7 +423,7 @@ fn a_members_report_with_no_device_is_written_and_read_back() {
         device: device("c", 0),
     };
     for (entry, what) in [
-        (report, "a member's report with no device (`report`)"),
+        (report, "a member's report (`report`)"),
         (as_leave, "a record of a member's report (`reported`)"),
     ] {
         let mut two = two.clone();

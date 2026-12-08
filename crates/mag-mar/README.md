@@ -124,7 +124,14 @@ what is placed on it names the blob. With nothing to fetch, it waits until it is
 is placed on it, or a batch given to a copy. The member times each round of asks from its first
 ask to the last blob it kept, and says the bytes kept over those seconds, across every round, as
 its fetch rate each time it joins (`mag_by::Member::fetch_bytes_per_second`); having fetched
-nothing yet, it says none. The pool prices a move that has it fetch at that rate. The holder gives
+nothing yet, it says none. While joined, after a round that kept blobs, it says the rate again
+(`Control::FetchRate`) when it is its first or has moved by more than a factor of 2 either way
+from the one it last said (`member::RESTATE_FACTOR`: within it, the 100% band the pool gives a
+fetch's seconds holds a stale rate's error), and it joins again stating the one it last said. The
+coordinator writes that word as the member's report (`Change::Report`), the member as the pool
+holds it with the new rate, which weighs no move of a running job as a join does; so a member that
+joins again as the pool holds it writes no join, and a coordinator started again is not followed
+by a move for a rate. The pool prices a move that has it fetch at that rate. The holder gives
 a blob only to the member the coordinator named its reader for that job, announced at the blob's
 `keep` or above, and says why it does not. After each join the coordinator tells the member every
 blob it knows kept above the member's trust (`Control::Drop`), but one a part placed on it reads
@@ -423,7 +430,8 @@ program (`mag_mar::coordinator`):
   `Joined`, as under Running parts.
 - **A member with no offers is recorded by its report.** `Change::Join` carries one offer, so a
   member that offers none is written as `Change::Report` (ledger version 3), unless the pool
-  already holds it as it reports: the pool holds the member, at the stricter of its reports.
+  already holds it as it reports: the pool holds the member, at the stricter of its reports. A
+  joined member's fetch rate (`Control::FetchRate`) is written as a report too.
   Such a member holds its control channel, is told it joined, and its leave is answered at once.
 - **It records a leave, then acknowledges it.** On `Leave`, one `Change::Leave` per device the
   member joined with is applied, the lines are written and synced, and only then does the

@@ -23,11 +23,12 @@ move begins every runner of the job again, so a candidate that makes one scores 
 over what it has left: its items without a result, over the seconds its progress stops plus the
 seconds those items take at its rate there. The seconds stopped are the fetch, to the member it
 moves to, of the weights that member does not hold, at the rate that member said it fetched at when
-it joined (`Member::fetch_bytes_per_second`), or at 125 MB a second, proposed, where it said none;
-an estimate either way, with a band of 100%, since a member's rate is one figure for every link it
-fetches on. The rate each member was priced at is in the record (`Moved::fetch_rates`). The seconds
-stopped are also the steps already run on the items without a result since the job last moved, as
-the ledger's steps give their seconds; they run again; and the steps in flight, which run again too:
+it joined or last reported it (`Member::fetch_bytes_per_second`; a report weighs no move itself), or
+at 125 MB a second, proposed, where it said none; an estimate either way, with a band of 100%,
+since a member's rate is one figure for every link it fetches on. The rate each member was priced
+at is in the record (`Moved::fetch_rates`). The seconds stopped are also the steps already run on
+the items without a result since the job last moved, as the ledger's steps give their seconds; they
+run again; and the steps in flight, which run again too:
 for each member that runs parts of the job, half a step of the costliest of them there, with a band
 of the same half. The job's rate there counts the edges between its parts that the move changes,
 each timed on the side where it crosses from one member to another: its bytes at the slowest rate of

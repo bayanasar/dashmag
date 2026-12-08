@@ -279,12 +279,17 @@ mod test {
             .filter(|e| e.pointer("/change/differs").is_some())
             .collect();
         assert!(differs.is_empty(), "{differs:#?}");
-        // It joined first having fetched nothing, and said no fetch rate; it joined again having
-        // fetched the job's items, and said the rate it fetched them at.
+        // It joined first having fetched nothing, and said no fetch rate; having fetched the
+        // job's items it said the rate it fetched them at: joined, as its report, or, if the
+        // coordinator was down by then, at its join again. A join again stating the rate its
+        // report wrote is the laptop as the pool holds it, and writes no join.
         let rates: Vec<Option<f64>> = files
             .ledger()
             .iter()
-            .filter_map(|e| e.pointer("/change/join/member"))
+            .filter_map(|e| {
+                e.pointer("/change/join/member")
+                    .or_else(|| e.pointer("/change/report/member"))
+            })
             .filter(|m| m["name"] == "laptop")
             .map(|m| m.get("fetch_bytes_per_second").map(|r| r.as_f64().unwrap()))
             .collect();

@@ -3168,6 +3168,165 @@ fn a_member_fetches_the_items_its_part_reads_from_the_coordinator_and_keeps_them
     }
 }
 
+/// The reports of `member` in `ledger`, each with the rate it states, in order.
+fn rates_reported(ledger: &Ledger, member: &str) -> Vec<(Member, Option<f64>)> {
+    ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Report { member: m } if m.name == member => {
+                Some((m.clone(), m.fetch_bytes_per_second))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_member_joined_says_the_rate_it_fetched_at_and_its_report_is_written_with_no_join() {
+    let pool = Pool::new("fetch-rate");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    let (a, b) = two_items(&pool);
+    let graph = two_parts_on(&pool, "two", ["laptop", "workstation"]);
+    let taken = door(
+        &start,
+        &[
+            "submit",
+            path(&graph),
+            "--item",
+            "numbers",
+            path(&a),
+            "--item",
+            "numbers",
+            path(&b),
+        ],
+    );
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    // It joined having fetched nothing; it fetches the items its part reads, and says the rate it
+    // fetched them at on the channel it joined on, which the coordinator writes.
+    let said = laptop.says("says it fetches at ");
+    coordinating.says("`laptop` fetches at ");
+    let (ledger, _) = read_ledger(&pool);
+    let reports = rates_reported(&ledger, "laptop");
+    let Some((reported, Some(rate))) = reports.first().cloned() else {
+        panic!("no report of the laptop's rate: {:#?}", ledger.entries);
+    };
+    assert!(rate > 0.0, "{rate}");
+    assert!(
+        said.contains(&format!("fetches at {rate} bytes a second")),
+        "{said}"
+    );
+    // The laptop as the pool holds it, at the trust its start file lists, with the rate.
+    assert_eq!(reported.trust, Trust::Site);
+    assert_eq!(reported.give_back_seconds, GIVE_BACK);
+    // Its one join, stating no rate: it did not dial again, and its device joined once.
+    let joins: Vec<Option<f64>> = ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Join { member, offer } if offer.device.member == "laptop" => {
+                Some(member.as_ref().and_then(|m| m.fetch_bytes_per_second))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(joins, [None]);
+    assert_eq!(
+        laptop
+            .said
+            .iter()
+            .filter(|l| l.contains("asks to join the pool"))
+            .count(),
+        1,
+        "{:#?}",
+        laptop.said
+    );
+    // The pool holds the rate the laptop said last.
+    let last = reports.last().and_then(|(_, r)| *r);
+    let held = status_at(&start)
+        .members
+        .into_iter()
+        .find(|m| m.name == "laptop")
+        .unwrap();
+    assert_eq!(held.fetch_bytes_per_second, last);
+}
+
+#[test]
+fn a_rate_a_joined_member_says_is_written_as_its_report_once_for_each_rate() {
+    let pool = Pool::new("rate-report");
+    let (mut coordinating, at) = coordinator(&pool);
+    let rate = |bytes_per_second: f64| Control::FetchRate { bytes_per_second };
+    // Said before the join on its channel: not taken, and the join states no rate.
+    let mut server = open_on(pool.credentials("server"), &at, CONTROL);
+    server.send_word(&rate(1e6)).unwrap();
+    server
+        .send_word(&join_with("server", Trust::Owner, 16 << 30, None))
+        .unwrap();
+    told_joined(&mut server, NOTHING_PLACED);
+    let mut laptop = join_on(
+        pool.credentials("laptop"),
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    coordinating.says("`laptop` joined");
+    let before = read_ledger(&pool).0.entries.len();
+    laptop.send_word(&rate(16e6)).unwrap();
+    coordinating.says("`laptop` fetches at 16000000 bytes a second: its report written");
+    // The rate the pool holds already, and rates not above 0: nothing written.
+    laptop.send_word(&rate(16e6)).unwrap();
+    laptop.send_word(&rate(0.0)).unwrap();
+    laptop.send_word(&rate(-1.0)).unwrap();
+    coordinating.says("`laptop` says it fetches at -1 bytes a second: not taken");
+    // Another, written; the words between were taken before it, in order.
+    laptop.send_word(&rate(2.8e6)).unwrap();
+    coordinating.says("`laptop` fetches at 2800000 bytes a second: its report written");
+    let (ledger, text) = read_ledger(&pool);
+    let after = &ledger.entries[before..];
+    assert_eq!(after.len(), 2, "{after:#?}");
+    for (e, want) in after.iter().zip([16e6, 2.8e6]) {
+        let Change::Report { member: m } = &e.change else {
+            panic!("{e:#?}");
+        };
+        // The member as the pool holds it, with the rate.
+        assert_eq!(
+            m,
+            &Member {
+                fetch_bytes_per_second: Some(want),
+                ..member("laptop", Trust::Site, GIVE_BACK)
+            }
+        );
+        // A report weighs no move.
+        assert_eq!(
+            e.record.event,
+            Event::Reported {
+                member: "laptop".into()
+            }
+        );
+        assert!(e.record.candidates.iter().all(|c| c.moved.is_empty()));
+    }
+    assert!(rates_reported(&ledger, "server").is_empty());
+    assert!(ledger.entries.iter().all(|e| {
+        match &e.change {
+            Change::Join { member, .. } => member
+                .as_ref()
+                .is_none_or(|m| m.fetch_bytes_per_second.is_none()),
+            _ => true,
+        }
+    }));
+    // The ledger replays, its reports with it.
+    let replayed = mag_mortar::Pool::replay(&ledger).unwrap();
+    assert_eq!(replayed.ledger().to_lines(), text);
+    let held = replayed.describe().members;
+    let laptop = held.iter().find(|m| m.name == "laptop").unwrap();
+    assert_eq!(laptop.fetch_bytes_per_second, Some(2.8e6));
+}
+
 #[test]
 fn the_holder_gives_a_blob_only_to_a_reader_named_for_it() {
     let pool = Pool::new("gives");

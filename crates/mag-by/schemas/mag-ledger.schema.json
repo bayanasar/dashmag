@@ -286,7 +286,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A member's report, with no device: it joined offering none. The pool holds the member at\nthe stricter of its reports, as it holds a join's (version 3).",
+          "description": "A member's report, with no device: it joined offering none, or, joined, it said the rate\nit fetches at ([`crate::Control::FetchRate`]), its member as the pool holds it with that\nrate. The pool holds the member at the stricter of its reports, as it holds a join's, and\nat the later's units and fetch rate, each where it states one (version 3). Unlike a join,\nit weighs no move of a running job ([`Event::Reported`]).",
           "properties": {
             "report": {
               "additionalProperties": false,
@@ -895,7 +895,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A member reported itself offering no device (version 3).",
+          "description": "A member reported itself offering no device, or the rate it fetches at while joined: no\nrunning job is weighed for a move on it, as on [`Event::Join`] (version 3).",
           "properties": {
             "reported": {
               "additionalProperties": false,

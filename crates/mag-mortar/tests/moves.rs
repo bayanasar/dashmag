@@ -900,3 +900,63 @@ fn a_move_with_nothing_to_fetch_or_run_again_records_both_as_zero() {
         assert!(line.contains(&format!("\"{key}\":0.0")), "{key}: {line}");
     }
 }
+
+#[test]
+fn a_rate_a_joined_member_reports_moves_nothing_and_prices_the_moves_weighed_after_it() {
+    // `b` holds a slow device, and the job stays on `a`; then `b` says the rate it fetches at,
+    // as a member joined does after a round of fetches (`Control::FetchRate`), once or twice,
+    // and a fast device of it joins: 90 s saved there, against the weights' 500 MB fetched at
+    // the rate `b` said last.
+    let reported = |rates: &[f64]| {
+        let mut run = Run::new();
+        run.submit(map(Some(fetched_in(4.0))), Some(1000));
+        run.steps("map", "f", "a", 0..1, 0.1);
+        run.join("b", &[("u", 1.0)]);
+        assert_eq!(run.places("map"), [on("a")]);
+        for &rate in rates {
+            let r = run.apply(Change::Report {
+                member: mag_by::Member {
+                    fetch_bytes_per_second: Some(rate),
+                    ..member("b", Owner)
+                },
+            });
+            // A report weighs no move of the running job, as a join does.
+            assert_eq!(r.event, mag_by::Event::Reported { member: "b".into() });
+            assert!(moving(&r, "map").is_empty(), "{r:#?}");
+            assert_eq!(run.places("map"), [on("a")]);
+        }
+        let fast = Place::On(device("b", 1));
+        let r = run.apply(Change::Join {
+            member: None,
+            offer: offer(device("b", 1), Backend::Cuda, 16, &[("u", 0.01)]),
+        });
+        let m = placing(&r, "map", std::slice::from_ref(&fast)).clone();
+        (run.places("map"), m, fast)
+    };
+    let rate = |bytes_per_second: f64, stated: bool| mag_by::FetchRate {
+        member: "b".into(),
+        bytes_per_second,
+        stated,
+    };
+
+    // No report: the move is priced at the estimate, and made.
+    let (places, m, fast) = reported(&[]);
+    assert_eq!(m.fetch_rates, [rate(FETCH_BYTES_PER_SECOND, false)]);
+    assert_eq!(places, [fast]);
+
+    // Reported at 2.8 MB/s: the fetch takes 179 s, more than the move saves, and it is not made.
+    let (places, m, _) = reported(&[2.8e6]);
+    assert_eq!(m.fetch_rates, [rate(2.8e6, true)]);
+    assert!(
+        close(m.fetch_seconds, fetched_in(4.0) as f64 / 2.8e6),
+        "{m:?}"
+    );
+    assert!(m.stop_seconds > m.gain_seconds, "{m:?}");
+    assert_eq!(places, [on("a")]);
+
+    // Reported again, at 16 MB/s: the later report stands, the fetch takes 31 s, and it is made.
+    let (places, m, fast) = reported(&[2.8e6, 16e6]);
+    assert_eq!(m.fetch_rates, [rate(16e6, true)]);
+    assert!(m.gain_seconds > m.stop_seconds, "{m:?}");
+    assert_eq!(places, [fast]);
+}

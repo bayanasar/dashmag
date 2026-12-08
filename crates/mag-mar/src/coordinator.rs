@@ -49,7 +49,12 @@
 //!    holds its channel, is told it joined, and leaves as any other. Then it tells the member the
 //!    blobs it knows kept above the member's trust (`mag_by::Control::Drop`); those the member says
 //!    its store held (`mag_by::Control::Dropped`), fetched when its trust was higher, it records
-//!    as `mag_by::Change::Dropped`, and the member removes them.
+//!    as `mag_by::Change::Dropped`, and the member removes them. The rate a joined member says
+//!    its fetches keep blobs at (`mag_by::Control::FetchRate`) it writes as the member's report
+//!    (`mag_by::Change::Report`), the member as the pool holds it with that rate, where the pool
+//!    holds another: a report weighs no move of a running job, as a join does, so a member's rate
+//!    is kept up to date without a join, and a member that joins again stating it joins as the
+//!    pool holds it.
 //!
 //!    What the join says the member runs (`mag_by::Runs`) it weighs against where the ledger
 //!    placed the jobs' parts on it as it joined ([`differs`]): the ledger wins on where parts are,
@@ -2324,6 +2329,49 @@ impl Keeper {
         Ok(())
     }
 
+    /// Takes `who`'s word that its fetches keep blobs at `bytes_per_second`
+    /// ([`Control::FetchRate`]): written, as `Change::Report` of the member as the pool holds it
+    /// with that rate, and synced, unless the pool holds that rate already. A report weighs no
+    /// move of a running job, as a join would: the rate prices the moves weighed after it. A rate
+    /// not above 0, or not finite, or of a member the pool does not know, changes nothing.
+    fn fetch_rate(&mut self, who: &str, bytes_per_second: f64) -> Result<(), MemberError> {
+        if !(bytes_per_second.is_finite() && bytes_per_second > 0.0) {
+            say(
+                &self.name,
+                format_args!(
+                    "`{who}` says it fetches at {bytes_per_second} bytes a second: not taken"
+                ),
+            );
+            return Ok(());
+        }
+        let Some(known) = (self.pool.describe().members)
+            .into_iter()
+            .find(|m| m.name == who)
+        else {
+            return Ok(());
+        };
+        if known.fetch_bytes_per_second == Some(bytes_per_second) {
+            return Ok(());
+        }
+        let member = Member {
+            fetch_bytes_per_second: Some(bytes_per_second),
+            ..known
+        };
+        match self.take(Change::Report { member })? {
+            Ok(_) => say(
+                &self.name,
+                format_args!(
+                    "`{who}` fetches at {bytes_per_second} bytes a second: its report written"
+                ),
+            ),
+            Err(e) => say(
+                &self.name,
+                format_args!("`{who}`'s fetch rate, and the pool refused it ({e})"),
+            ),
+        }
+        Ok(())
+    }
+
     /// Takes a member's word that a part of `job`'s `submission` failed: the job ends as failed,
     /// its end written to the ledger with why, its devices free, and its results counted so far
     /// kept for the record. The door's `result` refuses it with the reason. A word for an earlier
@@ -2761,7 +2809,7 @@ fn describe(change: &Change) -> String {
         Change::Join { offer, .. } => format!("the join of {}", offer.device),
         Change::Leave { device } => format!("the leave of {device}"),
         Change::GiveUp { device, .. } => format!("{device} given up for a need"),
-        Change::Report { member } => format!("the report of `{}`, with no device", member.name),
+        Change::Report { member } => format!("the report of `{}`", member.name),
         Change::Submit { graph, .. } => format!("the job `{}`", graph.job.name),
         Change::End { job } => format!("the end of `{job}`"),
         Change::Ended { member, serial } => {
@@ -3659,6 +3707,16 @@ pub(crate) fn run(
                 if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
                     let who = m.peer.member.clone();
                     keeper.dropped(&who, blobs)?;
+                }
+            }
+            Event::Said {
+                id,
+                word: Control::FetchRate { bytes_per_second },
+            } => {
+                // A member not joined states its rate at its join.
+                if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
+                    let who = m.peer.member.clone();
+                    keeper.fetch_rate(&who, bytes_per_second)?;
                 }
             }
             Event::Said {

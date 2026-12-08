@@ -359,7 +359,7 @@ fn version_3(entry: &Entry) -> Option<&'static str> {
         crate::Change::Submit { items, .. } if !items.is_empty() => Some("a submission's `items`"),
         crate::Change::Ended { .. } => Some("the end of a lease (`ended`)"),
         crate::Change::GiveUp { .. } => Some("a device given up for a need (`give_up`)"),
-        crate::Change::Report { .. } => Some("a member's report with no device (`report`)"),
+        crate::Change::Report { .. } => Some("a member's report (`report`)"),
         crate::Change::Step { .. } => Some("a step a part ran (`step`)"),
         crate::Change::Result { .. } => Some("a result counted (`result`)"),
         crate::Change::Done { .. } => Some("a job done (`done`)"),

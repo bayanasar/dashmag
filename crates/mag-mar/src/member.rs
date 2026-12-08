@@ -10,8 +10,12 @@
 //! 3. Unless it is the coordinator, it dials the coordinator and opens a control channel, for no
 //!    job (`mag_by::CONTROL`), and joins: `mag_by::Control::Join`, with itself as its start file
 //!    describes it, what each of its devices offers, the port it answers at, if it answers, and
-//!    what its runners run, none for a program just started; the coordinator announces it at the
-//!    address the channel came from. The coordinator says
+//!    what its runners run, none for a program just started, and the rate its fetches keep blobs
+//!    at, once it has fetched any; the coordinator announces it at the address the channel came
+//!    from. While joined, after a round of fetches that kept blobs, it says that rate
+//!    (`mag_by::Control::FetchRate`) when it is its first or has moved by more than
+//!    [`RESTATE_FACTOR`] from the one it last said, and joins again stating the one it last said.
+//!    The coordinator says
 //!    `mag_by::Control::Joined` once the join is in its ledger. While the coordinator cannot be
 //!    reached it dials again, after [`REDIAL_FIRST`] and then twice as long each time, up to
 //!    [`REDIAL`]; the host tells the coordinator nothing, so the join is this member's to make.
@@ -90,6 +94,54 @@ pub const REDIAL_FIRST: Duration = Duration::from_millis(250);
 /// after the coordinator does, well within the grace the coordinator gives it
 /// ([`crate::coordinator::grace`]).
 pub const REDIAL: Duration = Duration::from_secs(2);
+
+/// How far the rate a member's fetches keep blobs at may move from the one it last said, as a
+/// ratio either way, before it says it again while joined (`mag_by::Control::FetchRate`): 2.
+///
+/// The pool gives a fetch's seconds at a stated rate a band of 100% (`mag_mortar::ESTIMATE_BAND`):
+/// the true seconds anywhere from none to twice those at the rate said. A rate that has halved
+/// since it was said puts the true seconds at the band's edge, and one that fell further, past
+/// it; one that rose leaves them inside it, the move priced too dear. So up to a factor of 2 the
+/// band already covers a stale rate, and a smaller factor would write reports for errors the
+/// pool takes as possible; a greater one would leave a fetch slower than the band allows. Moved
+/// by more than 2 the other way, the member says it too, so that moves to it are not priced
+/// dearer than they are. The rate is the tally of every round since the program started, so the
+/// noise of one round moves it little once there are a few.
+pub const RESTATE_FACTOR: f64 = 2.0;
+
+/// The rate a member says, if it has one to say: `now`, its fetches' rate, when it has said none
+/// (`said`), or when `now` is more than [`RESTATE_FACTOR`] times the one it said, or less than
+/// that one over [`RESTATE_FACTOR`].
+pub fn restated(said: Option<f64>, now: Option<f64>) -> Option<f64> {
+    let now = now?;
+    match said {
+        Some(said) if now <= said * RESTATE_FACTOR && now * RESTATE_FACTOR >= said => None,
+        _ => Some(now),
+    }
+}
+
+/// Says the rate the member's fetches keep blobs at on its control channel, `sending`, if it has
+/// one to say ([`restated`]): the rate it last said, `said`, becomes it once it is said.
+fn say_rate<S: Sender>(name: &str, said: &mut Option<f64>, now: Option<f64>, sending: &mut S) {
+    let Some(rate) = restated(*said, now) else {
+        return;
+    };
+    match sending.send_word(&Control::FetchRate {
+        bytes_per_second: rate,
+    }) {
+        Ok(()) => {
+            *said = Some(rate);
+            say(
+                name,
+                format_args!("says it fetches at {rate} bytes a second"),
+            );
+        }
+        Err(e) => say(
+            name,
+            format_args!("its fetch rate was not said ({e}): it states it at its next join"),
+        ),
+    }
+}
 
 /// When, after its notice, a member with `give_back` to give its devices back ends itself: a
 /// tenth of `give_back` before its end, and never more than 1 s before it, so that the process
@@ -486,6 +538,8 @@ enum Event {
     Ended(LinkError),
     /// A step a part here ran, to be said to the coordinator.
     Stepped(Control),
+    /// A round of its fetches kept blobs: its rate may have moved.
+    Fetched,
 }
 
 pub(crate) fn say(member: &str, what: impl fmt::Display) {
@@ -690,8 +744,16 @@ pub fn run(
     };
     // What its runners want fetched besides what is placed: the items given to its copies.
     let wants = Arc::new(crate::fetch::Wants::default());
-    // The rate its fetches keep blobs at, which it says each time it joins.
-    let fetched = crate::fetch::Fetched::default();
+    // The rate its fetches keep blobs at, which it says each time it joins, and while joined, after
+    // a round that kept blobs, once it has moved by more than `RESTATE_FACTOR`.
+    let fetched = {
+        let events = events_tx.clone();
+        crate::fetch::Fetched::telling(move || {
+            let _ = events.send(Event::Fetched);
+        })
+    };
+    // The rate it last said, at a join or while joined.
+    let mut said_rate: Option<f64> = None;
     // Its fetches of those blobs, which look at what is placed here now each time one fails.
     let fetcher = store.clone().map(|store| crate::fetch::Fetcher {
         name: name.clone(),
@@ -808,19 +870,24 @@ pub fn run(
                             }
                         }
                         Event::Ended(_) => control = None,
-                        Event::Notice | Event::Dialled(_) | Event::Heard(_) => {}
+                        Event::Notice | Event::Dialled(_) | Event::Heard(_) | Event::Fetched => {}
                     }
                 }
                 break;
             }
             Event::Dialled(channel) => {
                 let (mut sending, receiving) = (*channel).split();
+                // The rate it last said, unless it has moved since by more than `RESTATE_FACTOR`:
+                // so that a member that joins again as the pool holds it writes no join.
+                if let Some(rate) = restated(said_rate, fetched.rate()) {
+                    said_rate = Some(rate);
+                }
                 // What its runners run: none for a program just started, whose runners are all
                 // new. Where the ledger places a part on it that none runs, the coordinator
                 // begins the job's runners again.
                 let join = Control::Join {
                     member: mag_by::Member {
-                        fetch_bytes_per_second: fetched.rate(),
+                        fetch_bytes_per_second: said_rate,
                         ..me.clone()
                     },
                     offers: offers.clone(),
@@ -862,6 +929,10 @@ pub fn run(
                     ),
                 );
                 say_failures = !failures.is_empty();
+                // A rate that moved while the join was on its way.
+                if let Some(sending) = control.as_mut() {
+                    say_rate(&name, &mut said_rate, fetched.rate(), sending);
+                }
                 // A copy's pull said on the channel that ended, or on none, is said again on this
                 // one.
                 if let Some(runners) = runners.as_mut() {
@@ -884,6 +955,12 @@ pub fn run(
                 }
             }
             Event::Heard(Control::Recorded { steps: n }) => steps.recorded(n),
+            // Said while joined; otherwise its next join states it.
+            Event::Fetched => {
+                if joined && let Some(sending) = control.as_mut() {
+                    say_rate(&name, &mut said_rate, fetched.rate(), sending);
+                }
+            }
             Event::Heard(Control::Given {
                 job,
                 submission,
@@ -1270,7 +1347,11 @@ fn leave<S: Sender>(name: &str, mut sending: S, mut next: impl FnMut() -> Event)
                 );
                 return Ended::Unheard(e);
             }
-            Event::Dialled(_) | Event::Heard(_) | Event::Notice | Event::Stepped(_) => {}
+            Event::Dialled(_)
+            | Event::Heard(_)
+            | Event::Notice
+            | Event::Stepped(_)
+            | Event::Fetched => {}
         }
     }
 }
@@ -1379,6 +1460,43 @@ mod tests {
         fn close(self) -> Result<(), LinkError> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_fetch_rate_is_said_first_and_again_only_once_it_moves_by_more_than_the_factor() {
+        let rate = |r: f64| Control::FetchRate {
+            bytes_per_second: r,
+        };
+        let mut wire = Wire::new();
+        let mut said = None;
+        // Nothing fetched: nothing to say.
+        say_rate("laptop", &mut said, None, &mut wire);
+        assert!(wire.sent.is_empty());
+        // Its first rate is said.
+        say_rate("laptop", &mut said, Some(16e6), &mut wire);
+        assert_eq!(wire.sent, [rate(16e6)]);
+        assert_eq!(said, Some(16e6));
+        // Within a factor of 2 of it, either way, not again.
+        for now in [16e6, 9e6, 8e6, 31e6, 32e6] {
+            say_rate("laptop", &mut said, Some(now), &mut wire);
+        }
+        assert_eq!(wire.sent, [rate(16e6)]);
+        // Past it, either way, said; and then measured against the one said last.
+        say_rate("laptop", &mut said, Some(2.8e6), &mut wire);
+        say_rate("laptop", &mut said, Some(5e6), &mut wire);
+        say_rate("laptop", &mut said, Some(5.7e6), &mut wire);
+        say_rate("laptop", &mut said, Some(125e6), &mut wire);
+        assert_eq!(
+            wire.sent,
+            [rate(16e6), rate(2.8e6), rate(5.7e6), rate(125e6)]
+        );
+        // One not said, its channel gone, is not taken as said: the next join states the last
+        // said, and the next channel says it.
+        wire.fails = true;
+        say_rate("laptop", &mut said, Some(16e6), &mut wire);
+        assert_eq!(said, Some(125e6));
+        assert_eq!(restated(said, Some(16e6)), Some(16e6));
+        assert_eq!(restated(said, Some(70e6)), None);
     }
 
     fn step(item: u64) -> Control {

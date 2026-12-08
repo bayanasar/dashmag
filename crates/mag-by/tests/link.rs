@@ -670,6 +670,24 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         &Control::Dropped { blobs: vec![] },
         json!({ "dropped": { "blobs": [] } }),
     );
+    // The rate a joined member's fetches keep blobs at: a float, bytes a second.
+    round_trip(
+        &Control::FetchRate {
+            bytes_per_second: 2.8e6,
+        },
+        json!({ "fetch_rate": { "bytes_per_second": 2800000.0 } }),
+    );
+    for bad in [
+        json!({ "fetch_rate": {} }),
+        json!({ "fetch_rate": { "bytes_per_second": "fast" } }),
+        json!({ "fetch_rate": { "bytes_per_second": null } }),
+        json!({ "fetch_rate": { "bytes_per_second": 1.0, "member": "laptop" } }),
+    ] {
+        assert!(
+            serde_json::from_value::<Control>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
     // As many as one word names, at the longest a hash is, fit a header.
     let most = Control::Drop {
         blobs: vec![hash; mag_by::DROP_AT_ONCE],
