@@ -1,0 +1,7 @@
+# The toolchain CI runs: the runner's Rust, pinned so that a lint or a format the runner's clippy
+# or rustfmt holds is the one a local build holds too (Bayanasar's ruling, 2026-12-08). Raise it
+# with the runner's image. `rust-version` in Cargo.toml stays the oldest Rust the crates build on.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+targets = ["thumbv7em-none-eabihf"]
