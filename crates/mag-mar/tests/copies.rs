@@ -173,11 +173,13 @@ mod test {
         ended: f64,
     }
 
-    /// The steps `slow` has run on `member`, in the order run.
+    /// The steps `slow` has run on `member`, in the order run. Read while the member writes,
+    /// the file may end in part of a line: only the lines whole so far are taken.
     fn steps(files: &Files, member: &str) -> Vec<Step> {
         std::fs::read_to_string(files.dir.join(format!("steps-{member}")))
             .unwrap_or_default()
-            .lines()
+            .split_inclusive('\n')
+            .filter_map(|l| l.strip_suffix('\n'))
             .map(|l| {
                 let mut words = l.split(' ');
                 let mut next = || words.next().unwrap().parse::<f64>().unwrap();
