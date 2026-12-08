@@ -3518,6 +3518,49 @@ fn a_probe_its_member_does_not_read_holds_neither_the_door_nor_a_join() {
     coordinating.says("gives `laptop` a probe of 8000000 bytes");
 }
 
+/// The coordinator gives at most `PROBES_AT_ONCE` probes at once: with that many asked and not
+/// read, one more is refused at once, and once one of them is read whole, a probe is given again.
+#[test]
+fn a_probe_past_the_most_given_at_once_is_refused_until_one_is_read() {
+    let pool = Pool::new("probes-at-once");
+    let (mut coordinating, at) = coordinator(&pool);
+    let bytes = mag_mar::member::PROBE_BYTES;
+    let ask = || {
+        let mut probe = open_on(pool.credentials("laptop"), &at, PROBE);
+        probe.send_word(&Fetch::Probe { bytes }).unwrap();
+        probe
+    };
+    let mut held: Vec<_> = (0..mag_mar::placed::PROBES_AT_ONCE)
+        .map(|_| ask())
+        .collect();
+    let mut one_more = ask();
+    match one_more.recv_word::<Refused>() {
+        Ok(why) => assert!(why.reason.contains("at most"), "{why:?}"),
+        other => panic!("{other:?}"),
+    }
+    coordinating.says("refuses `laptop`'s probe: the coordinator gives at most");
+    // One read whole frees its place.
+    let first = &mut held[0];
+    let incoming = first.recv().unwrap();
+    let mut body = vec![1; incoming.body as usize];
+    first.read_body(&mut body).unwrap();
+    assert!(matches!(first.recv(), Err(LinkError::Closed)));
+    let limit = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut again = ask();
+        // Refused while the first one's thread has yet to give its place back.
+        let answer = again
+            .recv()
+            .map(|i| serde_json::from_slice::<Fetch>(&i.header));
+        if let Ok(Ok(Fetch::Probed { bytes: given })) = answer {
+            assert_eq!(given, bytes);
+            break;
+        }
+        assert!(Instant::now() < limit, "no probe given again: {answer:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A probe of more than the coordinator gives, of none, or any other word on a probe channel, is
 /// refused and the channel closed; and a member that does not coordinate refuses a probe channel.
 #[test]

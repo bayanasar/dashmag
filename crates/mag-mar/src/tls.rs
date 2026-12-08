@@ -1292,6 +1292,17 @@ pub struct TlsSender {
 }
 
 impl TlsSender {
+    /// Bounds each write on the connection to `within`, or lifts the bound with `None`: a peer
+    /// that stops reading then fails a send, timed out, rather than hold its thread until the
+    /// connection's own retries give up.
+    pub(crate) fn write_within(&mut self, within: Option<Duration>) -> Result<(), LinkError> {
+        set_on(
+            &self.outbound.tcp,
+            self.outbound.tcp.set_write_timeout(within),
+        )
+        .map_err(LinkError::Io)
+    }
+
     /// This end's address on the connection: for a channel taken, where the other end reached
     /// this one.
     pub fn local_addr(&self) -> Option<SocketAddr> {

@@ -28,6 +28,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -803,7 +804,35 @@ pub(crate) fn answer(
     if job == PROBE {
         if results {
             let name = name.to_string();
-            thread::spawn(move || serve_probe(&name, channel));
+            match Serving::probe() {
+                Some(serving) => {
+                    thread::spawn(move || {
+                        serve_probe(&name, channel);
+                        drop(serving);
+                    });
+                }
+                None => {
+                    let reason = format!(
+                        "the coordinator gives at most {PROBES_AT_ONCE} probes at once; join \
+                         without one"
+                    );
+                    say(
+                        &name,
+                        format_args!("refuses `{}`'s probe: {reason}", peer.member),
+                    );
+                    let refused = Refused {
+                        reason,
+                        until_told: false,
+                        submission: None,
+                        taken: None,
+                    };
+                    // Said and closed here, with no linger: this is the thread that takes
+                    // channels, and a word this small does not wait on the peer's reading.
+                    let (mut sending, _) = channel.split();
+                    let _ = sending.send_word(&refused);
+                    let _ = sending.close();
+                }
+            }
         } else {
             say(
                 name,
@@ -1280,6 +1309,40 @@ fn refuse(mut sending: TlsSender, mut receiving: TlsReceiver, refused: &Refused)
     }
 }
 
+/// The most probes the coordinator gives at once; one more is refused, and its member joins
+/// without a rate. Each holds a thread until its bytes are written or a write waits
+/// `PROBE_WITHIN`, so a peer that opens probes and reads none holds at most this many.
+pub const PROBES_AT_ONCE: usize = 2;
+
+/// The bytes of every probe: zeros, made once.
+static PROBE_ZEROS: [u8; PROBE_BYTES as usize] = [0; PROBE_BYTES as usize];
+
+/// The probes being given now.
+static PROBES_SERVING: AtomicUsize = AtomicUsize::new(0);
+
+/// A probe being given: one of [`PROBES_AT_ONCE`], until dropped.
+struct Serving;
+
+impl Serving {
+    /// One of the probes the coordinator may give at once, if one is free.
+    fn probe() -> Option<Serving> {
+        let mut n = PROBES_SERVING.load(Ordering::Acquire);
+        while n < PROBES_AT_ONCE {
+            match PROBES_SERVING.compare_exchange(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Serving),
+                Err(now) => n = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        PROBES_SERVING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Serves a probe channel a member opened to the coordinator (`mag_by::PROBE`): on this thread,
 /// the one [`answer`] started for the channel as for each job's channel the coordinator gives
 /// blobs on, never the coordinator's thread that keeps the pool and writes the ledger, where 8 MB
@@ -1322,10 +1385,13 @@ fn serve_probe(name: &str, channel: TlsChannel) {
             return refuse(sending, receiving, &refused);
         }
     };
-    let body = vec![0u8; usize::try_from(bytes).unwrap_or_default()];
-    let sent = serde_json::to_vec(&Fetch::Probed { bytes })
-        .map_err(LinkError::Word)
-        .and_then(|header| sending.send(&header, &body));
+    // One buffer of zeros for every probe, not one made for each; and a peer that stops reading
+    // fails the send once a write has waited `PROBE_WITHIN`.
+    let body = &PROBE_ZEROS[..usize::try_from(bytes).unwrap_or_default()];
+    let sent = sending
+        .write_within(Some(PROBE_WITHIN))
+        .and_then(|()| serde_json::to_vec(&Fetch::Probed { bytes }).map_err(LinkError::Word))
+        .and_then(|header| sending.send(&header, body));
     match sent {
         Ok(()) => {
             say(
