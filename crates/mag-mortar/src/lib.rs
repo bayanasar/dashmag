@@ -1834,7 +1834,8 @@ impl Pool {
             .iter()
             .map(|(m, bytes)| *bytes as f64 / self.fetch_rate(m).0)
             .fold(0.0, |a, b| a + b);
-        let rerun_seconds: f64 = j.steps.values().sum();
+        // Folded from 0.0 too: with no step to run again the sum is of none.
+        let rerun_seconds = j.steps.values().fold(0.0, |a, b| a + b);
         let rate_of = |m: &str| self.fetch_rate(m).0;
         let (begins, stops, takers) = crossings(j, places, &rate_of);
         let mut priced: BTreeSet<&str> = fetches.keys().copied().collect();

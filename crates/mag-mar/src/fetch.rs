@@ -503,7 +503,8 @@ mod tests {
     /// A round's rate is held from both sides: its bytes are every byte kept, and its seconds no
     /// more than the round took from the reader's side and no less than the holder waited before
     /// it answered. So the rate lies between the bytes over the whole call and the bytes over
-    /// that wait.
+    /// that wait. Behind `issue`, which the test build always has: mag-mar's dev-dependency on
+    /// itself turns it on.
     #[cfg(feature = "issue")]
     #[test]
     fn a_rounds_rate_is_the_bytes_it_kept_over_the_seconds_from_its_first_ask_to_its_last_blob() {

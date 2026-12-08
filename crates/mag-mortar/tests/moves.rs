@@ -877,24 +877,26 @@ fn an_edge_to_copies_on_several_members_is_priced_at_the_slowest_of_them() {
 }
 
 #[test]
-fn a_move_with_nothing_to_fetch_records_its_fetch_as_zero() {
-    // No weights, and `b` holds every unit: the move fetches nothing, and its record says 0.0,
-    // not the -0.0 an empty sum of floats gives.
+fn a_move_with_nothing_to_fetch_or_run_again_records_both_as_zero() {
+    // No weights, `b` holds every unit, and no step has run: the move fetches nothing and runs
+    // nothing again, and its record says 0.0 for each, not the -0.0 an empty sum of floats gives.
     let mut run = Run::new();
     run.submit(map(None), Some(1000));
-    run.steps("map", "f", "a", 0..1, 0.1);
     let r = run.join("b", &[("u", 0.01)]);
     let m = placing(&r, "map", &[on("b")]);
-    assert!(
-        m.fetch_seconds == 0.0 && m.fetch_seconds.is_sign_positive(),
-        "{m:?}"
-    );
+    for (what, seconds) in [("fetch", m.fetch_seconds), ("rerun", m.rerun_seconds)] {
+        assert!(
+            seconds == 0.0 && seconds.is_sign_positive(),
+            "{what}: {m:?}"
+        );
+    }
     let lines = run.pool.ledger().to_lines();
     let line = lines
         .lines()
         .rev()
         .find(|l| l.contains("\"fetch_seconds\""))
         .expect("the join's record");
-    assert!(line.contains("\"fetch_seconds\":0.0"), "{line}");
-    assert!(!line.contains("\"fetch_seconds\":-0.0"), "{line}");
+    for key in ["fetch_seconds", "rerun_seconds"] {
+        assert!(line.contains(&format!("\"{key}\":0.0")), "{key}: {line}");
+    }
 }
