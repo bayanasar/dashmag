@@ -878,16 +878,15 @@ pub fn run(
             Event::Dialled(channel) => {
                 let (mut sending, receiving) = (*channel).split();
                 // The rate it last said, unless it has moved since by more than `RESTATE_FACTOR`:
-                // so that a member that joins again as the pool holds it writes no join.
-                if let Some(rate) = restated(said_rate, fetched.rate()) {
-                    said_rate = Some(rate);
-                }
+                // so that a member that joins again as the pool holds it writes no join. It
+                // becomes the rate said only once the join is sent.
+                let rate = restated(said_rate, fetched.rate()).or(said_rate);
                 // What its runners run: none for a program just started, whose runners are all
                 // new. Where the ledger places a part on it that none runs, the coordinator
                 // begins the job's runners again.
                 let join = Control::Join {
                     member: mag_by::Member {
-                        fetch_bytes_per_second: said_rate,
+                        fetch_bytes_per_second: rate,
                         ..me.clone()
                     },
                     offers: offers.clone(),
@@ -899,6 +898,7 @@ pub fn run(
                 };
                 match sending.send_word(&join) {
                     Ok(()) => {
+                        said_rate = rate;
                         say(
                             &name,
                             format_args!(
