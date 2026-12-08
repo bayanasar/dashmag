@@ -613,3 +613,148 @@ fn every_removed_candidate_has_a_reason_that_names_what_broke() {
     );
     assert_eq!(r.chosen, None);
 }
+
+/// The pool of M-1's three-machine inference run once its server's card had left: the laptop
+/// runs `atomic`, and `infer`, replicable, of the same unit, is placed again. The standalone
+/// rates are the run's own, measured on idle cards: 299.7 items a second on the laptop, 129.1 on
+/// the workstation and 20.6 on the server.
+#[test]
+fn j1_a_replicable_job_takes_the_device_no_one_holds_rather_than_share_a_busy_one_or_wait() {
+    let cost = |rate: f64| [("u", 1.0 / rate)];
+    let mut pool = Pool::new(
+        vec![
+            member("laptop", Owner),
+            member("workstation", Owner),
+            member("server", Owner),
+        ],
+        vec![
+            offer(device("laptop", 0), Backend::Mlx, 64, &cost(299.7)),
+            offer(device("workstation", 0), Backend::Cuda, 16, &cost(129.1)),
+            offer(device("server", 0), Backend::Rocm, 16, &cost(20.6)),
+        ],
+    );
+    let atomic = job(
+        "atomic",
+        1,
+        vec![],
+        vec![part("p", "u", Mark::Atomic, 1)],
+        vec![],
+    );
+    pool.submit(atomic, Stamp::default(), 0.0).unwrap();
+    assert_eq!(
+        pool.arrangement("atomic").unwrap().places,
+        [Place::On(device("laptop", 0))]
+    );
+    let infer = job(
+        "infer",
+        1,
+        vec![input("items", Owner)],
+        vec![part("r", "u", Mark::Replicable, 1)],
+        vec![edge("items", Some("r"))],
+    );
+    pool.submit(infer, Stamp::default(), 1.0).unwrap();
+    let r = pool
+        .apply(
+            mag_by::Change::Leave {
+                device: device("server", 0),
+            },
+            2.0,
+        )
+        .unwrap()
+        .clone();
+    // Copies on both members left share the laptop with `atomic`: each job then runs at 176.4
+    // items a second, 176.4 / 299.7 + 176.4 / 428.8 = 1.000, no more than `atomic` alone.
+    // Copies on the workstation alone leave `atomic` its laptop: 1 + 129.1 / 428.8 = 1.301.
+    let chosen = &r.candidates[r.chosen.expect("`infer` placed")];
+    assert!(
+        (chosen.score.unwrap() - (1.0 + 129.1 / 428.8)).abs() < 1e-3,
+        "{chosen:#?}"
+    );
+    assert_eq!(
+        pool.arrangement("infer").unwrap().places,
+        [Place::Copies(vec![device("workstation", 0)])]
+    );
+    assert_eq!(
+        pool.arrangement("atomic").unwrap().places,
+        [Place::On(device("laptop", 0))]
+    );
+    // The copies on both are still a candidate, scored as before.
+    let both = r
+        .candidates
+        .iter()
+        .find(|c| {
+            c.arrangements.iter().any(|a| {
+                a.places
+                    == [Place::Copies(vec![
+                        device("laptop", 0),
+                        device("workstation", 0),
+                    ])]
+            })
+        })
+        .unwrap_or_else(|| panic!("{:#?}", r.candidates));
+    assert!((both.score.unwrap() - 1.0).abs() < 1e-3, "{both:#?}");
+}
+
+/// A job of two atomic parts and a replicable one arrives on `n` devices, each holding a copy of
+/// a job already running: its candidates are its `n²` placements, each with copies on every
+/// device, or leaving out one of the `n` the other job holds, or all of them, and waiting.
+fn arrive_beside_a_job_on_every_device(n: u32) -> mag_by::Record {
+    let names: Vec<String> = (0..n).map(|i| format!("m{i}")).collect();
+    let mut pool = Pool::new(
+        names.iter().map(|m| member(m, Owner)).collect(),
+        names
+            .iter()
+            .map(|m| offer(device(m, 0), Backend::Cuda, 16, &[("u", 0.01), ("r", 0.01)]))
+            .collect(),
+    );
+    let everywhere = job(
+        "everywhere",
+        1,
+        vec![input("items", Owner)],
+        vec![part("r", "r", Mark::Replicable, 1)],
+        vec![edge("items", Some("r"))],
+    );
+    pool.submit(everywhere, Stamp::default(), 0.0).unwrap();
+    assert!(matches!(
+        &pool.arrangement("everywhere").unwrap().places[0],
+        Place::Copies(c) if c.len() == n as usize
+    ));
+    let wide = job(
+        "wide",
+        1,
+        vec![input("items", Owner)],
+        vec![
+            part("a", "u", Mark::Atomic, 1),
+            part("b", "u", Mark::Atomic, 1),
+            part("r", "r", Mark::Replicable, 1),
+        ],
+        vec![
+            edge("items", Some("a")),
+            edge("a", Some("b")),
+            edge("b", Some("r")),
+        ],
+    );
+    pool.submit(wide, Stamp::default(), 1.0).unwrap().clone()
+}
+
+#[test]
+fn j1_the_ways_copies_leave_devices_out_count_toward_the_bound_on_candidates() {
+    // 7 devices: 49 placements, each with 1 + 7 + 1 ways for the copies, and waiting: 442.
+    let r = arrive_beside_a_job_on_every_device(7);
+    assert!(!r.greedy);
+    assert!(
+        r.candidates.len() <= mag_mortar::EXHAUSTIVE,
+        "{}",
+        r.candidates.len()
+    );
+    // Copies that leave out one device, and copies that leave out every device the other job
+    // holds, are among them (a copy then has nowhere to go, so the latter is not listed).
+    assert!(r.candidates.iter().any(|c| {
+        c.arrangements
+            .iter()
+            .any(|a| a.job == "wide" && matches!(&a.places[2], Place::Copies(d) if d.len() == 6))
+    }));
+    // 8 devices: 64 × 10 + 1 = 641, past the bound, where without the ways it would be 65.
+    let r = arrive_beside_a_job_on_every_device(8);
+    assert!(r.greedy);
+}

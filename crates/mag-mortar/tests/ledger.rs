@@ -88,8 +88,8 @@ fn state(pool: &Pool) -> State {
 
 /// A run of 24 changes, two of them refused, and the state after each change taken (the first
 /// before any). Jobs are placed, wait, are refused and end; a member's trust is lowered; a
-/// device leaves and a job waits for it; and a job that waited passes a newer one of higher
-/// priority.
+/// device leaves and a job waits for it; and a job that waited and a newer one of higher
+/// priority share the cards a copy of each fits.
 fn scripted() -> (Pool, Vec<State>) {
     let mut pool = three_cards();
     let mut states = vec![state(&pool)];
@@ -121,14 +121,19 @@ fn scripted() -> (Pool, Vec<State>) {
         ChangeError::Time
     );
     take(&mut pool, submit(wants_everything("new", 2)), 300.0).unwrap();
-    // The blocker ends: `old` has waited 300 s and weighs 6 against `new`'s 2.
+    // The blocker ends: `old` has waited 300 s and weighs 6 against `new`'s 2. A copy fits each
+    // of b's and c's cards, and `new` takes the one `old`'s copies leave out.
     take(&mut pool, end("blocker"), 300.0).unwrap();
     assert!(matches!(
         pool.arrangement("old").unwrap().places[0],
         Place::Copies(_)
     ));
-    assert_eq!(pool.arrangement("new").unwrap().places, [Place::Waiting]);
-    // A member trusted only at outside joins with a large card: `new` takes it.
+    assert_eq!(
+        pool.arrangement("new").unwrap().places,
+        [Place::Copies(vec![device("b", 0)])]
+    );
+    // A member trusted only at outside joins with a large card: nothing waits, and neither job
+    // has an end the pool knows, so nothing moves onto it.
     let r = take(
         &mut pool,
         Change::Join {
@@ -143,7 +148,7 @@ fn scripted() -> (Pool, Vec<State>) {
         310.0,
     )
     .unwrap();
-    assert!(r.chosen.is_some());
+    assert_eq!(r.chosen, None);
     // c reports itself trusted only at outside, with a second device.
     let r = take(
         &mut pool,
@@ -503,10 +508,11 @@ fn a_jobs_arrangement_is_the_entry_that_last_placed_it_and_replays_the_same() {
     frames.extend([Some(10); 10]);
     frames.extend([None; 2]);
     assert_eq!(arranged("frames"), frames);
-    // `new`: waiting from its submission, entry 4, then placed on d's card as it joins, entry 6.
+    // `new`: waiting from its submission, entry 4, then placed beside `old` as the blocker ends,
+    // entry 5; d's card joining, entry 6, moves it not.
     let new = arranged("new");
-    assert_eq!(new[5..7], [Some(4), Some(4)]);
-    assert_eq!(new[7..20], [Some(6); 13]);
+    assert_eq!(new[5..7], [Some(4), Some(5)]);
+    assert_eq!(new[7..20], [Some(5); 13]);
     // A step or a result, of it or of another job, changes no job's.
     let mut pool = pool;
     let before = ["frames again", "j0", "j2"].map(|j| pool.arranged(j));

@@ -13,7 +13,13 @@
 //!    parts go together on one device, and each other atomic part on one device. A replicable
 //!    part then gets a copy on every device that may take it and has room for it beside what
 //!    is placed there (running jobs' parts and the candidate's own); a device left out is
-//!    recorded with why. When the candidates number at most [`EXHAUSTIVE`] every one is listed;
+//!    recorded with why. Beside that candidate, where a device the part's copies would take is
+//!    one another job's part is placed on, or one another job placed in the same candidate wants
+//!    for its groups, the copies also leave out each such device alone, and, for two or more,
+//!    all of them at once: so a replicable job may take the devices no one else contends for
+//!    rather than share a busy one or wait. Those that would leave a part no copy, or repeat
+//!    another's arrangement, are not listed. When the candidates number at most [`EXHAUSTIVE`]
+//!    every one is listed, each job's ways to leave devices out counted at most;
 //!    past that, counted without being built, the jobs are placed one at a time, highest
 //!    priority first, each group of a job on the device that adds least to the busiest device's
 //!    time, and the record says so.
@@ -172,8 +178,9 @@ use mag_by::{
 /// hold where it runs (`unplace_unsound`), and removes a device for a unit its member does not
 /// carry; loop 3 moves a running job onto a device that joins when the move pays (J6); loop 4
 /// tries a move whose gain and stop overlap in their bands, and goes back if it loses; loop 5
-/// prices a move's fetches and crossings at the rate each member states, and records the rates.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.5");
+/// prices a move's fetches and crossings at the rate each member states, and records the rates;
+/// loop 6 adds the candidates whose copies leave out a device another job holds or wants.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.6");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -532,6 +539,7 @@ pub struct Pool {
 }
 
 /// One candidate under construction: the jobs as they would be, and what was left out.
+#[derive(Clone)]
 struct Built {
     jobs: Vec<Live>,
     moves: Vec<Move>,
@@ -1598,10 +1606,14 @@ impl Pool {
             .filter(|&i| self.jobs[i].waiting())
             .collect();
         let devices = self.offers.len();
-        // Counted, not built: a job of g groups has devices^g placements, and each job may wait.
+        // Counted, not built: a job of g groups has devices^g placements, each with its copies'
+        // ways to leave out the devices they contend for, and each job may wait.
         let count = touched
             .iter()
-            .map(|&i| (devices as f64).powi(self.jobs[i].groups().len() as i32) + 1.0)
+            .map(|&i| {
+                let placements = (devices as f64).powi(self.jobs[i].groups().len() as i32);
+                placements * self.leave_outs_at_most(i, &touched) as f64 + 1.0
+            })
             .product::<f64>();
         let greedy = count > EXHAUSTIVE as f64;
         // Each running job's ways onto the device that joined, each besides staying where it is,
@@ -2108,50 +2120,143 @@ impl Pool {
         }
         let mut out = Vec::new();
         for combo in &combos {
-            for way in &ways {
-                let mut built = Built {
-                    jobs: self.jobs.clone(),
-                    moves: Vec::new(),
-                    left_out: Vec::new(),
-                    no_copy: None,
-                    migrated: Vec::new(),
-                };
-                for (k, &i) in touched.iter().enumerate() {
-                    match &combo[k] {
-                        None => built.moves.push(Move::Wait),
-                        Some(devices) => {
-                            built.moves.push(Move::Fit);
-                            self.place(&mut built, i, devices);
+            // The devices each job's groups go on in this combination.
+            let wants: Vec<Vec<DeviceId>> = combo
+                .iter()
+                .map(|c| {
+                    c.iter()
+                        .flatten()
+                        .map(|&d| self.offers[d].device.clone())
+                        .collect()
+                })
+                .collect();
+            let mut partial = vec![Built {
+                jobs: self.jobs.clone(),
+                moves: Vec::new(),
+                left_out: Vec::new(),
+                no_copy: None,
+                migrated: Vec::new(),
+            }];
+            for (k, &i) in touched.iter().enumerate() {
+                let later: Vec<DeviceId> = wants[k + 1..].iter().flatten().cloned().collect();
+                let mut next = Vec::new();
+                for mut built in partial {
+                    let Some(devices) = &combo[k] else {
+                        built.moves.push(Move::Wait);
+                        next.push(built);
+                        continue;
+                    };
+                    built.moves.push(Move::Fit);
+                    // Copies on every device that holds the part, and, where another job holds
+                    // or wants a device, copies that leave it out: each alone, and all at once.
+                    let mut seen: Vec<Vec<Place>> = Vec::new();
+                    for leave in leave_outs(&self.contended(&built, i, &later, devices)) {
+                        let mut b = built.clone();
+                        self.place(&mut b, i, devices, &leave);
+                        let places = &b.jobs[i].arrangement.places;
+                        let empties = !leave.is_empty() && places.contains(&Place::Waiting);
+                        if empties || seen.contains(places) {
+                            continue;
                         }
+                        seen.push(places.clone());
+                        next.push(b);
                     }
                 }
-                for ((i, options), choice) in shifts.iter().zip(way) {
-                    let Some(c) = choice else { continue };
-                    let places = options[*c].clone();
-                    // Only copies added is a spread; a group moved is a migration.
-                    let regrouped = built.jobs[*i]
-                        .arrangement
-                        .places
-                        .iter()
-                        .zip(&places)
-                        .any(|(was, will)| was != will && !matches!(will, Place::Copies(_)));
-                    built.jobs[*i].arrangement.places = places;
-                    let how = if regrouped {
-                        Move::Migrate
-                    } else {
-                        Move::Spread
-                    };
-                    built.migrated.push((*i, how));
+                partial = next;
+            }
+            for way in &ways {
+                for base in &partial {
+                    let mut built = base.clone();
+                    for ((i, options), choice) in shifts.iter().zip(way) {
+                        let Some(c) = choice else { continue };
+                        let places = options[*c].clone();
+                        // Only copies added is a spread; a group moved is a migration.
+                        let regrouped =
+                            built.jobs[*i].arrangement.places.iter().zip(&places).any(
+                                |(was, will)| was != will && !matches!(will, Place::Copies(_)),
+                            );
+                        built.jobs[*i].arrangement.places = places;
+                        let how = if regrouped {
+                            Move::Migrate
+                        } else {
+                            Move::Spread
+                        };
+                        built.migrated.push((*i, how));
+                    }
+                    out.push(built);
                 }
-                out.push(built);
             }
         }
         out
     }
 
+    /// At most how many ways job `i`'s copies have to leave devices out, as [`leave_outs`] gives
+    /// them, when the jobs `touched` are placed: a device it may contend for is one another job
+    /// holds now, or, with another job placed beside it, any device.
+    fn leave_outs_at_most(&self, i: usize, touched: &[usize]) -> usize {
+        if !self.jobs[i]
+            .graph
+            .parts
+            .iter()
+            .any(|p| p.mark == Mark::Replicable)
+        {
+            return 1;
+        }
+        let held = |d: &DeviceId| {
+            self.jobs.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && other
+                        .arrangement
+                        .places
+                        .iter()
+                        .any(|p| devices_of(p).contains(&d))
+            })
+        };
+        let c = if touched.len() > 1 {
+            self.offers.len()
+        } else {
+            self.offers.iter().filter(|o| held(&o.device)).count()
+        };
+        1 + c + usize::from(c >= 2)
+    }
+
+    /// The devices job `i`'s replicable parts contend for in `built`, in the pool's order: those
+    /// holding a part of another job, and those `later`, the groups of the jobs placed after it,
+    /// want. Its own groups' `devices` are its own. None for a job with no replicable part.
+    fn contended(
+        &self,
+        built: &Built,
+        i: usize,
+        later: &[DeviceId],
+        devices: &[usize],
+    ) -> Vec<DeviceId> {
+        let job = &built.jobs[i];
+        if !job.graph.parts.iter().any(|p| p.mark == Mark::Replicable) {
+            return Vec::new();
+        }
+        let own: Vec<&DeviceId> = devices.iter().map(|&d| &self.offers[d].device).collect();
+        self.offers
+            .iter()
+            .map(|o| &o.device)
+            .filter(|d| !own.contains(d))
+            .filter(|d| {
+                later.contains(d)
+                    || built.jobs.iter().enumerate().any(|(j, other)| {
+                        j != i
+                            && other
+                                .arrangement
+                                .places
+                                .iter()
+                                .any(|p| devices_of(p).contains(d))
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Places job `i` in `built`: group `g` on device `devices[g]`, then each replicable part's
-    /// copies where they may go and fit.
-    fn place(&self, built: &mut Built, i: usize, devices: &[usize]) {
+    /// copies where they may go and fit, except on the devices `leave` names.
+    fn place(&self, built: &mut Built, i: usize, devices: &[usize], leave: &[DeviceId]) {
         let groups = built.jobs[i].groups();
         for (g, group) in groups.iter().enumerate() {
             let d = &self.offers[devices[g]].device;
@@ -2164,7 +2269,7 @@ impl Pool {
             .collect();
         for p in parts {
             let mut copies = Vec::new();
-            for o in &self.offers {
+            for o in self.offers.iter().filter(|o| !leave.contains(&o.device)) {
                 let part = &built.jobs[i].graph.parts[p];
                 let name = part.name.clone();
                 if let Some(r) = self.eligibility(&built.jobs[i], p, &o.device) {
@@ -2266,7 +2371,7 @@ impl Pool {
             if devices.len() != trial.jobs[i].groups().len() {
                 continue;
             }
-            self.place(&mut trial, i, &devices);
+            self.place(&mut trial, i, &devices, &[]);
             if trial.no_copy.is_none() && self.removal(&trial.jobs).is_none() {
                 built.jobs = trial.jobs;
                 built.left_out.extend(trial.left_out);
@@ -2682,6 +2787,17 @@ fn devices_of(place: &Place) -> Vec<&DeviceId> {
         Place::On(d) => vec![d],
         Place::Copies(ds) => ds.iter().collect(),
     }
+}
+
+/// The ways a replicable part's copies may leave out the devices in `contended`: none, each one
+/// alone, and, for two or more, all of them at once.
+fn leave_outs(contended: &[DeviceId]) -> Vec<Vec<DeviceId>> {
+    let mut ways = vec![Vec::new()];
+    ways.extend(contended.iter().map(|d| vec![d.clone()]));
+    if contended.len() >= 2 {
+        ways.push(contended.to_vec());
+    }
+    ways
 }
 
 /// The memory the placed parts of `jobs` use on `device`.
