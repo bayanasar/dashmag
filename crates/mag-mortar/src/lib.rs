@@ -2150,7 +2150,7 @@ impl Pool {
                     // Copies on every device that holds the part, and, where another job holds
                     // or wants a device, copies that leave it out: each alone, and all at once.
                     let mut seen: Vec<Vec<Place>> = Vec::new();
-                    for leave in leave_outs(&self.contended(&built, i, &later, devices)) {
+                    for leave in leave_outs(&self.contended(&built, i, &later)) {
                         let mut b = built.clone();
                         self.place(&mut b, i, devices, &leave);
                         let places = &b.jobs[i].arrangement.places;
@@ -2222,23 +2222,15 @@ impl Pool {
 
     /// The devices job `i`'s replicable parts contend for in `built`, in the pool's order: those
     /// holding a part of another job, and those `later`, the groups of the jobs placed after it,
-    /// want. Its own groups' `devices` are its own. None for a job with no replicable part.
-    fn contended(
-        &self,
-        built: &Built,
-        i: usize,
-        later: &[DeviceId],
-        devices: &[usize],
-    ) -> Vec<DeviceId> {
+    /// want, whether or not its own groups are there too. None for a job with no replicable part.
+    fn contended(&self, built: &Built, i: usize, later: &[DeviceId]) -> Vec<DeviceId> {
         let job = &built.jobs[i];
         if !job.graph.parts.iter().any(|p| p.mark == Mark::Replicable) {
             return Vec::new();
         }
-        let own: Vec<&DeviceId> = devices.iter().map(|&d| &self.offers[d].device).collect();
         self.offers
             .iter()
             .map(|o| &o.device)
-            .filter(|d| !own.contains(d))
             .filter(|d| {
                 later.contains(d)
                     || built.jobs.iter().enumerate().any(|(j, other)| {

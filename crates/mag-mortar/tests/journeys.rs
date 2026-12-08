@@ -758,3 +758,50 @@ fn j1_the_ways_copies_leave_devices_out_count_toward_the_bound_on_candidates() {
     let r = arrive_beside_a_job_on_every_device(8);
     assert!(r.greedy);
 }
+
+#[test]
+fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
+    // `other` runs on the MLX card. `j`'s atomic part is pinned to MLX, so it goes there too;
+    // its replicable part's copies on both cards would put three parts on the MLX card, and
+    // score 40 / 100 + 40 / 66.7 = 1.000, no more than waiting. Leaving the MLX card out of the
+    // copies, though `j`'s own part is there, scores 50 / 100 + 50 / 66.7 = 1.250.
+    let costs = [("u", 0.01), ("r", 0.01)];
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Mlx, 16, &costs),
+            offer(device("b", 0), Backend::Cuda, 16, &costs),
+        ],
+    );
+    let other = job(
+        "other",
+        1,
+        vec![],
+        vec![pinned(
+            part("p", "u", Mark::Atomic, 1),
+            Pin::Backend(Backend::Mlx),
+        )],
+        vec![],
+    );
+    pool.submit(other, Stamp::default(), 0.0).unwrap();
+    let j = job(
+        "j",
+        1,
+        vec![input("items", Owner)],
+        vec![
+            pinned(part("a", "u", Mark::Atomic, 1), Pin::Backend(Backend::Mlx)),
+            part("r", "r", Mark::Replicable, 1),
+        ],
+        vec![edge("items", Some("a")), edge("a", Some("r"))],
+    );
+    let r = pool.submit(j, Stamp::default(), 1.0).unwrap();
+    let chosen = &r.candidates[r.chosen.expect("`j` placed")];
+    assert!((chosen.score.unwrap() - 1.25).abs() < 1e-9, "{chosen:#?}");
+    assert_eq!(
+        pool.arrangement("j").unwrap().places,
+        [
+            Place::On(device("a", 0)),
+            Place::Copies(vec![device("b", 0)])
+        ]
+    );
+}
