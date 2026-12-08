@@ -7,9 +7,9 @@
 //!   cargo run --release -p dash-models --example train_step_bench -- [BATCH=128] [STEPS=12]
 //!
 //! It prints each step's time, from the step's start until its work is done on the device (below),
-//! then the median of the steps after the first two, and a fingerprint of every parameter's bits
-//! after the last step: two runs that print the same fingerprint gave the same parameters, bit for
-//! bit.
+//! then the median of the steps after the first two (of an even count, the upper middle one), and
+//! a fingerprint of every parameter's bits after the last step: two runs that print the same
+//! fingerprint gave the same parameters, bit for bit.
 //!
 //! For CUDA, `--features dash-mag/cuda` with `CUBECL_CUDA_TF32=0`, and `dash-mag/autotune` to let
 //! CubeCL choose each kernel by timing its candidates. Autotune keeps what it chose in CubeCL's

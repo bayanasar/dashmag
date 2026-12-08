@@ -64,11 +64,13 @@ To train so that every run repeats bit for bit:
 
 ```sh
 export CUBECL_CUDA_TF32=0 CUBECL_ENVIRONMENT=mytraining
+# Outside any workspace; run inside one, it is <the workspace>/target/environment instead.
+dir=~/.cache/cubecl
 # Once: tune every shape the training runs, and keep what it chose.
 <the training, a few steps>
-cp ~/.cache/cubecl/mytraining.db* kept/
+cp "$dir"/mytraining.db* kept/
 # Every run: start from the kept copy, and from nothing else of the environment's.
-rm -f ~/.cache/cubecl/mytraining.db* && cp kept/mytraining.db* ~/.cache/cubecl/ && <the training>
+rm -f "$dir"/mytraining.db* && cp kept/mytraining.db* "$dir"/ && <the training>
 ```
 
 Runs that start from one kept copy run the same kernels. On an RTX 5070 Ti three such runs of
