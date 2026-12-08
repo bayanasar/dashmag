@@ -327,6 +327,26 @@ fn a_pool_following_a_ledger_holds_each_member_at_the_units_it_said_last() {
 }
 
 #[test]
+fn a_member_and_a_pool_following_its_ledger_keep_the_fetch_rate_it_stated_last() {
+    let stating = |rate: Option<f64>| Member {
+        fetch_bytes_per_second: rate,
+        ..member("a", Owner)
+    };
+    // Begun with `a` stating no rate; it joins stating 1 MB/s, then 2.8 MB/s, then none, as a
+    // program just restarted does: the rate it stated last stands.
+    let mut pool = Pool::new(vec![member("a", Owner)], vec![]);
+    pool.join(Some(stating(Some(1e6))), cuda("a", 0, 16), 1.0)
+        .unwrap();
+    pool.join(Some(stating(Some(2.8e6))), cuda("a", 1, 16), 2.0)
+        .unwrap();
+    pool.join(Some(stating(None)), cuda("a", 2, 16), 3.0)
+        .unwrap();
+    assert_eq!(pool.describe().members, [stating(Some(2.8e6))]);
+    let (followed, _) = Pool::follow(pool.ledger(), "old", 7.0);
+    assert_eq!(followed.ledger().members, [stating(Some(2.8e6))]);
+}
+
+#[test]
 fn a_step_is_measured_on_the_device_that_ran_it_and_only_where_its_part_is_placed() {
     // Two devices of one member; the part, of 16 GiB, fits only on the second.
     let mut pool = Pool::new(

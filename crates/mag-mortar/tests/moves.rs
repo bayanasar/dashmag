@@ -829,3 +829,72 @@ fn an_edge_is_priced_at_the_rate_of_the_member_that_takes_its_tensors() {
         );
     }
 }
+
+#[test]
+fn an_edge_to_copies_on_several_members_is_priced_at_the_slowest_of_them() {
+    // `f` and `g`'s one copy on `a` share an edge of 1 MiB an item; `b` joining takes a second
+    // copy of `g`, and the edge begins to cross. Its tensors then go to both members, so it is
+    // timed at the slower rate they state, 2.8 MB/s, not the faster, 1 GB/s.
+    let mut run = Run::new();
+    let stating = |name: &str, rate: f64| mag_by::Member {
+        fetch_bytes_per_second: Some(rate),
+        ..member(name, Owner)
+    };
+    run.pool = Pool::new(
+        vec![stating("a", 1e9), stating("b", 2.8e6)],
+        vec![offer(
+            device("a", 0),
+            Backend::Cuda,
+            16,
+            &[("u", 0.001), ("v", 0.001)],
+        )],
+    );
+    let mut between = edge("f", Some("g"));
+    between.bytes = 1 << 20;
+    let pair = job(
+        "pair",
+        1,
+        vec![input("x", Outside)],
+        vec![
+            part("f", "u", Mark::Atomic, 1),
+            part("g", "v", Mark::Replicable, 1),
+        ],
+        vec![edge("x", Some("f")), between, edge("g", None)],
+    );
+    run.submit(pair, Some(1000));
+    assert_eq!(
+        run.places("pair"),
+        [on("a"), Place::Copies(vec![device("a", 0)])]
+    );
+    let r = run.join("b", &[("v", 0.001)]);
+    let m = placing(
+        &r,
+        "pair",
+        &[on("a"), Place::Copies(vec![device("a", 0), device("b", 0)])],
+    );
+    let want = (1 << 20) as f64 / 2.8e6 + CROSSING_SECONDS;
+    assert!(close(m.crossing_begins_seconds, want), "{m:?}");
+}
+
+#[test]
+fn a_move_with_nothing_to_fetch_records_its_fetch_as_zero() {
+    // No weights, and `b` holds every unit: the move fetches nothing, and its record says 0.0,
+    // not the -0.0 an empty sum of floats gives.
+    let mut run = Run::new();
+    run.submit(map(None), Some(1000));
+    run.steps("map", "f", "a", 0..1, 0.1);
+    let r = run.join("b", &[("u", 0.01)]);
+    let m = placing(&r, "map", &[on("b")]);
+    assert!(
+        m.fetch_seconds == 0.0 && m.fetch_seconds.is_sign_positive(),
+        "{m:?}"
+    );
+    let lines = run.pool.ledger().to_lines();
+    let line = lines
+        .lines()
+        .rev()
+        .find(|l| l.contains("\"fetch_seconds\""))
+        .expect("the join's record");
+    assert!(line.contains("\"fetch_seconds\":0.0"), "{line}");
+    assert!(!line.contains("\"fetch_seconds\":-0.0"), "{line}");
+}
