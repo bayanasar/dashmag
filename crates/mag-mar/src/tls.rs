@@ -1557,6 +1557,25 @@ mod tests {
     }
 
     #[test]
+    fn a_send_bounded_by_write_within_fails_once_the_peer_has_read_nothing_for_that_long() {
+        // The other end open and reading nothing: without the bound, the send would wait until
+        // the connection's own retries gave up. Far more than both sockets' buffers hold.
+        let (answered, _dialled) = ends(|link| link);
+        let (mut sending, _) = answered.split();
+        sending
+            .write_within(Some(Duration::from_millis(100)))
+            .unwrap();
+        let body = vec![0; 256 << 20];
+        let started = Instant::now();
+        assert!(sending.send(b"{}", &body).is_err());
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_millis(100) && took < Duration::from_secs(10),
+            "{took:?}"
+        );
+    }
+
+    #[test]
     fn a_read_bounded_by_wait_at_most_fails_once_nothing_has_come_for_that_long() {
         // The other end open and quiet: without the bound, the read would wait for ever.
         let (answered, _dialled) = ends(|link| link);

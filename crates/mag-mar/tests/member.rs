@@ -3533,7 +3533,9 @@ fn a_probe_past_the_most_given_at_once_is_refused_until_one_is_read() {
     let mut held: Vec<_> = (0..mag_mar::placed::PROBES_AT_ONCE)
         .map(|_| ask())
         .collect();
-    let mut one_more = ask();
+    // One more is refused as it is taken, before any word: read, with nothing written to a
+    // channel the coordinator closes unread.
+    let mut one_more = open_on(pool.credentials("laptop"), &at, PROBE);
     match one_more.recv_word::<Refused>() {
         Ok(why) => assert!(why.reason.contains("at most"), "{why:?}"),
         other => panic!("{other:?}"),
@@ -3547,7 +3549,9 @@ fn a_probe_past_the_most_given_at_once_is_refused_until_one_is_read() {
     assert!(matches!(first.recv(), Err(LinkError::Closed)));
     let limit = Instant::now() + Duration::from_secs(10);
     loop {
-        let mut again = ask();
+        // The ask may meet a channel refused and closed already: tried again, as a refusal is.
+        let mut again = open_on(pool.credentials("laptop"), &at, PROBE);
+        let _ = again.send_word(&Fetch::Probe { bytes });
         // Refused while the first one's thread has yet to give its place back.
         let answer = again
             .recv()
