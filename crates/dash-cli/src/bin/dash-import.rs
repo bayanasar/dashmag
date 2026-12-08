@@ -1,8 +1,10 @@
 //! `dash-import` — a PyTorch checkpoint in, `model.safetensors` out, for a model that
 //! `dash-models` builds.
 //!
-//!   dash-import --pth <checkpoint> --meta <model.json> --out <model.safetensors>
-//!               [--key <entry>] [--remap <regex>=<replacement>]...
+//! ```text
+//! dash-import --pth <checkpoint> --meta <model.json> --out <model.safetensors>
+//!             [--key <entry>] [--remap <regex>=<replacement>]...
+//! ```
 //!
 //! The architecture and its outputs come from `model.json` (its `arch`, `heads` and
 //! `classes`). The checkpoint is read in Rust, with no model built; `--key` picks the entry
