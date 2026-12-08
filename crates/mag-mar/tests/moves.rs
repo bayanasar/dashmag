@@ -54,6 +54,13 @@ mod test {
     /// The item from which each step of `weighed` takes [`LONG`], if set.
     const LONG_FROM: &str = "MAG_MAR_TEST_LONG_FROM";
 
+    /// The item from which each step of `weighed` waits, before it begins, until the file
+    /// [`HOLD`] names is there, if set.
+    const HOLD_FROM: &str = "MAG_MAR_TEST_HOLD_FROM";
+
+    /// The file a held step waits for: the test writes it once the laptop has joined.
+    const HOLD: &str = "MAG_MAR_TEST_HOLD";
+
     /// How long each step of `weighed` takes, beyond its arithmetic.
     const STEP: Duration = Duration::from_millis(100);
 
@@ -68,7 +75,8 @@ mod test {
 
     /// A run of `j6`: its items, its weight's bytes, the laptop's cost of `weighed` (stated at
     /// 0.001 s, or estimated at 0.03 s), the results counted before the laptop starts, and the
-    /// item from which each member's steps of `weighed` take [`LONG`].
+    /// item from which each member's steps of `weighed` take [`LONG`], and whether the
+    /// workstation's steps after the first results wait for the laptop's join.
     struct Case {
         items: usize,
         weight_bytes: usize,
@@ -76,6 +84,7 @@ mod test {
         results_first: usize,
         long_from: Option<usize>,
         laptop_long_from: Option<usize>,
+        hold: bool,
     }
 
     impl Case {
@@ -88,16 +97,19 @@ mod test {
                 results_first,
                 long_from: None,
                 laptop_long_from: None,
+                hold: false,
             }
         }
     }
 
     /// `weighed`, version 1: each item's squares, holding one weight it does not read, each step
-    /// taking [`STEP`], or [`LONG`] from the item [`LONG_FROM`] names, and written down in the
-    /// file [`STEPS`] names.
+    /// taking [`STEP`], or [`LONG`] from the item [`LONG_FROM`] names, held from the item
+    /// [`HOLD_FROM`] names until the file [`HOLD`] names is there, and written down in the file
+    /// [`STEPS`] names.
     struct Weighed {
         steps: std::fs::File,
         long_from: Option<f32>,
+        hold: Option<(f32, PathBuf)>,
     }
 
     impl Weighed {
@@ -116,7 +128,15 @@ mod test {
                 .open(path)
                 .unwrap();
             let long_from = std::env::var(LONG_FROM).ok().map(|v| v.parse().unwrap());
-            Ok(Box::new(Weighed { steps, long_from }))
+            let hold = std::env::var(HOLD_FROM).ok().map(|v| {
+                let file = std::env::var_os(HOLD).expect("the file a held step waits for");
+                (v.parse().unwrap(), PathBuf::from(file))
+            });
+            Ok(Box::new(Weighed {
+                steps,
+                long_from,
+                hold,
+            }))
         }
     }
 
@@ -130,6 +150,13 @@ mod test {
                 .iter()
                 .map(|e| f32::from_le_bytes(*e))
                 .collect();
+            if let Some((from, file)) = &self.hold
+                && values[0] >= *from
+            {
+                while !file.exists() {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             let long = self.long_from.is_some_and(|from| values[0] >= from);
             thread::sleep(if long { LONG } else { STEP });
             writeln!(self.steps, "{}", values[0]).unwrap();
@@ -298,7 +325,9 @@ mod test {
     /// Runs `j6` on the workstation, the coordinator, starts the laptop once the case's first
     /// results are counted, and waits for the job's end in the ledger, asking nothing at the door
     /// until then: the laptop's join's record, the steps of `weighed` each member ran, the
-    /// ledger, and the door's status at the end.
+    /// ledger, and the door's status at the end. If the case holds, the workstation's steps from
+    /// the item after the first results wait until the laptop has joined, so that the items left
+    /// at the join do not depend on how long the laptop takes to start and join.
     fn run(test: &str, case: &Case) -> Ran {
         let files = Files::new("moves", test);
         let pool = stated(case.laptop_estimated);
@@ -313,7 +342,12 @@ mod test {
             }
             env
         };
-        let ws_env = env(&workstation_steps, case.long_from);
+        let mut ws_env = env(&workstation_steps, case.long_from);
+        let hold = files.path("joined");
+        if case.hold {
+            ws_env.push((HOLD_FROM, case.results_first.to_string()));
+            ws_env.push((HOLD, hold.clone()));
+        }
         let ws_env: Vec<(&str, &str)> = ws_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let mut workstation = Program::start(&start, true, &ws_env);
         workstation.says("serves the door");
@@ -328,6 +362,7 @@ mod test {
         let lt_env: Vec<(&str, &str)> = lt_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let mut laptop = Program::start(&laptop_start, true, &lt_env);
         laptop.says("joined the pool");
+        std::fs::write(&hold, "").unwrap();
 
         // Waited for on the ledger alone: the coordinator acts on the steps and results between
         // door requests, and none comes until the job is done.
@@ -390,13 +425,21 @@ mod test {
 
     pub fn a_member_that_joins_takes_a_long_running_job() {
         // At most 39 items left, 1.9 s saved, against 0.2 s to fetch the weight and a few steps.
-        let ran = run("long", &Case::new(1));
+        // The workstation's steps from item 1 wait for the join: at least 38 items are left.
+        let ran = run(
+            "long",
+            &Case {
+                hold: true,
+                ..Case::new(1)
+            },
+        );
         let moves = moving(&ran.join);
         let (chosen, m, _) = moves
             .iter()
             .find(|(chosen, _, _)| *chosen)
             .unwrap_or_else(|| panic!("the job did not move: {:#}", ran.join));
         assert!(chosen);
+        assert!(m["items_left"].as_u64().unwrap() >= 38, "{m:#}");
         assert!(m["fetch_seconds"].as_f64().unwrap() > 0.19, "{m:#}");
         assert!(
             m["gain_seconds"].as_f64().unwrap() > m["stop_seconds"].as_f64().unwrap(),
@@ -474,8 +517,12 @@ mod test {
             .iter()
             .find(|(chosen, _, _)| *chosen)
             .unwrap_or_else(|| panic!("the job did not move: {:#}", ran.join));
+        // Its steps not held, the items left at the join are what the laptop's start leaves:
+        // the trial is 5% of them at the workstation's 0.1 s a step measured, 0.35 s at 70.
         let trial = m["trial_seconds"].as_f64().expect("the move on trial");
-        assert!((0.3..0.4).contains(&trial), "{m:#}");
+        let left = m["items_left"].as_u64().unwrap() as f64;
+        assert!(left >= 30.0, "{m:#}");
+        assert!((0.0043..0.0057).contains(&(trial / left)), "{m:#}");
         let trials: Vec<&serde_json::Value> = ran
             .ledger
             .iter()
