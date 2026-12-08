@@ -499,4 +499,101 @@ mod tests {
         fetched.add(2_000_000, 0.5);
         assert_eq!(fetched.rate(), Some(1_500_000.0));
     }
+
+    /// A round's rate is held from both sides: its bytes are every byte kept, and its seconds no
+    /// more than the round took from the reader's side and no less than the holder waited before
+    /// it answered. So the rate lies between the bytes over the whole call and the bytes over
+    /// that wait.
+    #[cfg(feature = "issue")]
+    #[test]
+    fn a_rounds_rate_is_the_bytes_it_kept_over_the_seconds_from_its_first_ask_to_its_last_blob() {
+        use crate::Credentials;
+        use crate::issue::Authority;
+        use mag_by::Trust;
+
+        const BLOB: usize = 256 << 10;
+        const WAIT: Duration = Duration::from_millis(200);
+        let pool = Authority::new(1).unwrap();
+        let credentials = |member: &str| {
+            let issued = pool.issue(member, 1).unwrap();
+            Credentials::from_pem(member, pool.certificate(), &issued.certificate, &issued.key)
+                .unwrap()
+        };
+        let server = TlsLink::bind(credentials("server"), "127.0.0.1:0").unwrap();
+        let laptop = Arc::new(TlsLink::new(credentials("laptop")).unwrap());
+        let at = server.local_addr().unwrap().to_string();
+
+        // Three blobs of different bytes, which the holder gives once it has waited.
+        let blobs: Vec<Vec<u8>> = (0..3u8).map(|i| vec![i; BLOB]).collect();
+        let wanted: Vec<Holding> = blobs
+            .iter()
+            .map(|b| Holding {
+                job: "j".into(),
+                hash: crate::store::hash_of(b),
+                bytes: b.len() as u64,
+                keep: Trust::Outside,
+                holder: "server".into(),
+                reader: "laptop".into(),
+            })
+            .collect();
+        let given = blobs.clone();
+        let holder = thread::spawn(move || {
+            let mut channel = server.accept(&["laptop"]).unwrap();
+            let mut waited = false;
+            while let Ok(incoming) = channel.recv() {
+                let Ok(Fetch::Ask { hash }) = serde_json::from_slice(&incoming.header) else {
+                    panic!("not an ask");
+                };
+                if !waited {
+                    thread::sleep(WAIT);
+                    waited = true;
+                }
+                let body = given
+                    .iter()
+                    .find(|b| crate::store::hash_of(b) == hash)
+                    .unwrap();
+                let word = Fetch::Blob {
+                    hash,
+                    bytes: body.len() as u64,
+                };
+                channel
+                    .send(&serde_json::to_vec(&word).unwrap(), body)
+                    .unwrap();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("mag-mar-fetch-rate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fetcher = Fetcher {
+            name: "laptop".into(),
+            link: laptop.clone(),
+            peers: Vec::new(),
+            placed: Arc::default(),
+            store: Arc::new(Store::open(&dir).unwrap()),
+            wants: Arc::default(),
+            fetching: Fetching::default(),
+            taking: Taking::default(),
+            fetched: Fetched::default(),
+        };
+        let began = Instant::now();
+        let channel = laptop.open("server", &at, "j").unwrap();
+        assert!(ask("laptop", channel, "server", &wanted, &fetcher));
+        let took = began.elapsed().as_secs_f64();
+        holder.join().unwrap();
+        for b in &wanted {
+            assert!(fetcher.store.path(&b.hash).is_some(), "{} not kept", b.hash);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let bytes = (3 * BLOB) as f64;
+        let rate = fetcher.fetched.rate().unwrap();
+        assert!(
+            rate >= bytes / took,
+            "{rate} B/s, {bytes} bytes in {took} s"
+        );
+        assert!(
+            rate <= bytes / WAIT.as_secs_f64(),
+            "{rate} B/s, {bytes} bytes and the holder waited {WAIT:?}"
+        );
+    }
 }

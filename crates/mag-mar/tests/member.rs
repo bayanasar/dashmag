@@ -4710,6 +4710,125 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
     );
 }
 
+/// `spread`: `split`, `again` and `sum`, each pinned to the server, from the input `numbers` of
+/// 1024 `f32`s an item to the job's result. `split` and `sum` take 14 GiB each, more than both
+/// together fit on either of the server's devices (16 and 24 GiB), so each is placed on one of its
+/// own; `again`, `split` once more and replicable, is placed as copies on both, and since an edge
+/// comes into it from `split` and goes out of it to `sum`, its copies do not share the items: it
+/// runs on its first copy alone. Its path.
+fn spread_on_the_server(pool: &Pool) -> PathBuf {
+    let part = |name: &str, unit: &str, mark: &str, memory_bytes: u64| {
+        serde_json::json!({
+            "name": name,
+            "unit": { "name": unit, "version": 1 },
+            "mark": mark,
+            "step": "item",
+            "memory_bytes": memory_bytes,
+            "weights": [],
+            "tolerance": "exact",
+            "pin": { "member": "server" }
+        })
+    };
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": "spread", "priority": 1 },
+        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+        "parts": [
+            part("split", "split", "atomic", 14 << 30),
+            part("again", "split", "replicable", 1 << 20),
+            part("sum", "sum", "atomic", 14 << 30),
+        ],
+        "chains": [],
+        "edges": [
+            { "from": "numbers", "to": "split", "dtype": "f32", "bytes": 4096 },
+            { "from": "split", "to": "again", "dtype": "f32", "bytes": 4096 },
+            { "from": "again", "to": "sum", "dtype": "f32", "bytes": 4096 },
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let path = pool.dir.join("spread.json");
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn each_step_names_the_device_its_part_runs_on_among_its_members_devices() {
+    let pool = Pool::new("devices");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+
+    let items = numbered_items(&pool, 3);
+    let taken = submit_with(&start, &spread_on_the_server(&pool), &items);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    coordinating.says("`spread` is done, its 3 results in");
+
+    // Where the pool placed each part at the submission: `split` and `sum` on one device of the
+    // server's each, `again` as copies on both.
+    let entries = read_ledger(&pool).0.entries;
+    let submit = entries
+        .iter()
+        .find(|e| matches!(&e.change, Change::Submit { graph, .. } if graph.job.name == "spread"))
+        .unwrap();
+    let chosen = &submit.record.candidates[submit.record.chosen.unwrap()];
+    let places = &chosen
+        .arrangements
+        .iter()
+        .find(|a| a.job == "spread")
+        .unwrap()
+        .places;
+    let on = |p: usize| match &places[p] {
+        Place::On(device) => device.clone(),
+        other => panic!("{other:?}"),
+    };
+    let (split, sum) = (on(0), on(2));
+    assert_ne!(split, sum, "{places:?}");
+    let Place::Copies(copies) = &places[1] else {
+        panic!("{places:?}")
+    };
+    assert_eq!(copies.len(), 2, "{places:?}");
+
+    // Each step names the device its part runs on: `split`'s and `sum`'s their own, and
+    // `again`'s its first copy's. Some are said after the job is done: waited for, within 10 s.
+    let limit = Instant::now() + Duration::from_secs(10);
+    let steps = loop {
+        let mut steps: Vec<(String, DeviceId, u64)> = read_ledger(&pool)
+            .0
+            .entries
+            .iter()
+            .filter_map(|e| match &e.change {
+                Change::Step {
+                    part, device, item, ..
+                } => Some((part.clone(), device.clone(), *item)),
+                _ => None,
+            })
+            .collect();
+        steps.sort();
+        if steps.len() >= 9 || Instant::now() > limit {
+            break steps;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let ran = |part: &str, device: &DeviceId| -> Vec<(String, DeviceId, u64)> {
+        (0..3).map(|i| (part.into(), device.clone(), i)).collect()
+    };
+    let mut want = [
+        ran("again", &copies[0]),
+        ran("split", &split),
+        ran("sum", &sum),
+    ]
+    .concat();
+    want.sort();
+    assert_eq!(steps, want);
+}
+
 #[test]
 fn a_part_placed_again_runs_only_the_items_without_a_result_and_each_counts_once() {
     let pool = Pool::new("runs-again");
