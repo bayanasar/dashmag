@@ -2,7 +2,8 @@
 //! and a member's words to the coordinator on its control channel.
 //!
 //! A member links to another with one channel for each job they share, so that one job's words
-//! never reach another's, and to the coordinator with one control channel besides, for no job.
+//! never reach another's, and to the coordinator with one control channel besides, for no job,
+//! and once a program, before its first join, one probe channel, for no job either.
 //! How a channel is carried (TCP with TLS, and how a word is framed) is the transport's, in
 //! `mag-mar`; what is said on it is these words, and the others of this crate.
 
@@ -22,6 +23,13 @@ pub const WIRE_VERSION: u64 = 2;
 /// have ([`crate::Graph::check`] refuses it). A member opens one to the coordinator when its
 /// lease begins, and says [`Control`] on it.
 pub const CONTROL: &str = "";
+
+/// The job a probe channel is opened for: none, written as `/probe`, which no job may have
+/// ([`crate::Graph::check`] refuses it). A member opens one to the coordinator once a program,
+/// before its first join, and times one probe on it ([`Fetch::Probe`]): the rate it states then,
+/// before its own fetches have kept as many bytes ([`crate::Member::fetch_bytes_per_second`]). The
+/// coordinator alone takes one, and serves it as it gives blobs, on the channel's own thread.
+pub const PROBE: &str = "/probe";
 
 /// The first word on a channel, said once by each end. The member that dials names the job the
 /// channel is for, or [`CONTROL`]; the other answers with the same job when it takes the channel.
@@ -375,7 +383,8 @@ pub struct ItemsHeld {
 /// member that holds it ([`Holding`]): the reader asks for it by hash, and the holder answers with
 /// the blob, its bytes in the body, or says why it does not give it. The holder gives a blob only
 /// to a reader the coordinator named for it, announced at the blob's `keep` or above. The reader
-/// checks the bytes against the hash before it keeps them.
+/// checks the bytes against the hash before it keeps them. And on a probe channel to the
+/// coordinator ([`PROBE`]), the one probe a member's program times before its first join.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",
@@ -392,6 +401,15 @@ pub enum Fetch {
     Blob { hash: String, bytes: u64 },
     /// The holder's: it does not give the blob, and why, in words.
     NotGiven { hash: String, reason: String },
+    /// The member's, on a probe channel to the coordinator ([`PROBE`]), its one word there: `bytes`
+    /// bytes the coordinator makes, to time from this ask to the last of them read. They are of
+    /// no blob and no job: nothing keeps them, and the ledger holds only the rate the member's
+    /// join states. The rate is of the link to the coordinator, not to the member a weight will
+    /// come from: one figure for every link.
+    Probe { bytes: u64 },
+    /// The coordinator's answer to [`Fetch::Probe`]: the `bytes` asked for follow in the body.
+    /// One it does not serve it answers with [`Refused`], and closes the channel.
+    Probed { bytes: u64 },
 }
 
 /// What the member a job's channel was opened to says of the [`Tensor`]s it takes on it: how many

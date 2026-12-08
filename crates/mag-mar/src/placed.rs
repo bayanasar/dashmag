@@ -34,10 +34,10 @@ use std::time::{Duration, Instant};
 
 use mag_by::{
     Announced, Arrangement, Blob, CONTROL, Control, Description, DeviceId, Edge, Fetch, Graph,
-    Holding, ItemsHeld, Place, Refused, Taken, Tensor, Trust, Work, WorkTold,
+    Holding, ItemsHeld, PROBE, Place, Refused, Taken, Tensor, Trust, Work, WorkTold,
 };
 
-use crate::member::say;
+use crate::member::{PROBE_BYTES, PROBE_WITHIN, say};
 use crate::outbox::{WINDOW, WINDOW_BYTES, may_hold};
 use crate::store::Store;
 use crate::work::{Count, LOOK, Waiter};
@@ -785,7 +785,9 @@ pub(crate) fn judge(
 pub(crate) type Deliver = Arc<dyn Fn(Arrived) -> Count + Send + Sync>;
 
 /// Takes or refuses a channel for a job that another member opened, as `placed` says. One taken
-/// is served on a thread of its own ([`serve_channel`]). One refused is told why, as a refusal a
+/// is served on a thread of its own ([`serve_channel`]). A probe channel (`mag_by::PROBE`) the
+/// coordinator takes from any member of the pool and serves on a thread of its own too
+/// ([`serve_probe`]); any other member refuses it. One refused is told why, as a refusal a
 /// word from the coordinator could lift ([`Refused`]), and closed; a control channel refused, to a
 /// member that does not coordinate, is dropped unclosed. `results` says whether this member takes
 /// the job's results: the coordinator's does.
@@ -798,6 +800,29 @@ pub(crate) fn answer(
     channel: TlsChannel,
 ) {
     let (peer, job) = (channel.peer().clone(), channel.job().to_string());
+    if job == PROBE {
+        if results {
+            let name = name.to_string();
+            thread::spawn(move || serve_probe(&name, channel));
+        } else {
+            say(
+                name,
+                format_args!(
+                    "refuses a probe channel from `{}`: only the coordinator serves a probe",
+                    peer.member
+                ),
+            );
+            let mut channel = channel;
+            let _ = channel.send_word(&Refused {
+                reason: "only the coordinator serves a probe".into(),
+                until_told: false,
+                submission: None,
+                taken: None,
+            });
+            let _ = channel.close();
+        }
+        return;
+    }
     let (may, submission) = {
         let placed = placed.lock().unwrap_or_else(|e| e.into_inner());
         (placed.may_open(&peer, &job), placed.submission(&job))
@@ -1252,6 +1277,70 @@ fn refuse(mut sending: TlsSender, mut receiving: TlsReceiver, refused: &Refused)
         if receiving.recv().is_err() {
             return;
         }
+    }
+}
+
+/// Serves a probe channel a member opened to the coordinator (`mag_by::PROBE`): on this thread,
+/// the one [`answer`] started for the channel as for each job's channel the coordinator gives
+/// blobs on, never the coordinator's thread that keeps the pool and writes the ledger, where 8 MB
+/// sent would stall every join, step and request at the door behind it. Its one ask
+/// (`mag_by::Fetch::Probe`) is answered with the bytes asked for, at most
+/// [`crate::member::PROBE_BYTES`], made here, all zero: of no blob and no job, kept by no one,
+/// and written nowhere. The channel is said a probe and closed; one that asks for anything else,
+/// or for more, is refused and closed. A member that asks nothing holds it no longer than
+/// [`crate::member::PROBE_WITHIN`].
+fn serve_probe(name: &str, channel: TlsChannel) {
+    let peer = channel.peer().member.clone();
+    let (mut sending, mut receiving) = channel.split();
+    if let Err(e) = receiving.wait_at_most(PROBE_WITHIN) {
+        return say(name, format_args!("`{peer}`'s probe channel ended ({e})"));
+    }
+    let incoming = match receiving.recv() {
+        Ok(incoming) => incoming,
+        Err(e) => return say(name, format_args!("`{peer}`'s probe channel ended ({e})")),
+    };
+    let asked = match serde_json::from_slice::<Fetch>(&incoming.header) {
+        Ok(Fetch::Probe { bytes }) if incoming.body == 0 && (1..=PROBE_BYTES).contains(&bytes) => {
+            Ok(bytes)
+        }
+        Ok(Fetch::Probe { bytes }) if incoming.body == 0 => Err(format!(
+            "it asked for a probe of {bytes} bytes, and the coordinator gives one of 1 to \
+             {PROBE_BYTES}"
+        )),
+        _ => Err("on a probe channel it may only ask for a probe".to_string()),
+    };
+    let bytes = match asked {
+        Ok(bytes) => bytes,
+        Err(reason) => {
+            say(name, format_args!("refuses `{peer}`'s probe: {reason}"));
+            let refused = Refused {
+                reason,
+                until_told: false,
+                submission: None,
+                taken: None,
+            };
+            return refuse(sending, receiving, &refused);
+        }
+    };
+    let body = vec![0u8; usize::try_from(bytes).unwrap_or_default()];
+    let sent = serde_json::to_vec(&Fetch::Probed { bytes })
+        .map_err(LinkError::Word)
+        .and_then(|header| sending.send(&header, &body));
+    match sent {
+        Ok(()) => {
+            say(
+                name,
+                format_args!(
+                    "gives `{peer}` a probe of {bytes} bytes made here, on its probe channel's own \
+                     thread"
+                ),
+            );
+            let _ = sending.close();
+        }
+        Err(e) => say(
+            name,
+            format_args!("its probe for `{peer}` was cut short ({e})"),
+        ),
     }
 }
 

@@ -30,7 +30,12 @@
 //!    holds a certificate the pool's authority signed naming one member, since a member that joins
 //!    later is named by nothing the coordinator was told. A channel for a job is taken as what is
 //!    placed on its own member says ([`crate::placed`]): a reader fetching the blobs it holds, or
-//!    a member sending a job's results.
+//!    a member sending a job's results. A probe channel (`mag_by::PROBE`), which a member's
+//!    program opens once, before its first join, is taken from any member of the pool and served
+//!    on the channel's own thread, as a job's channel is: the bytes it asks for
+//!    (`mag_by::Fetch::Probe`), made there, of no blob and no job, and nothing of them reaches the
+//!    pool or the ledger but the rate the member's join then states. The coordinator's own member
+//!    probes nothing.
 //! 3. **It checks a join** ([`check_join`]): the member it names and every offer's member must be
 //!    the member the certificate names, and that member may hold no other live control channel,
 //!    nor be the coordinator itself. A join refused for good, as another member's or the
@@ -124,7 +129,9 @@
 //!
 //! **One thread keeps the pool.** The members' channels and the door's connections are each heard
 //! on a thread of their own, and each hands what it hears to the one thread that holds the pool
-//! and the ledger, as an event, and the door's waits for its answer. So the pool takes one change
+//! and the ledger, as an event, and the door's waits for its answer. A probe is sent on its
+//! channel's own thread and handed on to none: 8 MB sent on the thread that writes the ledger would
+//! stall every event behind it. So the pool takes one change
 //! at a time, in the order the events come, and the ledger's lines are written in that order,
 //! each synced before the next change is taken, but steps and results, synced together once no
 //! event waits: a submission while members join is one more event between theirs. The door's

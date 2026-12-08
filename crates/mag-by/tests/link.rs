@@ -2,8 +2,8 @@
 
 use mag_by::{
     Announced, Arrangement, Backend, CONTROL, Control, DeviceId, Dtype, Fetch, Graph, Holding,
-    InputItems, ItemsHeld, Member, Offer, Open, Place, Refusal, Refused, Runs, Taken, Tensor,
-    Tolerance, Trust, WIRE_VERSION, Work, WorkTold,
+    InputItems, ItemsHeld, Member, Offer, Open, PROBE, Place, Refusal, Refused, Runs, Taken,
+    Tensor, Tolerance, Trust, WIRE_VERSION, Work, WorkTold,
 };
 use serde_json::{Value, json};
 
@@ -96,6 +96,27 @@ fn the_control_channel_is_for_no_job_a_name_no_job_may_have() {
     assert_eq!(graph.check(), Ok(()));
     graph.job.name = CONTROL.into();
     assert_eq!(graph.check(), Err(Refusal::EmptyName { what: "job" }));
+}
+
+#[test]
+fn the_probe_channel_is_for_no_job_a_name_no_job_may_have() {
+    assert_eq!(PROBE, "/probe");
+    round_trip(
+        &Open {
+            wire: WIRE_VERSION,
+            job: PROBE.into(),
+        },
+        json!({ "wire": 2, "job": "/probe" }),
+    );
+    let mut graph = Graph::from_json(include_str!("../graphs/example.json")).unwrap();
+    graph.job.name = PROBE.into();
+    assert_eq!(
+        graph.check(),
+        Err(Refusal::ReservedName { name: PROBE.into() })
+    );
+    // A name that only holds it is a job's.
+    graph.job.name = "/probe2".into();
+    assert_eq!(graph.check(), Ok(()));
 }
 
 #[test]
@@ -248,11 +269,25 @@ fn a_reader_asks_a_holder_for_a_blob_and_is_given_it_or_told_why_not() {
         },
         json!({ "not_given": { "hash": "sha256:00", "reason": "not named for it" } }),
     );
+    // On a probe channel: the member's one ask, of bytes the coordinator makes, and the answer,
+    // the bytes following in the body.
+    round_trip(
+        &Fetch::Probe { bytes: 8_000_000 },
+        json!({ "probe": { "bytes": 8000000 } }),
+    );
+    round_trip(
+        &Fetch::Probed { bytes: 8_000_000 },
+        json!({ "probed": { "bytes": 8000000 } }),
+    );
     for bad in [
         json!({ "ask": {} }),
         json!({ "blob": { "hash": "sha256:00" } }),
         json!({ "not_given": { "hash": "sha256:00" } }),
         json!({ "ask": { "hash": "sha256:00", "job": "two" } }),
+        json!({ "probe": {} }),
+        json!({ "probe": { "bytes": -1 } }),
+        json!({ "probe": { "bytes": 8000000, "hash": "sha256:00" } }),
+        json!({ "probed": { "bytes": "eight" } }),
     ] {
         assert!(
             serde_json::from_value::<Fetch>(bad.clone()).is_err(),

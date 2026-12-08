@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use mag_by::{
     Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
     DeviceKind, DoorAnswer, DoorRefusal, Dtype, Event, Fetch, Holding, InputItems, Ledger, Member,
-    Offer, Peer, Place, Record, Refused, Start, Taken, Tolerance, Trust,
+    Offer, PROBE, Peer, Place, Record, Refused, Start, Taken, Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
 use mag_mar::{Channel, ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
@@ -466,8 +466,19 @@ enum Seen {
     Word(Control),
 }
 
+/// Takes the probe channel a member's program opens to a stand-in coordinator at `link` once,
+/// before its first join and after its control channel opened, from one of `from`, and closes it
+/// unanswered: the program then joins stating no fetch rate. A stand-in that left it waiting would
+/// hold the first join for the channel's opening time.
+fn refuse_probe(link: &TlsLink, from: &[&str]) {
+    let probe = link.accept(from).unwrap();
+    assert_eq!(probe.job(), PROBE, "not a probe channel");
+    probe.close().unwrap();
+}
+
 /// A stand-in for the coordinator's program: `workstation`, answering on loopback, which takes
-/// one control channel from one of `from`, reports each word on it, and answers a join with
+/// one control channel from one of `from`, refuses the probe channel after it
+/// ([`refuse_probe`]), reports each word on the control channel, and answers a join with
 /// `Joined`. Its address, and what it saw.
 fn stand_in(
     pool: &Pool,
@@ -479,6 +490,7 @@ fn stand_in(
     let (tx, seen) = mpsc::channel();
     thread::spawn(move || {
         let mut channel = link.accept(from).unwrap();
+        refuse_probe(&link, from);
         let _ = tx.send(Seen::Opened {
             member: channel.peer().member.clone(),
             job: channel.job().into(),
@@ -783,14 +795,23 @@ fn ended(ledger: &Ledger) -> Vec<String> {
         .collect()
 }
 
-/// The changes in a ledger, each a join as (its member, its device) or a leave as its device.
+/// The changes in a ledger, each a join as (its member, its device) or a leave as its device. A
+/// join's member is without the fetch rate it states: a member program's first join states the
+/// rate of its probe, which no test knows before ([`join_rates`]).
 fn changes(ledger: &Ledger) -> Vec<(Option<Member>, DeviceId, bool)> {
     ledger
         .entries
         .iter()
         .filter(|e| !matches!(e.change, Change::Ended { .. }))
         .map(|e| match &e.change {
-            Change::Join { member, offer } => (member.clone(), offer.device.clone(), true),
+            Change::Join { member, offer } => (
+                member.clone().map(|m| Member {
+                    fetch_bytes_per_second: None,
+                    ..m
+                }),
+                offer.device.clone(),
+                true,
+            ),
             Change::Leave { device } => (None, device.clone(), false),
             other => panic!("{other:?}"),
         })
@@ -831,6 +852,14 @@ fn the_coordinator_records_its_members_joins_in_its_ledger_one_entry_per_device(
     coordinating.says("`laptop` joined with 1 devices");
 
     let ledger = ledger_of(&pool, 3);
+    // Each member program's join states the rate of the probe it timed before it.
+    for member in ["server", "laptop"] {
+        let rates = join_rates(&ledger, member);
+        assert!(
+            !rates.is_empty() && rates.iter().all(|r| r.is_some_and(|r| r > 0.0)),
+            "{member}: {rates:?}"
+        );
+    }
     // Begun with the coordinator's own member and devices, by this version of mag-mortar.
     assert_eq!(
         ledger.members,
@@ -2272,6 +2301,7 @@ fn a_member_told_to_give_back_a_device_it_does_not_offer_gives_back_nothing_for_
     let start = pool.start("server", None, Some(&address));
     let mut program = Program::start(Some(&start));
     let mut channel = link.accept(&["server"]).unwrap();
+    refuse_probe(&link, &["server"]);
     assert!(matches!(
         channel.recv_word::<Control>().unwrap(),
         Control::Join { .. }
@@ -2595,8 +2625,10 @@ fn a_member_whose_channel_is_cut_dials_again_and_joins_again() {
     };
 
     // Cut before `Joined`, as by a coordinator that died before its line was written: it dials
-    // again, soon.
+    // again, soon. Only its first dial probes: each dial after it opens a control channel and
+    // joins on it.
     let mut channel = accepted(&link);
+    refuse_probe(&link, &["server"]);
     let offered = join(&mut channel);
     drop(channel);
     let cut = Instant::now();
@@ -2637,6 +2669,7 @@ fn a_member_whose_join_is_refused_for_good_dials_no_more() {
     let start = pool.start("server", None, Some(&address));
     let mut program = Program::start(Some(&start));
     let mut channel = link.accept(&["server"]).unwrap();
+    refuse_probe(&link, &["server"]);
     assert!(matches!(
         channel.recv_word::<Control>().unwrap(),
         Control::Join { .. }
@@ -3182,16 +3215,74 @@ fn rates_reported(ledger: &Ledger, member: &str) -> Vec<(Member, Option<f64>)> {
         .collect()
 }
 
+/// The rate the joins of `member` in `ledger` state, one for each device joined, in order.
+fn join_rates(ledger: &Ledger, member: &str) -> Vec<Option<f64>> {
+    ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Join { member: m, offer } if offer.device.member == member => {
+                Some(m.as_ref().and_then(|m| m.fetch_bytes_per_second))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The rate a member program says it timed its probe at, from its line saying so.
+fn probe_rate(program: &mut Program) -> f64 {
+    let line = program.says("timed a probe of 8000000 bytes from the coordinator `workstation`");
+    let (_, after) = line.split_once("it states ").unwrap();
+    after.split(' ').next().unwrap().parse().unwrap()
+}
+
+/// Whether `a` and `b` are one rate, as JSON carries it: the ledger's reader may round the last
+/// digit of a float.
+fn same_rate(a: f64, b: f64) -> bool {
+    (a - b).abs() <= a.abs() * 1e-12
+}
+
+/// The files in the directory `dir`.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    dir.read_dir().unwrap().map(|e| e.unwrap().path()).collect()
+}
+
 #[test]
-fn a_member_joined_says_the_rate_it_fetched_at_and_its_report_is_written_with_no_join() {
-    let pool = Pool::new("fetch-rate");
+fn a_programs_first_join_states_its_probes_rate_and_nothing_else_of_the_probe_is_kept() {
+    let pool = Pool::new("probe");
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
-    with_state(&pool, &start);
+    let coordinator_state = with_state(&pool, &start);
     let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
     let laptop_start = pool.start_in("laptop", None, Some(&at), description());
-    with_state(&pool, &laptop_start);
+    let laptop_state = with_state(&pool, &laptop_start);
     let mut laptop = Program::start(Some(&laptop_start));
+    // Before its first join, it timed one probe of 8 MB from the coordinator, which made it and
+    // gave it on the probe channel's own thread.
+    let probed = probe_rate(&mut laptop);
+    assert!(probed > 0.0, "{probed}");
     laptop.says("joined the pool");
+    coordinating.says("gives `laptop` a probe of 8000000 bytes made here, on its probe channel's");
+    // Its join states it: the ledger's one record of the probe.
+    let (ledger, text) = read_ledger(&pool);
+    let rates = join_rates(&ledger, "laptop");
+    assert_eq!(rates.len(), 1, "{:#?}", ledger.entries);
+    assert!(
+        rates[0].is_some_and(|r| same_rate(r, probed)),
+        "{rates:?}, and it timed {probed}"
+    );
+    // Nothing else: its one join, no report, no blob, and no probe; and nothing in either store.
+    assert_eq!(ledger.entries.len(), 1, "{:#?}", ledger.entries);
+    assert!(!text.contains("probe"), "{text}");
+    assert!(files(&laptop_state.join("blobs")).is_empty());
+    assert!(files(&coordinator_state.join("blobs")).is_empty());
+    // The coordinator's own member states no rate: it probes nothing of its own (below).
+    assert_eq!(
+        ledger.members,
+        [reported("workstation", Trust::Owner, 30.0)]
+    );
+
+    // It fetches the job's items, 8 KiB, far short of the probe's 8 MB: the probe's rate stands,
+    // however far the rounds' rate is from it, and nothing more is said or written of the rate.
     let (a, b) = two_items(&pool);
     let graph = two_parts_on(&pool, "two", ["laptop", "workstation"]);
     let taken = door(
@@ -3208,53 +3299,266 @@ fn a_member_joined_says_the_rate_it_fetched_at_and_its_report_is_written_with_no
         ],
     );
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    // It joined having fetched nothing; it fetches the items its part reads, and says the rate it
-    // fetched them at on the channel it joined on, which the coordinator writes.
-    let said = laptop.says("says it fetches at ");
-    coordinating.says("`laptop` fetches at ");
-    let (ledger, _) = read_ledger(&pool);
-    let reports = rates_reported(&ledger, "laptop");
-    let Some((reported, Some(rate))) = reports.first().cloned() else {
-        panic!("no report of the laptop's rate: {:#?}", ledger.entries);
-    };
-    assert!(rate > 0.0, "{rate}");
+    laptop.says_times("fetched sha256:", 2);
+    coordinating.says("`two` is done");
     assert!(
-        said.contains(&format!("fetches at {rate} bytes a second")),
-        "{said}"
-    );
-    // The laptop as the pool holds it, at the trust its start file lists, with the rate.
-    assert_eq!(reported.trust, Trust::Site);
-    assert_eq!(reported.give_back_seconds, GIVE_BACK);
-    // Its one join, stating no rate: it did not dial again, and its device joined once.
-    let joins: Vec<Option<f64>> = ledger
-        .entries
-        .iter()
-        .filter_map(|e| match &e.change {
-            Change::Join { member, offer } if offer.device.member == "laptop" => {
-                Some(member.as_ref().and_then(|m| m.fetch_bytes_per_second))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(joins, [None]);
-    assert_eq!(
-        laptop
-            .said
-            .iter()
-            .filter(|l| l.contains("asks to join the pool"))
-            .count(),
-        1,
+        !laptop.says_within("says it fetches at", Duration::from_millis(500)),
         "{:#?}",
         laptop.said
     );
-    // The pool holds the rate the laptop said last.
-    let last = reports.last().and_then(|(_, r)| *r);
+    let (ledger, _) = read_ledger(&pool);
+    assert!(rates_reported(&ledger, "laptop").is_empty());
+    assert_eq!(join_rates(&ledger, "laptop"), rates);
     let held = status_at(&start)
         .members
         .into_iter()
         .find(|m| m.name == "laptop")
         .unwrap();
-    assert_eq!(held.fetch_bytes_per_second, last);
+    assert!(
+        held.fetch_bytes_per_second
+            .is_some_and(|r| same_rate(r, probed))
+    );
+    // Of all the coordinator said until it ended: it timed no probe, and gave one, the laptop's.
+    let (status, _) = coordinating.terminate(Duration::from_secs(10));
+    assert!(status.success(), "{:#?}", coordinating.said);
+    let probes: Vec<&String> = coordinating
+        .said
+        .iter()
+        .filter(|l| l.contains(" a probe"))
+        .collect();
+    assert_eq!(probes.len(), 1, "{probes:#?}");
+    assert!(probes[0].contains("gives `laptop` a probe"), "{probes:#?}");
+}
+
+#[test]
+fn a_program_whose_probe_failed_joins_stating_no_rate_and_says_the_rate_of_its_first_round() {
+    let pool = Pool::new("probe-failed");
+    // The stand-in refuses the probe channel, as a member that does not coordinate does.
+    let (link, at, mut control, mut laptop, state) = joined_to_stand_in(&pool, "laptop");
+    laptop.says("did not time a probe from the coordinator `workstation`");
+    assert!(
+        laptop.said("it joins stating no fetch rate until its own fetches have kept blobs"),
+        "{:#?}",
+        laptop.said
+    );
+    // Its join stated no rate; told a blob the stand-in holds, it fetches it, and says the rate
+    // its first round kept it at, as the probe would have been until the rounds had kept 8 MB.
+    let blob = vec![7u8; 1 << 16];
+    let hash = mag_mar::store::hash_of(&blob);
+    let placed = Control::Placed {
+        jobs: vec![Arrangement {
+            job: "two".into(),
+            places: vec![Place::On(device("laptop", 0))],
+        }],
+        peers: vec![Announced {
+            member: "workstation".into(),
+            address: Some(at.clone()),
+            serial: "01".into(),
+            trust: Trust::Owner,
+        }],
+        blobs: vec![Holding {
+            job: "two".into(),
+            hash: hash.clone(),
+            bytes: blob.len() as u64,
+            keep: Trust::Site,
+            holder: "workstation".into(),
+            reader: "laptop".into(),
+        }],
+        items_held: vec![],
+        work: vec![],
+    };
+    control.send_word(&placed).unwrap();
+    let mut channel = accept_within(&link, &["laptop"]);
+    assert_eq!(channel.job(), "two");
+    assert_eq!(
+        channel.recv_word::<Fetch>().unwrap(),
+        Fetch::Ask { hash: hash.clone() }
+    );
+    let word = Fetch::Blob {
+        hash: hash.clone(),
+        bytes: blob.len() as u64,
+    };
+    channel
+        .send(&serde_json::to_vec(&word).unwrap(), &blob)
+        .unwrap();
+    let said = laptop.says("says it fetches at ");
+    match control.recv_word::<Control>().unwrap() {
+        Control::FetchRate { bytes_per_second } => {
+            assert!(bytes_per_second > 0.0, "{bytes_per_second}");
+            assert!(
+                said.contains(&format!("fetches at {bytes_per_second} bytes a second")),
+                "{said}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(state.join("blobs").join(&hash[7..]).exists());
+}
+
+/// A stand-in for the coordinator serves a member program's probe itself, after `wait`, so that
+/// the rate the program states can be bounded from both sides; it cuts the control channel after
+/// `Joined`, and takes the program's dial again.
+#[test]
+fn a_probe_is_timed_from_its_ask_and_a_dial_again_states_its_rate_and_probes_no_more() {
+    const WAIT: Duration = Duration::from_millis(400);
+    let pool = Pool::new("probe-once");
+    let link = Arc::new(TlsLink::bind(pool.credentials("workstation"), "127.0.0.1:0").unwrap());
+    let address = link.local_addr().unwrap().to_string();
+    let start = pool.start("server", None, Some(&address));
+    let mut program = Program::start(Some(&start));
+    let join_rate = |channel: &mut mag_mar::TlsChannel| match channel.recv_word::<Control>() {
+        Ok(Control::Join { member, .. }) => member.fetch_bytes_per_second,
+        other => panic!("{other:?}"),
+    };
+
+    // Its control channel first, then the probe channel, on which it asks for 8 MB.
+    let mut control = accepted(&link);
+    assert_eq!(control.job(), CONTROL);
+    let began = Instant::now();
+    let mut probe = accepted(&link);
+    assert_eq!(probe.job(), PROBE);
+    assert_eq!(
+        probe.recv_word::<Fetch>().unwrap(),
+        Fetch::Probe {
+            bytes: mag_mar::member::PROBE_BYTES
+        }
+    );
+    // Answered after a wait, which its time includes: it times the probe from its ask.
+    thread::sleep(WAIT);
+    let bytes = mag_mar::member::PROBE_BYTES;
+    let word = Fetch::Probed { bytes };
+    probe
+        .send(
+            &serde_json::to_vec(&word).unwrap(),
+            &vec![0; bytes as usize],
+        )
+        .unwrap();
+    let _ = probe.close();
+    let rate = join_rate(&mut control).expect("its join states the probe's rate");
+    let took = began.elapsed().as_secs_f64();
+    assert!(
+        rate >= bytes as f64 / took,
+        "{rate}, {bytes} bytes in {took} s"
+    );
+    assert!(
+        rate <= bytes as f64 / WAIT.as_secs_f64(),
+        "{rate}, and the probe waited {WAIT:?}"
+    );
+    control.send_word(&Control::Joined).unwrap();
+    program.says("joined the pool");
+
+    // Cut: it dials again, and its next channel is its control channel again, with no probe
+    // before it, and its join states the rate it said.
+    drop(control);
+    let mut control = accepted(&link);
+    assert_eq!(control.job(), CONTROL);
+    assert_eq!(join_rate(&mut control), Some(rate));
+    control.send_word(&Control::Joined).unwrap();
+    program.says_times("joined the pool", 2);
+    // One probe in all, timed: none tried on the dial again, which would have said it failed, no
+    // one taking its channel here, before it joined again.
+    assert_eq!(
+        program
+            .said
+            .iter()
+            .filter(|l| l.contains(" a probe"))
+            .count(),
+        1,
+        "{:#?}",
+        program.said
+    );
+    let (status, _) = program.terminate(limit() * 3);
+    assert_eq!(control.recv_word::<Control>().unwrap(), Control::Leave);
+    assert_eq!(status.code(), Some(0), "{:#?}", program.said);
+}
+
+/// The designer's first condition: the coordinator sends a probe on the probe channel's own
+/// thread, not on the thread that keeps the pool and writes the ledger, nor on the one that takes
+/// channels. A probe asked for and not read holds its sender at the socket, 8 MB being more than
+/// the sockets hold, and meanwhile the door answers and another member joins.
+#[test]
+fn a_probe_its_member_does_not_read_holds_neither_the_door_nor_a_join() {
+    let pool = Pool::new("probe-held");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let mut probe = open_on(pool.credentials("laptop"), &at, PROBE);
+    let bytes = mag_mar::member::PROBE_BYTES;
+    probe.send_word(&Fetch::Probe { bytes }).unwrap();
+    // The door answers, within a bound, and the server's program joins, its own probe given it.
+    let (tx, answered) = mpsc::channel();
+    {
+        let start = start.clone();
+        thread::spawn(move || {
+            let _ = tx.send(status_at(&start));
+        });
+    }
+    let status = answered
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the door did not answer while a probe was sent");
+    assert_eq!(status.members.len(), 1, "{status:?}");
+    let _server = joined(&pool, "server", &at, description());
+    coordinating.says("gives `server` a probe of 8000000 bytes");
+    // All the while the laptop's probe was not given whole.
+    assert!(
+        !coordinating.says_within("gives `laptop` a probe", Duration::from_millis(300)),
+        "{:#?}",
+        coordinating.said
+    );
+    // Read, it is given, and closed.
+    let incoming = probe.recv().unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Fetch>(&incoming.header).unwrap(),
+        Fetch::Probed { bytes }
+    );
+    assert_eq!(incoming.body, bytes);
+    let mut body = vec![1; bytes as usize];
+    probe.read_body(&mut body).unwrap();
+    assert!(body.iter().all(|&b| b == 0));
+    assert!(matches!(probe.recv(), Err(LinkError::Closed)));
+    coordinating.says("gives `laptop` a probe of 8000000 bytes");
+}
+
+/// A probe of more than the coordinator gives, of none, or any other word on a probe channel, is
+/// refused and the channel closed; and a member that does not coordinate refuses a probe channel.
+#[test]
+fn a_probe_of_more_than_the_coordinator_gives_or_another_word_is_refused() {
+    let pool = Pool::new("probe-refused");
+    let (mut coordinating, at) = coordinator(&pool);
+    let refused = |channel: &mut mag_mar::TlsChannel| match channel.recv_word::<Refused>() {
+        Ok(refused) => refused,
+        other => panic!("{other:?}"),
+    };
+    let most = mag_mar::member::PROBE_BYTES;
+    for bytes in [most + 1, 0] {
+        let mut probe = open_on(pool.credentials("laptop"), &at, PROBE);
+        probe.send_word(&Fetch::Probe { bytes }).unwrap();
+        let why = refused(&mut probe);
+        assert!(!why.until_told, "{why:?}");
+        assert!(why.reason.contains(&format!("{bytes} bytes")), "{why:?}");
+    }
+    let mut probe = open_on(pool.credentials("laptop"), &at, PROBE);
+    probe
+        .send_word(&Fetch::Ask {
+            hash: "sha256:00".into(),
+        })
+        .unwrap();
+    assert!(refused(&mut probe).reason.contains("only ask for a probe"));
+    coordinating.says("refuses `laptop`'s probe: on a probe channel it may only ask for a probe");
+    // A member that answers others refuses one.
+    let server_at = steady_address();
+    let server_start = pool.start_in("server", Some(&server_at), Some(&at), description());
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let mut probe = TlsLink::new(pool.credentials("laptop"))
+        .unwrap()
+        .open("server", &server_at, PROBE)
+        .unwrap();
+    assert!(
+        refused(&mut probe)
+            .reason
+            .contains("only the coordinator serves a probe")
+    );
+    assert!(matches!(probe.recv(), Err(LinkError::Closed)));
 }
 
 #[test]
@@ -3433,6 +3737,7 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
     let laptop_state = with_state(&pool, &laptop_start);
     let mut laptop = Program::start(Some(&laptop_start));
     let mut control = link.accept(&["laptop"]).unwrap();
+    refuse_probe(&link, &["laptop"]);
     assert!(matches!(
         control.recv_word::<Control>().unwrap(),
         Control::Join { .. }
@@ -3584,6 +3889,7 @@ fn joined_to_stand_in(
     let state = with_state(pool, &start);
     let mut program = Program::start(Some(&start));
     let mut control = link.accept(&[member]).unwrap();
+    refuse_probe(&link, &[member]);
     assert!(matches!(
         control.recv_word::<Control>().unwrap(),
         Control::Join { .. }
@@ -6714,11 +7020,15 @@ fn a_member_killed_and_started_again_within_its_grace_begins_its_jobs_runners_ag
     }
 
     // The server's program killed, and started again on the same start file and address within
-    // its grace: its devices are held already, and its runner, with what it counted, is gone.
+    // its grace: its devices are held still, and its runner, with what it counted, is gone. The
+    // new program states the rate of its own probe, which the pool does not hold, so each of its
+    // devices is written as joining again.
     kill(&mut server);
     let mut again = Program::start(Some(&server_start));
+    again.says("timed a probe");
     again.says("joined the pool");
-    coordinating.says("`server` joined again with 2 devices, at trust owner: 2 held already");
+    coordinating
+        .says("`server` joined again with 2 devices, at trust owner: 0 held already, 2 joined");
     coordinating.says(&format!(
         "`server` runs nothing of `two`, placed on it under the arrangement {first}: what it held \
          of it is gone, and the job's runners begin again"

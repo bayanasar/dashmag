@@ -11,8 +11,15 @@
 //!    job (`mag_by::CONTROL`), and joins: `mag_by::Control::Join`, with itself as its start file
 //!    describes it, what each of its devices offers, the port it answers at, if it answers, and
 //!    what its runners run, none for a program just started, and the rate its fetches keep blobs
-//!    at, once it has fetched any; the coordinator announces it at the address the channel came
-//!    from. While joined, after a round of fetches that kept blobs, it says that rate
+//!    at; the coordinator announces it at the address the channel came from. Before its first
+//!    join, once a program, the control channel open, it times one probe of [`PROBE_BYTES`]
+//!    bytes the coordinator makes, on a probe channel of its own (`mag_by::PROBE`,
+//!    `mag_by::Fetch::Probe`), and its join states that rate: the rate stands until its own
+//!    fetches have kept as many bytes, and from then theirs. A probe that fails, or takes longer
+//!    than [`PROBE_WITHIN`], it says, and joins stating none until its fetches have kept blobs. It
+//!    measures the link to the coordinator, not to the member a weight will come from: one figure
+//!    for every link. A join again does not probe again, and the coordinator probes nothing of its
+//!    own. While joined, after a round of fetches that kept blobs, it says that rate
 //!    (`mag_by::Control::FetchRate`) when it is its first or has moved by more than
 //!    [`RESTATE_FACTOR`] from the one it last said, and joins again stating the one it last said.
 //!    The coordinator says
@@ -95,6 +102,22 @@ pub const REDIAL_FIRST: Duration = Duration::from_millis(250);
 /// ([`crate::coordinator::grace`]).
 pub const REDIAL: Duration = Duration::from_secs(2);
 
+/// The bytes of the probe a member's program times from the coordinator once, before its first
+/// join (`mag_by::Fetch::Probe`): 8 MB, 8,000,000 bytes. Its rate is the one the program states
+/// until its own fetches have kept as many bytes.
+///
+/// As agreed with the pool's designer: an ask costs about 48 ms besides its bytes, so a probe of
+/// 8 MB on a link of 15 MB/s measures 13.8 MB/s, 8.3% below the link's rate, and the first join
+/// waits for it, 0.58 s more on a direct link and about 2.9 s more through a relay of 2.8 MB/s. A
+/// smaller probe measures the ask more than the link; a larger one holds the first join longer.
+pub const PROBE_BYTES: u64 = 8_000_000;
+
+/// The longest a member's program waits for its probe, from dialling its channel to the last of
+/// its bytes read, before it joins stating no rate: 30 s, ten times what 8 MB takes through a
+/// relay of 2.8 MB/s, so that only a link below 0.27 MB/s, or a coordinator that does not answer,
+/// goes without. The coordinator holds a probe channel on which nothing is asked as long.
+pub const PROBE_WITHIN: Duration = Duration::from_secs(30);
+
 /// How far the rate a member's fetches keep blobs at may move from the one it last said, as a
 /// ratio either way, before it says it again while joined (`mag_by::Control::FetchRate`): 2.
 ///
@@ -118,6 +141,15 @@ pub fn restated(said: Option<f64>, now: Option<f64>) -> Option<f64> {
         Some(said) if now <= said * RESTATE_FACTOR && now * RESTATE_FACTOR >= said => None,
         _ => Some(now),
     }
+}
+
+/// The rate a join states: `now`, the rate of the member's fetches
+/// ([`crate::fetch::Fetched::rate`]: its probe's until its rounds have kept as many bytes), if it
+/// has moved by more than [`RESTATE_FACTOR`] from `said`, the one the program last said, or it
+/// said none; and `said` otherwise, so that a member that joins again as the pool holds it writes
+/// no join.
+fn joins_at(said: Option<f64>, now: Option<f64>) -> Option<f64> {
+    restated(said, now).or(said)
 }
 
 /// Says the rate the member's fetches keep blobs at on its control channel, `sending`, if it has
@@ -580,7 +612,9 @@ fn longer(wait: Duration) -> Duration {
 
 /// Dials the coordinator on a thread of its own until a control channel opens, after `wait`.
 /// After each dial that fails it waits twice as long as before, up to [`REDIAL`], or
-/// [`REDIAL_FIRST`] after a first dial made at once.
+/// [`REDIAL_FIRST`] after a first dial made at once. With `probe`, the program's first dial, it
+/// then times the probe ([`crate::fetch::probe`]) into `probe`, before it hands the channel on to
+/// be joined on; a dial again probes nothing.
 fn dial(
     link: Arc<TlsLink>,
     member: String,
@@ -588,6 +622,7 @@ fn dial(
     address: String,
     wait: Duration,
     events: mpsc::Sender<Event>,
+    probe: Option<crate::fetch::Fetched>,
 ) {
     thread::spawn(move || {
         let mut wait = wait;
@@ -595,6 +630,30 @@ fn dial(
             thread::sleep(wait);
             match link.open(&coordinator, &address, CONTROL) {
                 Ok(channel) => {
+                    if let Some(fetched) = &probe {
+                        match crate::fetch::probe(&link, &coordinator, &address, PROBE_BYTES) {
+                            Ok((bytes, seconds)) => {
+                                fetched.probed(bytes, seconds);
+                                say(
+                                    &member,
+                                    format_args!(
+                                        "timed a probe of {bytes} bytes from the coordinator \
+                                         `{coordinator}` in {seconds} s: it states {} bytes a \
+                                         second until its own fetches have kept as many",
+                                        bytes as f64 / seconds
+                                    ),
+                                );
+                            }
+                            Err(why) => say(
+                                &member,
+                                format_args!(
+                                    "did not time a probe from the coordinator `{coordinator}` \
+                                     ({why}): it joins stating no fetch rate until its own \
+                                     fetches have kept blobs"
+                                ),
+                            ),
+                        }
+                    }
                     let _ = events.send(Event::Dialled(Box::new(channel)));
                     return;
                 }
@@ -745,7 +804,8 @@ pub fn run(
     // What its runners want fetched besides what is placed: the items given to its copies.
     let wants = Arc::new(crate::fetch::Wants::default());
     // The rate its fetches keep blobs at, which it says each time it joins, and while joined, after
-    // a round that kept blobs, once it has moved by more than `RESTATE_FACTOR`.
+    // a round that kept blobs, once it has moved by more than `RESTATE_FACTOR`: the probe's, timed
+    // on its first dial, until its rounds have kept as many bytes.
     let fetched = {
         let events = events_tx.clone();
         crate::fetch::Fetched::telling(move || {
@@ -800,7 +860,7 @@ pub fn run(
             deliver,
         );
     }
-    let redial = |wait| {
+    let redial = |wait, probe| {
         dial(
             link.clone(),
             name.clone(),
@@ -808,9 +868,11 @@ pub fn run(
             address.clone(),
             wait,
             events_tx.clone(),
+            probe,
         )
     };
-    redial(Duration::ZERO);
+    // Its first dial times the probe, once a program: no dial after it does.
+    redial(Duration::ZERO, Some(fetched.clone()));
 
     let mut control: Option<TlsSender> = None;
     // Whether the coordinator said the join on this control channel is in.
@@ -878,9 +940,10 @@ pub fn run(
             Event::Dialled(channel) => {
                 let (mut sending, receiving) = (*channel).split();
                 // The rate it last said, unless it has moved since by more than `RESTATE_FACTOR`:
-                // so that a member that joins again as the pool holds it writes no join. It
-                // becomes the rate said only once the join is sent.
-                let rate = restated(said_rate, fetched.rate()).or(said_rate);
+                // so that a member that joins again as the pool holds it writes no join. On the
+                // program's first join, its probe's. It becomes the rate said only once the join
+                // is sent.
+                let rate = joins_at(said_rate, fetched.rate());
                 // What its runners run: none for a program just started, whose runners are all
                 // new. Where the ledger places a part on it that none runs, the coordinator
                 // begins the job's runners again.
@@ -914,7 +977,7 @@ pub fn run(
                     }
                     Err(e) => {
                         say(&name, format_args!("the join was not sent ({e})"));
-                        redial(REDIAL_FIRST);
+                        redial(REDIAL_FIRST, None);
                     }
                 }
             }
@@ -1233,7 +1296,7 @@ pub fn run(
                 steps.ended();
                 control = None;
                 joined = false;
-                redial(REDIAL_FIRST);
+                redial(REDIAL_FIRST, None);
             }
         }
     }
@@ -1460,6 +1523,55 @@ mod tests {
         fn close(self) -> Result<(), LinkError> {
             Ok(())
         }
+    }
+
+    /// The designer's third condition on the probe: its rate stands until the member's own rounds
+    /// have kept at least its bytes, and from then the rounds' rate, said as any rate is, and not
+    /// the two averaged. The probe here is 1000 bytes, not `PROBE_BYTES`: the rate turns on the
+    /// bytes the probe timed, whatever they are, so a small one makes the same turn with rounds
+    /// of a few bytes.
+    #[test]
+    fn the_probes_rate_stands_until_the_rounds_kept_its_bytes_and_then_the_rounds_alone() {
+        let rate = |r: f64| Control::FetchRate {
+            bytes_per_second: r,
+        };
+        let fetched = crate::fetch::Fetched::default();
+        assert_eq!(fetched.rate(), None);
+        // A probe of 1000 bytes in 1 s: the first join states 1000 bytes a second.
+        fetched.probed(1000, 1.0);
+        assert_eq!(fetched.rate(), Some(1000.0));
+        let mut said = joins_at(None, fetched.rate());
+        assert_eq!(said, Some(1000.0));
+        // Rounds at 100 bytes a second, ten times slower, past the factor: 999 bytes of them, short
+        // of the probe's, and the probe stands. Nothing is said, and a join again states it.
+        let mut wire = Wire::new();
+        fetched.add(500, 5.0);
+        fetched.add(499, 4.99);
+        assert_eq!(fetched.rate(), Some(1000.0));
+        say_rate("laptop", &mut said, fetched.rate(), &mut wire);
+        assert!(wire.sent.is_empty(), "{:?}", wire.sent);
+        assert_eq!(joins_at(said, fetched.rate()), Some(1000.0));
+        // One byte more, and the rounds have kept the probe's 1000: their 100 bytes a second
+        // stands, the rounds' own and not the two averaged (2000 bytes in 11 s, 182). Said while
+        // joined, and stated by the join after.
+        fetched.add(1, 0.01);
+        let now = fetched.rate().unwrap();
+        assert!((now - 100.0).abs() < 1e-9, "{now}");
+        say_rate("laptop", &mut said, fetched.rate(), &mut wire);
+        assert_eq!(wire.sent, [rate(now)]);
+        assert_eq!(joins_at(said, fetched.rate()), Some(now));
+        // Not said, a rate that moved past the factor is stated by the next join as well.
+        let unsaid = crate::fetch::Fetched::default();
+        unsaid.probed(1000, 1.0);
+        unsaid.add(1000, 10.0);
+        assert_eq!(joins_at(Some(1000.0), unsaid.rate()), Some(100.0));
+        // A probe of no bytes or no time is none: the rounds' rate stands from their first blob.
+        let none = crate::fetch::Fetched::default();
+        none.probed(0, 1.0);
+        none.probed(1000, 0.0);
+        assert_eq!(none.rate(), None);
+        none.add(10, 1.0);
+        assert_eq!(none.rate(), Some(10.0));
     }
 
     #[test]

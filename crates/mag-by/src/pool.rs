@@ -91,10 +91,14 @@ pub struct Member {
     pub units: Option<Vec<Unit>>,
     /// The rate its program fetched blobs from the pool's other members at, in bytes a second,
     /// as it said when it joined: what a move that has it fetch a weight, or take an edge's
-    /// tensors from another member, is priced at. Measured by the program from the fetches it
-    /// made, the bytes kept over the seconds from asking to keeping; left out by a program that
-    /// has fetched nothing yet, by a pool file written by hand and by every ledger before it, when
-    /// the loop takes an estimate (`mag_mortar::FETCH_BYTES_PER_SECOND`). Of two reports for one
+    /// tensors from another member, is priced at. Measured by the program: from the probe of
+    /// the coordinator's bytes it times once before its first join ([`crate::Fetch::Probe`]) until
+    /// its own fetches have kept as many bytes, and from then from those fetches, the bytes kept
+    /// over the seconds from asking to keeping. Either way one figure for every link: the probe's
+    /// is of the link to the coordinator, not to the member a weight will come from. Left out by a
+    /// program whose probe failed and that has fetched nothing yet, by a pool file written by hand
+    /// and by every ledger before it, when the loop takes an estimate
+    /// (`mag_mortar::FETCH_BYTES_PER_SECOND`). Of two reports for one
     /// member, the later's stands where it states one. The loop takes a rate not above 0, or not
     /// finite, as none stated.
     #[cfg_attr(

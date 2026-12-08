@@ -309,6 +309,44 @@ pub fn free_address() -> String {
     format!("127.0.0.1:{}", listener.local_addr().unwrap().port())
 }
 
+/// An address on loopback that passes each connection on to `to`, the coordinator's, byte for
+/// byte both ways, but the second it takes, which it closes unanswered. A member program started
+/// with it as the coordinator's address opens its control channel first and its probe channel
+/// second (`mag_by::PROBE`): its probe fails, it joins stating no fetch rate, and the pool prices
+/// its fetches at its estimate, as a case reckoned in that estimate needs. A probe on loopback
+/// states a rate of a gigabyte a second or so, which no weight a test can afford makes slow.
+/// Every other channel, a dial again or a fetch, goes through.
+pub fn without_probe(to: &str) -> String {
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = listener.local_addr().unwrap().to_string();
+    let to = to.to_string();
+    let pass = |mut from: TcpStream, mut to: TcpStream| {
+        thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut to);
+            let _ = to.shutdown(Shutdown::Write);
+        });
+    };
+    thread::spawn(move || {
+        for (n, taken) in listener.incoming().enumerate() {
+            let Ok(member) = taken else { continue };
+            if n == 1 {
+                drop(member);
+                continue;
+            }
+            let Ok(coordinator) = TcpStream::connect(&to) else {
+                continue;
+            };
+            let (Ok(m), Ok(c)) = (member.try_clone(), coordinator.try_clone()) else {
+                continue;
+            };
+            pass(member, coordinator);
+            pass(c, m);
+        }
+    });
+    at
+}
+
 /// A member's program, running, its standard error read a line at a time. Killed if dropped
 /// still running.
 pub struct Program {

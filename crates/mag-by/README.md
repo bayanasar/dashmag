@@ -114,7 +114,14 @@ the files kept in [`tests/v1`](tests/v1) show:
   holds, and the coordinator answers with the items, as runs (`Control::Given`). A member says
   the rate its fetches keep blobs at while joined (`Control::FetchRate`), after a round of
   fetches, when it is its first or has moved by more than a factor from the one it last said,
-  and the coordinator writes it as the member's report, which weighs no move. And
+  and the coordinator writes it as the member's report, which weighs no move. Once a program,
+  before its first join, a member opens a probe channel to the coordinator, for no job either,
+  `PROBE`, `/probe`, which no job may have (`Refusal::ReservedName`); on it it asks for bytes the
+  coordinator makes (`Fetch::Probe`), which the coordinator gives in the body (`Fetch::Probed`)
+  or refuses (`Refused`), and its join states the rate it timed them at until its own fetches
+  have kept as many bytes. The bytes are of no blob and no job; the ledger holds only the rate.
+  It is the rate of the link to the coordinator, not to the member a weight will come from: one
+  figure for every link, as the pool prices every fetch. And
   after each join, and whenever what is placed on a member changes, the coordinator says
   `Control::Placed`: every job with a part on its devices, as `Arrangement`s, and the members
   holding those jobs' other parts, each `Announced` with where it answers, the serial of the

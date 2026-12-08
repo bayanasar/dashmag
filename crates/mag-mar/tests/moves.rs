@@ -46,7 +46,7 @@ mod test {
     use mag_by::{Cost, Description, Unit as UnitName};
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
 
-    use super::programs::{Files, Program, door, free_address, path, pool, results};
+    use super::programs::{Files, Program, door, free_address, path, pool, results, without_probe};
 
     /// The file each step of `weighed` is written down in, a line each: its item's first element.
     const STEPS: &str = "MAG_MAR_TEST_STEPS";
@@ -333,7 +333,9 @@ mod test {
         let pool = stated(case.laptop_estimated);
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
-        let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
+        // The laptop dials the coordinator through an address that drops its probe: the cases
+        // are reckoned in the estimate the pool takes for a member that states no fetch rate.
+        let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&without_probe(&at)));
         let (workstation_steps, laptop_steps) = (files.path("ws-steps"), files.path("lt-steps"));
         let env = |steps: &str, long_from: Option<usize>| {
             let mut env = vec![(STEPS, steps.to_string())];
@@ -361,6 +363,7 @@ mod test {
         let lt_env = env(&laptop_steps, case.laptop_long_from.or(case.long_from));
         let lt_env: Vec<(&str, &str)> = lt_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
         let mut laptop = Program::start(&laptop_start, true, &lt_env);
+        laptop.says("did not time a probe");
         laptop.says("joined the pool");
         std::fs::write(&hold, "").unwrap();
 

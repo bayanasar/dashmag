@@ -279,10 +279,10 @@ mod test {
             .filter(|e| e.pointer("/change/differs").is_some())
             .collect();
         assert!(differs.is_empty(), "{differs:#?}");
-        // It joined first having fetched nothing, and said no fetch rate; having fetched the
-        // job's items it said the rate it fetched them at: joined, as its report, or, if the
-        // coordinator was down by then, at its join again. A join again stating the rate its
-        // report wrote is the laptop as the pool holds it, and writes no join.
+        // It joined first stating the rate of the probe it timed before its join. The job's
+        // items it fetched since are far short of the probe's 8 MB, so the probe's rate stands:
+        // no report, and its join again, which probes no more, states it, the laptop as the pool
+        // holds it, and writes no join.
         let rates: Vec<Option<f64>> = files
             .ledger()
             .iter()
@@ -293,11 +293,11 @@ mod test {
             .filter(|m| m["name"] == "laptop")
             .map(|m| m.get("fetch_bytes_per_second").map(|r| r.as_f64().unwrap()))
             .collect();
-        assert_eq!(rates.first(), Some(&None), "{rates:?}");
         assert!(
-            rates.last().copied().flatten().is_some_and(|r| r > 0.0),
+            rates.first().copied().flatten().is_some_and(|r| r > 0.0),
             "{rates:?}"
         );
+        assert!(rates.iter().all(|r| *r == rates[0]), "{rates:?}");
 
         // The job that waited waits still, its time waited kept.
         let after = status(&start);
@@ -371,7 +371,9 @@ mod test {
         assert_eq!(code, Some(0), "{said}");
 
         // Killed among its steps, a few results counted, and started again at once, within its
-        // grace: its devices are held already, and nothing of its runners is.
+        // grace: its device is held still, and nothing of its runners is. The new program states
+        // the rate of its own probe, which the pool does not hold, so its device is written as
+        // joining again.
         counted_to(&files, "member", 5, &mut laptop);
         laptop.kill();
         let at_kill = steps(&files).len();
@@ -380,8 +382,10 @@ mod test {
             "every step ran before the kill: make `slow` slower"
         );
         let mut again = Program::start(&laptop_start, true, &[(STEPS, &steps_file)]);
+        again.says("timed a probe");
         again.says("joined the pool");
-        workstation.says("`laptop` joined again with 1 devices, at trust owner: 1 held already");
+        workstation
+            .says("`laptop` joined again with 1 devices, at trust owner: 0 held already, 1 joined");
         workstation.says("`laptop` runs nothing of `member`");
 
         // The job's runners began again, on both members, and it ends.

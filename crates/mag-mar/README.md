@@ -123,8 +123,23 @@ check, is said, and asked for again after a wait that doubles from 250 ms to 2 s
 what is placed on it names the blob. With nothing to fetch, it waits until it is told more: what
 is placed on it, or a batch given to a copy. The member times each round of asks from its first
 ask to the last blob it kept, and says the bytes kept over those seconds, across every round, as
-its fetch rate each time it joins (`mag_by::Member::fetch_bytes_per_second`); having fetched
-nothing yet, it says none. While joined, after a round that kept blobs, it says the rate again
+its fetch rate each time it joins (`mag_by::Member::fetch_bytes_per_second`). A program that has
+fetched nothing yet times a probe instead: once a program, before its first join, its control
+channel open, it opens a probe channel to the coordinator (`mag_by::PROBE`) and asks for
+`member::PROBE_BYTES`, 8 MB, that the coordinator makes (`mag_by::Fetch::Probe`), and times them
+from the ask to the last byte read; it keeps none of them, and its join states that rate. 8 MB as
+agreed with the designer: an ask costs about 48 ms, so on a link of 15 MB/s the probe measures
+13.8 MB/s, 8.3% low, and the first join waits 0.58 s more on a direct link, about 2.9 s more
+through a relay of 2.8 MB/s. The probe's rate stands until the member's own rounds have kept at
+least its bytes, and from then the rounds' rate, as below, never the two averaged. A probe that
+fails, or takes longer than `member::PROBE_WITHIN`, 30 s, the member says in a line, and joins
+stating no rate, until its rounds have kept blobs. A dial again probes no more, and states the
+rate the program has by then; the coordinator probes nothing of its own. The probe measures the
+link to the coordinator, not to the member a weight will come from: one figure for every link,
+the one the pool already prices every fetch at, its source now named. A program started again is
+a new program, and probes again: within its grace, its devices held still, its join stating
+another rate than the pool holds is written as a join of each. While joined, after a round that
+kept blobs, it says the rate again
 (`Control::FetchRate`) when it is its first or has moved by more than a factor of 2 either way
 from the one it last said (`member::RESTATE_FACTOR`: within it, the 100% band the pool gives a
 fetch's seconds holds a stale rate's error), and it joins again stating the one it last said. The
@@ -334,7 +349,8 @@ start file (`mag-by`'s `Start`):
   it was away. A channel another member opens for a job is taken only if the job is placed here,
   that member holds a part of it, and it opened the channel on the certificate it joined on; any
   other is refused as it opens, told why as a refusal a word from the coordinator could lift, and
-  closed. A control channel to a member that does not coordinate is cut short as it opens. On a
+  closed. A control channel to a member that does not coordinate is cut short as it opens, and a
+  probe channel refused and closed: only the coordinator serves a probe. On a
   channel taken the other member fetches blobs, or sends what an edge carries, each only as what
   this member was told allows; anything else is refused, said why, and the channel closed. What it
   was told stands while the coordinator cannot be reached.
@@ -456,7 +472,11 @@ program (`mag_mar::coordinator`):
   line written was acknowledged or answered, and the members find their channels cut short.
 - **One thread keeps the pool.** Each member's channel and each connection at the door is heard
   on a thread of its own, and hands what it hears to the one thread that holds the `Pool` and
-  the ledger, as an event; the door's connection waits for its answer. So the pool takes one
+  the ledger, as an event; the door's connection waits for its answer. A member's probe
+  (`mag_by::Fetch::Probe`) is the one word it does not hand on: the thread its probe channel is
+  served on, as a job's channel the coordinator gives blobs on is, makes the bytes and sends them,
+  so that 8 MB sent never stalls the thread that writes the ledger, and nothing of it reaches the
+  pool. So the pool takes one
   change at a time, in the order the events come, and each line but a step's or a result's is
   written and synced before the next change is taken: a submission while members join is one
   more event between their joins. The door's requests come on a queue of their own, taken before
@@ -718,7 +738,8 @@ each step is in the ledger once, those run while the coordinator was down among 
 that waited, its unit no member's, still waits, its time waited kept. A program of one's own whose
 unit, `weighed`, holds a weight of 25 MB and writes down each step it runs (`tests/moves.rs`), its
 job's three parts each free to move alone on the coordinator's device, and a member stated fifty
-times as fast at it joining (J6): joining once one of 40 results is in, it takes the job, the
+times as fast at it joining (J6), its probe dropped on its way so that the pool prices its fetch at
+the estimate the cases are reckoned in: joining once one of 40 results is in, it takes the job, the
 move's gain more than its cost in the ledger, the rest of the items run on it and the coordinator's
 runner stops; joining with at most three items left and a step of 3 s in flight, the job stays,
 the candidates that move it in the ledger and not chosen, each charged the step in flight, the one
@@ -766,7 +787,15 @@ placed once the job ends; a coordinator and a member listening on every interfac
 the address the other member reached or came from; a member that joins again told the job again, and
 told nothing is placed once the job ended while it was away; a member whose part reads the items
 handed in told each, with the coordinator as holder and among its peers at its trust; a member
-program fetching those items from the coordinator and keeping them under their hashes; the
+program fetching those items from the coordinator and keeping them under their hashes; the probe: a
+program's first join stating the rate of its probe, the ledger holding nothing else of it and
+neither store a byte, the coordinator probing nothing of its own, and the probe's rate standing
+through rounds far short of its bytes; a program whose probe a stand-in refused joining stating no
+rate and saying its first round's; a probe a stand-in answers after a wait timed from the ask, and
+a dial again stating its rate and probing no more; a probe its member does not read holding neither
+the door nor another member's join; and a probe of more than the coordinator gives, of none, or
+another word on its channel refused, as is a probe channel to a member that does not coordinate;
+the
 coordinator giving a blob to its named reader with its bytes in the body, saying why it does not
 give one the reader is not named for and keeping the channel open, closing at once the channel of a
 member that reads nothing it holds, and cutting short one on another certificate; and, against a

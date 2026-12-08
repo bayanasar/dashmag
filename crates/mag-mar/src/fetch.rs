@@ -20,18 +20,25 @@
 //! copy of a part whose copies share the items ([`crate::placed::shares`]) the batches given to
 //! the copies here, in the order given. An item no copy here was given is not fetched: another
 //! copy runs it.
+//!
+//! And the probe ([`probe`]): once a program, before its first join, a member times one ask of
+//! [`crate::member::PROBE_BYTES`] bytes the coordinator makes, on a probe channel of its own
+//! (`mag_by::PROBE`), so that a program that has fetched nothing yet states a rate. The probe's
+//! rate stands until the member's own rounds have kept as many bytes, and theirs from then
+//! ([`Fetched::rate`]). It is the rate of the link to the coordinator, not to the member a weight
+//! will come from: one figure for every link, as the rounds' rate is too.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mag_by::{Blob, Fetch, Holding, Peer, Refused};
+use mag_by::{Blob, Fetch, Holding, PROBE, Peer, Refused};
 
-use crate::member::{REDIAL, REDIAL_FIRST, say};
+use crate::member::{PROBE_WITHIN, REDIAL, REDIAL_FIRST, say};
 use crate::placed::Placed;
 use crate::store::Store;
-use crate::{Link, Receiver, Sender, TlsChannel, TlsLink};
+use crate::{Channel, Link, Receiver, Sender, TlsChannel, TlsLink};
 
 /// The asks a fetch keeps unanswered at once on its channel. One a round trip leaves the link
 /// idle between two blobs: on a link of 16 MB/s and 7 ms, 300 blobs of 0.6 MB came at 6.8 MB/s
@@ -58,16 +65,25 @@ pub(crate) type Fetching = Arc<Mutex<BTreeSet<(String, String)>>>;
 pub(crate) type Taking = Arc<Mutex<BTreeSet<String>>>;
 
 /// The bytes this member has fetched and the seconds it took, from asking for a blob to keeping
-/// it: its fetch rate, which it says when it joins ([`mag_by::Member::fetch_bytes_per_second`]),
-/// and while joined once it has moved ([`crate::member::RESTATE_FACTOR`]). A round is timed from
-/// its first ask to the last blob it kept, so that blobs asked for [`AHEAD`] at once are not timed
-/// twice; a round that ends without a blob kept adds nothing.
+/// it, and the probe it timed before its first join, if it did: its fetch rate ([`Fetched::rate`]),
+/// which it says when it joins ([`mag_by::Member::fetch_bytes_per_second`]), and while joined
+/// once it has moved ([`crate::member::RESTATE_FACTOR`]). A round is timed from its first ask to
+/// the last blob it kept, so that blobs asked for [`AHEAD`] at once are not timed twice; a round
+/// that ends without a blob kept adds nothing.
 #[derive(Clone, Default)]
 pub(crate) struct Fetched {
-    tally: Arc<Mutex<(u64, f64)>>,
+    tally: Arc<Mutex<Tally>>,
     /// Called after each round that kept blobs, its bytes and seconds added: the member program
     /// looks then whether its rate has moved enough to say it.
     kept: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// The bytes kept by the rounds and their seconds, and the probe's bytes and seconds.
+#[derive(Default)]
+struct Tally {
+    bytes: u64,
+    seconds: f64,
+    probe: Option<(u64, f64)>,
 }
 
 impl Fetched {
@@ -80,25 +96,89 @@ impl Fetched {
     }
 
     /// Adds a round's bytes kept and seconds.
-    fn add(&self, bytes: u64, seconds: f64) {
+    pub(crate) fn add(&self, bytes: u64, seconds: f64) {
         if bytes == 0 || !seconds.is_finite() || seconds <= 0.0 {
             return;
         }
         {
             let mut tally = self.tally.lock().unwrap_or_else(|e| e.into_inner());
-            tally.0 = tally.0.saturating_add(bytes);
-            tally.1 += seconds;
+            tally.bytes = tally.bytes.saturating_add(bytes);
+            tally.seconds += seconds;
         }
         if let Some(kept) = &self.kept {
             kept();
         }
     }
 
-    /// Its rate in bytes a second, or none before a blob is kept.
-    pub(crate) fn rate(&self) -> Option<f64> {
-        let (bytes, seconds) = *self.tally.lock().unwrap_or_else(|e| e.into_inner());
-        (bytes > 0 && seconds > 0.0).then(|| bytes as f64 / seconds)
+    /// The probe timed before the first join ([`probe`]): `bytes` in `seconds`. A probe of no
+    /// bytes, or of no time, is none.
+    pub(crate) fn probed(&self, bytes: u64, seconds: f64) {
+        if bytes == 0 || !seconds.is_finite() || seconds <= 0.0 {
+            return;
+        }
+        self.tally.lock().unwrap_or_else(|e| e.into_inner()).probe = Some((bytes, seconds));
     }
+
+    /// Its rate in bytes a second: the probe's, until the rounds have kept at least the probe's
+    /// bytes; from then, or with no probe, the rounds', all of them, or none before a blob is
+    /// kept. Not the two averaged: the probe times one ask of the coordinator's bytes, and once
+    /// the rounds have kept as many they time the member's own fetches over as many bytes.
+    pub(crate) fn rate(&self) -> Option<f64> {
+        let tally = self.tally.lock().unwrap_or_else(|e| e.into_inner());
+        match tally.probe {
+            Some((bytes, seconds)) if tally.bytes < bytes => Some(bytes as f64 / seconds),
+            _ => {
+                (tally.bytes > 0 && tally.seconds > 0.0).then(|| tally.bytes as f64 / tally.seconds)
+            }
+        }
+    }
+}
+
+/// Times one probe of `bytes` from the coordinator `coordinator`, dialled at `address`, on a probe
+/// channel of its own (`mag_by::PROBE`): its bytes and its seconds, from the ask to the last of
+/// them read, or why not. Nothing of them is kept: they are read and dropped a piece at a time.
+/// The whole of it, the channel's opening with it, takes no longer than [`PROBE_WITHIN`].
+pub(crate) fn probe(
+    link: &TlsLink,
+    coordinator: &str,
+    address: &str,
+    bytes: u64,
+) -> Result<(u64, f64), String> {
+    let by = Instant::now() + PROBE_WITHIN;
+    let channel = link
+        .open(coordinator, address, PROBE)
+        .map_err(|e| format!("its channel did not open ({e})"))?;
+    let (mut sending, mut receiving) = channel.split();
+    let began = Instant::now();
+    sending
+        .send_word(&Fetch::Probe { bytes })
+        .map_err(|e| format!("the ask was not sent ({e})"))?;
+    let left = by.saturating_duration_since(Instant::now());
+    receiving
+        .wait_at_most(left.max(Duration::from_millis(1)))
+        .map_err(|e| e.to_string())?;
+    let incoming = receiving.recv().map_err(|e| e.to_string())?;
+    match serde_json::from_slice::<Fetch>(&incoming.header) {
+        Ok(Fetch::Probed { bytes: given }) if given == bytes && incoming.body == bytes => {}
+        Ok(other) => {
+            return Err(format!(
+                "it answered {other:?}, with {} bytes",
+                incoming.body
+            ));
+        }
+        Err(e) => {
+            return Err(match serde_json::from_slice::<Refused>(&incoming.header) {
+                Ok(refused) => format!("refused: {}", refused.reason),
+                Err(_) => e.to_string(),
+            });
+        }
+    }
+    receiving
+        .drop_body_by(by)
+        .map_err(|e| format!("its bytes were not all read within {PROBE_WITHIN:?} ({e})"))?;
+    let seconds = began.elapsed().as_secs_f64();
+    let _ = sending.close();
+    Ok((bytes, seconds))
 }
 
 /// What the runners here want fetched besides what is placed here: the items given to the copies

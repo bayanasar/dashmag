@@ -1317,9 +1317,31 @@ impl TlsReceiver {
     /// Reads and drops what is unread of the last body, a piece at a time, rather than hold it
     /// whole: as a member does with a tensor it refused, whose size only its sender vouches for.
     pub(crate) fn drop_body(&mut self) -> Result<(), LinkError> {
-        let mut piece = vec![0; DROP_PIECE.min(self.left) as usize];
+        self.drop_body_until(None, DROP_PIECE)
+    }
+
+    /// Reads and drops what is unread of the last body as [`TlsReceiver::drop_body`] does, by
+    /// `by`: a read waits no later than it, and a body not read whole by then fails, timed out.
+    /// A piece at a time of [`TIMED_PIECE`], so that a link that keeps bytes coming runs past `by`
+    /// by no more than one piece's time.
+    pub(crate) fn drop_body_by(&mut self, by: Instant) -> Result<(), LinkError> {
+        self.drop_body_until(Some(by), TIMED_PIECE)
+    }
+
+    fn drop_body_until(&mut self, by: Option<Instant>, at_once: u64) -> Result<(), LinkError> {
+        let mut piece = vec![0; at_once.min(self.left) as usize];
         while self.left > 0 {
-            let n = DROP_PIECE.min(self.left);
+            if let Some(by) = by {
+                let left = by.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(LinkError::Io(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("{} bytes of the body were still unread", self.left),
+                    )));
+                }
+                self.wait_at_most(left)?;
+            }
+            let n = at_once.min(self.left);
             let mut left = n;
             let m = frame::read_body(&mut self.inbound, &mut left, &mut piece[..n as usize])
                 .map_err(|e| self.inbound.shared.failed(e))?;
@@ -1343,6 +1365,9 @@ impl TlsReceiver {
 
 /// How much of a body [`TlsReceiver::drop_body`] reads at a time.
 const DROP_PIECE: u64 = 1 << 20;
+
+/// How much of a body [`TlsReceiver::drop_body_by`] reads at a time: 64 KiB, a few TLS records.
+const TIMED_PIECE: u64 = 64 << 10;
 
 impl ChannelEnd for TlsSender {
     fn peer(&self) -> &Identity {

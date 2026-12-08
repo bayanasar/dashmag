@@ -377,6 +377,8 @@ pub struct Edge {
 pub enum Refusal {
     /// The job, an input, a part, a chain, a unit or a blob's hash has an empty name.
     EmptyName { what: &'static str },
+    /// The job is named as a channel for no job is opened: [`crate::PROBE`], the probe channel's.
+    ReservedName { name: String },
     /// Two inputs, parts or chains share a name.
     DuplicateName { name: String },
     /// The graph has no part.
@@ -417,6 +419,11 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refusal::EmptyName { what } => write!(f, "a {what} has an empty name"),
+            Refusal::ReservedName { name } => write!(
+                f,
+                "the job is named `{name}`, the name a probe channel is opened for, which no job \
+                 may have"
+            ),
             Refusal::DuplicateName { name } => {
                 write!(f, "the name `{name}` is used more than once")
             }
@@ -575,6 +582,11 @@ impl Graph {
     fn names(&self) -> Result<BTreeMap<&str, Named>, Refusal> {
         if self.job.name.is_empty() {
             return Err(Refusal::EmptyName { what: "job" });
+        }
+        if self.job.name == crate::PROBE {
+            return Err(Refusal::ReservedName {
+                name: self.job.name.clone(),
+            });
         }
         let mut names = BTreeMap::new();
         let all = self
