@@ -6,8 +6,9 @@
 //! no I/O.
 //!
 //! On every event (a job arrives or ends, a device joins or leaves) [`Pool`] runs the same steps
-//! over the jobs the event touches, which here are the jobs waiting and, on a device's join, the
-//! running jobs that might move onto it:
+//! over the jobs the event touches, which here are the jobs waiting, the running jobs that might
+//! spread onto a device freed since they were last weighed and, on a device's join, the running
+//! jobs that might move onto it:
 //!
 //! 1. **Generate** candidate arrangements: each touched job either waits or is placed. A chain's
 //!    parts go together on one device, and each other atomic part on one device. A replicable
@@ -17,16 +18,17 @@
 //!    the part's copies would take is one another job's part is placed on, or one another job
 //!    placed in the same candidate wants for its groups, the copies also leave out each such
 //!    device alone, and, for two or more, all of them at once: so a replicable job may take the
-//!    devices no one else contends for rather than share a busy one or wait. Those that would
-//!    leave a part no copy, or repeat another's arrangement, are not listed. A job with no end the
-//!    pool knows leaves no device out, since nothing would bring one back to it. When the
-//!    candidates number at most [`EXHAUSTIVE`] every one is listed, each job's ways to leave
-//!    devices out counted at most (`1 + c + [c >= 2]` for `c` devices it may contend for: those
-//!    another job holds, or every device when another job is placed with it); where those ways
-//!    pass the bound and one way a job does not, each job has one way, copies on every device, as
-//!    before the ways; past that, counted without being built, the jobs are placed one at a time,
-//!    highest priority first, each group of a job on the device that adds least to the busiest
-//!    device's time, copies on every device, and the record says so.
+//!    devices no one else contends for rather than share a busy one or wait, and spread back onto
+//!    one once it is freed (below). Those that would leave a part no copy, or repeat another's
+//!    arrangement, are not listed. A job with no end the pool knows leaves no device out, since
+//!    nothing would bring one back to it. When the candidates number at most [`EXHAUSTIVE`] every
+//!    one is listed, each job's ways to leave devices out counted at most (`1 + c + [c >= 2]` for
+//!    `c` devices it may contend for: those another job holds, or every device when another job
+//!    is placed with it); where those ways pass the bound and one way a job does not, each job has
+//!    one way, copies on every device, as before the ways; past that, counted without being
+//!    built, the jobs are placed one at a time, highest priority first, each group of a job on
+//!    the device that adds least to the busiest device's time, copies on every device, and the
+//!    record says so.
 //!
 //!    On a device's join, and only then (J6), each running job whose end the pool knows, with
 //!    items left, either stays where it is or moves one or more of its groups onto the device
@@ -35,6 +37,16 @@
 //!    candidates then number at most [`EXHAUSTIVE`]. Past that no running job moves on that join,
 //!    and the waiting jobs' candidates are generated as on any event. A job submitted with no
 //!    items has no end the pool knows, as a service has none, and is not moved.
+//!
+//!    On every run, a device freed since the loop last ran (a job holding it ended, was done or
+//!    failed; a leave or a lowered trust took a part off it; a trial went back from it), and one
+//!    freed by a move the loop chose on an earlier run, is weighed as a join is, for spreads alone:
+//!    each running job with an end the pool knows, items left, a replicable part, and no move on
+//!    trial, either stays or adds a copy there of a nonempty set of its replicable parts, at most
+//!    `2^r − 1` ways a device, and, onto two or more, a copy of each on all of them, its other
+//!    parts where they are; priced and tried as any J6 move ([`Move::Spread`]). Its ways count
+//!    with any join's toward [`EXHAUSTIVE`]; past it no spread is weighed on that run, and the
+//!    devices freed stay to be weighed on the next run under it.
 //! 2. **Remove** a candidate that breaks a constraint, with a typed reason: first any part's
 //!    eligibility over every part (no such device, the guard, the job's stamp, a pin, its
 //!    tolerance class, its edges' dtypes), then the memory each device offers, then a job's
@@ -145,8 +157,8 @@
 //!   than summing it; and a replicable job's copies taking more items where others are busy,
 //!   rather than one busy copy setting its rate (M-6);
 //! - dividing a chain across devices, choosing to share a device with a running job, and
-//!   squeezing a running job (M-6). A running job moves only on a join (J6), and only onto the
-//!   device that joined; a member is taken to hold a part's weights once it has run a step of
+//!   squeezing a running job (M-6). A running job moves its groups only on a join (J6), and only
+//!   onto the device that joined, and spreads otherwise only onto a device freed; a member is taken to hold a part's weights once it has run a step of
 //!   that part, and the blobs its store held before are not reported, so a fetch may be counted
 //!   that a move would not need;
 //! - memory over time: a device's parts are summed as if all resident at once;
@@ -184,7 +196,7 @@ use mag_by::{
 /// tries a move whose gain and stop overlap in their bands, and goes back if it loses; loop 5
 /// prices a move's fetches and crossings at the rate each member states, and records the rates;
 /// loop 6 adds the candidates whose copies leave out a device another job holds or wants, for a
-/// job with an end the pool knows.
+/// job with an end the pool knows, and weighs a spread onto a device once it is freed.
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.6");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
@@ -541,6 +553,13 @@ pub struct Pool {
     /// The steps told of each unit, by name and version, on each device, of any job: the device
     /// of a step is the one of its member where its part was placed. Kept from the changes alone.
     measured: BTreeMap<(DeviceId, String, u32), Tally>,
+    /// The parts of running jobs each device held after the loop last ran, each a job's name and
+    /// the part's index: a device that held one it no longer holds has been freed since. Kept
+    /// from the changes alone.
+    placed: BTreeMap<DeviceId, BTreeSet<(String, usize)>>,
+    /// The devices freed and not yet weighed for a spread: freed by a move the loop made, or by a
+    /// change whose run could list no spread, past [`EXHAUSTIVE`]. Kept from the changes alone.
+    freed: BTreeSet<DeviceId>,
 }
 
 /// One candidate under construction: the jobs as they would be, and what was left out.
@@ -598,6 +617,8 @@ impl Pool {
             unnamed_backend: None,
             holds: BTreeMap::new(),
             measured: BTreeMap::new(),
+            placed: BTreeMap::new(),
+            freed: BTreeSet::new(),
         };
         for m in members {
             pool.add_member(m);
@@ -806,6 +827,8 @@ impl Pool {
             unnamed_backend: None,
             holds: self.holds.clone(),
             measured: self.measured.clone(),
+            placed: self.placed.clone(),
+            freed: self.freed.clone(),
         };
         trial.submit(graph.clone(), stamp.clone(), at).cloned()
     }
@@ -1552,6 +1575,8 @@ impl Pool {
             unnamed_backend: kind.backend.is_none().then(|| device.clone()),
             holds: self.holds.clone(),
             measured: self.measured.clone(),
+            placed: self.placed.clone(),
+            freed: self.freed.clone(),
         };
         trial.advance(at);
         trial.members.push(Member {
@@ -1604,8 +1629,9 @@ impl Pool {
         self.now = self.now.max(at);
     }
 
-    /// One run of the loop over the waiting jobs, which every event here touches, and on the join
-    /// of `joined`, the running jobs that may move onto it (J6).
+    /// One run of the loop over the waiting jobs, which every event here touches; on the join of
+    /// `joined`, the running jobs that may move onto it (J6); and on any run, the running jobs
+    /// that may spread onto a device freed since they were last weighed for it.
     fn run(&mut self, event: Event, lowered: Vec<String>, joined: Option<DeviceId>) -> Record {
         let touched: Vec<usize> = (0..self.jobs.len())
             .filter(|&i| self.jobs[i].waiting())
@@ -1628,14 +1654,37 @@ impl Pool {
         let leave = leaving <= EXHAUSTIVE as f64;
         let count = if leave { leaving } else { one_way };
         let greedy = count > EXHAUSTIVE as f64;
-        // Each running job's ways onto the device that joined, each besides staying where it is,
-        // only while every candidate can still be listed.
-        let mut shifts: Vec<(usize, Vec<Vec<Place>>)> = match &joined {
-            Some(d) if !greedy => (0..self.jobs.len())
-                .map(|i| (i, self.shifts(i, d)))
+        // The devices freed since the loop last ran, and those freed before it and not yet
+        // weighed.
+        let held_now = self.holdings();
+        let mut freed = self.freed.clone();
+        for (d, parts) in &self.placed {
+            if parts
+                .iter()
+                .any(|x| !held_now.get(d).is_some_and(|now| now.contains(x)))
+            {
+                freed.insert(d.clone());
+            }
+        }
+        freed.retain(|d| self.offers.iter().any(|o| &o.device == d));
+        let freed: Vec<DeviceId> = freed.into_iter().collect();
+        // Each running job's ways onto the device that joined, and its spreads onto the devices
+        // freed, each besides staying where it is, only while every candidate can still be listed.
+        let mut shifts: Vec<(usize, Vec<Vec<Place>>)> = if greedy {
+            Vec::new()
+        } else {
+            (0..self.jobs.len())
+                .map(|i| {
+                    let mut ways = joined.as_ref().map_or(Vec::new(), |d| self.shifts(i, d));
+                    for way in self.spreads(i, &freed) {
+                        if !ways.contains(&way) {
+                            ways.push(way);
+                        }
+                    }
+                    (i, ways)
+                })
                 .filter(|(_, ways)| !ways.is_empty())
-                .collect(),
-            _ => Vec::new(),
+                .collect()
         };
         let with_shifts = shifts
             .iter()
@@ -1644,6 +1693,8 @@ impl Pool {
         if count * with_shifts > EXHAUSTIVE as f64 {
             shifts.clear();
         }
+        // The freed devices were weighed where the run could list their spreads.
+        let weighed = !greedy && count * with_shifts <= EXHAUSTIVE as f64;
         let built: Vec<Built> = if greedy {
             vec![self.greedy(&touched)]
         } else {
@@ -1764,6 +1815,24 @@ impl Pool {
                 }
             }
         }
+        // A device the chosen moves took a part off is weighed at the next run; one freed before
+        // and not weighed in this run stays to be.
+        let after = self.holdings();
+        let mut pending: BTreeSet<DeviceId> = if weighed {
+            BTreeSet::new()
+        } else {
+            freed.into_iter().collect()
+        };
+        for (d, parts) in &held_now {
+            if parts
+                .iter()
+                .any(|x| !after.get(d).is_some_and(|now| now.contains(x)))
+            {
+                pending.insert(d.clone());
+            }
+        }
+        self.freed = pending;
+        self.placed = after;
         Record {
             event,
             candidates,
@@ -1772,6 +1841,21 @@ impl Pool {
             lowered,
             trials: vec![],
         }
+    }
+
+    /// The parts of running jobs on each device, each a job's name and the part's index.
+    fn holdings(&self) -> BTreeMap<DeviceId, BTreeSet<(String, usize)>> {
+        let mut held: BTreeMap<DeviceId, BTreeSet<(String, usize)>> = BTreeMap::new();
+        for j in &self.jobs {
+            for (p, place) in j.arrangement.places.iter().enumerate() {
+                for d in devices_of(place) {
+                    held.entry(d.clone())
+                        .or_default()
+                        .insert((j.graph.job.name.clone(), p));
+                }
+            }
+        }
+        held
     }
 
     /// The places running job `i` may take when `d` joins (J6), each other than where it is:
@@ -1817,6 +1901,66 @@ impl Pool {
             if places != j.arrangement.places && !ways.contains(&places) {
                 ways.push(places);
             }
+        }
+        ways
+    }
+
+    /// The spreads running job `i` may make onto the devices `freed`, each other than where it
+    /// is: on each device, a copy there of each nonempty set of its replicable parts, its other
+    /// parts where they are; and, onto two or more, a copy of every such part on each of them.
+    /// None for a job that [`Pool::shifts`] would not move, nor past [`EXHAUSTIVE`] such sets.
+    fn spreads(&self, i: usize, freed: &[DeviceId]) -> Vec<Vec<Place>> {
+        let j = &self.jobs[i];
+        if freed.is_empty()
+            || j.waiting()
+            || j.items_left().is_none_or(|left| left == 0)
+            || j.trial.is_some()
+        {
+            return Vec::new();
+        }
+        let copies: Vec<usize> = (0..j.graph.parts.len())
+            .filter(|&p| matches!(j.arrangement.places[p], Place::Copies(_)))
+            .collect();
+        let r = copies.len();
+        if r == 0 || r >= usize::BITS as usize || (1usize << r) > EXHAUSTIVE {
+            return Vec::new();
+        }
+        if self.rates(&self.jobs)[j.graph.job.name.as_str()].0 <= 0.0 {
+            return Vec::new();
+        }
+        let add = |places: &mut [Place], p: usize, d: &DeviceId| {
+            if let Place::Copies(on) = &mut places[p]
+                && !on.contains(d)
+            {
+                on.push(d.clone());
+                on.sort();
+            }
+        };
+        let mut ways: Vec<Vec<Place>> = Vec::new();
+        let keep = |places: Vec<Place>, ways: &mut Vec<Vec<Place>>| {
+            if places != j.arrangement.places && !ways.contains(&places) {
+                ways.push(places);
+            }
+        };
+        for d in freed {
+            for set in 1..(1usize << r) {
+                let mut places = j.arrangement.places.clone();
+                for (k, &p) in copies.iter().enumerate() {
+                    if set & (1 << k) != 0 {
+                        add(&mut places, p, d);
+                    }
+                }
+                keep(places, &mut ways);
+            }
+        }
+        if freed.len() >= 2 {
+            let mut places = j.arrangement.places.clone();
+            for &p in &copies {
+                for d in freed {
+                    add(&mut places, p, d);
+                }
+            }
+            keep(places, &mut ways);
         }
         ways
     }
@@ -2427,6 +2571,8 @@ impl Pool {
             unnamed_backend: self.unnamed_backend.clone(),
             holds: self.holds.clone(),
             measured: self.measured.clone(),
+            placed: self.placed.clone(),
+            freed: self.freed.clone(),
         }
     }
 
@@ -2664,6 +2810,8 @@ impl Pool {
             unnamed_backend: None,
             holds: BTreeMap::new(),
             measured: BTreeMap::new(),
+            placed: BTreeMap::new(),
+            freed: BTreeSet::new(),
         };
         alone.jobs[0]
             .arrangement

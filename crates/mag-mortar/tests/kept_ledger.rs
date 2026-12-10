@@ -25,7 +25,8 @@ fn kept() -> PathBuf {
 /// The changes the kept ledger was written from: each kind of change, and the loop's decisions
 /// that a change of this milestone altered among them (the guard, units, a lowered trust, an
 /// offer of less memory, the steps and results of a job done, a job's runners begun again, a move
-/// priced at the fetch rate a member said).
+/// priced at the fetch rate a member said, copies leaving out a device another job holds and
+/// spreading onto it once it is freed).
 fn written() -> Pool {
     let mut pool = Pool::new(
         vec![member("house", Owner), member("rented", Outside)],
@@ -296,6 +297,29 @@ fn written() -> Pool {
             offer: offer(device("lab", 0), Backend::Rocm, 32, &[("u", 0.001)]),
         },
     );
+    // A job of copies handed its items arrives while `scan` runs on `lab`: its copies leave `lab`
+    // out. `scan` ends, and they spread onto `lab` as it is freed.
+    let fan = job(
+        "fan",
+        1,
+        vec![input("grid", Outside)],
+        vec![part("try", "u", Mark::Replicable, 1)],
+        vec![edge("grid", Some("try")), edge("try", None)],
+    );
+    next(
+        &mut pool,
+        Change::Submit {
+            graph: fan,
+            stamp: Stamp::default(),
+            items: vec![InputItems {
+                input: "grid".into(),
+                dtype: Dtype::Bf16,
+                shape: vec![1],
+                items: (0..1000).map(|i| format!("sha256:{i:03}")).collect(),
+            }],
+        },
+    );
+    next(&mut pool, Change::End { job: "scan".into() });
     pool
 }
 
@@ -351,6 +375,19 @@ fn the_kept_ledger_holds_the_decisions_it_is_kept_for() {
                 .any(|f| f.member == "lab" && f.stated && f.bytes_per_second == 16e6)
         })
     })));
+    // Copies placed leaving out a device another job holds, and spread onto it as it is freed.
+    assert!(records.iter().any(|r| {
+        matches!(&r.event, Event::Arrival { job } if job == "fan")
+            && r.chosen.is_some_and(|c| {
+                r.candidates[c].arrangements[0].places
+                    == [mag_by::Place::Copies(vec![device("house", 0)])]
+            })
+    }));
+    assert!(records.iter().any(|r| {
+        matches!(&r.event, Event::End { job } if job == "scan")
+            && r.chosen
+                .is_some_and(|c| r.candidates[c].moves == [mag_by::Move::Spread])
+    }));
     for event in [
         |e: &Event| matches!(e, Event::Step { .. }),
         |e: &Event| matches!(e, Event::Result { .. }),

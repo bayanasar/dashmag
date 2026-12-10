@@ -770,6 +770,43 @@ On `main`, and re-runnable by anyone who checks it out.
   end-to-end test never going back, no trial and no status line) all 25 were caught.
   Not built: a measured cost standing in the loop in place of a stated one outside a trial (step 4c,
   split out of point 7), and a part's memory peak (Not sealed).
+- A replicable job's copies may leave out a device another job holds or wants, and spread back onto
+  it once it is freed (`mag-mortar` loop 6; the designer's planning on the issue on copies that
+  never return, both questions agreed): beside copies on every device that may take a part, a job
+  whose submission handed in its items has candidates whose copies leave out each device another
+  job's part is on, or that a job placed after it in the same candidate wants, alone, and all of
+  them at once for two or more; counted at most toward the bound (`1 + c + [c >= 2]` ways a job, `c`
+  every device when another job is touched with it), and where those ways pass the bound and one way
+  a job does not, each job has one way, as before them, so no pool listed before turns greedy; past
+  that, greedy, copies on every device.
+  A job with no end the pool knows leaves no device out, since nothing could bring one back to it.
+  At each run of the loop, a running job with items left and a replicable part, not on trial, is
+  weighed for a spread onto each device freed since it was last weighed (a job holding it ended, was
+  done or failed; a leave or a lowered trust took a part off; a trial went back; or the loop's own
+  move took a group off, weighed at the next run), as J6 weighs a move onto a device that joins: a
+  copy of each nonempty set of its replicable parts on each such device (at most `2^r − 1`), and of
+  all of them on every such device for two or more, priced and tried as any J6 move.
+  A freed device stays to be weighed while a run is past the bound; the devices each device held and
+  those still to weigh are kept from the changes alone, so a replay keeps them — `mag-mortar`'s
+  `tests/spreads.rs`, 14 tests: the case of M-1's run, where once `atomic` is done, ended or failed
+  `infer` spreads onto the laptop at 0.99958 against 0.30107, worked by hand; a job with no end
+  leaving nothing out; a leave, a lowered trust, a trial gone back and the loop's own move each
+  freeing a device spread onto; two freed at once, each alone or both; the ways a spread has,
+  counted at the bound, 256 listed and 512 not; a freed device past the bound weighed under it; the
+  fall back to one way a job (25 candidates on 4 devices, as before); the way that leaves every
+  contended device out at once deciding the count at 513 against 449; and a device a later job wants
+  left out; each case replayed from the ledger to the same next record.
+  `tests/journeys.rs`'s three tests of the copies, their jobs handed items, the first built on the
+  state that tied in the run; `tests/ledger.rs` as it was before the copies; the kept ledger written
+  again (loop 6), its records as before but a job of copies leaving `lab` out and spreading onto it
+  as `scan` ends, and `rerun_seconds` 0.0 where the file had kept a -0.0 from before the sum was
+  folded from 0.0.
+  Of 13 mutants planted by hand (a device a later job wants not counted, all at once dropped from
+  the leave-outs and from the count, the count taking held devices alone, a job with no end leaving
+  out, no fall back to one way, a freed device dropped past the bound, one the loop's move freed not
+  carried, all at once dropped from the spreads, nothing freed found, the devices held not kept, a
+  spread's sets taken one part at a time) 12 were caught; the 13th, a job with no end weighed for a
+  spread, is the same in every record, since its spread moves at no rate and is dropped.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -1938,17 +1975,17 @@ On `main`, and re-runnable by anyone who checks it out.
   Fetching before the move, so that its rate leaves the price, is planned with M-6 (the issue on
   the fetch rate).
   A measured rate for each pair of members is later work.
-- A replicable job may wait with a device free that it fits on.
+- A replicable job with no end the pool knows may wait with a device free that it fits on.
   In M-1's run, once the server left, `infer` waited ten seconds beside `atomic`, with the
-  workstation free: the one candidate that places it puts copies on every device that holds its
-  part, the laptop shared with `atomic` included, and scores 1.000, as waiting does (a job's rate
-  is one over its busiest device's load), where copies on the workstation alone would score 1.301.
+  workstation free: the one candidate that placed it put copies on every device that holds its part,
+  the laptop shared with `atomic` included, and scored 1.000, as waiting does (a job's rate is one
+  over its busiest device's load), where copies on the workstation alone would score 1.301.
   Two causes, either enough: the rate of copies is the busiest copy's, not the sum of what each
-  gets; and no candidate leaves a device out of a replicable part's copies (the issue on the
+  gets; and no candidate left a device out of a replicable part's copies (the issue on the
   replicable job's wait).
-  Candidates that leave a contended device out are built, and held back from M-1: once the job
-  that held the device ends, nothing weighs the copies again, so they never return to it, and a
-  long job loses more than the wait (the issue on copies that never return).
+  Loop 6 answers the second for a job handed its items, as `infer` was.
+  For a job with no end the pool knows the wait stays: its copies leave no device out, since no rule
+  could bring one back to it.
 - A part's memory peak is not measured: `dash_mag::device_memory` is a total, not a peak, so the
   predicted-against-measured record of a move's trial and the door's status give seconds a step
   alone.

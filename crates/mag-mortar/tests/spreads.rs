@@ -1,11 +1,12 @@
-//! Copies that leave out a device another job holds or wants: which ways are listed, how they
-//! count toward the bound, and a job with no end the pool knows leaving no device out.
+//! Copies that leave out a device another job holds or wants, and their return: a running job
+//! with an end the pool knows spreads a copy onto a device as it is freed, priced as J6 prices a
+//! move; and a job with no end the pool knows leaves no device out.
 
 mod common;
 
 use common::*;
-use mag_by::{Backend, Change, Mark, Pin, Place, Record};
-use mag_mortar::Pool;
+use mag_by::{Backend, Change, Cost, DeviceId, Mark, Move, Pin, Place, Record};
+use mag_mortar::{ESTIMATE_BAND, EXHAUSTIVE, Pool};
 
 fn on(member: &str) -> Place {
     Place::On(device(member, 0))
@@ -23,6 +24,16 @@ fn chosen(r: &Record) -> &mag_by::Candidate {
     &r.candidates[r
         .chosen
         .unwrap_or_else(|| panic!("a candidate chosen: {r:#?}"))]
+}
+
+/// Whether a candidate of `r` spreads `job` to `places`.
+fn spread_listed(r: &Record, job: &str, to: &[Place]) -> bool {
+    r.candidates.iter().any(|c| {
+        c.moves.contains(&Move::Spread)
+            && c.arrangements
+                .iter()
+                .any(|a| a.job == job && a.places == to)
+    })
 }
 
 /// A replicable job of the unit `u`, `n` parts of it.
@@ -43,6 +54,87 @@ fn atomic(name: &str) -> mag_by::Graph {
         vec![part("p", "u", Mark::Atomic, 1)],
         vec![edge("items", Some("p"))],
     )
+}
+
+/// The pool of M-1's three-machine inference run once its server's card has left, every change at
+/// one time: `atomic`, 200 items, on the laptop, and `infer`, 3925, in copies on the workstation
+/// alone, the laptop left out (`j1_a_replicable_job_takes_the_device_no_one_holds…`).
+fn m1_after_the_leave() -> Pool {
+    let cost = |rate: f64| [("u", 1.0 / rate)];
+    let mut pool = Pool::new(
+        vec![
+            member("laptop", Owner),
+            member("workstation", Owner),
+            member("server", Owner),
+        ],
+        vec![
+            offer(device("laptop", 0), Backend::Mlx, 64, &cost(299.7)),
+            offer(device("workstation", 0), Backend::Cuda, 16, &cost(129.1)),
+            offer(device("server", 0), Backend::Rocm, 16, &cost(20.6)),
+        ],
+    );
+    pool.apply(submit_items(atomic("atomic"), 200), 0.0)
+        .unwrap();
+    pool.apply(submit_items(replicable("infer", 1), 3925), 0.0)
+        .unwrap();
+    pool.apply(
+        Change::Leave {
+            device: device("server", 0),
+        },
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(places(&pool, "atomic"), [on("laptop")]);
+    assert_eq!(places(&pool, "infer"), [copies(&["workstation"])]);
+    pool
+}
+
+/// The replay of `pool`'s ledger is the same pool: every record the same, and the next change
+/// recorded alike, so the devices freed and not yet weighed came back too.
+fn replays(pool: &Pool, next: Change, at: f64) {
+    let mut again = Pool::replay(pool.ledger()).expect("replays");
+    assert_eq!(again.ledger(), pool.ledger());
+    let mut pool = pool.clone();
+    let a = pool.apply(next.clone(), at).unwrap().clone();
+    let b = again.apply(next, at).unwrap().clone();
+    assert_eq!(a, b);
+}
+
+#[test]
+fn copies_left_off_a_device_spread_onto_it_when_the_job_holding_it_is_done_ends_or_fails() {
+    for end in [
+        Change::Done {
+            job: "atomic".into(),
+        },
+        Change::End {
+            job: "atomic".into(),
+        },
+        Change::Failed {
+            job: "atomic".into(),
+            failure: mag_by::Failure {
+                part: "p".into(),
+                item: Some(0),
+                member: "laptop".into(),
+                reason: "a test".into(),
+            },
+        },
+    ] {
+        let mut pool = m1_after_the_leave();
+        let r = pool.apply(end, 1.0).unwrap().clone();
+        // Staying: 129.1 / 428.8 = 0.30107. The spread: half a step in flight on the workstation,
+        // 0.5 / 129.1 = 0.00387 s, stopped; then 3925 items at 428.8 a second: 3925 / (0.00387 +
+        // 3925 / 428.8) = 428.62, over 428.8 alone: 0.99958. The bands do not overlap: no trial.
+        assert!((r.candidates[0].score.unwrap() - 129.1 / 428.8).abs() < 1e-9);
+        let c = chosen(&r);
+        assert_eq!(c.moves, [Move::Spread]);
+        let stop = 0.5 / 129.1;
+        let rate = 3925.0 / (stop + 3925.0 / 428.8);
+        assert!((c.score.unwrap() - rate / 428.8).abs() < 1e-9, "{c:#?}");
+        assert!((c.moved[0].stop_seconds - stop).abs() < 1e-9);
+        assert!(c.moved[0].trial_seconds.is_none());
+        assert_eq!(places(&pool, "infer"), [copies(&["laptop", "workstation"])]);
+        replays(&pool, tick("t"), 2.0);
+    }
 }
 
 #[test]
@@ -116,6 +208,244 @@ fn copies_may_leave_out_every_device_they_contend_for_at_once() {
         "{r:#?}"
     );
     assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+}
+
+#[test]
+fn copies_spread_onto_a_device_a_leave_frees() {
+    // `c` leaves: `pair`'s ROCm part has nowhere to go and it waits, so `a` is freed before the
+    // loop runs, and `infer` spreads onto it in the same run.
+    let (mut pool, _) = beside_a_pair();
+    let r = pool
+        .apply(
+            Change::Leave {
+                device: device("c", 0),
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(places(&pool, "pair"), [Place::Waiting, Place::Waiting]);
+    assert_eq!(chosen(&r).moves, [Move::Wait, Move::Spread], "{r:#?}");
+    assert_eq!(places(&pool, "infer"), [copies(&["a", "b"])]);
+    replays(&pool, tick("t"), 2.0);
+}
+
+#[test]
+fn copies_spread_onto_two_devices_freed_at_once_each_alone_or_both() {
+    // `pair` done frees `a` and `c`: `infer` may spread onto `a`, onto `c`, or onto both at
+    // once, and both pays most.
+    let (mut pool, _) = beside_a_pair();
+    let r = pool
+        .apply(Change::Done { job: "pair".into() }, 1.0)
+        .unwrap()
+        .clone();
+    assert_eq!(r.candidates.len(), 4, "{r:#?}");
+    for to in [&["a", "b"][..], &["b", "c"], &["a", "b", "c"]] {
+        assert!(spread_listed(&r, "infer", &[copies(to)]), "{to:?}: {r:#?}");
+    }
+    assert_eq!(places(&pool, "infer"), [copies(&["a", "b", "c"])]);
+}
+
+#[test]
+fn copies_spread_onto_a_device_a_lowered_trust_frees() {
+    // `kept` reads data kept at `owner`, on `a` alone; `a` reports itself at `outside`, so `kept`
+    // leaves it, and `infer`, whose items any member may read, spreads onto it.
+    let costs = [("u", 0.01)];
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &costs),
+            offer(device("b", 0), Backend::Cuda, 16, &costs),
+        ],
+    );
+    let only_a = Stamp {
+        devices: Some(vec![device("a", 0)]),
+        ..Stamp::default()
+    };
+    let mut kept = submit_items(atomic("kept"), 1000);
+    if let Change::Submit { stamp, .. } = &mut kept {
+        *stamp = only_a;
+    }
+    pool.apply(kept, 0.0).unwrap();
+    let mut infer = replicable("infer", 1);
+    infer.inputs[0].keep = Outside;
+    pool.apply(submit_items(infer, 1000), 0.0).unwrap();
+    assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+    let r = pool
+        .apply(
+            Change::Report {
+                member: member("a", Outside),
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(r.lowered, ["a"]);
+    assert_eq!(places(&pool, "kept"), [Place::Waiting]);
+    assert!(chosen(&r).moves.contains(&Move::Spread), "{r:#?}");
+    assert_eq!(places(&pool, "infer"), [copies(&["a", "b"])]);
+    replays(&pool, tick("t"), 2.0);
+}
+
+/// Devices `a` and `b`; `mover`, atomic, on `a`, 0.01 s a step there and 0.02 on `b`; and
+/// `infer`, replicable, kept to `a` and `b` by its stamp, in copies on `b` alone.
+fn beside_a_mover() -> Pool {
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("d", Owner)],
+        vec![
+            offer(
+                device("a", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 0.01), ("v", 0.01)],
+            ),
+            offer(
+                device("b", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 0.02), ("v", 0.01)],
+            ),
+        ],
+    );
+    pool.apply(submit_items(atomic("mover"), 100_000), 0.0)
+        .unwrap();
+    assert_eq!(places(&pool, "mover"), [on("a")]);
+    let mut infer = job(
+        "infer",
+        1,
+        vec![input("items", Owner)],
+        vec![part("r", "v", Mark::Replicable, 1)],
+        vec![edge("items", Some("r"))],
+    );
+    infer.job.name = "infer".into();
+    let mut change = submit_items(infer, 100_000);
+    if let Change::Submit { stamp, .. } = &mut change {
+        stamp.devices = Some(vec![device("a", 0), device("b", 0)]);
+    }
+    pool.apply(change, 0.0).unwrap();
+    assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+    pool
+}
+
+#[test]
+fn a_device_a_move_frees_is_weighed_at_the_next_run() {
+    // `d` joins, ten times as fast at `u`: `mover` moves to it (J6), freeing `a`. That run has
+    // chosen already, so `a` is weighed at the next: a job arriving that waits.
+    let mut pool = beside_a_mover();
+    let r = pool
+        .apply(
+            Change::Join {
+                member: None,
+                offer: offer(device("d", 0), Backend::Cuda, 16, &[("u", 0.001)]),
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(places(&pool, "mover"), [on("d")], "{r:#?}");
+    assert!(!spread_listed(&r, "infer", &[copies(&["a", "b"])]));
+    assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+    // Replayed to here, the pool weighs `a` at the next run as this one does.
+    replays(&pool, tick("t"), 2.0);
+    let r = pool.apply(tick("t"), 2.0).unwrap().clone();
+    assert!(chosen(&r).moves.contains(&Move::Spread), "{r:#?}");
+    assert_eq!(places(&pool, "infer"), [copies(&["a", "b"])]);
+    // Weighed once: the next run weighs nothing more.
+    let r = pool.apply(tick("u"), 3.0).unwrap().clone();
+    assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
+}
+
+#[test]
+fn a_device_freed_past_the_bound_stays_to_be_weighed_under_it() {
+    // Six jobs that wait on a device no member has, each with 2 + 1 choices on the two devices:
+    // 3⁶ = 729 candidates, greedy. `atomic` done frees the laptop, and no spread is weighed; one
+    // job withdrawn brings it to 243, and `infer`'s one spread to 486, under the bound: made.
+    let mut pool = m1_after_the_leave();
+    for name in ["t0", "t1", "t2", "t3", "t4", "t5"] {
+        pool.apply(tick(name), 0.0).unwrap();
+    }
+    let r = pool
+        .apply(
+            Change::Done {
+                job: "atomic".into(),
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert!(r.greedy);
+    assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
+    assert_eq!(places(&pool, "infer"), [copies(&["workstation"])]);
+    replays(&pool, Change::End { job: "t0".into() }, 2.0);
+    let r = pool
+        .apply(Change::End { job: "t0".into() }, 2.0)
+        .unwrap()
+        .clone();
+    assert!(!r.greedy);
+    assert_eq!(r.candidates.len(), 486, "{}", r.candidates.len());
+    assert!(chosen(&r).moves.contains(&Move::Spread));
+    assert_eq!(places(&pool, "infer"), [copies(&["laptop", "workstation"])]);
+}
+
+/// `wide`, of `r` replicable parts of `u`, 1000 items, on `b` alone beside `pair` on `a` and `c`
+/// (as [`beside_a_pair`]).
+fn wide_beside_a_pair(r: usize) -> Pool {
+    let (mut pool, _) = beside_a_pair();
+    pool.apply(
+        Change::End {
+            job: "infer".into(),
+        },
+        0.0,
+    )
+    .unwrap();
+    pool.apply(submit_items(replicable("wide", r), 1000), 0.0)
+        .unwrap();
+    assert!(places(&pool, "wide").iter().all(|p| *p == copies(&["b"])));
+    pool
+}
+
+#[test]
+fn a_spread_has_a_way_for_each_set_of_parts_on_each_freed_device_and_one_onto_all() {
+    // Two parts, two devices freed: 3 ways on each, and both parts on both, 7, and staying: 8.
+    let mut pool = wide_beside_a_pair(2);
+    let r = pool
+        .apply(Change::Done { job: "pair".into() }, 1.0)
+        .unwrap()
+        .clone();
+    assert_eq!(r.candidates.len(), 8, "{r:#?}");
+}
+
+#[test]
+fn the_ways_to_spread_count_toward_the_bound() {
+    // Eight parts: 2⁸ − 1 = 255 ways a device. `c` leaves and frees `a`, but `pair` waits, 1 + 2
+    // × 2 = 5 choices on the two devices left: 5 × 256, past the bound. So no spread is weighed,
+    // and `a` stays to be.
+    let mut pool = wide_beside_a_pair(8);
+    let r = pool
+        .apply(
+            Change::Leave {
+                device: device("c", 0),
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
+    // `pair` withdrawn: nothing waits, and 256 candidates are listed, the spreads onto `a`.
+    let r = pool
+        .apply(Change::End { job: "pair".into() }, 2.0)
+        .unwrap()
+        .clone();
+    assert_eq!(r.candidates.len(), 256, "{}", r.candidates.len());
+    assert!(r.candidates.len() <= EXHAUSTIVE);
+
+    // Two devices freed at once: 2 × 255 + 1 = 511 ways, 512 candidates: none listed.
+    let mut pool = wide_beside_a_pair(8);
+    let r = pool
+        .apply(Change::Done { job: "pair".into() }, 1.0)
+        .unwrap()
+        .clone();
+    assert_eq!(r.candidates.len(), 1, "{r:#?}");
 }
 
 /// Two waiting jobs, each of an atomic part and a replicable one, 1000 items, and a blocker that
@@ -278,4 +608,99 @@ fn copies_may_leave_out_a_device_a_job_placed_after_them_wants() {
     );
     assert_eq!(places(&pool, "fan"), [copies(&["b"])]);
     assert_eq!(places(&pool, "pin"), [on("a")]);
+}
+
+#[test]
+fn a_trial_gone_back_frees_its_device_for_the_next_run() {
+    // `map` moves on trial to `b`, an estimate; `infer`, kept to `b` and `c` by its stamp, takes
+    // `c` alone, leaving out `b`. Eight slow steps on `b` send `map` back to `a`: `b` is freed by
+    // a step, which runs no loop, and is weighed at the next run.
+    let mut pool = Pool::new(
+        ["a", "b", "c"].iter().map(|m| member(m, Owner)).collect(),
+        vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.1)])],
+    );
+    pool.apply(submit_items(atomic("map"), 1000), 0.0).unwrap();
+    let mut t = 0.0;
+    let mut next = |pool: &mut Pool, change: Change| {
+        t += 0.001;
+        pool.apply(change, t).unwrap().clone()
+    };
+    let step = |item: u64, member: &str, seconds: f64| Change::Step {
+        job: "map".into(),
+        part: "p".into(),
+        item,
+        device: DeviceId {
+            member: member.into(),
+            index: 0,
+        },
+        arrangement: 0,
+        seconds,
+    };
+    for item in 0..10 {
+        next(&mut pool, step(item, "a", 0.1));
+        next(
+            &mut pool,
+            Change::Result {
+                job: "map".into(),
+                part: "p".into(),
+                item,
+                member: "a".into(),
+                hash: format!("sha256:r{item}"),
+                dtype: mag_by::Dtype::Bf16,
+                shape: vec![1],
+            },
+        );
+    }
+    let mut b = offer(device("b", 0), Backend::Cuda, 16, &[]);
+    b.costs = vec![
+        Cost {
+            unit: unit("u"),
+            seconds_per_step: 0.05,
+            band: ESTIMATE_BAND,
+            estimate: true,
+        },
+        Cost {
+            unit: unit("v"),
+            seconds_per_step: 0.01,
+            band: 0.05,
+            estimate: false,
+        },
+    ];
+    next(
+        &mut pool,
+        Change::Join {
+            member: None,
+            offer: b,
+        },
+    );
+    assert_eq!(places(&pool, "map"), [on("b")]);
+    next(
+        &mut pool,
+        Change::Join {
+            member: None,
+            offer: offer(device("c", 0), Backend::Cuda, 16, &[("v", 0.01)]),
+        },
+    );
+    let infer = job(
+        "infer",
+        1,
+        vec![input("items", Owner)],
+        vec![part("r", "v", Mark::Replicable, 1)],
+        vec![edge("items", Some("r"))],
+    );
+    let mut change = submit_items(infer, 100_000);
+    if let Change::Submit { stamp, .. } = &mut change {
+        stamp.devices = Some(vec![device("b", 0), device("c", 0)]);
+    }
+    next(&mut pool, change);
+    assert_eq!(places(&pool, "infer"), [copies(&["c"])]);
+    for item in 10..18 {
+        next(&mut pool, step(item, "b", 0.2));
+    }
+    assert_eq!(places(&pool, "map"), [on("a")]);
+    assert_eq!(places(&pool, "infer"), [copies(&["c"])]);
+    replays(&pool, tick("t"), 1.0);
+    let r = pool.apply(tick("t"), 1.0).unwrap().clone();
+    assert!(chosen(&r).moves.contains(&Move::Spread), "{r:#?}");
+    assert_eq!(places(&pool, "infer"), [copies(&["b", "c"])]);
 }

@@ -58,6 +58,18 @@ its own stop charged and the first not counted again, is made where it pays. A j
 moved by no other join. `Pool::measured` gives each unit on each device that ran a step of it,
 predicted against measured.
 
+A replicable part's copies go on every device that may take it and has room for it. For a job
+whose end the pool knows, the loop also lists copies that leave out a device another job holds or
+wants, each alone and all of them at once, so the job may take the devices no one else contends
+for rather than share a busy one or wait; a job with no end the pool knows leaves no device out.
+Where those ways would pass the 500 candidates listed one by one, and one way a job would not,
+each job has one way, copies on every device. Once such a device is freed (the job holding it
+ends, a leave or a lowered trust takes its part off, a trial goes back, or a move the loop chose
+takes a group off it), each running job with items left and a replicable part is weighed, as on a
+join, for adding a copy of its replicable parts there (`Move::Spread`): at most `2^r − 1` ways a
+device, and one onto all of them for two or more, priced and tried as any move. A device freed
+while the loop is past the bound stays to be weighed on the next run under it.
+
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps
 what it was told, with each record, as a ledger: the coordinator is to append each entry, and a pool
