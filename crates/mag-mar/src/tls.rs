@@ -1145,8 +1145,12 @@ impl Outbound {
             tls.send_close_notify();
             self.take_records(&mut tls)?;
         }
-        self.write_records()?;
-        self.tcp.shutdown(Shutdown::Write)
+        // Shut whether or not the record was written, its time run out included: the other end
+        // then finds the channel ended, even while this end's receiving half lives on.
+        let written = self.write_records();
+        let shut = self.tcp.shutdown(Shutdown::Write);
+        written?;
+        shut
     }
 
     /// Writes the records taken to the socket. Bounded ([`TlsSender::write_by`]), each write to
@@ -1627,7 +1631,8 @@ mod tests {
         // some way and returns when it times out, so a bound set once for the whole of the
         // records would write again for as long, past the time given. So would the close after.
         let (answered, dialled) = ends(|link| link);
-        let (mut sending, _) = answered.split();
+        // The receiving half kept: the close must end the channel's way all the same.
+        let (mut sending, _kept) = answered.split();
         let (_quiet, mut receiving) = dialled.split();
         let small = |tcp: &TcpStream| {
             let sock = socket2::SockRef::from(tcp);
@@ -1636,11 +1641,13 @@ mod tests {
         };
         small(&sending.outbound.tcp);
         small(&receiving.inbound.tcp);
+        let (ended, reader_ended) = std::sync::mpsc::channel();
         let reading = thread::spawn(move || {
             let mut piece = vec![0; 8 << 10];
             while receiving.inbound.read(&mut piece).is_ok_and(|n| n > 0) {
                 thread::sleep(Duration::from_millis(200));
             }
+            let _ = ended.send(());
         });
         let started = Instant::now();
         sending
@@ -1660,6 +1667,11 @@ mod tests {
         assert!(
             closed.is_err() && took < Duration::from_millis(200),
             "{took:?} {closed:?}"
+        );
+        // The other end finds the channel ended.
+        assert!(
+            reader_ended.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the close failed without ending the channel's way"
         );
         reading.join().unwrap();
     }
