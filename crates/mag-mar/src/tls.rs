@@ -1145,8 +1145,34 @@ impl Outbound {
             tls.send_close_notify();
             self.take_records(&mut tls)?;
         }
-        self.tcp.write_all(&self.records)?;
+        self.write_records()?;
         self.tcp.shutdown(Shutdown::Write)
+    }
+
+    /// Writes the records taken to the socket. Bounded ([`TlsSender::write_by`]), each write to
+    /// the socket waits for no longer than is left, so that a peer that reads a little now and
+    /// then, each write getting some way, cannot hold the records past the time given.
+    fn write_records(&mut self) -> io::Result<()> {
+        let mut at = 0;
+        while at < self.records.len() {
+            if let Some(by) = self.by {
+                let left = by.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "the send was not done in the time allowed",
+                    ));
+                }
+                set_on(&self.tcp, self.tcp.set_write_timeout(Some(left)))?;
+            }
+            match self.tcp.write(&self.records[at..]) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => at += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1160,18 +1186,8 @@ impl Write for Outbound {
             taken
         };
         // The socket may wait here for the other end to read, with the session unlocked: this
-        // end's receiving half goes on reading meanwhile; bounded, for no longer than is left.
-        if let Some(by) = self.by {
-            let left = by.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "the send was not done in the time allowed",
-                ));
-            }
-            set_on(&self.tcp, self.tcp.set_write_timeout(Some(left)))?;
-        }
-        self.tcp.write_all(&self.records)?;
+        // end's receiving half goes on reading meanwhile.
+        self.write_records()?;
         Ok(taken)
     }
 
@@ -1602,6 +1618,49 @@ mod tests {
             "{took:?} {sent:?}"
         );
         drop(sending);
+        reading.join().unwrap();
+    }
+
+    #[test]
+    fn a_send_bounded_by_write_by_fails_by_its_time_though_each_write_gets_some_way() {
+        // Small buffers, and a peer that reads 8 KiB every 200 ms: a write to the socket gets
+        // some way and returns when it times out, so a bound set once for the whole of the
+        // records would write again for as long, past the time given. So would the close after.
+        let (answered, dialled) = ends(|link| link);
+        let (mut sending, _) = answered.split();
+        let (_quiet, mut receiving) = dialled.split();
+        let small = |tcp: &TcpStream| {
+            let sock = socket2::SockRef::from(tcp);
+            sock.set_send_buffer_size(4096).unwrap();
+            sock.set_recv_buffer_size(4096).unwrap();
+        };
+        small(&sending.outbound.tcp);
+        small(&receiving.inbound.tcp);
+        let reading = thread::spawn(move || {
+            let mut piece = vec![0; 8 << 10];
+            while receiving.inbound.read(&mut piece).is_ok_and(|n| n > 0) {
+                thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let started = Instant::now();
+        sending
+            .write_by(Some(started + Duration::from_millis(300)))
+            .unwrap();
+        let body = vec![0; 16 << 20];
+        let sent = sending.send(b"{}", &body);
+        let took = started.elapsed();
+        assert!(sent.is_err());
+        assert!(
+            took >= Duration::from_millis(300) && took < Duration::from_millis(550),
+            "{took:?} {sent:?}"
+        );
+        let started = Instant::now();
+        let closed = sending.close();
+        let took = started.elapsed();
+        assert!(
+            closed.is_err() && took < Duration::from_millis(200),
+            "{took:?} {closed:?}"
+        );
         reading.join().unwrap();
     }
 
