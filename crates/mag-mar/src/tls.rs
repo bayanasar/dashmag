@@ -747,6 +747,7 @@ impl TlsLink {
                     tcp,
                     records: Vec::new(),
                     closed: false,
+                    by: None,
                 },
                 end,
                 sent: Measure::default(),
@@ -1122,6 +1123,8 @@ struct Outbound {
     /// Records made and not yet written; reused.
     records: Vec<u8>,
     closed: bool,
+    /// The time every write must be done by, if bounded ([`TlsSender::write_by`]).
+    by: Option<Instant>,
 }
 
 impl Outbound {
@@ -1157,7 +1160,17 @@ impl Write for Outbound {
             taken
         };
         // The socket may wait here for the other end to read, with the session unlocked: this
-        // end's receiving half goes on reading meanwhile.
+        // end's receiving half goes on reading meanwhile; bounded, for no longer than is left.
+        if let Some(by) = self.by {
+            let left = by.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the send was not done in the time allowed",
+                ));
+            }
+            set_on(&self.tcp, self.tcp.set_write_timeout(Some(left)))?;
+        }
         self.tcp.write_all(&self.records)?;
         Ok(taken)
     }
@@ -1292,15 +1305,19 @@ pub struct TlsSender {
 }
 
 impl TlsSender {
-    /// Bounds each write on the connection to `within`, or lifts the bound with `None`: a peer
-    /// that stops reading then fails a send, timed out, rather than hold its thread until the
-    /// connection's own retries give up.
-    pub(crate) fn write_within(&mut self, within: Option<Duration>) -> Result<(), LinkError> {
-        set_on(
-            &self.outbound.tcp,
-            self.outbound.tcp.set_write_timeout(within),
-        )
-        .map_err(LinkError::Io)
+    /// Bounds every send from now on to be done by `by`, or lifts the bound with `None`: a peer
+    /// that stops reading, or reads a little now and then, fails a send, timed out, once `by`
+    /// passes, rather than hold its thread until the connection's own retries give up.
+    pub(crate) fn write_by(&mut self, by: Option<Instant>) -> Result<(), LinkError> {
+        self.outbound.by = by;
+        if by.is_none() {
+            set_on(
+                &self.outbound.tcp,
+                self.outbound.tcp.set_write_timeout(None),
+            )
+            .map_err(LinkError::Io)?;
+        }
+        Ok(())
     }
 
     /// This end's address on the connection: for a channel taken, where the other end reached
@@ -1557,22 +1574,35 @@ mod tests {
     }
 
     #[test]
-    fn a_send_bounded_by_write_within_fails_once_the_peer_has_read_nothing_for_that_long() {
-        // The other end open and reading nothing: without the bound, the send would wait until
-        // the connection's own retries gave up. Far more than both sockets' buffers hold.
-        let (answered, _dialled) = ends(|link| link);
+    fn a_send_bounded_by_write_by_fails_once_its_time_passes_though_the_peer_reads_now_and_then() {
+        // The other end reads a little now and then: each write gets on, and without one bound
+        // on the whole the send would take minutes. Far more than both sockets' buffers hold.
+        let (answered, dialled) = ends(|link| link);
         let (mut sending, _) = answered.split();
+        let (_quiet, mut receiving) = dialled.split();
+        let reading = thread::spawn(move || {
+            if receiving.recv().is_ok() {
+                // A piece of the body at a time, under the frame, as no member reads one.
+                let mut piece = vec![0; 64 << 10];
+                while receiving.inbound.read(&mut piece).is_ok_and(|n| n > 0) {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        });
+        let started = Instant::now();
         sending
-            .write_within(Some(Duration::from_millis(100)))
+            .write_by(Some(started + Duration::from_millis(300)))
             .unwrap();
         let body = vec![0; 256 << 20];
-        let started = Instant::now();
-        assert!(sending.send(b"{}", &body).is_err());
+        let sent = sending.send(b"{}", &body);
         let took = started.elapsed();
+        assert!(sent.is_err());
         assert!(
-            took >= Duration::from_millis(100) && took < Duration::from_secs(10),
-            "{took:?}"
+            took >= Duration::from_millis(300) && took < Duration::from_secs(10),
+            "{took:?} {sent:?}"
         );
+        drop(sending);
+        reading.join().unwrap();
     }
 
     #[test]

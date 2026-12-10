@@ -1310,8 +1310,9 @@ fn refuse(mut sending: TlsSender, mut receiving: TlsReceiver, refused: &Refused)
 }
 
 /// The most probes the coordinator gives at once; one more is refused, and its member joins
-/// without a rate. Each holds a thread until its bytes are written or a write waits
-/// `PROBE_WITHIN`, so a peer that opens probes and reads none holds at most this many.
+/// without a rate. Each holds a thread and its place for at most `PROBE_WITHIN` waiting for its
+/// ask and `PROBE_WITHIN` writing its bytes, however its peer reads: a peer that opens probes
+/// and reads none, or a little now and then, holds at most this many, each for no longer.
 pub const PROBES_AT_ONCE: usize = 2;
 
 /// The bytes of every probe: zeros, made once.
@@ -1385,11 +1386,12 @@ fn serve_probe(name: &str, channel: TlsChannel) {
             return refuse(sending, receiving, &refused);
         }
     };
-    // One buffer of zeros for every probe, not one made for each; and a peer that stops reading
-    // fails the send once a write has waited `PROBE_WITHIN`.
+    // One buffer of zeros for every probe, not one made for each; and the whole send done within
+    // `PROBE_WITHIN`, so that a peer that stops reading, or reads a little now and then, holds
+    // one of the places for no longer.
     let body = &PROBE_ZEROS[..usize::try_from(bytes).unwrap_or_default()];
     let sent = sending
-        .write_within(Some(PROBE_WITHIN))
+        .write_by(Some(Instant::now() + PROBE_WITHIN))
         .and_then(|()| serde_json::to_vec(&Fetch::Probed { bytes }).map_err(LinkError::Word))
         .and_then(|header| sending.send(&header, body));
     match sent {
