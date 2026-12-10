@@ -138,8 +138,9 @@ rate the program has by then; the coordinator probes nothing of its own. The pro
 link to the coordinator, not to the member a weight will come from: one figure for every link,
 the one the pool already prices every fetch at, its source now named. A program started again is
 a new program, and probes again: within its grace, its devices held still, its join stating
-another rate than the pool holds is written as a join of each. While joined, after a round that
-kept blobs, it says the rate again
+another rate than the pool holds, and nothing else new, is written as its report, its devices
+held already, so that a rate weighs no move. While joined, after a round that kept blobs, it says
+the rate again
 (`Control::FetchRate`) when it is its first or has moved by more than a factor of 2 either way
 from the one it last said (`member::RESTATE_FACTOR`: within it, the 100% band the pool gives a
 fetch's seconds holds a stale rate's error), and it joins again stating the one it last said. The

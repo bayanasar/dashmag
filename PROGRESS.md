@@ -1932,7 +1932,8 @@ On `main`, and re-runnable by anyone who checks it out.
   report that weighs no move; a re-dial states the rate last said.
   The rate is of the link to the coordinator, not to the member a weight comes from: one figure for
   every link, in the band of 100% it already had. A program started again probes again, and its
-  join, at a rate the pool does not hold, is written as a join of each of its devices.
+  join, at a rate the pool does not hold and nothing else new, is written as its report, its
+  devices held already: a rate weighs no move (the designer's answer on the M-1 closing PR).
   Only on loopback so far: the probe's figures on the measured links are worked from them, not run.
   Fetching before the move, so that its rate leaves the price, is planned with M-6 (the issue on
   the fetch rate).

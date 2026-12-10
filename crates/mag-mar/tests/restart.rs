@@ -372,8 +372,8 @@ mod test {
 
         // Killed among its steps, a few results counted, and started again at once, within its
         // grace: its device is held still, and nothing of its runners is. The new program states
-        // the rate of its own probe, which the pool does not hold, so its device is written as
-        // joining again.
+        // the rate of its own probe, which the pool does not hold: written as its report, its
+        // device held already.
         counted_to(&files, "member", 5, &mut laptop);
         laptop.kill();
         let at_kill = steps(&files).len();
@@ -384,8 +384,10 @@ mod test {
         let mut again = Program::start(&laptop_start, true, &[(STEPS, &steps_file)]);
         again.says("timed a probe");
         again.says("joined the pool");
-        workstation
-            .says("`laptop` joined again with 1 devices, at trust owner: 0 held already, 1 joined");
+        workstation.says(
+            "`laptop` joined again with 1 devices, at trust owner: 1 held already, 0 joined, 0 \
+             left, its report written",
+        );
         workstation.says("`laptop` runs nothing of `member`");
 
         // The job's runners began again, on both members, and it ends.

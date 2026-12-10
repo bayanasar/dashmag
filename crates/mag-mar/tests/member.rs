@@ -7068,14 +7068,16 @@ fn a_member_killed_and_started_again_within_its_grace_begins_its_jobs_runners_ag
 
     // The server's program killed, and started again on the same start file and address within
     // its grace: its devices are held still, and its runner, with what it counted, is gone. The
-    // new program states the rate of its own probe, which the pool does not hold, so each of its
-    // devices is written as joining again.
+    // new program states the rate of its own probe, which the pool does not hold: written as its
+    // report, its devices held already, so that no move is weighed for a rate.
     kill(&mut server);
     let mut again = Program::start(Some(&server_start));
     again.says("timed a probe");
     again.says("joined the pool");
-    coordinating
-        .says("`server` joined again with 2 devices, at trust owner: 0 held already, 2 joined");
+    coordinating.says(
+        "`server` joined again with 2 devices, at trust owner: 2 held already, 0 joined, 0 left, \
+         its report written",
+    );
     coordinating.says(&format!(
         "`server` runs nothing of `two`, placed on it under the arrangement {first}: what it held \
          of it is gone, and the job's runners begin again"

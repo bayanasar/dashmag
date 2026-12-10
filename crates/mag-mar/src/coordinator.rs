@@ -59,7 +59,9 @@
 //!    (`mag_by::Change::Report`), the member as the pool holds it with that rate, where the pool
 //!    holds another: a report weighs no move of a running job, as a join does, so a member's rate
 //!    is kept up to date without a join, and a member that joins again stating it joins as the
-//!    pool holds it.
+//!    pool holds it. A member that joins again stating another rate, and nothing else the pool
+//!    does not hold, is written the same way, its devices held already: a program started
+//!    again, which times a probe again, has its rate reported, not its devices weighed as joining.
 //!
 //!    What the join says the member runs (`mag_by::Runs`) it weighs against where the ledger
 //!    placed the jobs' parts on it as it joined ([`differs`]): the ledger wins on where parts are,
@@ -320,20 +322,25 @@ pub fn check_join(certificate: &str, member: &Member, offers: &[Offer]) -> Resul
 /// `offers`. A `Change::Leave` for each device of the member the pool holds that the join does not
 /// offer, then a `Change::Join` for each device offered that the pool does not hold as offered;
 /// for every device offered, if the member is recorded at a lower trust or a shorter time to give
-/// a device back than the pool holds it at, so that the pool lowers it, or carrying other units
-/// or stating another fetch rate, which the later report changes. Offering none, a
-/// `Change::Report` of the member, if the pool does not know it or knows it laxer (ledger version
-/// 3). A member coming back as it was changes nothing, and its devices do not join twice.
+/// a device back than the pool holds it at, so that the pool lowers it, or carrying other units.
+/// Offering none, a `Change::Report` of the member, if the pool does not know it or knows it
+/// laxer (ledger version 3). A member coming back as it was changes nothing, and its devices do
+/// not join twice. A member the pool holds that states another fetch rate, and joins no device,
+/// is written as a `Change::Report` of the member as the pool holds it with that rate, as
+/// `Control::FetchRate` is: a report weighs no move of a running job, and a program started
+/// again, which probes again, does not have its devices weighed as joining.
 pub fn join_changes(pool: &Description, member: &Member, offers: &[Offer]) -> Vec<Change> {
     let known = pool.members.iter().find(|m| m.name == member.name);
-    // Stricter than the pool holds it, or carrying other units or stating another fetch rate,
-    // which a later report changes.
+    // Stricter than the pool holds it, or carrying other units, which a later report changes.
     let stricter = known.is_none_or(|k| {
         member.trust < k.trust
             || member.give_back_seconds < k.give_back_seconds
             || (member.units.is_some() && member.units != k.units)
-            || (member.fetch_bytes_per_second.is_some()
-                && member.fetch_bytes_per_second != k.fetch_bytes_per_second)
+    });
+    // Held, and stating a rate the pool does not hold it at.
+    let rate = known.filter(|k| {
+        member.fetch_bytes_per_second.is_some()
+            && member.fetch_bytes_per_second != k.fetch_bytes_per_second
     });
     let held = pool
         .offers
@@ -344,17 +351,27 @@ pub fn join_changes(pool: &Description, member: &Member, offers: &[Offer]) -> Ve
         .map(|h| Change::Leave {
             device: h.device.clone(),
         });
-    let new = offers
+    let new: Vec<Change> = offers
         .iter()
         .filter(|o| stricter || !pool.offers.contains(o))
         .map(|offer| Change::Join {
             member: Some(member.clone()),
             offer: offer.clone(),
-        });
-    // Offering none, the member itself, so that the pool holds it as reported.
-    let report = (offers.is_empty() && stricter).then(|| Change::Report {
-        member: member.clone(),
-    });
+        })
+        .collect();
+    // Offering none, the member itself, so that the pool holds it as reported; joining no device
+    // at another rate, the member as held with that rate. A device that joins carries the rate.
+    let report = if offers.is_empty() && stricter {
+        Some(member.clone())
+    } else if new.is_empty() {
+        rate.map(|k| Member {
+            fetch_bytes_per_second: member.fetch_bytes_per_second,
+            ..k.clone()
+        })
+    } else {
+        None
+    }
+    .map(|member| Change::Report { member });
     gone.chain(new).chain(report).collect()
 }
 
@@ -3461,10 +3478,11 @@ pub(crate) fn run(
                         &name,
                         format_args!(
                             "`{who}` joined again with {} devices, at trust {}: {} held already, \
-                             {joins} joined, {left} left",
+                             {joins} joined, {left} left{}",
                             devices.len(),
                             recorded.trust,
                             devices.len() - joins,
+                            if reported { ", its report written" } else { "" }
                         ),
                     );
                 } else {
@@ -5383,15 +5401,34 @@ mod tests {
             join_changes(&held, &other, &[offer("laptop", 0)]),
             [leave(1)]
         );
-        // A member coming back stating a fetch rate the pool does not hold it at is written, so
-        // that the pool takes the rate; stating the same one, or none, it is not.
+        // A member coming back stating a fetch rate the pool does not hold it at is written as its
+        // report, the member as held with that rate, its devices held already, so that the pool
+        // takes the rate and weighs no move; stating the same one, or none, it is not. Laxer as
+        // well, the report keeps the pool's stricter trust. A device that joins carries the rate,
+        // with no report beside it; and offering none, so does the report.
         let fast = Member {
             fetch_bytes_per_second: Some(16e6),
             ..other.clone()
         };
         assert_eq!(
             join_changes(&held, &fast, &[offer("laptop", 0)]),
-            [leave(1), join(&fast, &offer("laptop", 0))]
+            [leave(1), report(&fast)]
+        );
+        let fast_laxer = Member {
+            trust: Trust::Owner,
+            ..fast.clone()
+        };
+        assert_eq!(
+            join_changes(&held, &fast_laxer, &[offer("laptop", 0)]),
+            [leave(1), report(&fast)]
+        );
+        assert_eq!(
+            join_changes(&held, &fast, &[offer("laptop", 0), offer("laptop", 2)]),
+            [leave(1), join(&fast, &offer("laptop", 2))]
+        );
+        assert_eq!(
+            join_changes(&held, &fast, &[]),
+            [leave(0), leave(1), report(&fast)]
         );
         let holds_fast = Description {
             members: vec![fast.clone()],
