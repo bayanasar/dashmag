@@ -704,3 +704,117 @@ fn a_trial_gone_back_frees_its_device_for_the_next_run() {
     assert!(chosen(&r).moves.contains(&Move::Spread), "{r:#?}");
     assert_eq!(places(&pool, "infer"), [copies(&["b", "c"])]);
 }
+
+#[test]
+fn a_job_whose_spreads_alone_pass_the_bound_keeps_the_freed_devices_for_the_others() {
+    // `pair` on `a` and `c`; `infer`, of one part, kept by its stamp to `a`, `b` and `c`, on `b`;
+    // `wide`, of nine, kept to `a`, `c` and `d`, on `d`. `pair` done frees `a` and `c`: `wide`'s
+    // spreads number 2 × (2⁹ − 1) + 1 = 1023 at most, counted and not built, so no spread is
+    // weighed, `infer`'s either, and `a` and `c` stay. Once `wide` ends, `infer` spreads onto both.
+    let costs = [("u", 0.01)];
+    let mut pool = Pool::new(
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|m| member(m, Owner))
+            .collect(),
+        vec![
+            offer(device("a", 0), Backend::Mlx, 16, &costs),
+            offer(device("b", 0), Backend::Cuda, 16, &costs),
+            offer(device("c", 0), Backend::Rocm, 16, &costs),
+            offer(device("d", 0), Backend::Cuda, 16, &costs),
+        ],
+    );
+    let pair = job(
+        "pair",
+        1,
+        vec![input("items", Owner)],
+        vec![
+            pinned(part("p", "u", Mark::Atomic, 1), Pin::Backend(Backend::Mlx)),
+            pinned(part("q", "u", Mark::Atomic, 1), Pin::Backend(Backend::Rocm)),
+        ],
+        vec![edge("items", Some("p")), edge("p", Some("q"))],
+    );
+    pool.apply(submit_items(pair, 1000), 0.0).unwrap();
+    for (name, parts, to) in [("infer", 1, ["a", "b", "c"]), ("wide", 9, ["a", "c", "d"])] {
+        let mut change = submit_items(replicable(name, parts), 1000);
+        if let Change::Submit { stamp, .. } = &mut change {
+            stamp.devices = Some(to.iter().map(|m| device(m, 0)).collect());
+        }
+        pool.apply(change, 0.0).unwrap();
+    }
+    assert_eq!(places(&pool, "pair"), [on("a"), on("c")]);
+    assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+    assert!(places(&pool, "wide").iter().all(|p| *p == copies(&["d"])));
+    let r = pool
+        .apply(Change::Done { job: "pair".into() }, 1.0)
+        .unwrap()
+        .clone();
+    assert_eq!(r.candidates.len(), 1, "{r:#?}");
+    assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+    replays(&pool, Change::End { job: "wide".into() }, 2.0);
+    let r = pool
+        .apply(Change::End { job: "wide".into() }, 2.0)
+        .unwrap()
+        .clone();
+    assert!(chosen(&r).moves.contains(&Move::Spread), "{r:#?}");
+    assert_eq!(places(&pool, "infer"), [copies(&["a", "b", "c"])]);
+}
+
+#[test]
+fn a_job_of_twenty_replicable_parts_has_its_spreads_counted_not_built() {
+    // Twenty parts of 1 MiB each: 2²⁰ − 1 ways onto the one device freed, counted, past the
+    // bound, and none of the million built. The device stays to be weighed.
+    let (mut pool, _) = beside_a_pair();
+    pool.apply(
+        Change::End {
+            job: "infer".into(),
+        },
+        0.0,
+    )
+    .unwrap();
+    let mut wide = replicable("wide", 20);
+    wide.parts.iter_mut().for_each(|p| p.memory_bytes = 1 << 20);
+    pool.apply(submit_items(wide, 1000), 0.0).unwrap();
+    assert!(places(&pool, "wide").iter().all(|p| *p == copies(&["b"])));
+    let r = pool
+        .apply(
+            Change::Leave {
+                device: device("c", 0),
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
+}
+
+#[test]
+fn a_job_of_seventy_parts_with_a_copy_on_the_freed_device_already_has_no_spread() {
+    // `infer` and `wide`, of seventy parts, both have copies on `b` alone. `infer` ends, freeing
+    // `b`, where each of `wide`'s parts has a copy: nothing to add, so no set of them is tried,
+    // of 2⁷⁰ − 1, and none overflows.
+    let costs = [("u", 0.01)];
+    let mut pool = Pool::new(
+        vec![member("b", Owner)],
+        vec![offer(device("b", 0), Backend::Cuda, 16, &costs)],
+    );
+    pool.apply(submit_items(replicable("infer", 1), 1000), 0.0)
+        .unwrap();
+    let mut wide = replicable("wide", 70);
+    wide.parts.iter_mut().for_each(|p| p.memory_bytes = 1 << 20);
+    // Sharing `b` ties with waiting, 0.5 + 0.5 against 1; six seconds of waiting place it.
+    pool.apply(submit_items(wide, 1000), 0.0).unwrap();
+    pool.apply(tick("t"), 6.0).unwrap();
+    assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+    assert!(places(&pool, "wide").iter().all(|p| *p == copies(&["b"])));
+    let r = pool
+        .apply(
+            Change::End {
+                job: "infer".into(),
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
+}

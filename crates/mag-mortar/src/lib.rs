@@ -158,9 +158,9 @@
 //!   rather than one busy copy setting its rate (M-6);
 //! - dividing a chain across devices, choosing to share a device with a running job, and
 //!   squeezing a running job (M-6). A running job moves its groups only on a join (J6), and only
-//!   onto the device that joined, and spreads otherwise only onto a device freed; a member is taken to hold a part's weights once it has run a step of
-//!   that part, and the blobs its store held before are not reported, so a fetch may be counted
-//!   that a move would not need;
+//!   onto the device that joined, and spreads otherwise only onto a device freed; a member is
+//!   taken to hold a part's weights once it has run a step of that part, and the blobs its store
+//!   held before are not reported, so a fetch may be counted that a move would not need;
 //! - memory over time: a device's parts are summed as if all resident at once;
 //! - a deadline: a job states no length yet;
 //! - beginning a pool from the arrangement its members hold, after its coordinator stops. A
@@ -1670,15 +1670,24 @@ impl Pool {
         let freed: Vec<DeviceId> = freed.into_iter().collect();
         // Each running job's ways onto the device that joined, and its spreads onto the devices
         // freed, each besides staying where it is, only while every candidate can still be listed.
+        // A job whose spreads alone pass the bound spreads on no run that counts them; so none
+        // spreads on this one, and the devices freed stay to be weighed.
+        let spreads: Option<Vec<Vec<Vec<Place>>>> = if greedy {
+            None
+        } else {
+            (0..self.jobs.len())
+                .map(|i| self.spreads(i, &freed))
+                .collect()
+        };
         let mut shifts: Vec<(usize, Vec<Vec<Place>>)> = if greedy {
             Vec::new()
         } else {
             (0..self.jobs.len())
                 .map(|i| {
                     let mut ways = joined.as_ref().map_or(Vec::new(), |d| self.shifts(i, d));
-                    for way in self.spreads(i, &freed) {
-                        if !ways.contains(&way) {
-                            ways.push(way);
+                    for way in spreads.iter().flat_map(|s| s[i].iter()) {
+                        if !ways.contains(way) {
+                            ways.push(way.clone());
                         }
                     }
                     (i, ways)
@@ -1694,7 +1703,7 @@ impl Pool {
             shifts.clear();
         }
         // The freed devices were weighed where the run could list their spreads.
-        let weighed = !greedy && count * with_shifts <= EXHAUSTIVE as f64;
+        let weighed = !greedy && spreads.is_some() && count * with_shifts <= EXHAUSTIVE as f64;
         let built: Vec<Built> = if greedy {
             vec![self.greedy(&touched)]
         } else {
@@ -1907,30 +1916,51 @@ impl Pool {
 
     /// The spreads running job `i` may make onto the devices `freed`, each other than where it
     /// is: on each device, a copy there of each nonempty set of its replicable parts, its other
-    /// parts where they are; and, onto two or more, a copy of every such part on each of them.
-    /// None for a job that [`Pool::shifts`] would not move, nor past [`EXHAUSTIVE`] such sets.
-    fn spreads(&self, i: usize, freed: &[DeviceId]) -> Vec<Vec<Place>> {
+    /// parts where they are; and, onto two or more, a copy of every such part on each of them; a
+    /// part's copy only where it is eligible, as copies are placed. Empty for a job that
+    /// [`Pool::shifts`] would not move; `None` where such ways, counted at most (`2^r − 1` on each
+    /// freed device that may take a copy of one of its `r` parts it lacks, and one more onto two
+    /// or more), pass [`EXHAUSTIVE`]: counted, not built.
+    fn spreads(&self, i: usize, freed: &[DeviceId]) -> Option<Vec<Vec<Place>>> {
         let j = &self.jobs[i];
         if freed.is_empty()
             || j.waiting()
             || j.items_left().is_none_or(|left| left == 0)
             || j.trial.is_some()
         {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let copies: Vec<usize> = (0..j.graph.parts.len())
             .filter(|&p| matches!(j.arrangement.places[p], Place::Copies(_)))
             .collect();
         let r = copies.len();
-        if r == 0 || r >= usize::BITS as usize || (1usize << r) > EXHAUSTIVE {
-            return Vec::new();
+        if r == 0 {
+            return Some(Vec::new());
         }
+        // A job that moves at no rate has no spread to weigh, however many it could count.
         if self.rates(&self.jobs)[j.graph.job.name.as_str()].0 <= 0.0 {
-            return Vec::new();
+            return Some(Vec::new());
+        }
+        // A part may take a copy on a freed device where it is eligible, as copies are placed.
+        let may = |p: usize, d: &DeviceId| {
+            !devices_of(&j.arrangement.places[p]).contains(&d)
+                && self.eligibility(j, p, d).is_none()
+        };
+        let lacking = freed
+            .iter()
+            .filter(|d| copies.iter().any(|&p| may(p, d)))
+            .count();
+        if lacking == 0 {
+            return Some(Vec::new());
+        }
+        let at_most = (lacking as f64) * (2f64.powi(r.min(64) as i32) - 1.0)
+            + if lacking >= 2 { 1.0 } else { 0.0 };
+        if at_most > EXHAUSTIVE as f64 {
+            return None;
         }
         let add = |places: &mut [Place], p: usize, d: &DeviceId| {
             if let Place::Copies(on) = &mut places[p]
-                && !on.contains(d)
+                && may(p, d)
             {
                 on.push(d.clone());
                 on.sort();
@@ -1962,7 +1992,7 @@ impl Pool {
             }
             keep(places, &mut ways);
         }
-        ways
+        Some(ways)
     }
 
     /// What moving running job `i` to where `jobs` has it costs and gains, `rates_now` being
