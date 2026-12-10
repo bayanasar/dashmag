@@ -67,8 +67,10 @@ each job has one way, copies on every device. Once such a device is freed (the j
 ends, a leave or a lowered trust takes its part off, a trial goes back, or a move the loop chose
 takes a group off it), each running job with items left and a replicable part is weighed, as on a
 join, for adding a copy of its replicable parts there (`Move::Spread`): at most `2^r − 1` ways a
-device, and one onto all of them for two or more, priced and tried as any move. A device freed
-while the loop is past the bound stays to be weighed on the next run under it.
+device, and one onto all of them for two or more, priced and tried as any move; a job whose sets
+pass the 500 has one way a device, a copy of every part that may take one. A device freed while the
+loop is past the bound stays to be weighed on the next run under it, and one a job on trial may take
+a copy on, until the trial is over.
 
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps

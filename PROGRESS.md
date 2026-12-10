@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-08
+updated: 2026-12-10
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -771,14 +771,14 @@ On `main`, and re-runnable by anyone who checks it out.
   Not built: a measured cost standing in the loop in place of a stated one outside a trial (step 4c,
   split out of point 7), and a part's memory peak (Not sealed).
 - A replicable job's copies may leave out a device another job holds or wants, and spread back onto
-  it once it is freed (`mag-mortar` loop 6; the designer's planning on the issue on copies that
-  never return, both questions agreed): beside copies on every device that may take a part, a job
-  whose submission handed in its items has candidates whose copies leave out each device another
-  job's part is on, or that a job placed after it in the same candidate wants, alone, and all of
-  them at once for two or more; counted at most toward the bound (`1 + c + [c >= 2]` ways a job, `c`
-  every device when another job is touched with it), and where those ways pass the bound and one way
-  a job does not, each job has one way, as before them, so no pool listed before turns greedy; past
-  that, greedy, copies on every device.
+  it once it is freed (2026-12-10, `mag-mortar` loop 6; the designer's planning on the issue on
+  copies that never return, both questions agreed): beside copies on every device that may take a
+  part, a job whose submission handed in its items has candidates whose copies leave out each device
+  another job's part is on, or that a job placed after it in the same candidate wants, alone, and
+  all of them at once for two or more; counted at most toward the bound (`1 + c + [c >= 2]` ways a
+  job, `c` every device when another job is touched with it), and where those ways pass the bound
+  and one way a job does not, each job has one way, as before them, so no pool listed before turns
+  greedy; past that, greedy, copies on every device.
   A job with no end the pool knows leaves no device out, since nothing could bring one back to it.
   At each run of the loop, a running job with items left and a replicable part, not on trial, is
   weighed for a spread onto each device freed since it was last weighed (a job holding it ended, was
@@ -787,34 +787,38 @@ On `main`, and re-runnable by anyone who checks it out.
   copy of each nonempty set of its replicable parts on each such device (at most `2^r − 1`), and of
   all of them on every such device for two or more, each copy only where its part is eligible,
   priced and tried as any J6 move.
-  A freed device stays to be weighed while a run is past the bound, or while a job's spreads alone,
-  counted before they are built, pass it; the devices each device held and those still to weigh are
-  kept from the changes alone, so a replay keeps them — `mag-mortar`'s `tests/spreads.rs`, 17 tests:
-  the case of M-1's run, where once `atomic` is done, ended or failed `infer` spreads onto the
-  laptop at 0.99958 against 0.30107, worked by hand; a job with no end leaving nothing out; a leave,
-  a lowered trust, a trial gone back and the loop's own move each freeing a device spread onto; two
-  freed at once, each alone or both; the ways a spread has, counted at the bound, 256 listed and 512
-  not; a freed device past the bound weighed under it; a job whose spreads alone pass the bound
-  keeping the freed devices for another, which spreads onto both once it ends, a device it may not
-  take left out; a job of twenty parts whose spreads are counted and not built; one of seventy with
-  a copy of each on the freed device already, which tries none; the fall back to one way a job (25
-  candidates on 4 devices, as before); the way that leaves every contended device out at once
-  deciding the count at 513 against 449; and a device a later job wants left out; each case replayed
-  from the ledger to the same next record.
+  A job whose sets, counted before they are built, pass the bound has one way a device, a copy of
+  every part that may take one, and the one onto all of them.
+  A freed device stays to be weighed while a run is past the bound, and while a job on trial that
+  may take a copy there is on trial; the devices each device held and those still to weigh are kept
+  from the changes alone, so a replay keeps them — `mag-mortar`'s `tests/spreads.rs`, 18 tests: the
+  case of M-1's run, where once `atomic` is done, ended or failed `infer` spreads onto the laptop at
+  0.99958 against 0.30107, worked by hand; a job with no end leaving nothing out; a leave, a lowered
+  trust, a trial gone back and the loop's own move each freeing a device spread onto; two freed at
+  once, each alone or both; the ways a spread has, counted at the bound, 256 listed and 512 not; a
+  freed device past the bound weighed under it; a job of nine parts whose sets pass the bound with
+  one way a device beside one of one part, 16 candidates, the smaller spreading onto both and
+  nothing left to weigh, a device it may not take left out; a job of twenty parts whose sets are
+  counted and one way built; a device freed during a job's trial, spread onto once the trial is
+  over; one of seventy with a copy of each on the freed device already, which tries none; the fall
+  back to one way a job (25 candidates on 4 devices, as before); the way that leaves every contended
+  device out at once deciding the count at 513 against 449; and a device a later job wants left out;
+  each case replayed from the ledger to the same next record.
   `tests/journeys.rs`'s three tests of the copies, their jobs handed items, the first built on the
   state that tied in the run; `tests/ledger.rs` as it was before the copies; the kept ledger written
   again (loop 6), its records as before but a job of copies leaving `lab` out and spreading onto it
   as `scan` ends, and `rerun_seconds` 0.0 where the file had kept a -0.0 from before the sum was
   folded from 0.0.
-  Of 17 mutants planted by hand (a device a later job wants not counted, all at once dropped from
+  Of 20 mutants planted by hand (a device a later job wants not counted, all at once dropped from
   the leave-outs and from the count, the count taking held devices alone, a job with no end leaving
   out, no fall back to one way, a freed device dropped past the bound, one the loop's move freed not
   carried, all at once dropped from the spreads, nothing freed found, the devices held not kept, a
-  spread's sets taken one part at a time, a job whose spreads alone pass the bound not keeping the
-  freed devices, a spread's copy on a device its part may not take, the spreads built before they
-  are counted, caught by its time, and the sets tried where none adds a copy, caught by an overflow)
-  16 were caught; the 17th, a job with no end weighed for a spread, is the same in every record,
-  since its spread moves at no rate and is dropped.
+  spread's sets taken one part at a time, no one-way fall back for a job whose sets pass the bound,
+  no spread barred on trial, a device freed during a trial not kept, a spread's copy on a device its
+  part may not take, the spreads built before they are counted, caught by its time, and the sets
+  tried where none adds a copy, caught by an overflow) 19 were caught; the 20th, a job with no end
+  weighed for a spread, is the same in every record, since its spread moves at no rate and is
+  dropped.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
