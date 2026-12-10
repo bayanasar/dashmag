@@ -536,8 +536,14 @@ mod test {
         let t = trials[0];
         assert_eq!(t["job"], "j6");
         assert_eq!(t["went_back"], true, "{t:#}");
+        // The trial ends with the first change past its seconds: the laptop's first step of 3 s,
+        // or a change before it, such as the laptop's report of its fetch rate once its first
+        // round is kept. The laptop's part, with no step told, is taken at the trial's seconds so
+        // far a step at least, so the rate measured is at most one over the trial's seconds, and
+        // below the rate before the move.
+        let measured = t["rate_measured"].as_f64().unwrap();
         assert!(
-            t["rate_measured"].as_f64().unwrap() < 1.0,
+            measured * trial <= 1.0 + 1e-9 && measured < t["rate_before"].as_f64().unwrap(),
             "a step of 3 s on the laptop: {t:#}"
         );
         // The workstation ran the rest: the laptop at most the steps it began.
