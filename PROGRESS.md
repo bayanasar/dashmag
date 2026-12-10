@@ -1987,6 +1987,25 @@ On `main`, and re-runnable by anyone who checks it out.
   Fetching before the move, so that its rate leaves the price, is planned with M-6 (the issue on
   the fetch rate).
   A measured rate for each pair of members is later work.
+- J14's bound (2026-12-10, the designer's answer on M-1's acceptance, row 12, the owner leaving
+  its design to the designer): of two waiting jobs that want the same devices, the job of priority p
+  that has waited w goes before the job of priority q that has waited v exactly when `p × (60 + w) >
+  q × (60 + v)`.
+  A waiting job is placed in the run of the loop that takes the end of the job holding the devices
+  it wants: its done, its end or its failure.
+  Its wait is at most that job's remaining run.
+  Where the holder was handed its items, the remaining run is a figure the pool has: its items left
+  over its rate.
+  Where it was not, there is none.
+  Unbounded: a job waiting on devices held by a job with no end the pool knows, with no other device
+  it may go on (a pin, a stamp, the guard, memory), waits without end.
+  Aging does not preempt; preempting a running job, priced as a move at a step boundary with its
+  record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
+  the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
+  and on its failure.
+- With 499 or more devices freed in one run, a running job's one way a device still passes the
+  bound on candidates, and the devices stay in the set to be weighed: no spread is made onto them
+  until a run lists fewer (review of the copies' PR, 2026-12-10).
 - A replicable job with no end the pool knows may wait with a device free that it fits on.
   In M-1's run, once the server left, `infer` waited ten seconds beside `atomic`, with the
   workstation free: the one candidate that placed it put copies on every device that holds its part,

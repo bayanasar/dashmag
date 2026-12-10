@@ -344,6 +344,42 @@ fn j14_aging_takes_no_device_from_a_running_job() {
     ));
 }
 
+#[test]
+fn j14_a_waiting_job_starts_in_the_run_on_its_holder_s_failure_as_on_its_end() {
+    // The holder of every device fails, a part's failure ending the job: `low` starts in the run
+    // of the loop on that change, as on the holder's end or its being done. Its wait is at most
+    // the holder's remaining run.
+    let mut pool = three_cards();
+    pool.submit(wants_everything("high", 2), Stamp::default(), 0.0)
+        .unwrap();
+    pool.submit(wants_everything("low", 1), Stamp::default(), 1.0)
+        .unwrap();
+    assert!(matches!(
+        pool.arrangement("low").unwrap().places[0],
+        Place::Waiting
+    ));
+    let r = pool
+        .apply(
+            mag_by::Change::Failed {
+                job: "high".into(),
+                failure: mag_by::Failure {
+                    part: "r".into(),
+                    item: Some(0),
+                    member: "a".into(),
+                    reason: "a test".into(),
+                },
+            },
+            1e6,
+        )
+        .unwrap();
+    assert!(r.chosen.is_some(), "{r:#?}");
+    assert!(pool.arrangement("high").is_none());
+    assert!(matches!(
+        pool.arrangement("low").unwrap().places[0],
+        Place::Copies(_)
+    ));
+}
+
 /// A card of the owner's, slower, and a rented one, faster, on a member trusted only at outside.
 fn house_and_rented() -> Pool {
     Pool::new(

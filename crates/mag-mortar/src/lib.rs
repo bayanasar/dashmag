@@ -64,9 +64,14 @@
 //!    q that have waited w and v seconds, the first goes first exactly when `p × (60 + w) > q ×
 //!    (60 + v)` (J14): a job passes one of twice its priority that has just arrived once it has
 //!    waited 60 s. Aging only orders the jobs that wait when devices come free: nothing takes a
-//!    device from a running job for one that waits, so a job waiting on devices a running job
-//!    holds waits for that job's run, however long, and starts in the run of the loop on its end.
-//!    Nor does a lower job's lead grow as both wait: the higher's grows q / p times as fast.
+//!    device from a running job for one that waits. Nor does a lower job's lead grow as both
+//!    wait: the higher's grows q / p times as fast. J14's bound is this: a waiting job is placed
+//!    in the run of the loop that takes the end of the job holding the devices it wants, its
+//!    done, its end or its failure, so its wait is at most that job's remaining run. Where the
+//!    holder was handed its items, that is a figure the pool has, its items left over its rate;
+//!    where it was not, there is none. A job waiting on devices a job with no end the pool knows
+//!    holds, with no other device it may go on (a pin, a stamp, the guard, memory), waits
+//!    without end: aging does not preempt.
 //!
 //!    A running job a candidate moves is scored at its rate over what it has left: `items_left
 //!    / (stop + items_left / rate)`, its rate under the candidate. A move is a new arrangement,
