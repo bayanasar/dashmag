@@ -143,3 +143,25 @@ pub fn tick(name: &str) -> Change {
         items: vec![],
     }
 }
+
+/// `graph` arrives with `n` items on its first input, or with none if it has no input: a job
+/// handed its items has an end the pool knows.
+pub fn submit_items(graph: Graph, n: u64) -> Change {
+    let items = graph
+        .inputs
+        .first()
+        .map(|i| {
+            vec![mag_by::InputItems {
+                input: i.name.clone(),
+                dtype: Dtype::Bf16,
+                shape: vec![1],
+                items: (0..n).map(|k| format!("sha256:{k:05}")).collect(),
+            }]
+        })
+        .unwrap_or_default();
+    Change::Submit {
+        graph,
+        stamp: Stamp::default(),
+        items,
+    }
+}

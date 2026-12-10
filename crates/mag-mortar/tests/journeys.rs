@@ -617,7 +617,9 @@ fn every_removed_candidate_has_a_reason_that_names_what_broke() {
 /// The pool of M-1's three-machine inference run once its server's card had left: the laptop
 /// runs `atomic`, and `infer`, replicable, of the same unit, is placed again. The standalone
 /// rates are the run's own, measured on idle cards: 299.7 items a second on the laptop, 129.1 on
-/// the workstation and 20.6 on the server.
+/// the workstation and 20.6 on the server. Every change comes at one time, so `infer` has waited
+/// no time when it is placed again, as in the run: there, before these copies, it tied with
+/// waiting and waited.
 #[test]
 fn j1_a_replicable_job_takes_the_device_no_one_holds_rather_than_share_a_busy_one_or_wait() {
     let cost = |rate: f64| [("u", 1.0 / rate)];
@@ -640,7 +642,7 @@ fn j1_a_replicable_job_takes_the_device_no_one_holds_rather_than_share_a_busy_on
         vec![part("p", "u", Mark::Atomic, 1)],
         vec![],
     );
-    pool.submit(atomic, Stamp::default(), 0.0).unwrap();
+    pool.apply(submit_items(atomic, 200), 0.0).unwrap();
     assert_eq!(
         pool.arrangement("atomic").unwrap().places,
         [Place::On(device("laptop", 0))]
@@ -652,13 +654,13 @@ fn j1_a_replicable_job_takes_the_device_no_one_holds_rather_than_share_a_busy_on
         vec![part("r", "u", Mark::Replicable, 1)],
         vec![edge("items", Some("r"))],
     );
-    pool.submit(infer, Stamp::default(), 1.0).unwrap();
+    pool.apply(submit_items(infer, 3925), 0.0).unwrap();
     let r = pool
         .apply(
             mag_by::Change::Leave {
                 device: device("server", 0),
             },
-            2.0,
+            0.0,
         )
         .unwrap()
         .clone();
@@ -693,6 +695,9 @@ fn j1_a_replicable_job_takes_the_device_no_one_holds_rather_than_share_a_busy_on
         })
         .unwrap_or_else(|| panic!("{:#?}", r.candidates));
     assert!((both.score.unwrap() - 1.0).abs() < 1e-3, "{both:#?}");
+    // And waiting, the tie that kept `infer` waiting before.
+    assert_eq!(r.candidates[0].arrangements[0].places, [Place::Waiting]);
+    assert!((r.candidates[0].score.unwrap() - 1.0).abs() < 1e-9);
 }
 
 /// A job of two atomic parts and a replicable one arrives on `n` devices, each holding a copy of
@@ -714,7 +719,7 @@ fn arrive_beside_a_job_on_every_device(n: u32) -> mag_by::Record {
         vec![part("r", "r", Mark::Replicable, 1)],
         vec![edge("items", Some("r"))],
     );
-    pool.submit(everywhere, Stamp::default(), 0.0).unwrap();
+    pool.apply(submit_items(everywhere, 1000), 0.0).unwrap();
     assert!(matches!(
         &pool.arrangement("everywhere").unwrap().places[0],
         Place::Copies(c) if c.len() == n as usize
@@ -734,7 +739,7 @@ fn arrive_beside_a_job_on_every_device(n: u32) -> mag_by::Record {
             edge("b", Some("r")),
         ],
     );
-    pool.submit(wide, Stamp::default(), 1.0).unwrap().clone()
+    pool.apply(submit_items(wide, 1000), 1.0).unwrap().clone()
 }
 
 #[test]
@@ -754,9 +759,16 @@ fn j1_the_ways_copies_leave_devices_out_count_toward_the_bound_on_candidates() {
             .iter()
             .any(|a| a.job == "wide" && matches!(&a.places[2], Place::Copies(d) if d.len() == 6))
     }));
-    // 8 devices: 64 × 10 + 1 = 641, past the bound, where without the ways it would be 65.
+    // 8 devices: 64 × 10 + 1 = 641, past the bound, where with one way it is 65: the copies
+    // leave nothing out, and the 65 are listed, as they were before these ways.
     let r = arrive_beside_a_job_on_every_device(8);
-    assert!(r.greedy);
+    assert!(!r.greedy);
+    assert_eq!(r.candidates.len(), 65);
+    assert!(r.candidates[1..].iter().all(|c| {
+        c.arrangements
+            .iter()
+            .all(|a| a.job != "wide" || matches!(&a.places[2], Place::Copies(d) if d.len() == 8))
+    }));
 }
 
 #[test]
@@ -794,7 +806,7 @@ fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
         ],
         vec![edge("items", Some("a")), edge("a", Some("r"))],
     );
-    let r = pool.submit(j, Stamp::default(), 1.0).unwrap();
+    let r = pool.apply(submit_items(j, 1000), 1.0).unwrap();
     let chosen = &r.candidates[r.chosen.expect("`j` placed")];
     assert!((chosen.score.unwrap() - 1.25).abs() < 1e-9, "{chosen:#?}");
     assert_eq!(

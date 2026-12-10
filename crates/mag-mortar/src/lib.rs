@@ -13,16 +13,20 @@
 //!    parts go together on one device, and each other atomic part on one device. A replicable
 //!    part then gets a copy on every device that may take it and has room for it beside what
 //!    is placed there (running jobs' parts and the candidate's own); a device left out is
-//!    recorded with why. Beside that candidate, where a device the part's copies would take is
-//!    one another job's part is placed on, or one another job placed in the same candidate wants
-//!    for its groups, the copies also leave out each such device alone, and, for two or more,
-//!    all of them at once: so a replicable job may take the devices no one else contends for
-//!    rather than share a busy one or wait. Those that would leave a part no copy, or repeat
-//!    another's arrangement, are not listed. When the candidates number at most [`EXHAUSTIVE`]
-//!    every one is listed, each job's ways to leave devices out counted at most;
-//!    past that, counted without being built, the jobs are placed one at a time, highest
-//!    priority first, each group of a job on the device that adds least to the busiest device's
-//!    time, and the record says so.
+//!    recorded with why. Beside that candidate, for a job whose end the pool knows, where a device
+//!    the part's copies would take is one another job's part is placed on, or one another job
+//!    placed in the same candidate wants for its groups, the copies also leave out each such
+//!    device alone, and, for two or more, all of them at once: so a replicable job may take the
+//!    devices no one else contends for rather than share a busy one or wait. Those that would
+//!    leave a part no copy, or repeat another's arrangement, are not listed. A job with no end the
+//!    pool knows leaves no device out, since nothing would bring one back to it. When the
+//!    candidates number at most [`EXHAUSTIVE`] every one is listed, each job's ways to leave
+//!    devices out counted at most (`1 + c + [c >= 2]` for `c` devices it may contend for: those
+//!    another job holds, or every device when another job is placed with it); where those ways
+//!    pass the bound and one way a job does not, each job has one way, copies on every device, as
+//!    before the ways; past that, counted without being built, the jobs are placed one at a time,
+//!    highest priority first, each group of a job on the device that adds least to the busiest
+//!    device's time, copies on every device, and the record says so.
 //!
 //!    On a device's join, and only then (J6), each running job whose end the pool knows, with
 //!    items left, either stays where it is or moves one or more of its groups onto the device
@@ -179,7 +183,8 @@ use mag_by::{
 /// carry; loop 3 moves a running job onto a device that joins when the move pays (J6); loop 4
 /// tries a move whose gain and stop overlap in their bands, and goes back if it loses; loop 5
 /// prices a move's fetches and crossings at the rate each member states, and records the rates;
-/// loop 6 adds the candidates whose copies leave out a device another job holds or wants.
+/// loop 6 adds the candidates whose copies leave out a device another job holds or wants, for a
+/// job with an end the pool knows.
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.6");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
@@ -1607,14 +1612,21 @@ impl Pool {
             .collect();
         let devices = self.offers.len();
         // Counted, not built: a job of g groups has devices^g placements, each with its copies'
-        // ways to leave out the devices they contend for, and each job may wait.
-        let count = touched
-            .iter()
-            .map(|&i| {
-                let placements = (devices as f64).powi(self.jobs[i].groups().len() as i32);
-                placements * self.leave_outs_at_most(i, &touched) as f64 + 1.0
-            })
-            .product::<f64>();
+        // ways to leave out the devices they contend for, and each job may wait. Where those ways
+        // pass the bound and one way a job does not, the copies leave nothing out, as before them.
+        let count_with = |ways: &dyn Fn(usize) -> usize| {
+            touched
+                .iter()
+                .map(|&i| {
+                    let placements = (devices as f64).powi(self.jobs[i].groups().len() as i32);
+                    placements * ways(i) as f64 + 1.0
+                })
+                .product::<f64>()
+        };
+        let leaving = count_with(&|i| self.leave_outs_at_most(i, &touched));
+        let one_way = count_with(&|_| 1);
+        let leave = leaving <= EXHAUSTIVE as f64;
+        let count = if leave { leaving } else { one_way };
         let greedy = count > EXHAUSTIVE as f64;
         // Each running job's ways onto the device that joined, each besides staying where it is,
         // only while every candidate can still be listed.
@@ -1635,7 +1647,7 @@ impl Pool {
         let built: Vec<Built> = if greedy {
             vec![self.greedy(&touched)]
         } else {
-            self.every_candidate(&touched, &shifts)
+            self.every_candidate(&touched, &shifts, leave)
         };
         let rates_now = self.rates(&self.jobs);
         // Each job that may move, at the rate measured where it runs: what a trial is budgeted
@@ -2081,12 +2093,14 @@ impl Pool {
         }
     }
 
-    /// Every combination of the touched jobs' choices, waiting first, devices in order; with
-    /// each, every combination of the running jobs' `shifts`, staying first.
+    /// Every combination of the touched jobs' choices, waiting first, devices in order, with their
+    /// copies' ways to leave out the devices they contend for where `leave`; with each, every
+    /// combination of the running jobs' `shifts`, staying first.
     fn every_candidate(
         &self,
         touched: &[usize],
         shifts: &[(usize, Vec<Vec<Place>>)],
+        leave: bool,
     ) -> Vec<Built> {
         // Each job's choices: None to wait, or a device per group.
         let mut combos: Vec<Vec<Option<Vec<usize>>>> = vec![Vec::new()];
@@ -2150,11 +2164,16 @@ impl Pool {
                     // Copies on every device that holds the part, and, where another job holds
                     // or wants a device, copies that leave it out: each alone, and all at once.
                     let mut seen: Vec<Vec<Place>> = Vec::new();
-                    for leave in leave_outs(&self.contended(&built, i, &later)) {
+                    let contended = if leave {
+                        self.contended(&built, i, &later)
+                    } else {
+                        Vec::new()
+                    };
+                    for out in leave_outs(&contended) {
                         let mut b = built.clone();
-                        self.place(&mut b, i, devices, &leave);
+                        self.place(&mut b, i, devices, &out);
                         let places = &b.jobs[i].arrangement.places;
-                        let empties = !leave.is_empty() && places.contains(&Place::Waiting);
+                        let empties = !out.is_empty() && places.contains(&Place::Waiting);
                         if empties || seen.contains(places) {
                             continue;
                         }
@@ -2194,12 +2213,8 @@ impl Pool {
     /// them, when the jobs `touched` are placed: a device it may contend for is one another job
     /// holds now, or, with another job placed beside it, any device.
     fn leave_outs_at_most(&self, i: usize, touched: &[usize]) -> usize {
-        if !self.jobs[i]
-            .graph
-            .parts
-            .iter()
-            .any(|p| p.mark == Mark::Replicable)
-        {
+        let job = &self.jobs[i];
+        if !job.graph.parts.iter().any(|p| p.mark == Mark::Replicable) || job.items.is_none() {
             return 1;
         }
         let held = |d: &DeviceId| {
@@ -2225,7 +2240,7 @@ impl Pool {
     /// want, whether or not its own groups are there too. None for a job with no replicable part.
     fn contended(&self, built: &Built, i: usize, later: &[DeviceId]) -> Vec<DeviceId> {
         let job = &built.jobs[i];
-        if !job.graph.parts.iter().any(|p| p.mark == Mark::Replicable) {
+        if !job.graph.parts.iter().any(|p| p.mark == Mark::Replicable) || job.items.is_none() {
             return Vec::new();
         }
         self.offers
@@ -2659,7 +2674,7 @@ impl Pool {
         let built = if (alone.offers.len() as f64).powi(groups as i32) > EXHAUSTIVE as f64 {
             vec![alone.greedy(&[0])]
         } else {
-            alone.every_candidate(&[0], &[])
+            alone.every_candidate(&[0], &[], true)
         };
         let name = job.graph.job.name.as_str();
         built
