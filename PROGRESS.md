@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-04
+updated: 2026-12-08
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -1923,12 +1923,31 @@ On `main`, and re-runnable by anyone who checks it out.
   (`mag_by::Member::fetch_bytes_per_second`), and a move is priced at the rate of the member that
   fetches, and an edge at the slowest rate of the members that take its tensors, the constant only
   where none was stated (`Moved::fetch_rates`).
-  What that leaves: a program just started has fetched nothing, so its first join states no rate,
-  and a member that stays joined does not state one again, so the usual move, onto a member whose
-  program has just started, is still priced at the constant; J6's price is a measured one only for a
-  member that has fetched and then joined again.
-  What is left, and the designer's four ways on, are on the issue on the fetch rate.
+  Before its first join a program times one probe of 8 MB from the coordinator, served on a
+  thread of its own and kept nowhere, and its join states that rate (`mag_mar::member::PROBE_BYTES`;
+  at the 48 ms an ask costs on the links measured, 8.3% under a 15 MB/s link, 0.58 s more to a join,
+  about 2.9 s through the relay): so a move onto a member just started is priced at a measured rate.
+  Once its own rounds have kept the probe's bytes their rate stands instead, and a joined member
+  says it again whenever it moves past a factor of 2 either way (`Control::FetchRate`), written as a
+  report that weighs no move; a re-dial states the rate last said.
+  The rate is of the link to the coordinator, not to the member a weight comes from: one figure for
+  every link, in the band of 100% it already had. A program started again probes again, and its
+  join, at a rate the pool does not hold, is written as a join of each of its devices.
+  Only on loopback so far: the probe's figures on the measured links are worked from them, not run.
+  Fetching before the move, so that its rate leaves the price, is planned with M-6 (the issue on
+  the fetch rate).
   A measured rate for each pair of members is later work.
+- A replicable job may wait with a device free that it fits on.
+  In M-1's run, once the server left, `infer` waited ten seconds beside `atomic`, with the
+  workstation free: the one candidate that places it puts copies on every device that holds its
+  part, the laptop shared with `atomic` included, and scores 1.000, as waiting does (a job's rate
+  is one over its busiest device's load), where copies on the workstation alone would score 1.301.
+  Two causes, either enough: the rate of copies is the busiest copy's, not the sum of what each
+  gets; and no candidate leaves a device out of a replicable part's copies (the issue on the
+  replicable job's wait).
+  Candidates that leave a contended device out are built, and held back from M-1: once the job
+  that held the device ends, nothing weighs the copies again, so they never return to it, and a
+  long job loses more than the wait (the issue on copies that never return).
 - A part's memory peak is not measured: `dash_mag::device_memory` is a total, not a peak, so the
   predicted-against-measured record of a move's trial and the door's status give seconds a step
   alone.
