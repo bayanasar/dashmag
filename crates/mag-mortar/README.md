@@ -51,8 +51,9 @@ the move is made on trial (`Moved::trial_seconds`). The trial may take 5% of the
 time at the rate measured where it runs (the rate model on its runners' steps, a part's cost on a
 device the mean of its steps there once it has 8); where two stops, there and back, are more, the
 candidate is removed (`Removal::Trial`) and the job stays. The trial ends with the step that gives
-each part moved 8 steps on its new device, or with the first change told past its time, whose
-record holds what was measured, each unit on each device predicted against measured, and the
+each part moved 8 steps on its new device; past its time, with the job's own step or result once
+each part moved has told one step there; or with any change past twice its time; the record of
+the change that ends it holds what was measured, each unit on each device predicted against measured, and the
 choice (`mag_by::Trial`): going back, weighed as any move from the rates measured on both sides,
 its own stop charged and the first not counted again, is made where it pays. A job on trial is
 moved by no other join. `Pool::measured` gives each unit on each device that ran a step of it,

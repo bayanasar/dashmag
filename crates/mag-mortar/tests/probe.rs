@@ -1,6 +1,7 @@
 //! J6's probe: a move whose gain and stop overlap in their bands is made on trial, when two
 //! stops are no more than its trial may take; the trial ends with the eighth step of each part
-//! moved on its new device, or with the first change told past its seconds, and the job goes back
+//! moved on its new device, with the job's own step or result past its seconds once each part
+//! moved has told one there, or with any change past twice its seconds, and the job goes back
 //! where going back, weighed as any J6 move from the rates measured, pays its own stop.
 
 mod common;
@@ -269,33 +270,82 @@ fn going_back_is_charged_its_own_stop_and_not_the_first_again() {
 }
 
 #[test]
-fn a_trial_ends_with_the_first_change_told_past_its_seconds() {
-    // 4.95 s: steps on `b` of 1 s, a member's report just before, and one just after.
+fn a_trial_ends_with_its_own_step_past_its_seconds_or_any_change_past_twice_them() {
+    // 4.95 s from the join at 0.022 s: steps on `b` of 1 s, a member's report just before the
+    // seconds and one just after, which is not the job's and ends nothing; the job's next step on
+    // `b` ends it.
+    let report = || Change::Report {
+        member: member("c", Owner),
+    };
     let mut run = tried();
     let r = run.steps("b", 10..12, 1.0);
     assert!(r.iter().all(|r| r.trials.is_empty()));
     run.t += 4.9;
-    let report = Change::Report {
-        member: member("c", Owner),
-    };
-    assert!(run.apply(report.clone()).trials.is_empty());
+    assert!(run.apply(report()).trials.is_empty());
     run.t += 0.1;
-    let r = run.apply(report);
-    // Two steps of 1 s measured: 1 a second, against 10 on `a`.
+    assert!(run.apply(report()).trials.is_empty());
+    let r = run.steps("b", 12..13, 1.0).pop().unwrap();
+    // Three steps of 1 s measured: 1 a second, against 10 on `a`.
     let t = ended(&r);
     assert!(close(t.rate_measured, 1.0), "{t:?}");
     assert!(t.went_back);
     assert_eq!(run.places(), [on("a")]);
 
-    // A device that says no step is taken at the trial's seconds so far at least.
+    // A device that tells no step: a report past the seconds ends nothing, and one past twice
+    // them, 9.9 s, ends the trial, the device taken at the trial's seconds so far a step at least.
     let mut run = tried();
     run.t += 6.0;
-    let r = run.apply(Change::Report {
-        member: member("c", Owner),
-    });
+    assert!(run.apply(report()).trials.is_empty());
+    run.t += 4.0;
+    let r = run.apply(report());
     let t = ended(&r);
-    assert!(t.rate_measured < 1.0 / 6.0, "{t:?}");
+    assert!(t.rate_measured < 1.0 / 10.0, "{t:?}");
     assert!(t.went_back);
+}
+
+#[test]
+fn another_job_s_submission_between_the_seconds_and_the_deadline_ends_no_trial() {
+    let mut run = tried();
+    run.t += 6.0;
+    let r = run.apply(Change::Submit {
+        graph: job(
+            "other",
+            1,
+            vec![input("y", Outside)],
+            vec![part("g", "u", Mark::Atomic, 1)],
+            vec![edge("y", Some("g")), edge("g", None)],
+        ),
+        stamp: Stamp::default(),
+        items: vec![mag_by::InputItems {
+            input: "y".into(),
+            dtype: mag_by::Dtype::Bf16,
+            shape: vec![1],
+            items: vec!["sha256:y0".into()],
+        }],
+    });
+    assert!(r.trials.is_empty(), "{r:#?}");
+    assert_eq!(run.places(), [on("b")]);
+    // The job's step on `b` then ends it: 0.05 s measured, 20 a second against 10, and it stays.
+    let r = run.steps("b", 10..11, 0.05).pop().unwrap();
+    let t = ended(&r);
+    assert!(close(t.rate_measured, 20.0), "{t:?}");
+    assert!(!t.went_back);
+}
+
+#[test]
+fn the_job_s_own_change_past_its_seconds_ends_nothing_until_the_part_moved_has_told_a_step() {
+    // Past the seconds, a step said from `a`, the device the part left, and a result: the job's
+    // own, with no step on `b` yet. Each ends nothing; the step on `b` ends the trial.
+    let mut run = tried();
+    run.t += 6.0;
+    let r = run.steps("a", 10..11, 0.1).pop().unwrap();
+    assert!(r.trials.is_empty(), "{r:#?}");
+    run.results(10..11);
+    assert!(run.pool.arrangement("map").is_some());
+    let r = run.steps("b", 11..12, 0.05).pop().unwrap();
+    let t = ended(&r);
+    assert!(close(t.rate_measured, 20.0), "{t:?}");
+    assert!(!t.went_back);
 }
 
 #[test]

@@ -595,9 +595,10 @@ impl Measured {
 
 /// The end of a move's trial (J6): what it measured, and whether the job went back. A move whose
 /// gain and stop overlap in their bands is made on trial; the trial ends with the change that
-/// finds each part moved with 8 steps on its new device, or that is told past the trial's
-/// seconds. Going back is weighed as any J6 move, from the rates measured on both sides, its own
-/// stop charged and the first stop not counted again.
+/// finds each part moved with 8 steps on its new device, with the job's own step or result past
+/// the trial's seconds once each part moved has one, or with any change past twice them. Going
+/// back is weighed as any J6 move, from the rates measured on both sides, its own stop charged
+/// and the first stop not counted again.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",

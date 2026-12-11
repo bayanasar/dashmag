@@ -104,8 +104,13 @@
 //!    there once it has [`TRIAL_STEPS`], its stated cost before. A candidate whose two stops,
 //!    there and back, are more than that is removed ([`mag_by::Removal::Trial`]): the job stays.
 //!    A job on trial is moved by no other join. The trial ends with the step that gives each
-//!    part moved [`TRIAL_STEPS`] on its new device, or with the first change told past its
-//!    seconds; that change's record holds what it measured and the choice ([`mag_by::Trial`]).
+//!    part moved [`TRIAL_STEPS`] on its new device; past its seconds, with the job's own step
+//!    or result once each part moved has told one step on its new device (a step of a part that
+//!    did not move, or from a device a part left, ends nothing before then); and past
+//!    [`TRIAL_DEADLINE`] times its seconds, with any change. Another job's change or a member's
+//!    report before the deadline ends nothing, so a trial is not judged on no step because a
+//!    change happened to come. A change that moves the job ends its trial too. The change that
+//!    ends it holds in its record what it measured and the choice ([`mag_by::Trial`]).
 //!    Going back is weighed as any J6 move: its rate the one measured before the move, against
 //!    the rate measured on trial (each part's steps since the move, however few; a part moved
 //!    that has told none taken at the trial's seconds so far a step at least), its own stop
@@ -207,8 +212,10 @@ use mag_by::{
 /// tries a move whose gain and stop overlap in their bands, and goes back if it loses; loop 5
 /// prices a move's fetches and crossings at the rate each member states, and records the rates;
 /// loop 6 adds the candidates whose copies leave out a device another job holds or wants, for a
-/// job with an end the pool knows, and weighs a spread onto a device once it is freed.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.6");
+/// job with an end the pool knows, and weighs a spread onto a device once it is freed; loop 7
+/// ends a trial past its seconds with the job's own step or result alone, and with any change
+/// only past [`TRIAL_DEADLINE`] times its seconds.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.7");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -240,6 +247,12 @@ pub const TRIAL_STEPS: u64 = 8;
 /// The share of a job's remaining time, at the rate measured where it runs, that a trial of a
 /// move may take, and that two stops, there and back, may not pass for the move to be tried.
 pub const TRIAL_SHARE: f64 = 0.05;
+
+/// A trial's deadline, in its seconds: past this many times them, any change ends it. By then a
+/// part moved that has told no step has taken at least four times the stop the move was priced
+/// at to begin, and is judged at a rate of at most `1 / (2 × seconds)`, under the rate before
+/// whenever more than 10 items are left: it goes back.
+pub const TRIAL_DEADLINE: f64 = 2.0;
 
 /// The member of the device a trial of a wanted kind adds: no member's name, since a member is
 /// named in lower case. Where the device falls among the pool's is where the trial puts its offer,
@@ -1069,8 +1082,8 @@ impl Pool {
             .iter()
             .map(|j| (j.graph.job.name.clone(), j.arrangement.places.clone()))
             .collect();
-        // A change told past a trial's seconds ends it before the loop runs on the change; a step
-        // or a result, once it is counted.
+        // A change told past a trial's deadline ends it before the loop runs on the change; a
+        // step or a result of the job, past its seconds too, once it is counted.
         let stepped = match &change {
             Change::Step { job, .. } | Change::Result { job, .. } => Some(job.clone()),
             _ => None,
@@ -2117,21 +2130,23 @@ impl Pool {
         self.rates_by(&self.jobs, Some((i, &cost)))[j.graph.job.name.as_str()]
     }
 
-    /// Ends the trials that a change at `at` ends: each told past its seconds, and, after a step
-    /// or a result of job `stepped`, its trial once each part moved has [`TRIAL_STEPS`] on its
-    /// new device.
+    /// Ends the trials that a change at `at` ends: each told past [`TRIAL_DEADLINE`] times its
+    /// seconds, and, after a step or a result of job `stepped`, its trial once each part moved
+    /// has [`TRIAL_STEPS`] on its new device, or past its seconds once each has one.
     fn end_trials(&mut self, at: f64, stepped: Option<&str>) -> Vec<Trial> {
         let mut ended = Vec::new();
         for i in 0..self.jobs.len() {
             let j = &self.jobs[i];
             let Some(t) = &j.trial else { continue };
-            let measured = stepped == Some(j.graph.job.name.as_str())
-                && t.moved.iter().all(|(p, d)| {
-                    j.trace
-                        .get(&(*p, d.clone()))
-                        .is_some_and(|s| s.count >= TRIAL_STEPS)
-                });
-            if measured || at > t.began + t.seconds {
+            let own = stepped == Some(j.graph.job.name.as_str());
+            let told = |n: u64| {
+                t.moved
+                    .iter()
+                    .all(|(p, d)| j.trace.get(&(*p, d.clone())).is_some_and(|s| s.count >= n))
+            };
+            let measured = own && told(TRIAL_STEPS);
+            let past = own && at > t.began + t.seconds && told(1);
+            if measured || past || at > t.began + TRIAL_DEADLINE * t.seconds {
                 ended.push(self.end_trial(i, at));
             }
         }

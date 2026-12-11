@@ -505,8 +505,8 @@ mod test {
         // at the laptop's estimate of 0.03 s 2.1 s, its band all of that: the bands overlap. Its
         // trial may take 5% of the 7 s left at the 0.1 s a step measured on the workstation,
         // 0.35 s, and two stops, of a 1 MB weight, half a step in flight and at most a step to
-        // run again, are less. The laptop takes 3 s a step: the trial ends with the first change
-        // past 0.35 s, and the job goes back.
+        // run again, are less. The laptop takes 3 s a step: the trial ends with its first step,
+        // past the deadline of 0.7 s, and the job goes back.
         let case = Case {
             items: 80,
             weight_bytes: 1_000_000,
@@ -536,14 +536,15 @@ mod test {
         let t = trials[0];
         assert_eq!(t["job"], "j6");
         assert_eq!(t["went_back"], true, "{t:#}");
-        // The trial ends with the first change past its seconds: the laptop's first step of 3 s,
-        // or a change before it, such as the laptop's report of its fetch rate once its first
-        // round is kept. The laptop's part, with no step told, is taken at the trial's seconds so
-        // far a step at least, so the rate measured is at most one over the trial's seconds, and
-        // below the rate before the move.
+        // The laptop's report of its fetch rate, once its first round is kept, is not the job's
+        // and comes before the deadline, 0.7 s, so it ends nothing. The trial ends with the
+        // laptop's first step of `weighed`, 3 s, past the deadline: `sum`, moved too and with no
+        // step told, is taken at the trial's seconds so far, about 3 s more, so the laptop's
+        // time a step is about 6 s and the rate measured about 1/6, below the rate before.
         let measured = t["rate_measured"].as_f64().unwrap();
         assert!(
-            measured * trial <= 1.0 + 1e-9 && measured < t["rate_before"].as_f64().unwrap(),
+            (0.1..=1.0 / 6.0 + 1e-9).contains(&measured)
+                && measured < t["rate_before"].as_f64().unwrap(),
             "a step of 3 s on the laptop: {t:#}"
         );
         // The workstation ran the rest: the laptop at most the steps it began.

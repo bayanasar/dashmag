@@ -748,14 +748,17 @@ On `main`, and re-runnable by anyone who checks it out.
   of the job's remaining time at the rate measured where it runs (the rate model on its runners'
   steps, a part's cost on a device their mean once it has 8, its stated cost before), and a
   candidate whose two stops, there and back, are more is removed (`Removal::Trial`) and the job
-  stays; the trial ends with the step that gives each part moved 8 steps on its new device, or with
-  the first change told past its seconds, and that change's record holds each unit on each device
-  predicted against measured, the job's predicted and measured rates, going back weighed as any J6
-  move (its own stop charged, the first not counted again) and the choice (`Record::trials`,
+  stays; the trial ends with the step that gives each part moved 8 steps on its new device; past its
+  seconds, with the job's own step or result once each part moved has told one step there; or with
+  any change past twice its seconds (2026-12-11, `mag-mortar` loop 7: the designer's answer on the
+  issue on a trial ended by another change, where in two of three loaded runs the laptop's report of
+  its fetch rate ended it before its first step); and that change's record holds each unit on each
+  device predicted against measured, the job's predicted and measured rates, going back weighed as
+  any J6 move (its own stop charged, the first not counted again) and the choice (`Record::trials`,
   `mag_by::Trial`, `Measured`; ledger version 3; `mag-mortar` loop 4); a job on trial is moved by no
   other join, and any other move ends its trial; the door's status gives each unit on each device
   measured with its prediction (`Pool::measured`), a line said for each — `mag-mortar`'s
-  `tests/probe.rs`, 11 tests, and `mag-mar`'s `tests/moves.rs`, a member estimating `weighed`
+  `tests/probe.rs`, 13 tests, and `mag-mar`'s `tests/moves.rs`, a member estimating `weighed`
   joining with 70 of 80 items left takes the job on trial and, its steps taking 3 s, gives it back,
   each result right bit for bit and counted once, the status's line for `weighed` on the
   coordinator's device, waited for on the ledger with nothing asked at the door; and
@@ -768,6 +771,10 @@ On `main`, and re-runnable by anyone who checks it out.
   trial, a trial too dear made, a job on trial moved again, a trial kept across another move, a step
   put on the wrong device, the trace kept across a move, the two version 2 refusals, and against the
   end-to-end test never going back, no trial and no status line) all 25 were caught.
+  Of 9 more for the ending of loop 7 (no eighth step ending it, any change past the seconds ending
+  it, the job's own change with no step on a part moved ending it, its own step before the seconds
+  ending it, no own change ending it, the deadline at once and at three times the seconds, no
+  deadline, a move keeping the trial) all 9 were caught.
   Not built: a measured cost standing in the loop in place of a stated one outside a trial (step 4c,
   split out of point 7), and a part's memory peak (Not sealed).
 - A replicable job's copies may leave out a device another job holds or wants, and spread back onto
@@ -2006,6 +2013,11 @@ On `main`, and re-runnable by anyone who checks it out.
   record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
   the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
   and on its failure.
+- What a trial's deadline costs (2026-12-11, the designer's answer on the issue on a trial ended
+  by another change): a member whose first step on a part moved comes later than twice the trial's
+  seconds is sent back, however fast it runs after.
+  That is the move's price being wrong by four times, the reason the deadline is twice the seconds:
+  by then the member has taken at least four times the stop the move was priced at to begin.
 - With 499 or more devices freed in one run, a running job's one way a device still passes the
   bound on candidates, and the devices stay in the set to be weighed: no spread is made onto them
   until a run lists fewer (review of the copies' PR, 2026-12-10).
