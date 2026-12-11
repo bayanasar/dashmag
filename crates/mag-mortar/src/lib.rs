@@ -118,7 +118,7 @@
 //!    steps are real work, and their results count once. No clock but the changes' times: a
 //!    replay sees the same steps at the same times and decides the same.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
-//!    the run.
+//!    the run. Of equal scores, the candidate built first is kept.
 //!
 //! The rate model is this step's, and simple. A device runs a step of each part placed on it in
 //! turn: its time is the sum of what every part on it, of any job, takes per step, and each part

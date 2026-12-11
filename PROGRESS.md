@@ -850,8 +850,8 @@ On `main`, and re-runnable by anyone who checks it out.
   feeding `count` and so running on `house` alone), then entry 3 as before; the kept ledger written
   again, records 2, 3, 4, 5, 7 and 21 differing: `sweep` placed beside `label` at 2.222 (record 2),
   1 and 4 candidates in place of 2 and 8 (3 and 4), `tally` on `house` at 1.155 (5, 40 candidates
-  in place of 80), `sweep` on `house` and `lab` at 1.357 (7, 20 in place of 80), and the same
-  choice scored 1.0196 (21).
+  in place of 80), `sweep` on `house` and `lab` at 1.357 (7, 20 in place of 80), and the choice
+  still scored 1.0196 with a candidate not chosen, the copies on both, at 1.0098 for 1.0 (21).
   Of 8 mutants planted by hand (copies that do not share run on every copy, every part's copies on
   the first alone, a copy's cost halved, a part at its fastest copy's rate, a job at its fastest
   part's, and in `shares` an edge in from a part allowed, an edge out to a part allowed, a part on
@@ -2061,17 +2061,24 @@ On `main`, and re-runnable by anyone who checks it out.
   The kept ledger's second record is the case: `sweep`, priority 1, goes on `house` beside `label`,
   priority 2, which falls from 10 to 6.67 items a second, at 2.222, where `rented` alone would score
   2.833 and slow no one; that candidate is not listed.
+  The kept ledger's third record shows the other half: `lab` joins while `sweep` and `label` share
+  `house`, and its one candidate is to stay, since neither job has an end the pool knows and J6
+  moves neither, so the device that would relieve both sits idle (J6's limit, from before).
   The score weighs `label`'s loss at its priority (2 × 3.33 / 10 = 0.667 lost, 0.889 gained);
   under the old rate such sharing all but never won (1.923 against 2.0), now it is the usual choice
   for such a job.
   M-1's wait, where `infer` waited ten seconds beside `atomic` with the workstation free, goes: for
   a job handed its items the workstation alone is chosen (loop 6), and for one with no end copies on
   both are placed at once at 1.151.
-- A replicable part whose copies do not share the items runs on its first copy, by device order, the
-  others standing by with its memory and weights (loop 8): placing it on one device, as an atomic
-  part, and whether it should keep one copy standing by, since `mag-mar`'s idle copy taking over
-  rests on them, is the issue on copies that do not share (the designer's answer to question A,
-  2026-12-11, planned first, in seconds lost on a leave).
+- A replicable part whose copies do not share the items runs on its first copy, by device order
+  (loop 8).
+  Its other copies hold its memory and weights: they save the fetch of the weights when the job is
+  placed again, which the loop does not price, and they restart the job when their own device
+  leaves, since a leave of any device a job is on places the whole job again.
+  No copy is ever handed the part in place: `mag-mar`'s idle copy taking over is the end-game of
+  copies that share the items.
+  Placing such a part on one device, as an atomic part, with no copy standing by, is agreed and
+  planned on the issue on copies that do not share (2026-12-11).
 - A part's memory peak is not measured: `dash_mag::device_memory` is a total, not a peak, so the
   predicted-against-measured record of a move's trial and the door's status give seconds a step
   alone.
