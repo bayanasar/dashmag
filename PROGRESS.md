@@ -804,13 +804,13 @@ On `main`, and re-runnable by anyone who checks it out.
   trust, a trial gone back and the loop's own move each freeing a device spread onto; two freed at
   once, each alone or both; the ways a spread has, counted at the bound, 256 listed and 512 not; a
   freed device past the bound weighed under it; a job of nine parts whose sets pass the bound with
-  one way a device beside one of one part, 16 candidates, the smaller spreading onto both and
-  nothing left to weigh, a device it may not take left out; a job of twenty parts whose sets are
-  counted and one way built; a device freed during a job's trial, spread onto once the trial is
-  over; one of seventy with a copy of each on the freed device already, which tries none; the fall
-  back to one way a job (25 candidates on 4 devices, as before); the way that leaves every contended
-  device out at once deciding the count at 513 against 449; and a device a later job wants left out;
-  each case replayed from the ledger to the same next record.
+  one way a device beside one of one part, 16 candidates, the larger spreading onto both (the
+  smaller before loop 8) and nothing left to weigh, a device it may not take left out; a job of
+  twenty parts whose sets are counted and one way built; a device freed during a job's trial, spread
+  onto once the trial is over; one of seventy with a copy of each on the freed device already, which
+  tries none; the fall back to one way a job (25 candidates on 4 devices, as before); the way that
+  leaves every contended device out at once deciding the count at 513 against 449; and a device a
+  later job wants left out; each case replayed from the ledger to the same next record.
   `tests/journeys.rs`'s three tests of the copies, their jobs handed items, the first built on the
   state that tied in the run; `tests/ledger.rs` as it was before the copies; the kept ledger written
   again (loop 6), its records as before but a job of copies leaving `lab` out and spreading onto it
@@ -826,6 +826,36 @@ On `main`, and re-runnable by anyone who checks it out.
   tried where none adds a copy, caught by an overflow) 19 were caught; the 20th, a job with no end
   weighed for a spread, is the same in every record, since its spread moves at no rate and is
   dropped.
+- A device runs a step of each part placed on it in turn, and copies that share the job's items run
+  at the sum of their copies' rates (2026-12-11, `mag-mortar` loop 8; the designer's answer on the
+  replicable job's wait, cause 1): a part on a device adds its full cost to the device's time per
+  step and runs one step in it, as two atomic parts already did; copies that share the items
+  (`mag_by::Graph::shares`, moved from `mag-mar`, which calls it there too) are each such a part,
+  and the part runs at the sum of their rates; copies that do not share run on the first copy alone,
+  as the members run them, the others holding memory; a job runs at its slowest part's rate.
+  Before, a copy added its share of the items by speed to each of its devices and a job ran at its
+  busiest device's; the two agree where copies have their devices to themselves.
+  In M-1's run once the server left, copies of `infer` on the laptop beside `atomic` and on the
+  workstation now score 149.85 / 299.7 + 278.95 / 428.8 = 1.151, where they tied with waiting at
+  1.000; the workstation alone, 1.301, is still chosen.
+  `mag-mortar`'s tests: `journeys.rs`, the copies on both at 1.151; `j`'s copies, which read
+  another part's output and so run on their first copy, 1.500 left out of the MLX card against
+  1.250 before; and a job with no end sharing a running job's device by score, at 2.222 against 2.0
+  waiting where the running job's priority is 2, and at 3 waiting until its aging makes up the
+  difference at 7.5 s; `spreads.rs`, the job with no end now placed beside `atomic` at 1.151, and
+  `wide` given parts that each read the input and give a result, so that its copies share, no
+  asserted count changed, and its nine parts spreading onto both freed devices at 1.3332 against
+  1.3318 for `infer` doing so; `version_1.rs` replaying to entry 2, `lab`'s join, whose candidates
+  and choice are those logged and whose scores differ (waiting 2.0 against 1.0, `label`'s `decode`
+  feeding `count` and so running on `house` alone), then entry 3 as before; the kept ledger written
+  again, records 2, 3, 4, 5, 7 and 21 differing: `sweep` placed beside `label` at 2.222 (record 2),
+  1 and 4 candidates in place of 2 and 8 (3 and 4), `tally` on `house` at 1.155 (5, 40 candidates
+  in place of 80), `sweep` on `house` and `lab` at 1.357 (7, 20 in place of 80), and the same
+  choice scored 1.0196 (21).
+  Of 8 mutants planted by hand (copies that do not share run on every copy, every part's copies on
+  the first alone, a copy's cost halved, a part at its fastest copy's rate, a job at its fastest
+  part's, and in `shares` an edge in from a part allowed, an edge out to a part allowed, a part on
+  one device sharing) all 8 were caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2022,17 +2052,26 @@ On `main`, and re-runnable by anyone who checks it out.
 - With 499 or more devices freed in one run, a running job's one way a device still passes the
   bound on candidates, and the devices stay in the set to be weighed: no spread is made onto them
   until a run lists fewer (review of the copies' PR, 2026-12-10).
-- A replicable job with no end the pool knows may wait with a device free that it fits on.
-  In M-1's run, once the server left, `infer` waited ten seconds beside `atomic`, with the
-  workstation free: the one candidate that placed it put copies on every device that holds its part,
-  the laptop shared with `atomic` included, and scored 1.000, as waiting does (a job's rate is one
-  over its busiest device's load), where copies on the workstation alone would score 1.301.
-  Two causes, either enough: the rate of copies is the busiest copy's, not the sum of what each
-  gets; and no candidate left a device out of a replicable part's copies (the issue on the
-  replicable job's wait).
-  Loop 6 answers the second for a job handed its items, as `infer` was.
-  For a job with no end the pool knows the wait stays: its copies leave no device out, since no rule
-  could bring one back to it.
+- A job with no end the pool knows shares a running job's device where leaving it out would score
+  higher, since nothing could bring the device back to it (2026-12-11, loop 8; the designer's answer
+  on the replicable job's wait): its copies leave no device out, and under the sum, of two jobs of
+  one priority, copies on every device beat waiting whenever the other job has any cost.
+  A running job of a higher priority weighs its loss more: at 3 in the case below, sharing scores
+  2.889 against 3.0 waiting, and the new job waits until its aging makes up the difference.
+  The kept ledger's second record is the case: `sweep`, priority 1, goes on `house` beside `label`,
+  priority 2, which falls from 10 to 6.67 items a second, at 2.222, where `rented` alone would score
+  2.833 and slow no one; that candidate is not listed.
+  The score weighs `label`'s loss at its priority (2 × 3.33 / 10 = 0.667 lost, 0.889 gained);
+  under the old rate such sharing all but never won (1.923 against 2.0), now it is the usual choice
+  for such a job.
+  M-1's wait, where `infer` waited ten seconds beside `atomic` with the workstation free, goes: for
+  a job handed its items the workstation alone is chosen (loop 6), and for one with no end copies on
+  both are placed at once at 1.151.
+- A replicable part whose copies do not share the items runs on its first copy, by device order, the
+  others standing by with its memory and weights (loop 8): placing it on one device, as an atomic
+  part, and whether it should keep one copy standing by, since `mag-mar`'s idle copy taking over
+  rests on them, is the issue on copies that do not share (the designer's answer to question A,
+  2026-12-11, planned first, in seconds lost on a leave).
 - A part's memory peak is not measured: `dash_mag::device_memory` is a total, not a peak, so the
   predicted-against-measured record of a move's trial and the door's status give seconds a step
   alone.

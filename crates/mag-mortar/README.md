@@ -46,18 +46,26 @@ with a wide band. A job submitted with no items has no end the pool knows, as a 
 and is not moved. A member is taken to hold a part's weights once it has run a step of that part,
 and not once it says it dropped them.
 
-Where a move's gain and stop overlap in their bands, the prediction cannot say that it pays, and
-the move is made on trial (`Moved::trial_seconds`). The trial may take 5% of the job's remaining
-time at the rate measured where it runs (the rate model on its runners' steps, a part's cost on a
-device the mean of its steps there once it has 8); where two stops, there and back, are more, the
-candidate is removed (`Removal::Trial`) and the job stays. The trial ends with the step that gives
-each part moved 8 steps on its new device; past its time, with the job's own step or result once
-each part moved has told one step there; or with any change past twice its time; the record of
-the change that ends it holds what was measured, each unit on each device predicted against measured, and the
-choice (`mag_by::Trial`): going back, weighed as any move from the rates measured on both sides,
-its own stop charged and the first not counted again, is made where it pays. A job on trial is
-moved by no other join. `Pool::measured` gives each unit on each device that ran a step of it,
-predicted against measured.
+Where a move's gain and stop overlap in their bands, the prediction cannot say that it pays, and the
+move is made on trial (`Moved::trial_seconds`). The trial may take 5% of the job's remaining time at
+the rate measured where it runs (the rate model on its runners' steps, a part's cost on a device the
+mean of its steps there once it has 8); where two stops, there and back, are more, the candidate is
+removed (`Removal::Trial`) and the job stays. The trial ends with the step that gives each part
+moved 8 steps on its new device; past its time, with the job's own step or result once each part
+moved has told one step there; or with any change past twice its time; the record of the change that
+ends it holds what was measured, each unit on each device predicted against measured, and the choice
+(`mag_by::Trial`): going back, weighed as any move from the rates measured on both sides, its own
+stop charged and the first not counted again, is made where it pays. A job on trial is moved by no
+other join. `Pool::measured` gives each unit on each device that ran a step of it, predicted against
+measured.
+
+A device runs a step of each part placed on it in turn, so each part there runs one step in the
+sum of their costs. A replicable part's copies that share the job's items (each reads the job's
+inputs and gives its results, `mag_by::Graph::shares`) each run so on their device, and the part
+runs at the sum of their rates; copies that do not share run on the first alone, as the members
+run them, the others holding the part's memory. A job runs at its slowest part's rate. So a job
+that arrives may share a device a running job holds: the score weighs the running job's slowing
+at its priority against what the new job gains.
 
 A replicable part's copies go on every device that may take it and has room for it. For a job
 whose end the pool knows, the loop also lists copies that leave out a device another job holds or

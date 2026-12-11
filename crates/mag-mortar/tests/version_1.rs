@@ -16,11 +16,11 @@ fn v1(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// Every record the loop made under version 1, guards among them, is the record it makes now from
-/// the same changes read in version 2's words, up to the member lowered below the data of a job
-/// placed on it. Version 1 left that job where it was, and the guard it then broke removed every
-/// candidate of that run and the next; now the job is taken off the member and placed again, so
-/// the records differ from that entry on.
+/// Every record the loop made under version 1 is the record it makes now from the same changes
+/// read in version 2's words, up to `lab`'s join, where `label`'s copies are rated as they run:
+/// its scores differ there, its choice does not. Then the member lowered below the data of a job
+/// placed on it: version 1 left that job where it was, and the guard it then broke removed every
+/// candidate of that run and the next; now the job is taken off the member and placed again.
 #[test]
 fn a_ledger_of_version_1_replays_to_the_records_it_logged_until_a_member_is_lowered_under_a_job() {
     let text = std::fs::read_to_string(v1("ledger.jsonl")).unwrap();
@@ -28,12 +28,32 @@ fn a_ledger_of_version_1_replays_to_the_records_it_logged_until_a_member_is_lowe
     assert_eq!(read.version, 1);
     assert!(matches!(
         Pool::replay(&read.ledger),
-        Err(ReplayError::Differs { entry: 3 })
+        Err(ReplayError::Differs { entry: 2 })
     ));
     let mut head = read.ledger.clone();
-    head.entries.truncate(3);
-    let pool = Pool::replay(&head).unwrap();
+    head.entries.truncate(2);
+    let mut pool = Pool::replay(&head).unwrap();
     assert_eq!(pool.ledger(), &head);
+    // Entry 2: `lab` joins. `label`'s `decode` feeds `count`, so its copies do not share the
+    // items and run on the first, on `house`: `label` runs 50 a second at best, where version 1
+    // rated its copies over `house` and `lab` at 100. Its term doubles in every candidate
+    // (waiting 1.000 there, 2.000 now), and the same candidates are listed and the same chosen.
+    let joined = &read.ledger.entries[2];
+    let record = pool
+        .apply(joined.change.clone(), joined.at)
+        .unwrap()
+        .clone();
+    let arrangements = |r: &mag_by::Record| -> Vec<_> {
+        r.candidates
+            .iter()
+            .map(|c| c.arrangements.clone())
+            .collect()
+    };
+    assert_eq!(arrangements(&record), arrangements(&joined.record));
+    assert_eq!(record.chosen, joined.record.chosen);
+    let waiting = |r: &mag_by::Record| r.candidates[0].score.unwrap();
+    assert!((waiting(&joined.record) - 1.0).abs() < 1e-9);
+    assert!((waiting(&record) - 2.0).abs() < 1e-9);
     assert_eq!(
         pool.arrangement("served").unwrap().places,
         [Place::On(lab(0))]

@@ -700,8 +700,9 @@ fn j1_a_replicable_job_takes_the_device_no_one_holds_rather_than_share_a_busy_on
         )
         .unwrap()
         .clone();
-    // Copies on both members left share the laptop with `atomic`: each job then runs at 176.4
-    // items a second, 176.4 / 299.7 + 176.4 / 428.8 = 1.000, no more than `atomic` alone.
+    // Copies on both members left share the laptop with `atomic`: the laptop runs a step of
+    // each in turn, so each runs 149.85 items a second there, and `infer` 149.85 + 129.1 with
+    // its copy on the workstation: 149.85 / 299.7 + 278.95 / 428.8 = 1.151, more than waiting.
     // Copies on the workstation alone leave `atomic` its laptop: 1 + 129.1 / 428.8 = 1.301.
     let chosen = &r.candidates[r.chosen.expect("`infer` placed")];
     assert!(
@@ -730,8 +731,12 @@ fn j1_a_replicable_job_takes_the_device_no_one_holds_rather_than_share_a_busy_on
             })
         })
         .unwrap_or_else(|| panic!("{:#?}", r.candidates));
-    assert!((both.score.unwrap() - 1.0).abs() < 1e-3, "{both:#?}");
-    // And waiting, the tie that kept `infer` waiting before.
+    assert!(
+        (both.score.unwrap() - (0.5 + 278.95 / 428.8)).abs() < 1e-3,
+        "{both:#?}"
+    );
+    // And waiting, which tied with the copies on both when a copy was rated at its share of the
+    // items by speed, and kept `infer` waiting before.
     assert_eq!(r.candidates[0].arrangements[0].places, [Place::Waiting]);
     assert!((r.candidates[0].score.unwrap() - 1.0).abs() < 1e-9);
 }
@@ -809,10 +814,13 @@ fn j1_the_ways_copies_leave_devices_out_count_toward_the_bound_on_candidates() {
 
 #[test]
 fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
-    // `other` runs on the MLX card. `j`'s atomic part is pinned to MLX, so it goes there too;
-    // its replicable part's copies on both cards would put three parts on the MLX card, and
-    // score 40 / 100 + 40 / 66.7 = 1.000, no more than waiting. Leaving the MLX card out of the
-    // copies, though `j`'s own part is there, scores 50 / 100 + 50 / 66.7 = 1.250.
+    // `other` runs on the MLX card. `j`'s atomic part is pinned to MLX, so it goes there too.
+    // Its replicable part `r` reads what `a` makes, so its copies do not share the items: on
+    // both cards they run on the first, the MLX card, a third part there, and score 33.3 / 100
+    // + 33.3 / 50 = 1.000, no more than waiting (`j` alone runs 50 a second at best, since `r`'s
+    // copies on every card run on the MLX card beside `a`). Leaving the MLX card out of the
+    // copies, though `j`'s own part is there, puts `r` on the CUDA card: 50 / 100 + 50 / 50 =
+    // 1.500.
     let costs = [("u", 0.01), ("r", 0.01)];
     let mut pool = Pool::new(
         vec![member("a", Owner), member("b", Owner)],
@@ -844,7 +852,7 @@ fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
     );
     let r = pool.apply(submit_items(j, 1000), 1.0).unwrap();
     let chosen = &r.candidates[r.chosen.expect("`j` placed")];
-    assert!((chosen.score.unwrap() - 1.25).abs() < 1e-9, "{chosen:#?}");
+    assert!((chosen.score.unwrap() - 1.5).abs() < 1e-9, "{chosen:#?}");
     assert_eq!(
         pool.arrangement("j").unwrap().places,
         [
@@ -852,4 +860,80 @@ fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
             Place::Copies(vec![device("b", 0)])
         ]
     );
+}
+
+/// The kept ledger's second record, with `label`'s priority p: `label` runs alone on `house`, 10
+/// items a second, and `sweep`, priority 1 and no end the pool knows, arrives in copies. On `house`
+/// and `rented`, `house` runs a step of each in turn, 0.15 s: `label` 6.67, and `sweep` 6.67 + 100
+/// of its 120 at best. Sharing scores p × 2/3 + 0.889 against p waiting, so it wins while p is
+/// under 2.667: at 2, 2.222 against 2.0. At 3, 2.889 against 3.0, and `sweep` waits until its
+/// aging makes up the 0.111, at 7.5 s: 0.889 × (1 + 7.5 / 60) = 1.0.
+#[test]
+fn j1_a_job_with_no_end_shares_a_running_job_s_device_only_where_the_score_says() {
+    let arrive = |p: u32| {
+        let mut pool = Pool::new(
+            vec![member("house", Owner), member("rented", Outside)],
+            vec![
+                offer(
+                    device("house", 0),
+                    Backend::Cuda,
+                    16,
+                    &[("u", 0.05), ("c", 0.05)],
+                ),
+                offer(
+                    device("rented", 0),
+                    Backend::Cuda,
+                    80,
+                    &[("u", 0.01), ("c", 0.01)],
+                ),
+            ],
+        );
+        let label = job(
+            "label",
+            p,
+            vec![input("frames", Owner)],
+            vec![
+                part("detect", "u", Mark::Atomic, 4),
+                part("count", "c", Mark::Atomic, 1),
+            ],
+            vec![
+                edge("frames", Some("detect")),
+                edge("detect", Some("count")),
+                edge("count", None),
+            ],
+        );
+        pool.submit(label, Stamp::default(), 0.0).unwrap();
+        let sweep = job(
+            "sweep",
+            1,
+            vec![input("grid", Outside)],
+            vec![part("try", "u", Mark::Replicable, 2)],
+            vec![edge("grid", Some("try")), edge("try", None)],
+        );
+        let r = pool.submit(sweep, Stamp::default(), 0.0).unwrap().clone();
+        (pool, r)
+    };
+    let both = Place::Copies(vec![device("house", 0), device("rented", 0)]);
+
+    let (pool, r) = arrive(2);
+    assert!(
+        (r.candidates[0].score.unwrap() - 2.0).abs() < 1e-9,
+        "{r:#?}"
+    );
+    let chosen = &r.candidates[r.chosen.expect("`sweep` placed")];
+    assert!((chosen.score.unwrap() - (4.0 / 3.0 + 106.67 / 120.0)).abs() < 1e-3);
+    assert_eq!(
+        pool.arrangement("sweep").unwrap().places,
+        std::slice::from_ref(&both)
+    );
+
+    let (mut pool, r) = arrive(3);
+    assert!((r.candidates[1].score.unwrap() - (2.0 + 106.67 / 120.0)).abs() < 1e-3);
+    assert_eq!(r.chosen, None);
+    let report = || mag_by::Change::Report {
+        member: member("rented", Outside),
+    };
+    assert_eq!(pool.apply(report(), 7.4).unwrap().chosen, None);
+    assert!(pool.apply(report(), 7.6).unwrap().chosen.is_some());
+    assert_eq!(pool.arrangement("sweep").unwrap().places, [both]);
 }

@@ -36,13 +36,18 @@ fn spread_listed(r: &Record, job: &str, to: &[Place]) -> bool {
     })
 }
 
-/// A replicable job of the unit `u`, `n` parts of it.
+/// A replicable job of the unit `u`, `n` parts of it, each reading the input and giving a result,
+/// so that each part's copies share the items ([`mag_by::Graph::shares`]).
 fn replicable(name: &str, n: usize) -> mag_by::Graph {
     let parts: Vec<_> = (0..n)
         .map(|k| part(&format!("r{k}"), "u", Mark::Replicable, 1))
         .collect();
-    let mut edges = vec![edge("items", Some("r0"))];
-    edges.extend((1..n).map(|k| edge(&format!("r{}", k - 1), Some(&format!("r{k}")))));
+    let edges = (0..n)
+        .flat_map(|k| {
+            let r = format!("r{k}");
+            [edge("items", Some(&r)), edge(&r, None)]
+        })
+        .collect();
     job(name, 1, vec![input("items", Owner)], parts, edges)
 }
 
@@ -140,8 +145,10 @@ fn copies_left_off_a_device_spread_onto_it_when_the_job_holding_it_is_done_ends_
 #[test]
 fn a_job_with_no_end_the_pool_knows_leaves_no_device_out() {
     // `infer` handed no items: no rule could bring back a device its copies left out, so none is
-    // left out. Copies on the laptop and the workstation tie with waiting, 1.000, and it waits,
-    // as before the copies could leave a device out.
+    // left out. Its copies on the laptop and the workstation share the laptop with `atomic`, each
+    // running 149.85 a second there, and score 149.85 / 299.7 + 278.95 / 428.8 = 1.151, more
+    // than waiting: it is placed so, beside `atomic`, and the laptop is not left to `atomic`
+    // alone, which would score 1.301.
     let cost = |rate: f64| [("u", 1.0 / rate)];
     let mut pool = Pool::new(
         vec![member("laptop", Owner), member("workstation", Owner)],
@@ -161,8 +168,8 @@ fn a_job_with_no_end_the_pool_knows_leaves_no_device_out() {
         r.candidates[1].arrangements[0].places,
         [copies(&["laptop", "workstation"])]
     );
-    assert!((r.candidates[1].score.unwrap() - 1.0).abs() < 1e-9);
-    assert_eq!(places(&pool, "infer"), [Place::Waiting]);
+    assert!((r.candidates[1].score.unwrap() - (0.5 + 278.95 / 428.8)).abs() < 1e-9);
+    assert_eq!(places(&pool, "infer"), [copies(&["laptop", "workstation"])]);
 }
 
 /// Devices `a` (MLX), `b` (CUDA) and `c` (ROCm), one step of `u` 0.01 s on each; `pair`, of a
@@ -719,13 +726,14 @@ fn a_trial_gone_back_frees_its_device_for_the_next_run() {
 #[test]
 fn a_job_whose_sets_pass_the_bound_has_one_way_a_device_and_stops_no_other() {
     // `pair` on `a` and `c`; `infer`, of one part, kept by its stamp to `a`, `b` and `c`, on `b`;
-    // `wide`, a chain of nine, kept to `a`, `c` and `d`, on `d`. `pair` done frees `a` and `c`.
-    // `wide`'s sets would be 2 × (2⁹ − 1) + 1 = 1023, past the bound, so it has one way a device,
-    // all nine parts there, and the one onto both: 3, as `infer` has. (3 + 1) × (3 + 1) = 16
-    // candidates, every one listed. `infer` onto both wins: 1000 / (0.005 + 1000 / 300) / 300 =
-    // 0.9985, and `wide` on `d` as it is, 0.09 s a step, 11.1 / 33.3 = 0.3333: 1.3318, against
-    // 0.6667 staying. Each of `wide`'s three ways scores under staying, its chain's copies split
-    // over two members; it is weighed, not barred. Nothing is left to weigh after.
+    // `wide`, of nine, kept to `a`, `c` and `d`, on `d`. `pair` done frees `a` and `c`. `wide`'s
+    // sets would be 2 × (2⁹ − 1) + 1 = 1023, past the bound, so it has one way a device, all nine
+    // parts there, and the one onto both: 3, as `infer` has. (3 + 1) × (3 + 1) = 16 candidates,
+    // every one listed: `wide`'s one way a device stops none of `infer`'s. `wide` onto both wins:
+    // its nine parts on three devices, 0.09 s a step on each, run 33.3 a second, its best,
+    // 1000 / (0.005 + 1000 / 33.3) / 33.3 = 0.9998, and `infer` on `b` as it is, 100 / 300 =
+    // 0.3333: 1.3332, against 0.6667 staying, and 1.3318 for `infer` onto both instead. Nothing
+    // is left to weigh after.
     let costs = [("u", 0.01)];
     let mut pool = Pool::new(
         ["a", "b", "c", "d"]
@@ -765,13 +773,17 @@ fn a_job_whose_sets_pass_the_bound_has_one_way_a_device_and_stops_no_other() {
         .unwrap()
         .clone();
     assert_eq!(r.candidates.len(), 16, "{r:#?}");
-    assert!((chosen(&r).score.unwrap() - 1.3318).abs() < 1e-4, "{r:#?}");
-    assert_eq!(places(&pool, "infer"), [copies(&["a", "b", "c"])]);
-    assert!(places(&pool, "wide").iter().all(|p| *p == copies(&["d"])));
+    assert!((chosen(&r).score.unwrap() - 1.3332).abs() < 1e-4, "{r:#?}");
+    assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+    assert!(
+        places(&pool, "wide")
+            .iter()
+            .all(|p| *p == copies(&["a", "c", "d"]))
+    );
     assert!(r.candidates.iter().any(|c| {
         c.arrangements
             .iter()
-            .any(|a| a.job == "wide" && a.places.iter().all(|p| *p == copies(&["a", "c", "d"])))
+            .any(|a| a.job == "infer" && a.places == [copies(&["a", "b", "c"])])
     }));
     replays(&pool, tick("t"), 2.0);
     let r = pool.apply(tick("t"), 2.0).unwrap().clone();

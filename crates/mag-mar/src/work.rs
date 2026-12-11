@@ -37,7 +37,7 @@
 //! A job no longer placed here loses its runner and its mailbox the same way.
 //!
 //! A part placed as copies whose every edge in is from an input and every edge out is a result
-//! ([`crate::placed::shares`]) is not the job's runner's: its copies share the job's items. Each
+//! ([`mag_by::Graph::shares`]) is not the job's runner's: its copies share the job's items. Each
 //! copy on this member's devices has a runner of its own, which pulls batches of items from the
 //! coordinator and runs each in increasing order ([`run_copy`]); the coordinator keeps the queue
 //! ([`crate::queue`]). A copy's runner is replaced, as a job's is, when the job's arrangement or
@@ -520,7 +520,7 @@ struct Copy {
 
 /// The runners of a member: one for each job with a part it runs through every item, and one for
 /// each copy on its devices of a part whose copies share the job's items
-/// ([`crate::placed::shares`]).
+/// ([`mag_by::Graph::shares`]).
 pub(crate) struct Runners {
     context: Context,
     running: BTreeMap<String, Running>,
@@ -578,7 +578,7 @@ impl Runners {
                 running
                     .places
                     .get(p)
-                    .is_some_and(|place| crate::placed::shares(&running.work.graph, p, place))
+                    .is_some_and(|place| running.work.graph.shares(p, place))
             };
             let parts =
                 crate::placed::parts_run(&running.work.graph, &running.places, &self.context.name)
@@ -1029,7 +1029,7 @@ fn spawn_feeding<T: Send + 'static>(
 }
 
 /// Runs the copy on `device` of the part of index `p` in `work`'s graph, one whose copies share
-/// the job's items ([`crate::placed::shares`]), until `stop`. It pulls a batch of items from the
+/// the job's items ([`mag_by::Graph::shares`]), until `stop`. It pulls a batch of items from the
 /// coordinator once its unit is made ([`Control::Pull`]), runs each batch it is given
 /// ([`Control::Given`], through `inbox`) in increasing order, each item's inputs read from this
 /// member's store and each result sent to the coordinator, the next items' read ([`READ_AHEAD`])

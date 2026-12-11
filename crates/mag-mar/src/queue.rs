@@ -1,5 +1,5 @@
 //! The coordinator's queue of a job's items, for a part whose copies share them (mag.md 8.8,
-//! rule 3; [`crate::placed::shares`]).
+//! rule 3; [`mag_by::Graph::shares`]).
 //!
 //! The runner of each copy pulls a batch of items from the coordinator (`mag_by::Control::Pull`),
 //! and is given them (`mag_by::Control::Given`). A queue is made, under one arrangement of the

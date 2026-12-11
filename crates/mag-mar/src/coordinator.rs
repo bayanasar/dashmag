@@ -114,7 +114,7 @@
 //!    counted on the channel it came on, its sender holding it until then, and it tells each
 //!    member how many of the steps it said on its channel are written
 //!    (`mag_by::Control::Recorded`), and records a step said again once. A part whose copies
-//!    share the items ([`crate::placed::shares`]) has a queue of them here (the `queue` module):
+//!    share the items ([`mag_by::Graph::shares`]) has a queue of them here (the `queue` module):
 //!    each copy's pull (`mag_by::Control::Pull`) is answered with a batch
 //!    (`mag_by::Control::Given`) on the channel it came on, or, for a copy on its own devices, to
 //!    its runner, and says what its copy holds, which the queue takes as so; the queue is made
@@ -1996,7 +1996,7 @@ impl Keeper {
                     let Place::Copies(copies) = place else {
                         return None;
                     };
-                    if !crate::placed::shares(graph, p, place) {
+                    if !graph.shares(p, place) {
                         return None;
                     }
                     let items = (0..item_count(data))
@@ -2488,7 +2488,7 @@ impl Keeper {
 
     /// Whether the part `part` of `job` runs on `member` now, as the pool places it: on its
     /// device, or its first copy's, which works through the items; or, if its copies share the
-    /// items ([`crate::placed::shares`]), on any of them.
+    /// items ([`mag_by::Graph::shares`]), on any of them.
     fn makes(&self, job: &str, part: &str, member: &str) -> bool {
         let Some(graph) = self.data.get(job).and_then(|d| d.graph.as_ref()) else {
             return false;
@@ -2505,7 +2505,7 @@ impl Keeper {
         else {
             return false;
         };
-        if crate::placed::shares(graph, index, place) {
+        if graph.shares(index, place) {
             crate::placed::devices(place).any(|d| d.member == member)
         } else {
             crate::placed::runs_on(place) == Some(member)

@@ -120,10 +120,13 @@
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run.
 //!
-//! The rate model is this step's, and simple. A job's rate is the inverse of its busiest
-//! device's time per step; a device's time is the sum of what every part on it, of any job,
-//! takes per step, and a replicable part's copies share its items in proportion to their speed.
-//! Edges are not timed, so a part others wait on is placed for its own time, not for theirs.
+//! The rate model is this step's, and simple. A device runs a step of each part placed on it in
+//! turn: its time is the sum of what every part on it, of any job, takes per step, and each part
+//! there runs one step in that time. A replicable part whose copies share the job's items
+//! ([`mag_by::Graph::shares`]) runs at the sum of its copies' rates, each copy a part on its
+//! device; one whose copies do not share runs on its first copy alone, as the members run it,
+//! the others holding its memory. A job runs at its slowest part's rate. Edges are not timed,
+//! so a part others wait on is placed for its own time, not for theirs.
 //!
 //! An author asks the pool two things before submitting: [`Pool::describe`], the pool as one
 //! virtual device, and [`Pool::plan`], the record a graph's arrival would make, with the pool
@@ -170,13 +173,14 @@
 //!   the edges that cross between members, at a link's rate and latency both stood in for by
 //!   constants, as no member states or measures them;
 //! - dividing a device's time between the jobs on it by priority, as the design has it, rather
-//!   than summing it; and a replicable job's copies taking more items where others are busy,
-//!   rather than one busy copy setting its rate (M-6);
-//! - dividing a chain across devices, choosing to share a device with a running job, and
-//!   squeezing a running job (M-6). A running job moves its groups only on a join (J6), and only
-//!   onto the device that joined, and spreads otherwise only onto a device freed; a member is
-//!   taken to hold a part's weights once it has run a step of that part, and the blobs its store
-//!   held before are not reported, so a fetch may be counted that a move would not need;
+//!   than a step of each in turn (M-6);
+//! - dividing a chain across devices, and squeezing a running job (M-6). Sharing a device with a
+//!   running job is chosen by score, as any placement is: the running job's slowing weighed at its
+//!   priority, with nothing to give the device back to it after. A running job moves its groups
+//!   only on a join (J6), and only onto the device that joined, and spreads otherwise only onto a
+//!   device freed; a member is taken to hold a part's weights once it has run a step of that part,
+//!   and the blobs its store held before are not reported, so a fetch may be counted that a move
+//!   would not need;
 //! - memory over time: a device's parts are summed as if all resident at once;
 //! - a deadline: a job states no length yet;
 //! - beginning a pool from the arrangement its members hold, after its coordinator stops. A
@@ -214,8 +218,10 @@ use mag_by::{
 /// loop 6 adds the candidates whose copies leave out a device another job holds or wants, for a
 /// job with an end the pool knows, and weighs a spread onto a device once it is freed; loop 7
 /// ends a trial past its seconds with the job's own step or result alone, and with any change
-/// only past [`TRIAL_DEADLINE`] times its seconds.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.7");
+/// only past [`TRIAL_DEADLINE`] times its seconds; loop 8 rates a device's parts a step each in
+/// turn, copies that share the items at the sum of their rates and those that do not on their
+/// first copy alone.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.8");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -2775,22 +2781,8 @@ impl Pool {
             let name = j.graph.job.name.as_str();
             band.insert(name, 0.0);
             for (i, place) in j.arrangement.places.iter().enumerate() {
-                let unit = &j.graph.parts[i].unit;
-                let costs: Vec<(&DeviceId, Cost)> = devices_of(place)
-                    .into_iter()
-                    .filter_map(|d| {
-                        let stated = self.cost(self.offer(d)?, unit);
-                        Some(match over {
-                            Some((over, cost)) if over == k => (d, cost(i, d, stated)),
-                            _ => (d, stated),
-                        })
-                    })
-                    .collect();
-                // Copies share the items in proportion to their speed.
-                let speed: f64 = costs.iter().map(|(_, c)| 1.0 / c.seconds_per_step).sum();
-                for (d, c) in &costs {
-                    let share = (1.0 / c.seconds_per_step) / speed;
-                    *load.entry((*d).clone()).or_insert(0.0) += share * c.seconds_per_step;
+                for (d, c) in self.part_costs(j, k, i, place, over) {
+                    *load.entry(d.clone()).or_insert(0.0) += c.seconds_per_step;
                     let b = band.get_mut(name).expect("inserted above");
                     *b = b.max(c.band);
                 }
@@ -2799,12 +2791,41 @@ impl Pool {
         (load, band)
     }
 
+    /// The devices part `i` of job `jobs[k]`, placed at `place`, runs on, with its cost on each:
+    /// every copy where its copies share the job's items, else its device or first copy alone.
+    fn part_costs<'d>(
+        &self,
+        j: &Live,
+        k: usize,
+        i: usize,
+        place: &'d Place,
+        over: Option<(usize, &CostBy<'_>)>,
+    ) -> Vec<(&'d DeviceId, Cost)> {
+        let unit = &j.graph.parts[i].unit;
+        let mut on = devices_of(place);
+        if !j.graph.shares(i, place) {
+            on.truncate(1);
+        }
+        on.into_iter()
+            .filter_map(|d| {
+                let stated = self.cost(self.offer(d)?, unit);
+                Some(match over {
+                    Some((over, cost)) if over == k => (d, cost(i, d, stated)),
+                    _ => (d, stated),
+                })
+            })
+            .collect()
+    }
+
     /// Each placed job's rate in steps per second, with its band; a waiting job's is 0.
     fn rates<'a>(&self, jobs: &'a [Live]) -> BTreeMap<&'a str, (f64, f64)> {
         self.rates_by(jobs, None)
     }
 
     /// [`Pool::rates`], with the costs of job `k` of `over` as in [`Pool::loads_and_bands_by`].
+    /// Each device gives what runs on it a step each in turn, so a part runs one step in the
+    /// device's load; copies that share the items run at the sum of their copies' rates; a job
+    /// at its slowest part's rate.
     fn rates_by<'a>(
         &self,
         jobs: &'a [Live],
@@ -2812,19 +2833,28 @@ impl Pool {
     ) -> BTreeMap<&'a str, (f64, f64)> {
         let (load, band) = self.loads_and_bands_by(jobs, over);
         jobs.iter()
-            .map(|j| {
+            .enumerate()
+            .map(|(k, j)| {
                 let name = j.graph.job.name.as_str();
                 if j.waiting() {
                     return (name, (0.0, 0.0));
                 }
-                let busiest = j
+                let rate = j
                     .arrangement
                     .places
                     .iter()
-                    .flat_map(devices_of)
-                    .map(|d| load.get(d).copied().unwrap_or(0.0))
-                    .fold(0.0, f64::max);
-                let rate = if busiest > 0.0 { 1.0 / busiest } else { 0.0 };
+                    .enumerate()
+                    .map(|(i, place)| {
+                        self.part_costs(j, k, i, place, over)
+                            .iter()
+                            .map(|(d, _)| match load.get(*d).copied().unwrap_or(0.0) {
+                                l if l > 0.0 => 1.0 / l,
+                                _ => 0.0,
+                            })
+                            .sum::<f64>()
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                let rate = if rate.is_finite() { rate } else { 0.0 };
                 (name, (rate, band[name]))
             })
             .collect()

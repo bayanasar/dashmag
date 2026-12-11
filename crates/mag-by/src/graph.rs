@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use crate::Trust;
+use crate::{Place, Trust};
 
 /// The graph file's `format`.
 pub const GRAPH_FORMAT: &str = "mag-graph";
@@ -499,6 +499,25 @@ enum Named {
 }
 
 impl Graph {
+    /// Whether the copies of the part of index `part`, placed at `place`, share the job's items:
+    /// it is placed as copies, every edge into it is from an input of the job, and every edge out
+    /// of it is a result. Each copy then runs its share of the items, and the part runs at the
+    /// sum of its copies' rates. A part placed as copies with an edge from or to another part
+    /// runs on its first copy alone, through every item, as one placed on a device does; its
+    /// other copies hold its memory. The members run the parts so (`mag-mar`), and the loop rates
+    /// them so (`mag-mortar`).
+    pub fn shares(&self, part: usize, place: &Place) -> bool {
+        let Some(name) = self.parts.get(part).map(|p| p.name.as_str()) else {
+            return false;
+        };
+        let is_input = |from: &str| self.inputs.iter().any(|i| i.name == from);
+        matches!(place, Place::Copies(_))
+            && self.edges.iter().all(|e| {
+                (e.to.as_deref() != Some(name) || is_input(&e.from))
+                    && (e.from != name || e.to.is_none())
+            })
+    }
+
     /// Whether the graph is well formed: names unique and not empty, at least one part, each part
     /// needing some memory, a priority of at least 1, a need that is finite and above 0, edges
     /// that leave an input or a part and enter a part (or leave the job), no input released,

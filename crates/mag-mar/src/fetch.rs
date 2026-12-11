@@ -17,7 +17,7 @@
 //!
 //! The order: first the weights of every part placed here, then the job's items, as its runners
 //! will take them: the pending items in order for a part that runs through every item, and for a
-//! copy of a part whose copies share the items ([`crate::placed::shares`]) the batches given to
+//! copy of a part whose copies share the items ([`mag_by::Graph::shares`]) the batches given to
 //! the copies here, in the order given. An item no copy here was given is not fetched: another
 //! copy runs it.
 //!
@@ -422,7 +422,7 @@ fn wanted(fetcher: &Fetcher, job: &str, holder: &str) -> (Vec<Holding>, Option<S
                     .collect();
                 let places = &arrangement.places;
                 let parts = crate::placed::parts_run(graph, places, me);
-                let shared = |p: usize| crate::placed::shares(graph, p, &places[p]);
+                let shared = |p: usize| graph.shares(p, &places[p]);
                 let mut order: Vec<u64> = Vec::new();
                 if parts.iter().any(|&p| !shared(p)) {
                     order.extend(&work.pending);
