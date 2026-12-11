@@ -1991,14 +1991,17 @@ On `main`, and re-runnable by anyone who checks it out.
   its design to the designer): of two waiting jobs that want the same devices, the job of priority p
   that has waited w goes before the job of priority q that has waited v exactly when `p × (60 + w) >
   q × (60 + v)`.
-  A waiting job is placed in the run of the loop that takes the end of the job holding the devices
-  it wants: its done, its end or its failure.
-  Its wait is at most that job's remaining run.
-  Where the holder was handed its items, the remaining run is a figure the pool has: its items left
-  over its rate.
-  Where it was not, there is none.
+  Of the jobs waiting for the same devices, the first in that order at the run of the loop that
+  takes the end of the job holding them (its done, its end or its failure) is placed in that run.
+  Its wait is at most that job's remaining run; the next in the order then waits on the job placed.
+  The order is taken at that run, so a job that arrives before it may come first: no job waiting is
+  promised its place in advance.
+  Where the holder was handed its items, the pool has an estimate of that run, its items left over
+  its rate, not a bound in seconds: a holder that slows runs longer.
+  Where it was not, the pool has none.
   Unbounded: a job waiting on devices held by a job with no end the pool knows, with no other device
-  it may go on (a pin, a stamp, the guard, memory), waits without end.
+  it may go on (a pin, a stamp, the guard, memory), has no bound: it waits until that job ends or
+  fails, which may be never.
   Aging does not preempt; preempting a running job, priced as a move at a step boundary with its
   record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
   the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
