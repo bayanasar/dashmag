@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-10
+updated: 2026-12-11
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -623,7 +623,7 @@ On `main`, and re-runnable by anyone who checks it out.
 - A coordinator killed while a member's parts run, and started again on its ledger at its address,
   takes them up where they are, and a member's steps reach the ledger once (step 5a of M-1's rest;
   mag.md 8.8, rule 4, for steps): the coordinator says how many of the steps a member said on its
-  control channel are written and synced (`Control::Recorded`, wire version 2, open until M-1), the
+  control channel are written and synced (`Control::Recorded`, wire version 2, closed with M-1), the
   member keeps each step until then, and those it could not say, and says them again at its next
   join in the order run, and the coordinator records the same word from the same member once —
   `tests/restart.rs`, its binary a program of one's own carrying `slow` (40 ms a step, each step
@@ -652,12 +652,12 @@ On `main`, and re-runnable by anyone who checks it out.
 - A program started again while its parts run ends its job, each result counted once (step 5b of
   M-1's rest; the designer's ruling on Q3 of the issue on M-1's remaining items): a join says, for
   each job its member holds a live runner of, the submission, the arrangement number and the parts
-  it runs (`Control::Join`'s `runs`, `mag_by::Runs`, wire version 2, open until M-1), none for a
+  it runs (`Control::Join`'s `runs`, `mag_by::Runs`, wire version 2, closed with M-1), none for a
   program just started; the coordinator weighs it against where the ledger placed the jobs' parts on
   the member as it joined, the ledger winning, and writes every difference before `Joined`
-  (`Change::Differs`, `Event::Differs`, ledger version 3, open until M-1); a member under an earlier
-  number, or running a job not placed on it, is told the ledger's and changes no number; a job
-  placed on it that it runs no runner of, still under that number, begins its runners again: the
+  (`Change::Differs`, `Event::Differs`, ledger version 3, closed with M-1); a member under an
+  earlier number, or running a job not placed on it, is told the ledger's and changes no number; a
+  job placed on it that it runs no runner of, still under that number, begins its runners again: the
   loop does not run on it and no part moves, `Pool::arranged` becomes that entry's place, kept from
   the changes alone, every member's runner of it is replaced and each item without a result runs
   again from its first part, and its steps since its runners last began are cleared (its trace and a
@@ -711,7 +711,7 @@ On `main`, and re-runnable by anyone who checks it out.
   modelled + begins)`, so no rate outside the comparison changes (the designer's answers to the J6
   PR's findings 1 and 2 on the same issue, and the ratio of the review that withdrew "credited the
   same"); the record gives the gain and the stop with their bands (`mag_by::Moved`, `Move::Migrate`,
-  ledger version 3, open until M-1; `mag-mortar` loop 3) — `mag-mortar`'s `tests/moves.rs`, 16
+  ledger version 3, closed with M-1; `mag-mortar` loop 3) — `mag-mortar`'s `tests/moves.rs`, 16
   tests: a move that pays made, one near its end not, the reruns and the fetch each charged and each
   deciding a case, a member that ran a step of a part holding the blob charged no fetch unless it
   dropped it, a blob two parts hold fetched once to a member, a part that stays charged no fetch,
@@ -822,7 +822,7 @@ On `main`, and re-runnable by anyone who checks it out.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
-  given it as runs (`Control::Given`), wire version 2, open until M-1; the coordinator's queue is
+  given it as runs (`Control::Given`), wire version 2, closed with M-1; the coordinator's queue is
   made from the items without a result when the job is placed, when its arrangement changes and when
   it takes up its ledger, and a pull takes the first b free items, b = max(1, min(floor(2 s / t),
   ceil(free / (2 × copies)))), t the mean of the last 8 steps of the part by the copy's member, 1
@@ -2717,8 +2717,8 @@ On `main`, and re-runnable by anyone who checks it out.
   clock (its sender bounded to one item, so that a copy whose results cannot go stops); a runner's
   thread at user-initiated service on Apple's systems, where a plain one may run on the efficiency
   cores (an M5's steps 10 ms against 3.9); an outbox of 128 tensors in place of 16, counts over
-  Wi-Fi taking up to 290 ms (wire version 2, open); and four items read ahead, a spinning disk's
-  reads taking 4 to 15 ms against a step of 8.5.
+  Wi-Fi taking up to 290 ms (wire version 2, closed with M-1); and four items read ahead, a
+  spinning disk's reads taking 4 to 15 ms against a step of 8.5.
   Not sealed: a copy holds four items' inputs read ahead, with no bound in bytes (items of 100 MB
   hold 400 MB), and reads the first item of each batch as it comes (accepted for M-1 in review).
   Not built: a batch sized by what its member can fetch as well as by its step rate (a copy on a
@@ -3364,6 +3364,23 @@ On `main`, and re-runnable by anyone who checks it out.
   The rest (shapes the models' own code asks for, handles cloned with their layouts) were not tried.
   Pro rata, not measured, the 11,900 left would cost at most about four times that bound, 2.5 ms;
   only a build that sheds them would say whether they cost anything.
+- 2026-12-11 M-1 is accepted — Bayanasar's acceptance, given on the table of its items as they
+  stand on main after the copies' pull request (the issue on M-1's acceptance): the three machines
+  ran recipe 1d and M-1's inference job once each, the job's 4125 results bit for bit and each
+  counted once, its throughput 96.7% and 94.4% of the sum of the members' rates alone against
+  M-1's 90% (Sealed).
+  It stands on his rulings of 2026-12-08, confirmed on 2026-12-10: the loop's decisions are
+  accepted on CI; "not interrupted" is waived, a program started again ending its job where it
+  stood, and `Pool::resume` is not built; the ROCm machine's device in those runs, a Radeon 890M
+  and not the R9700, counts; and the fetch rate is built, its evidence on loopback and its figures
+  on the measured links worked, not run (Not sealed).
+  J14's bound is the designer's, which he left to the designer on 2026-12-10 (Not sealed);
+  preempting a running job for a waiting one is planned with M-6.
+  A job handed its items whose copies leave out a device another job holds is tested on its pool
+  given as data, not run on the machines.
+  With it ledger version 3 and wire version 2 close as they are (the entry of 2026-12-03 on
+  ledger version 3): a record added after it is ledger version 4, a word added on a link wire
+  version 3, each with its behaviour.
 ## Open
 - The chunked gated delta rule's time with f32 inputs against bf16, at 16384 tokens on an idle RTX
   5070 Ti (2026-11-23 the card was in use by another process when it was taken, so nothing is

@@ -16,7 +16,8 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 
 /// The version of the words members send each other on a link. Its own, apart from each file's
 /// version and from the crate's.
-/// Open, as the ledger's version 3 is, until M-1 is accepted or the crates are published.
+/// Closed, as the ledger's version 3 is, with M-1's acceptance on 2026-12-11: a word added after
+/// it is version 3.
 pub const WIRE_VERSION: u64 = 2;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may

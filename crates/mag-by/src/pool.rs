@@ -35,9 +35,8 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// member held above its trust and drops ([`Change::Dropped`]); the units a member carries
 /// ([`Member::units`]) and a candidate removed for a unit ([`Removal::Unit`]); a running job a
 /// candidate moves on a join ([`Candidate::moved`], [`Move::Migrate`]); and what a member said it
-/// runs at its join, where it differs from the ledger ([`Change::Differs`]). It stays open until
-/// M-1 is accepted or the crates are published, whichever comes first, and takes what is recorded
-/// before then.
+/// runs at its join, where it differs from the ledger ([`Change::Differs`]). It closed with M-1's
+/// acceptance on 2026-12-11: a record added after it is version 4.
 pub const LEDGER_VERSION: u64 = 3;
 
 /// The pool file's `format`: a pool's [`Description`].
