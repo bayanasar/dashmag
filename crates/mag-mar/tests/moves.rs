@@ -45,6 +45,7 @@ mod test {
 
     use mag_by::{Cost, Description, Unit as UnitName};
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
+    use mag_mortar::TRIAL_DEADLINE;
 
     use super::programs::{Files, Program, door, free_address, path, pool, results, without_probe};
 
@@ -536,14 +537,16 @@ mod test {
         let t = trials[0];
         assert_eq!(t["job"], "j6");
         assert_eq!(t["went_back"], true, "{t:#}");
-        // The laptop's report of its fetch rate, once its first round is kept, is not the job's
-        // and comes before the deadline, 0.7 s, so it ends nothing. The trial ends with the
-        // laptop's first step of `weighed`, 3 s, past the deadline: `sum`, moved too and with no
-        // step told, is taken at the trial's seconds so far, about 3 s more, so the laptop's
-        // time a step is about 6 s and the rate measured about 1/6, below the rate before.
+        // The laptop's report of its fetch rate, once its first round is kept, is not the job's,
+        // so it ends nothing before the deadline, 0.7 s. Idle, the trial ends with the laptop's
+        // first step of `weighed`, 3 s: `sum`, moved too and with no step told, is taken at the
+        // trial's seconds so far, about 3 s more, and the rate measured is about 1/6. Whatever
+        // change ends it, it ends past the deadline, with `weighed` and `sum` each taken at the
+        // deadline at least: at most one over twice the deadline, below the rate before.
         let measured = t["rate_measured"].as_f64().unwrap();
         assert!(
-            (0.1..=1.0 / 6.0 + 1e-9).contains(&measured)
+            measured > 0.0
+                && measured * 2.0 * TRIAL_DEADLINE * trial <= 1.0 + 1e-9
                 && measured < t["rate_before"].as_f64().unwrap(),
             "a step of 3 s on the laptop: {t:#}"
         );

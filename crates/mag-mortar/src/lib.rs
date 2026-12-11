@@ -251,7 +251,7 @@ pub const TRIAL_SHARE: f64 = 0.05;
 /// A trial's deadline, in its seconds: past this many times them, any change ends it. By then a
 /// part moved that has told no step has taken at least four times the stop the move was priced
 /// at to begin, and is judged at a rate of at most `1 / (2 × seconds)`, under the rate before
-/// whenever more than 10 items are left: it goes back.
+/// whenever more than 10 items are left: it goes back wherever going back pays its own stop.
 pub const TRIAL_DEADLINE: f64 = 2.0;
 
 /// The member of the device a trial of a wanted kind adds: no member's name, since a member is

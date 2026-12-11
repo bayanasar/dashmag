@@ -2015,7 +2015,8 @@ On `main`, and re-runnable by anyone who checks it out.
   and on its failure.
 - What a trial's deadline costs (2026-12-11, the designer's answer on the issue on a trial ended
   by another change): a member whose first step on a part moved comes later than twice the trial's
-  seconds is sent back, however fast it runs after.
+  seconds is judged on no step there, and sent back wherever going back pays its own stop, however
+  fast it runs after.
   That is the move's price being wrong by four times, the reason the deadline is twice the seconds:
   by then the member has taken at least four times the stop the move was priced at to begin.
 - With 499 or more devices freed in one run, a running job's one way a device still passes the
