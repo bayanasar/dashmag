@@ -307,6 +307,11 @@
           "type": "object"
         },
         {
+          "const": "tick",
+          "description": "Nothing changed but the time: the coordinator runs the loop on its timer while a job waits,\nso that the job's aging, or a tie with waiting, is weighed without waiting for another\nchange. As a report, it weighs no move of a running job ([`Event::Tick`]; version 4).",
+          "type": "string"
+        },
+        {
           "additionalProperties": false,
           "description": "A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said\nwhen it left: a join on that certificate is refused for the pool's life, by any coordinator\nthat takes up the ledger (version 3). Its devices' leaves are entries of their own.",
           "properties": {
@@ -916,6 +921,11 @@
           "type": "object"
         },
         {
+          "const": "tick",
+          "description": "The coordinator's timer ran the loop while a job waited ([`Change::Tick`]): as on a report,\nno running job is weighed for a move on it (version 4).",
+          "type": "string"
+        },
+        {
           "additionalProperties": false,
           "description": "The host took a device back by need, and the pool gave up `device`: then it is as\n[`Event::Leave`]. `weighed` is every device that met the need, with the score the pool\nloses by it, in the order the pool ranked them; empty when no device met it (version 3).",
           "properties": {
@@ -1237,7 +1247,7 @@
           "type": "array"
         },
         "version": {
-          "const": 3
+          "const": 4
         },
         "written_by": {
           "default": null,
@@ -2283,5 +2293,5 @@
     }
   ],
   "description": "One line of a ledger, for its schema.",
-  "title": "mag-ledger, version 3: one line"
+  "title": "mag-ledger, version 4: one line"
 }

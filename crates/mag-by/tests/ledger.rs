@@ -212,7 +212,7 @@ fn a_ledger_written_as_lines_reads_back_and_writes_back_byte_for_byte() {
     let text = ledger.to_lines();
     assert_eq!(text.lines().count(), 1 + ledger.entries.len());
     assert!(text.starts_with(
-        r#"{"format":"mag-ledger","version":3,"at":0.0,"written_by":"0.0.1","follows":"the ledger before","members":"#
+        r#"{"format":"mag-ledger","version":4,"at":0.0,"written_by":"0.0.1","follows":"the ledger before","members":"#
     ));
     assert!(text.contains(r#""stamp":{"by":"someone","devices":"#));
     assert!(
@@ -257,11 +257,11 @@ fn a_ledger_written_as_lines_reads_back_and_writes_back_byte_for_byte() {
     // A submission that handed in no data writes no `items`.
     assert!(!line.contains("items"), "{line}");
     let read = Ledger::from_lines(&unstamped.to_lines()).unwrap();
-    assert_eq!((read.ledger, read.version), (unstamped.clone(), 3));
+    assert_eq!((read.ledger, read.version), (unstamped.clone(), 4));
     // Its lines under a header of version 2 are read as they are: version 3 only adds to 2.
     let two = unstamped
         .to_lines()
-        .replacen(r#""version":3"#, r#""version":2"#, 1);
+        .replacen(r#""version":4"#, r#""version":2"#, 1);
     let read = Ledger::from_lines(&two).unwrap();
     assert_eq!((read.ledger, read.version), (unstamped, 2));
 }
@@ -303,7 +303,7 @@ fn the_end_of_a_lease_is_written_and_read_back() {
     two.entries.push(ledger.entries.last().unwrap().clone());
     let lines = two
         .to_lines()
-        .replacen(r#""version":3"#, r#""version":2"#, 1);
+        .replacen(r#""version":4"#, r#""version":2"#, 1);
     let err = Ledger::from_lines(&lines).unwrap_err();
     assert!(
         matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + two.entries.len()),
@@ -378,7 +378,7 @@ fn a_device_given_up_for_a_need_is_written_and_read_back() {
         two.entries.push(entry);
         let lines = two
             .to_lines()
-            .replacen(r#""version":3"#, r#""version":2"#, 1);
+            .replacen(r#""version":4"#, r#""version":2"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         let line = 1 + two.entries.len();
         assert!(
@@ -430,7 +430,7 @@ fn a_members_report_with_no_device_is_written_and_read_back() {
         two.entries.push(entry);
         let lines = two
             .to_lines()
-            .replacen(r#""version":3"#, r#""version":2"#, 1);
+            .replacen(r#""version":4"#, r#""version":2"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         let line = 1 + two.entries.len();
         assert!(
@@ -440,11 +440,65 @@ fn a_members_report_with_no_device_is_written_and_read_back() {
     }
 }
 
+/// The coordinator's timer, version 4's one word: a tick and its record are written as `"tick"`
+/// and read back, and the schema takes them. Under a header of version 3 each is refused at its
+/// line; a ledger of version 3 with none reads as it did.
+#[test]
+fn a_run_on_the_timer_is_written_and_read_back_and_is_version_4s() {
+    let mut ledger = sample();
+    ledger.entries.push(Entry {
+        at: 13.0,
+        change: Change::Tick,
+        record: record(Event::Tick, vec![], None),
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.starts_with(r#"{"at":13.0,"change":"tick","record":{"event":"tick","#),
+        "{last}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let line: Value = serde_json::from_str(last).unwrap();
+    assert!(validator().is_valid(&line), "{last}");
+    let tick = ledger.entries.last().unwrap().clone();
+    let mut as_leave = tick.clone();
+    as_leave.change = Change::Leave {
+        device: device("b", 0),
+    };
+    for (entry, what) in [
+        (
+            tick,
+            "a run of the loop on the coordinator's timer (`tick`)",
+        ),
+        (
+            as_leave,
+            "a record of a run on the coordinator's timer (`tick`)",
+        ),
+    ] {
+        let mut three = sample();
+        three.entries.push(entry);
+        let lines = three
+            .to_lines()
+            .replacen(r#""version":4"#, r#""version":3"#, 1);
+        let err = Ledger::from_lines(&lines).unwrap_err();
+        let line = 1 + three.entries.len();
+        assert!(
+            matches!(err, LedgerError::Later { line: l, what: w, version: 4 } if l == line && w == what),
+            "{err:?}"
+        );
+    }
+    let three = sample()
+        .to_lines()
+        .replacen(r#""version":4"#, r#""version":3"#, 1);
+    let read = Ledger::from_lines(&three).unwrap();
+    assert_eq!((read.ledger, read.version), (sample(), 3));
+}
+
 #[test]
 fn what_version_3_adds_is_refused_under_an_earlier_header() {
     let two = sample()
         .to_lines()
-        .replacen(r#""version":3"#, r#""version":2"#, 1);
+        .replacen(r#""version":4"#, r#""version":2"#, 1);
     let err = Ledger::from_lines(&two).unwrap_err();
     assert!(
         matches!(
@@ -471,14 +525,14 @@ fn the_header_s_format_and_version_are_checked_first() {
         Err(LedgerError::Format { found: Some(f) }) if f == "\"mag-graph\""
     ));
     let newer = changed(1, |v| {
-        v["version"] = 4.into();
+        v["version"] = 5.into();
         v["checkpoints"] = Value::Array(vec![]);
     });
     let err = Ledger::from_lines(&newer).unwrap_err();
-    assert!(matches!(&err, LedgerError::Version { found: Some(f) } if f == "4"));
+    assert!(matches!(&err, LedgerError::Version { found: Some(f) } if f == "5"));
     assert_eq!(
         err.to_string(),
-        "the version is 4; this reader reads versions 1 to 3"
+        "the version is 5; this reader reads versions 1 to 4"
     );
     assert!(matches!(
         Ledger::from_lines(""),
@@ -675,7 +729,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
         two.entries.push(ledger.entries.last().unwrap().clone());
         let lines = two
             .to_lines()
-            .replacen(r#""version":3"#, r#""version":2"#, 1);
+            .replacen(r#""version":4"#, r#""version":2"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         assert!(
             matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + two.entries.len()),
@@ -825,7 +879,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
         let text = ledger.to_lines();
         assert!(text.lines().last().unwrap().contains(written), "{text}");
         assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
-        let two = text.replacen(r#""version":3"#, r#""version":2"#, 1);
+        let two = text.replacen(r#""version":4"#, r#""version":2"#, 1);
         let err = Ledger::from_lines(&two).unwrap_err();
         assert!(
             matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + ledger.entries.len()),
@@ -840,7 +894,7 @@ fn a_header_member_carrying_units_and_a_version_3_record_are_refused_under_versi
     if let Change::Submit { items, .. } = &mut ledger.entries[0].change {
         items.clear();
     }
-    let at_2 = |l: &Ledger| l.to_lines().replacen(r#""version":3"#, r#""version":2"#, 1);
+    let at_2 = |l: &Ledger| l.to_lines().replacen(r#""version":4"#, r#""version":2"#, 1);
     assert!(Ledger::from_lines(&at_2(&ledger)).is_ok());
 
     // A member the pool began with, saying its units.
@@ -935,7 +989,7 @@ fn lines_the_reader_refuses_for_their_form_are_invalid() {
     let v = validator();
     let changes: [(&str, usize, Edit); 10] = [
         ("another format", 1, |v| v["format"] = "mag-graph".into()),
-        ("a newer version", 1, |v| v["version"] = 4.into()),
+        ("a newer version", 1, |v| v["version"] = 5.into()),
         ("a submission without its stamp", 2, |v| {
             v["change"]["submit"]
                 .as_object_mut()

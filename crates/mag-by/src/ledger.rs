@@ -195,7 +195,7 @@ impl Ledger {
         text
     }
 
-    /// Reads a ledger from its lines, of version 3, 2 or 1, dropping a last line cut short.
+    /// Reads a ledger from its lines, of version 4, 3, 2 or 1, dropping a last line cut short.
     pub fn from_lines(text: &str) -> Result<ReadLedger, LedgerError> {
         let mut lines: Vec<&str> = text.split('\n').collect();
         // What follows the last newline: nothing, when the last line is whole.
@@ -314,7 +314,27 @@ fn entry(text: &str, line: usize, version: u64) -> Result<Entry, LedgerError> {
             version: 3,
         });
     }
+    if version < 4
+        && let Some(what) = version_4(&entry)
+    {
+        return Err(LedgerError::Later {
+            line,
+            what,
+            version: 4,
+        });
+    }
     Ok(entry)
+}
+
+/// What in `entry` version 4 added, if anything: refused under an earlier header.
+fn version_4(entry: &Entry) -> Option<&'static str> {
+    if matches!(entry.change, crate::Change::Tick) {
+        return Some("a run of the loop on the coordinator's timer (`tick`)");
+    }
+    if matches!(entry.record.event, crate::Event::Tick) {
+        return Some("a record of a run on the coordinator's timer (`tick`)");
+    }
+    None
 }
 
 /// What in `entry` version 3 added, if anything: refused under an earlier header.

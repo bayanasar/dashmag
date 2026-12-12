@@ -276,6 +276,10 @@
       "version": 3
     },
     {
+      "name": "mag-ledger",
+      "version": 4
+    },
+    {
       "name": "mag-pool",
       "version": 1
     },

@@ -2834,6 +2834,7 @@ fn describe(change: &Change) -> String {
         Change::Leave { device } => format!("the leave of {device}"),
         Change::GiveUp { device, .. } => format!("{device} given up for a need"),
         Change::Report { member } => format!("the report of `{}`", member.name),
+        Change::Tick => "the run on the timer".to_string(),
         Change::Submit { graph, .. } => format!("the job `{}`", graph.job.name),
         Change::End { job } => format!("the end of `{job}`"),
         Change::Ended { member, serial } => {

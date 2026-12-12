@@ -232,12 +232,12 @@ fn a_ledger_of_version_1_reads_to_the_same_meaning() {
         .collect();
     assert_eq!(guards.len(), 19);
     assert!(guards.iter().all(|&g| g == (Owner, Outside)));
-    // Written again whole, it is version 3, and reads back as the same ledger.
+    // Written again whole, it is version 4, and reads back as the same ledger.
     let again = l.to_lines();
-    assert!(again.starts_with(r#"{"format":"mag-ledger","version":3,"#));
+    assert!(again.starts_with(r#"{"format":"mag-ledger","version":4,"#));
     assert!(!again.contains("local_only") && !again.contains("remote"));
     let back = Ledger::from_lines(&again).unwrap();
-    assert_eq!((back.ledger, back.version), (l, 3));
+    assert_eq!((back.ledger, back.version), (l, 4));
 }
 
 /// The lines of a ledger of version 1 with one line's JSON changed.

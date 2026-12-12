@@ -748,6 +748,8 @@ impl Pool {
                 | Change::Result { .. }
                 | Change::Dropped { .. }
                 | Change::Differs { .. } => {}
+                // A run on the timer changes nothing but the time, which the new pool begins at.
+                Change::Tick => {}
                 Change::Ended { .. } => ended.push(e.change.clone()),
             }
         }
@@ -1145,6 +1147,14 @@ impl Pool {
                     lowered,
                     None,
                 )
+            }
+            Change::Tick => {
+                // As a report, with no member: the members and devices are as they were, and
+                // nothing but the time and what waits is new.
+                self.advance(at);
+                self.unplace_unsound();
+                self.rebase();
+                self.run(Event::Tick, Vec::new(), None)
             }
             Change::Ended { member, .. } => {
                 self.advance(at);

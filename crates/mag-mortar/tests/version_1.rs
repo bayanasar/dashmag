@@ -113,9 +113,9 @@ fn a_ledger_of_version_1_replays_to_the_records_it_logged_until_a_member_is_lowe
         }),
         "{places:?}"
     );
-    // Written again whole as version 3, the entries it replays read back and replay the same.
+    // Written again whole as version 4, the entries it replays read back and replay the same.
     let again = Ledger::from_lines(&now.ledger().to_lines()).unwrap();
-    assert_eq!(again.version, 3);
+    assert_eq!(again.version, 4);
     assert_eq!(
         Pool::replay(&again.ledger).unwrap().describe(),
         now.describe()

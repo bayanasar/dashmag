@@ -37,7 +37,10 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// candidate moves on a join ([`Candidate::moved`], [`Move::Migrate`]); and what a member said it
 /// runs at its join, where it differs from the ledger ([`Change::Differs`]). It closed with M-1's
 /// acceptance on 2026-12-11: a record added after it is version 4.
-pub const LEDGER_VERSION: u64 = 3;
+///
+/// Version 4 only adds to version 3: a run of the loop on the coordinator's timer while a job
+/// waits ([`Change::Tick`], [`Event::Tick`]). It is open.
+pub const LEDGER_VERSION: u64 = 4;
 
 /// The pool file's `format`: a pool's [`Description`].
 pub const POOL_FORMAT: &str = "mag-pool";
@@ -250,6 +253,9 @@ pub enum Event {
     /// A member reported itself offering no device, or the rate it fetches at while joined: no
     /// running job is weighed for a move on it, as on [`Event::Join`] (version 3).
     Reported { member: String },
+    /// The coordinator's timer ran the loop while a job waited ([`Change::Tick`]): as on a report,
+    /// no running job is weighed for a move on it (version 4).
+    Tick,
     /// The host took a device back by need, and the pool gave up `device`: then it is as
     /// [`Event::Leave`]. `weighed` is every device that met the need, with the score the pool
     /// loses by it, in the order the pool ranked them; empty when no device met it (version 3).
@@ -778,6 +784,10 @@ pub enum Change {
     /// at the later's units and fetch rate, each where it states one (version 3). Unlike a join,
     /// it weighs no move of a running job ([`Event::Reported`]).
     Report { member: Member },
+    /// Nothing changed but the time: the coordinator runs the loop on its timer while a job waits,
+    /// so that the job's aging, or a tie with waiting, is weighed without waiting for another
+    /// change. As a report, it weighs no move of a running job ([`Event::Tick`]; version 4).
+    Tick,
     /// A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said
     /// when it left: a join on that certificate is refused for the pool's life, by any coordinator
     /// that takes up the ledger (version 3). Its devices' leaves are entries of their own.
