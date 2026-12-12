@@ -354,15 +354,11 @@ fn a_ledger_this_loop_wrote_replays_to_the_records_it_logged() {
 fn the_kept_ledger_holds_the_decisions_it_is_kept_for() {
     let read = Ledger::from_lines(&std::fs::read_to_string(kept()).unwrap()).unwrap();
     let records: Vec<_> = read.ledger.entries.iter().map(|e| &e.record).collect();
-    let removed = |f: &dyn Fn(&Removal) -> bool| {
-        records.iter().any(|r| {
-            r.candidates
-                .iter()
-                .any(|c| c.removed.as_ref().is_some_and(f))
-        })
-    };
-    assert!(removed(&|r| matches!(r, Removal::Guard { .. })));
-    assert!(removed(&|r| matches!(r, Removal::Unit { .. })));
+    // Parts kept off a device before listing, by the guard and by a member's units.
+    let kept_off =
+        |f: &dyn Fn(&Removal) -> bool| records.iter().any(|r| r.kept_off.values().flatten().any(f));
+    assert!(kept_off(&|r| matches!(r, Removal::Guard { .. })));
+    assert!(kept_off(&|r| matches!(r, Removal::Unit { .. })));
     assert!(records.iter().any(|r| r.lowered == ["house"]));
     assert!(
         records

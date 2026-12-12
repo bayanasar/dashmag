@@ -38,14 +38,18 @@ fn a_tolerance_no_device_meets_keeps_the_job_waiting_with_its_reason() {
             Stamp::default(),
             0.0,
         )
-        .unwrap();
+        .unwrap()
+        .clone();
     assert_eq!(r.chosen, None);
+    // Neither card is listed: the job waits, each card kept off with why.
+    assert_eq!(r.candidates.len(), 1);
+    let tolerance = |m: &str| Removal::Tolerance {
+        part: "p".into(),
+        device: device(m, 0),
+    };
     assert_eq!(
-        r.candidates[1].removed,
-        Some(Removal::Tolerance {
-            part: "p".into(),
-            device: device("a", 0)
-        })
+        pool.ledger().kept_off("int8"),
+        [tolerance("a"), tolerance("b")]
     );
 }
 
@@ -66,15 +70,15 @@ fn a_dtype_a_device_does_not_compute_in_removes_it() {
             Stamp::default(),
             0.0,
         )
-        .unwrap();
+        .unwrap()
+        .clone();
     assert_eq!(r.chosen, None);
-    assert_eq!(
-        r.candidates[1].removed,
-        Some(Removal::Dtype {
-            part: "p".into(),
-            device: device("a", 0)
-        })
-    );
+    assert_eq!(r.candidates.len(), 1);
+    let dtype = |m: &str| Removal::Dtype {
+        part: "p".into(),
+        device: device(m, 0),
+    };
+    assert_eq!(pool.ledger().kept_off("f64"), [dtype("a"), dtype("b")]);
 }
 
 #[test]
@@ -159,13 +163,15 @@ fn a_pin_to_a_member_holds_however_slow_that_member_is() {
         )],
         vec![],
     );
-    let r = pool.submit(g, Stamp::default(), 0.0).unwrap();
+    let r = pool.submit(g, Stamp::default(), 0.0).unwrap().clone();
+    // Waiting, and `b`'s card: `a` is never listed.
+    assert_eq!(r.candidates.len(), 2);
     assert_eq!(
-        r.candidates[1].removed,
-        Some(Removal::Pin {
+        pool.ledger().kept_off("here"),
+        [Removal::Pin {
             part: "p".into(),
             device: device("a", 0)
-        })
+        }]
     );
     assert_eq!(
         pool.arrangement("here").unwrap().places,
@@ -274,11 +280,14 @@ fn a_part_is_not_placed_on_a_member_whose_program_does_not_carry_its_unit() {
         )
         .unwrap()
         .clone();
-    assert!(r.candidates.iter().any(|c| c.removed
-        == Some(Removal::Unit {
+    assert!(r.candidates.iter().all(|c| c.removed.is_none()));
+    assert_eq!(
+        pool.ledger().kept_off("u"),
+        [Removal::Unit {
             part: "p".into(),
             device: device("a", 0)
-        })));
+        }]
+    );
     assert_eq!(
         pool.arrangement("u").unwrap().places,
         [Place::On(device("b", 0))]

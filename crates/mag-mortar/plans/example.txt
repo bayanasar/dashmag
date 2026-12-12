@@ -1,4 +1,4 @@
-label-frames would be placed: of 257 candidates, 244 were removed and 13 scored.
+label-frames would be placed: of 13 candidates, 0 were removed and 13 scored.
 The best scores 2.000, band ±5%.
 
   decode  on workstation/0
@@ -11,6 +11,7 @@ Kept off a device, and why:
   laptop/0's measured bounds do not meet decode's tolerance class
   the guard: decode carries data kept at owner, and rented/0's member is trusted only at outside
   the guard: b0 carries data kept at owner, and rented/0's member is trusted only at outside
+  the guard: b1 carries data kept at owner, and rented/0's member is trusted only at outside
   head is pinned to a member or backend that laptop/0 is not
   the guard: head carries data kept at owner, and rented/0's member is trusted only at outside
   head is pinned to a member or backend that server/0 is not

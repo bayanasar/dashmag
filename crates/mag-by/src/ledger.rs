@@ -334,6 +334,18 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     if matches!(entry.record.event, crate::Event::Tick) {
         return Some("a record of a run on the coordinator's timer (`tick`)");
     }
+    if !entry.record.kept_off.is_empty() {
+        return Some("parts kept off devices before listing (`kept_off`)");
+    }
+    let alone = |r: &crate::Removal| matches!(r, crate::Removal::Alone { .. });
+    if entry
+        .record
+        .candidates
+        .iter()
+        .any(|c| c.removed.as_ref().is_some_and(alone) || c.left_out.iter().any(|(_, r)| alone(r)))
+    {
+        return Some("a group too large for a device alone (`alone`)");
+    }
     None
 }
 

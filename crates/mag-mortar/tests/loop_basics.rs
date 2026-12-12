@@ -49,11 +49,13 @@ fn a_job_too_large_for_the_pool_waits_with_its_reason() {
         vec![part("p", "u", Mark::Atomic, 32)],
         vec![],
     );
-    let r = pool.submit(g, Stamp::default(), 0.0).unwrap();
+    let r = pool.submit(g, Stamp::default(), 0.0).unwrap().clone();
     assert_eq!(r.chosen, None);
+    // The device cannot hold `p` even alone: kept off before listing, so only waiting is listed.
+    assert_eq!(r.candidates.len(), 1);
     assert!(matches!(
-        r.candidates[1].removed,
-        Some(mag_by::Removal::Memory { .. })
+        pool.ledger().kept_off("j"),
+        [mag_by::Removal::Alone { parts, .. }] if parts == &["p"]
     ));
     assert_eq!(pool.arrangement("j").unwrap().places, [Place::Waiting]);
 }

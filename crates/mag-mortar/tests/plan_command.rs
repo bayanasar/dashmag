@@ -96,23 +96,28 @@ fn the_machine_list_recipe_s_plan_is_the_kept_one() {
 }
 
 #[test]
-fn the_recipe_s_plan_says_it_is_a_guess_and_keeps_each_part_where_it_may_run() {
-    // Five devices and four groups, `decode` one of them: 5^4 + 1 = 626 candidates pass the bound
-    // of 500, so the loop places the job greedily, one candidate, and the plan says so. Greedy
-    // removes no candidate by name, so nothing is listed as kept off. A change that lists the
-    // recipe's candidates again fails here, to be noticed.
+fn the_recipe_s_plan_lists_every_candidate_and_keeps_each_part_where_it_may_run() {
+    // Five devices and four groups (`decode`, the chain, `head`, `count`), each counted only on
+    // the devices it may go on: `decode` and `count` on the two exact CPUs, the chain on the
+    // three cards that meet `bf16`, `head` on the one CUDA card. 2 × 3 × 1 × 2 + 1 = 13
+    // candidates, all listed; where 5^4 + 1 = 626 counted every device and passed the bound of
+    // 500. The 14 pairs of a part and a device it may not go on are kept off before listing,
+    // each with its reason.
     let json = plan(&recipe("pool.json"), &graph_file(), &["--json"]).stdout;
     let record: Record = serde_json::from_str(&json).unwrap();
-    assert!(record.greedy);
-    assert_eq!(record.candidates.len(), 1);
+    assert!(!record.greedy);
+    assert_eq!(record.candidates.len(), 13);
+    assert!(record.candidates.iter().all(|c| c.removed.is_none()));
+    assert_eq!(record.kept_off["label-frames"].len(), 14);
     let out = plan(&recipe("pool.json"), &graph_file(), &[]).stdout;
     assert!(
         out.starts_with(
-            "label-frames would be placed greedily: its candidates would number more than 500.\n"
+            "label-frames would be placed: of 13 candidates, 0 were removed and 13 scored.\n"
         ),
         "{out}"
     );
-    assert!(!out.contains("Kept off"), "{out}");
+    assert_eq!(out.matches("tolerance class").count(), 10, "{out}");
+    assert_eq!(out.matches("is pinned to").count(), 4, "{out}");
     // No cost is written, so every cost is an estimate and the band is the widest.
     assert!(out.contains("band \u{b1}100%"), "{out}");
     // The exact parts on a CPU, the chain on one card, head on the CUDA card.

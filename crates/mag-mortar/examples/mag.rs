@@ -161,16 +161,27 @@ fn explain(graph: &Graph, record: &Record) -> String {
 }
 
 /// Every reason a part was kept off a device, once each, in the order of the graph's parts and
-/// then of the reasons' devices: from the candidates removed, and from the copies the chosen
-/// candidate left out.
+/// then of the reasons' devices: those kept off before listing, as the ledger's one reader
+/// ([`mag_by::kept_off`]) reads the submission's record; then the candidates removed, and the
+/// copies the chosen candidate left out.
 fn kept_off(graph: &Graph, record: &Record) -> Vec<Removal> {
+    let submission = [mag_by::Entry {
+        at: 0.0,
+        change: mag_by::Change::Submit {
+            graph: graph.clone(),
+            stamp: Stamp::default(),
+            items: Vec::new(),
+        },
+        record: record.clone(),
+    }];
+    let before = mag_by::kept_off(&submission, &graph.job.name).to_vec();
     let mut reasons: Vec<Removal> = Vec::new();
     let chosen = record.chosen.map(|c| &record.candidates[c]);
     let removed = record.candidates.iter().filter_map(|c| c.removed.clone());
     let left_out = chosen
         .into_iter()
         .flat_map(|c| c.left_out.iter().map(|(_, r)| r.clone()));
-    for r in removed.chain(left_out) {
+    for r in before.into_iter().chain(removed).chain(left_out) {
         if !reasons.contains(&r) {
             reasons.push(r);
         }
@@ -182,6 +193,7 @@ fn kept_off(graph: &Graph, record: &Record) -> Vec<Removal> {
             | Removal::Pin { part, device }
             | Removal::Unit { part, device }
             | Removal::Guard { part, device, .. } => (Some(part), Some(device)),
+            Removal::Alone { parts, device } => (parts.first(), Some(device)),
             Removal::NoDevice { device }
             | Removal::Memory { device }
             | Removal::Stamp { device, .. } => (None, Some(device)),

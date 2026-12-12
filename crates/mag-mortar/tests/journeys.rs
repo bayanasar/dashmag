@@ -188,14 +188,15 @@ fn j13_a_job_pinned_to_a_backend_no_device_offers_waits_until_one_joins() {
         )],
         vec![],
     );
-    let r = pool.submit(g, Stamp::default(), 0.0).unwrap();
+    let r = pool.submit(g, Stamp::default(), 0.0).unwrap().clone();
     assert_eq!(r.chosen, None);
+    assert_eq!(r.candidates.len(), 1);
     assert_eq!(
-        r.candidates[1].removed,
-        Some(Removal::Pin {
+        pool.ledger().kept_off("pinned"),
+        [Removal::Pin {
             part: "p".into(),
             device: device("a", 0)
-        })
+        }]
     );
     assert_eq!(pool.arrangement("pinned").unwrap().places, [Place::Waiting]);
     let r = pool
@@ -418,19 +419,18 @@ fn the_guard_keeps_data_kept_at_owner_off_an_outside_member_however_fast() {
             edge("count", None),
         ],
     );
-    let guarded = pool
-        .submit(g, Stamp::default(), 0.0)
-        .unwrap()
-        .candidates
-        .iter()
-        .any(|c| {
-            matches!(
-                &c.removed,
-                Some(Removal::Guard { part, device: d, keep: Owner, trust: Outside })
-                    if part == "detect" && d == &device("rented", 0)
-            )
-        });
-    assert!(guarded);
+    pool.submit(g, Stamp::default(), 0.0).unwrap();
+    // Both parts read the frames' data, so both are kept off the rented card before listing.
+    let guard = |part: &str| Removal::Guard {
+        part: part.into(),
+        device: device("rented", 0),
+        keep: Owner,
+        trust: Outside,
+    };
+    assert_eq!(
+        pool.ledger().kept_off("label"),
+        [guard("detect"), guard("count")]
+    );
     let a = pool.arrangement("label").unwrap();
     assert_eq!(
         a.places,
@@ -501,16 +501,16 @@ fn the_guard_trusts_a_member_the_pool_was_never_told_of_at_outside() {
         vec![part("detect", "u", Mark::Atomic, 4)],
         vec![edge("frames", Some("detect"))],
     );
-    let r = pool.submit(g, Stamp::default(), 1.0).unwrap();
+    let r = pool.submit(g, Stamp::default(), 1.0).unwrap().clone();
     assert_eq!(r.chosen, None);
     assert_eq!(
-        r.candidates[1].removed,
-        Some(Removal::Guard {
+        pool.ledger().kept_off("label"),
+        [Removal::Guard {
             part: "detect".into(),
             device: device("stranger", 0),
             keep: Owner,
             trust: Outside,
-        })
+        }]
     );
 }
 
@@ -619,7 +619,7 @@ fn a_model_that_takes_memory_lands_where_its_measured_rate_is_highest() {
 }
 
 #[test]
-fn every_removed_candidate_has_a_reason_that_names_what_broke() {
+fn every_part_kept_off_a_device_has_a_reason_that_names_what_broke() {
     let mut pool = house_and_rented();
     let g = job(
         "label",
@@ -628,24 +628,25 @@ fn every_removed_candidate_has_a_reason_that_names_what_broke() {
         vec![part("detect", "u", Mark::Atomic, 40)],
         vec![edge("frames", Some("detect"))],
     );
-    let r = pool.submit(g, Stamp::default(), 0.0).unwrap();
-    // Waiting, the house's card (too small), the rented card (trusted only at outside).
-    assert_eq!(r.candidates.len(), 3);
+    let r = pool.submit(g, Stamp::default(), 0.0).unwrap().clone();
+    // Only waiting is listed: the house's card is too small for `detect` alone, and the rented
+    // card is trusted only at outside. Each reason names its part and its device.
+    assert_eq!(r.candidates.len(), 1);
     assert_eq!(r.candidates[0].removed, None);
     assert_eq!(
-        r.candidates[1].removed,
-        Some(Removal::Memory {
-            device: device("house", 0)
-        })
-    );
-    assert_eq!(
-        r.candidates[2].removed,
-        Some(Removal::Guard {
-            part: "detect".into(),
-            device: device("rented", 0),
-            keep: Owner,
-            trust: Outside,
-        })
+        pool.ledger().kept_off("label"),
+        [
+            Removal::Alone {
+                parts: vec!["detect".into()],
+                device: device("house", 0)
+            },
+            Removal::Guard {
+                part: "detect".into(),
+                device: device("rented", 0),
+                keep: Owner,
+                trust: Outside,
+            }
+        ]
     );
     assert_eq!(r.chosen, None);
 }
@@ -1129,4 +1130,185 @@ fn j1_a_job_with_no_end_shares_a_running_job_s_device_only_where_the_score_says(
     assert_eq!(pool.apply(report(), 7.4).unwrap().chosen, None);
     assert!(pool.apply(report(), 7.6).unwrap().chosen.is_some());
     assert_eq!(pool.arrangement("sweep").unwrap().places, [both]);
+}
+
+/// A job whose placements on the devices each part may go on are within the bound, and whose
+/// placements on every device are not, has its best alone found exhaustively, as its candidates
+/// are listed: the chosen candidate scores its priority, 1.000, not more.
+#[test]
+fn a_job_listed_exhaustively_is_scored_against_its_exhaustive_best_alone() {
+    // An MLX device of 4 GiB first in order, then CUDA devices of 1, 2 and 1 GiB, offering no
+    // costs: every part's cost is the same estimate, so an arrangement runs at a rate inverse to
+    // the most parts on one device. The chain: `s1` of 1 GiB pinned to CUDA, `s2` of 1 GiB, `l1`
+    // and `l2` of 2 GiB, `head` of 1 GiB pinned to MLX. On the devices each may go on: 3 × 4 × 2
+    // × 2 × 1 = 48 placements; on every device, 4^5 = 1024, past `EXHAUSTIVE`.
+    //
+    // Exhaustively, two parts at most on a device (`s1` on b, `s2` on f, `l1` on d, `l2` and
+    // `head` on a). Part by part, first of equal loads in order: `s1` on b, `s2` on a, `l1` on
+    // d, `l2` on a (d is full), `head` on a, three parts there, a rate two thirds of the best.
+    // Scored against that, the best candidate would score 1.500.
+    let cost_free = |m: &str, backend, gib| offer(device(m, 0), backend, gib, &[]);
+    let mut pool = Pool::new(
+        ["a", "b", "d", "f"].map(|m| member(m, Owner)).to_vec(),
+        vec![
+            cost_free("a", Backend::Mlx, 4),
+            cost_free("b", Backend::Cuda, 1),
+            cost_free("d", Backend::Cuda, 2),
+            cost_free("f", Backend::Cuda, 1),
+        ],
+    );
+    let parts = vec![
+        pinned(
+            part("s1", "u", Mark::Atomic, 1),
+            Pin::Backend(Backend::Cuda),
+        ),
+        part("s2", "u", Mark::Atomic, 1),
+        part("l1", "u", Mark::Atomic, 2),
+        part("l2", "u", Mark::Atomic, 2),
+        pinned(
+            part("head", "u", Mark::Atomic, 1),
+            Pin::Backend(Backend::Mlx),
+        ),
+    ];
+    let edges = vec![
+        edge("s1", Some("s2")),
+        edge("s2", Some("l1")),
+        edge("l1", Some("l2")),
+        edge("l2", Some("head")),
+    ];
+    let r = pool
+        .submit(job("chain", 1, vec![], parts, edges), Stamp::default(), 0.0)
+        .unwrap()
+        .clone();
+    assert!(!r.greedy);
+    assert_eq!(r.candidates.len(), 48 + 1);
+    let best = r.candidates[r.chosen.unwrap()].score.unwrap();
+    assert!((best - 1.0).abs() < 1e-9, "{best}");
+    let three = ["b", "a", "d", "a", "a"].map(|m| Place::On(device(m, 0)));
+    let three = (r.candidates.iter())
+        .find(|c| c.arrangements[0].places == three)
+        .and_then(|c| c.score)
+        .unwrap();
+    assert!((three - 2.0 / 3.0).abs() < 1e-9, "{three}");
+}
+
+/// What a job is kept off by is written only where it differs, and the ledger tells three things
+/// apart: unchanged (the job absent), changed to these reasons, and changed to none (the job
+/// present with no reason). A job kept off the only device, whose member does not carry its unit,
+/// waits; a tick leaves its reasons as they were; a report that the member carries the unit takes
+/// them away, and the job, which still waits for the device's memory, is then kept off nothing.
+/// (A report cannot raise a member's trust: the pool keeps the lower of what it was told.)
+#[test]
+fn a_report_that_a_member_carries_the_unit_leaves_the_job_kept_off_nothing() {
+    let with_units = |units: &[&str]| {
+        let mut m = member("rented", Owner);
+        m.units = Some(units.iter().map(|u| unit(u)).collect());
+        m
+    };
+    let mut pool = Pool::new(
+        vec![with_units(&["v"])],
+        vec![offer(
+            device("rented", 0),
+            Backend::Cuda,
+            16,
+            &[("u", 0.01), ("v", 0.01)],
+        )],
+    );
+    let blocker = job(
+        "blocker",
+        1,
+        vec![],
+        vec![part("b", "v", Mark::Atomic, 16)],
+        vec![],
+    );
+    let r = pool.submit(blocker, Stamp::default(), 0.0).unwrap();
+    assert!(r.kept_off.is_empty());
+    let g = job(
+        "label",
+        1,
+        vec![],
+        vec![part("detect", "u", Mark::Atomic, 1)],
+        vec![],
+    );
+    let r = pool.submit(g, Stamp::default(), 1.0).unwrap().clone();
+    let no_unit = Removal::Unit {
+        part: "detect".into(),
+        device: device("rented", 0),
+    };
+    assert_eq!(r.kept_off["label"], std::slice::from_ref(&no_unit));
+    assert_eq!(
+        pool.ledger().kept_off("label"),
+        std::slice::from_ref(&no_unit)
+    );
+
+    // A tick: unchanged, so not written, and read from the submission's record.
+    let r = pool.apply(mag_by::Change::Tick, 2.0).unwrap().clone();
+    assert!(!r.kept_off.contains_key("label"), "{:?}", r.kept_off);
+    assert_eq!(pool.ledger().kept_off("label"), [no_unit]);
+
+    // The report: `label` is written with no reason, and still waits beside `blocker`.
+    let r = pool
+        .apply(
+            mag_by::Change::Report {
+                member: with_units(&["u", "v"]),
+            },
+            3.0,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(r.kept_off.get("label"), Some(&vec![]));
+    assert_eq!(pool.ledger().kept_off("label"), []);
+    assert_eq!(pool.arrangement("label").unwrap().places, [Place::Waiting]);
+    assert!(r.candidates.iter().any(|c| c.removed
+        == Some(Removal::Memory {
+            device: device("rented", 0)
+        })));
+}
+
+/// A job submitted under the name of one that ended has reasons of its own, from its submission:
+/// written with it even where they are the ended job's, and read from there on, none if none are
+/// written.
+#[test]
+fn a_job_submitted_again_under_an_ended_job_s_name_is_kept_off_from_its_submission() {
+    let mut pool = Pool::new(
+        vec![member("a", Owner)],
+        vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)])],
+    );
+    let pinned_away = || {
+        job(
+            "j",
+            1,
+            vec![],
+            vec![pinned(
+                part("p", "u", Mark::Atomic, 1),
+                Pin::Backend(Backend::Mlx),
+            )],
+            vec![],
+        )
+    };
+    let pin = Removal::Pin {
+        part: "p".into(),
+        device: device("a", 0),
+    };
+    let r = pool.submit(pinned_away(), Stamp::default(), 0.0).unwrap();
+    assert_eq!(r.kept_off["j"], std::slice::from_ref(&pin));
+    pool.apply(mag_by::Change::End { job: "j".into() }, 1.0)
+        .unwrap();
+    let r = pool.submit(pinned_away(), Stamp::default(), 2.0).unwrap();
+    assert_eq!(r.kept_off["j"], std::slice::from_ref(&pin));
+    assert_eq!(pool.ledger().kept_off("j"), [pin]);
+    // Submitted once more with no pin: kept off nothing, which is not written, and read as none,
+    // the reader stopping at this submission.
+    pool.apply(mag_by::Change::End { job: "j".into() }, 3.0)
+        .unwrap();
+    let free = job(
+        "j",
+        1,
+        vec![],
+        vec![part("p", "u", Mark::Atomic, 1)],
+        vec![],
+    );
+    let r = pool.submit(free, Stamp::default(), 4.0).unwrap();
+    assert!(r.kept_off.is_empty());
+    assert_eq!(pool.ledger().kept_off("j"), []);
 }

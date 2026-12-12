@@ -1793,6 +1793,16 @@
           "description": "Whether the candidates were too many to list and were generated greedily instead.",
           "type": "boolean"
         },
+        "kept_off": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/Removal"
+            },
+            "type": "array"
+          },
+          "description": "Why parts were kept off devices before any candidate was listed, for each job the run\ntouched (the jobs waiting, and a running job a join weighs moving onto the device that\njoined) whose reasons differ from its last record's that carries it: a job present with\nits reasons now, or with none, where none are left. A job absent is unchanged. So a job's\nreasons are those of the last record since its submission that carries it, none if no\nrecord does ([`kept_off`], the one reader). That holds because they depend only on the job, the offers,\nand the members' trust and units, which only the changes whose records carry them alter.\n\nFor each group of the job (a chain, or a part) and each device it may not go on: each part\nthe device may not take, with the first reason why as the loop checks them (eligibility:\npin, unit, stamp, guard, tolerance, dtypes); or, where every part may, the group's memory\nalone ([`Removal::Alone`]). In the order of the group, the pool's devices, and the group's\nparts (version 4; none before).",
+          "type": "object"
+        },
         "lowered": {
           "description": "Members whose trust this event lowered below an earlier report's: of two reports for one\nmember, the lower trust stands.",
           "items": {
@@ -1843,7 +1853,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The parts placed on a device need more memory than it offers, or a copy does not fit\nbeside them.",
+          "description": "The parts placed on a device need more memory than it offers, together: each group fits\nit alone (version 4; before it, a group that does not fit alone too), or a copy does not\nfit beside them.",
           "properties": {
             "memory": {
               "additionalProperties": false,
@@ -1860,6 +1870,35 @@
           },
           "required": [
             "memory"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The device's memory does not hold a group's parts, those that go on one device, even with\nnothing else on it: for a chain, the chain's memory together, not each part's alone. Kept\noff before listing (version 4).",
+          "properties": {
+            "alone": {
+              "additionalProperties": false,
+              "properties": {
+                "device": {
+                  "$ref": "#/$defs/DeviceId"
+                },
+                "parts": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "parts",
+                "device"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "alone"
           ],
           "type": "object"
         },

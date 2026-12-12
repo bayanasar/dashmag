@@ -666,6 +666,58 @@ fn a_group_alone_moves_and_a_copy_added_is_a_spread() {
 }
 
 #[test]
+fn a_group_whose_unit_the_joined_member_does_not_carry_is_not_weighed_onto_it() {
+    // Three atomic parts, each of its own unit, slow on `a`. `b` joins, fast at each, but its
+    // member does not carry `w`: `h` is kept off `b`, and only `f` and `g` are weighed onto it,
+    // 2^2 - 1 = 3 ways, and staying, 4 candidates. (Loop 9 weighed `h` onto it as well: 2^3 - 1
+    // = 7 ways and 8 candidates, as run, the 4 holding `h` removed for the unit, and chose the
+    // same.)
+    let mut b = member("b", Owner);
+    b.units = Some(vec![unit("u"), unit("v")]);
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), b],
+        vec![offer(
+            device("a", 0),
+            Backend::Cuda,
+            16,
+            &[("u", 0.1), ("v", 0.1), ("w", 0.1)],
+        )],
+    );
+    let three = job(
+        "three",
+        1,
+        vec![input("x", Outside)],
+        vec![
+            part("f", "u", Mark::Atomic, 1),
+            part("g", "v", Mark::Atomic, 1),
+            part("h", "w", Mark::Atomic, 1),
+        ],
+        vec![
+            edge("x", Some("f")),
+            edge("f", Some("g")),
+            edge("g", Some("h")),
+            edge("h", None),
+        ],
+    );
+    let r = run.submit(three, Some(1000));
+    assert!(r.kept_off.is_empty());
+    let r = run.join("b", &[("u", 0.01), ("v", 0.01), ("w", 0.01)]);
+    assert_eq!(r.candidates.len(), 4, "{r:#?}");
+    assert!(r.candidates.iter().all(|c| c.removed.is_none()));
+    assert_eq!(
+        r.kept_off["three"],
+        [mag_by::Removal::Unit {
+            part: "h".into(),
+            device: device("b", 0)
+        }]
+    );
+    let c = &r.candidates[r.chosen.unwrap()];
+    assert_eq!(c.moves, [Move::Migrate]);
+    assert_eq!(run.places("three"), [on("b"), on("b"), on("a")]);
+}
+
+#[test]
 fn a_rate_estimated_has_a_wide_band_and_overlapping_bands_are_recorded() {
     let estimated = |seconds: f64| Cost {
         unit: unit("u"),

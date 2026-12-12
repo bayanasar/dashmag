@@ -4054,6 +4054,7 @@ mod tests {
                 greedy: false,
                 lowered: vec![],
                 trials: vec![],
+                kept_off: Default::default(),
             },
         };
         let submit = |name: &str, items: Vec<InputItems>| {
@@ -5075,6 +5076,7 @@ mod tests {
                     greedy: false,
                     lowered: vec![],
                     trials: vec![],
+                    kept_off: Default::default(),
                 },
             }
         };
@@ -5125,6 +5127,7 @@ mod tests {
                 greedy: false,
                 lowered: vec![],
                 trials: vec![],
+                kept_off: Default::default(),
             },
         };
         let mut ledger = Ledger {
@@ -5162,6 +5165,7 @@ mod tests {
                 greedy: false,
                 lowered: vec![],
                 trials: vec![],
+                kept_off: Default::default(),
             },
         };
         Ledger {

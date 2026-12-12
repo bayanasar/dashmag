@@ -21,7 +21,8 @@ fn kept_at(keep: Trust) -> mag_by::Graph {
 }
 
 /// At every pair of levels: a part kept at `keep` is placed on a member trusted at `trust`
-/// exactly when `keep` is no higher, and is otherwise removed by the guard, which names both.
+/// exactly when `keep` is no higher, and is otherwise kept off it by the guard before listing,
+/// which names both.
 #[test]
 fn the_guard_at_every_pair_of_levels() {
     for trust in LEVELS {
@@ -42,11 +43,9 @@ fn the_guard_at_every_pair_of_levels() {
                 keep,
                 trust,
             };
-            let removed = r
-                .candidates
-                .iter()
-                .any(|c| c.removed.as_ref() == Some(&guard));
-            assert_eq!(removed, keep > trust, "kept at {keep}, trusted at {trust}");
+            let kept_off = pool.ledger().kept_off("job") == [guard];
+            assert_eq!(kept_off, keep > trust, "kept at {keep}, trusted at {trust}");
+            assert!(r.candidates.iter().all(|c| c.removed.is_none()));
         }
     }
 }
@@ -161,7 +160,7 @@ fn four_cards() -> Pool {
 
 /// A job stamped with two of four devices runs on those two only: its atomic part, its copies,
 /// and, past the bound, every part the loop places greedily. A device left out is recorded with
-/// the stamp as its reason.
+/// the stamp as its reason: by the copies, and before listing for the atomic part.
 #[test]
 fn a_stamped_job_is_never_placed_outside_its_devices() {
     let allowed = [device("m0", 0), device("m1", 0)];
@@ -189,11 +188,7 @@ fn a_stamped_job_is_never_placed_outside_its_devices() {
             chosen.left_out.contains(&("r".into(), reason.clone())),
             "{d}"
         );
-        assert!(
-            r.candidates
-                .iter()
-                .any(|c| c.removed.as_ref() == Some(&reason))
-        );
+        assert!(pool.ledger().kept_off("job").contains(&reason), "{d}");
     }
     // Unstamped, the same job uses the faster devices.
     let mut free = four_cards();

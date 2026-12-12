@@ -8,6 +8,7 @@
 //! With the `graph` feature each word has serde, written as the graph file's words are: snake
 //! case, unknown fields refused, and an option present with a value or left out, never `null`.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
@@ -341,9 +342,17 @@ pub enum Move {
 pub enum Removal {
     /// The device is not in the pool.
     NoDevice { device: DeviceId },
-    /// The parts placed on a device need more memory than it offers, or a copy does not fit
-    /// beside them.
+    /// The parts placed on a device need more memory than it offers, together: each group fits
+    /// it alone (version 4; before it, a group that does not fit alone too), or a copy does not
+    /// fit beside them.
     Memory { device: DeviceId },
+    /// The device's memory does not hold a group's parts, those that go on one device, even with
+    /// nothing else on it: for a chain, the chain's memory together, not each part's alone. Kept
+    /// off before listing (version 4).
+    Alone {
+        parts: Vec<String>,
+        device: DeviceId,
+    },
     /// The device's bounds do not meet the part's tolerance class.
     Tolerance { part: String, device: DeviceId },
     /// The device does not compute in a dtype one of the part's edges carries.
@@ -377,7 +386,12 @@ impl fmt::Display for Removal {
             Removal::NoDevice { device } => write!(f, "{device} is not in the pool"),
             Removal::Memory { device } => write!(
                 f,
-                "{device} has not the memory for the parts that would be placed on it"
+                "{device} has not the memory for all the parts that would be on it"
+            ),
+            Removal::Alone { parts, device } => write!(
+                f,
+                "{device} has not the memory for {} even alone",
+                parts.join(" and ")
             ),
             Removal::Tolerance { part, device } => write!(
                 f,
@@ -676,6 +690,48 @@ pub struct Record {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub trials: Vec<Trial>,
+    /// Why parts were kept off devices before any candidate was listed, for each job the run
+    /// touched (the jobs waiting, and a running job a join weighs moving onto the device that
+    /// joined) whose reasons differ from its last record's that carries it: a job present with
+    /// its reasons now, or with none, where none are left. A job absent is unchanged. So a job's
+    /// reasons are those of the last record since its submission that carries it, none if no
+    /// record does ([`kept_off`], the one reader). The rule holds as long as the reasons depend
+    /// only on the job, the offers and the members' trust and units, as they do.
+    ///
+    /// For each group of the job (a chain, or a part) and each device it may not go on: each part
+    /// the device may not take, with the first reason why as the loop checks them (eligibility:
+    /// pin, unit, stamp, guard, tolerance, dtypes); or, where every part may, the group's memory
+    /// alone ([`Removal::Alone`]). In the order of the group, the pool's devices, and the group's
+    /// parts (version 4; none before).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub kept_off: BTreeMap<String, Vec<Removal>>,
+}
+
+/// A job's reasons for parts kept off devices before listing, as a ledger's entries say them:
+/// those of the last entry since the job's submission whose record carries the job, none if no
+/// entry does. The one reader of [`Record::kept_off`]; [`Ledger::kept_off`] reads a ledger with
+/// it.
+pub fn kept_off<'a>(entries: &'a [Entry], job: &str) -> &'a [Removal] {
+    for e in entries.iter().rev() {
+        if let Some(reasons) = e.record.kept_off.get(job) {
+            return reasons;
+        }
+        if matches!(&e.change, Change::Submit { graph, .. } if graph.job.name == job) {
+            break;
+        }
+    }
+    &[]
+}
+
+impl Ledger {
+    /// A job's reasons for parts kept off devices before listing, as its entries say
+    /// ([`kept_off`]).
+    pub fn kept_off(&self, job: &str) -> &[Removal] {
+        kept_off(&self.entries, job)
+    }
 }
 
 /// A file format a pool reads, at the version it reads.

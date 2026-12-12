@@ -5,8 +5,27 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Change, Cost, DeviceId, Mark, Move, Pin, Place, Record};
+use mag_by::{Backend, Change, Cost, DeviceId, Mark, Move, Need, Pin, Place, Record};
 use mag_mortar::{ESTIMATE_BAND, EXHAUSTIVE, Pool};
+
+/// A job of `parts` atomic parts of `u` that needs a million items a second, more than any
+/// device here gives: each part may go on every device, and is listed there, but every placement
+/// misses its need, so it waits.
+fn unmet(name: &str, parts: usize) -> Change {
+    let parts = (0..parts)
+        .map(|i| part(&format!("p{i}"), "u", Mark::Atomic, 1))
+        .collect();
+    let mut g = job(name, 1, vec![], parts, vec![]);
+    g.job.need = Need {
+        rate_per_second: Some(1e6),
+        deadline_seconds: None,
+    };
+    Change::Submit {
+        graph: g,
+        stamp: Stamp::default(),
+        items: vec![],
+    }
+}
 
 fn on(member: &str) -> Place {
     Place::On(device(member, 0))
@@ -364,12 +383,13 @@ fn a_device_a_move_frees_is_weighed_at_the_next_run() {
 
 #[test]
 fn a_device_freed_past_the_bound_stays_to_be_weighed_under_it() {
-    // Six jobs that wait on a device no member has, each with 2 + 1 choices on the two devices:
+    // Six jobs that wait on a need no device meets, each with 2 + 1 choices on the two devices:
     // 3⁶ = 729 candidates, greedy. `atomic` done frees the laptop, and no spread is weighed; one
     // job withdrawn brings it to 243, and `infer`'s one spread to 486, under the bound: made.
     let mut pool = m1_after_the_leave();
     for name in ["t0", "t1", "t2", "t3", "t4", "t5"] {
-        pool.apply(tick(name), 0.0).unwrap();
+        pool.apply(unmet(name, 1), 0.0).unwrap();
+        assert_eq!(places(&pool, name), [Place::Waiting]);
     }
     let r = pool
         .apply(
@@ -424,10 +444,13 @@ fn a_spread_has_a_way_for_each_set_of_parts_on_each_freed_device_and_one_onto_al
 
 #[test]
 fn the_ways_to_spread_count_toward_the_bound() {
-    // Eight parts: 2⁸ − 1 = 255 ways a device. `c` leaves and frees `a`, but `pair` waits, 1 + 2
-    // × 2 = 5 choices on the two devices left: 5 × 256, past the bound. So no spread is weighed,
-    // and `a` stays to be.
+    // Eight parts: 2⁸ − 1 = 255 ways a device. `unmet`, of two parts, waits on a need no device
+    // meets. `c` leaves and frees `a`; `pair` waits with no device for `q`, one choice, and
+    // `unmet` has 1 + 2 × 2 = 5 on the two devices left: 5 × 256, past the bound. So no spread is
+    // weighed, and `a` stays to be.
     let mut pool = wide_beside_a_pair(8);
+    pool.apply(unmet("unmet", 2), 0.0).unwrap();
+    assert_eq!(places(&pool, "unmet"), [Place::Waiting, Place::Waiting]);
     let r = pool
         .apply(
             Change::Leave {
@@ -438,9 +461,16 @@ fn the_ways_to_spread_count_toward_the_bound() {
         .unwrap()
         .clone();
     assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
-    // `pair` withdrawn: nothing waits, and 256 candidates are listed, the spreads onto `a`.
+    assert_eq!(r.candidates.len(), 5, "{r:#?}");
+    // `unmet` withdrawn: `pair` has its one choice, and 256 candidates are listed, the spreads
+    // onto `a`.
     let r = pool
-        .apply(Change::End { job: "pair".into() }, 2.0)
+        .apply(
+            Change::End {
+                job: "unmet".into(),
+            },
+            2.0,
+        )
         .unwrap()
         .clone();
     assert_eq!(r.candidates.len(), 256, "{}", r.candidates.len());

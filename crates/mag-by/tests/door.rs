@@ -34,6 +34,7 @@ fn record(job: &str) -> Record {
         greedy: false,
         lowered: vec![],
         trials: vec![],
+        kept_off: Default::default(),
     }
 }
 

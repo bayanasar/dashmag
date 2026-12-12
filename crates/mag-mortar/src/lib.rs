@@ -13,9 +13,14 @@
 //! 1. **Generate** candidate arrangements: each touched job either waits or is placed. A chain's
 //!    parts go together on one device, and each other atomic part on one device, as does a
 //!    replicable part whose copies could not share the items ([`mag_by::Graph::shares_items`]),
-//!    each a group of its own. A replicable part that shares them then gets a copy on every device
-//!    that may take it and has room for it beside what is placed there (running jobs' parts and the
-//!    candidate's own); a device left out is recorded with why. Beside that candidate, for a job
+//!    each a group of its own. A group is listed only on the devices it may go on: every part of
+//!    it eligible there (2, below) and the device's memory holding the group alone. For every
+//!    other device the record's `kept_off` says why, each part with its first reason, or the
+//!    group's memory alone ([`Removal::Alone`]); it is written for a job only where it differs
+//!    from the job's last ([`mag_by::Record::kept_off`]). A replicable part that shares them then
+//!    gets a copy on every device that may take it and has room for it beside what is placed there
+//!    (running jobs' parts and the candidate's own); a device left out is recorded with why.
+//!    Beside that candidate, for a job
 //!    whose end the pool knows, where a device the part's copies would take is one another job's
 //!    part is placed on, or one another job placed in the same candidate wants for its groups, the
 //!    copies also leave out each such device alone, and, for two or more, all of them at once: so a
@@ -25,7 +30,8 @@
 //!    leaves no device out, since nothing would bring one back to it. When the candidates number at
 //!    most [`EXHAUSTIVE`] every one is listed, each job's ways to leave devices out counted at most
 //!    (`1 + c + [c >= 2]` for `c` devices it may contend for: those another job holds, or every
-//!    device when another job is placed with it); where those ways pass the bound and one way a job
+//!    device when another job is placed with it), its placements the product over its groups of
+//!    the devices each may go on; where those ways pass the bound and one way a job
 //!    does not, each job has one way, copies on every device, as before the ways; past that,
 //!    counted without being built, the jobs are placed one at a time, highest priority first, each
 //!    group of a job on the device that adds least to the busiest device's time, copies on every
@@ -34,7 +40,8 @@
 //!    On a device's join, and only then (J6), each running job whose end the pool knows, with
 //!    items left, either stays where it is or moves one or more of its groups onto the device
 //!    that joined, or adds a copy of one or more of its replicable parts there, its other parts
-//!    where they are: every such way is listed with the waiting jobs' choices, as long as the
+//!    where they are, of the groups and parts that may go there as a waiting job's may, the rest
+//!    kept off it with why: every such way is listed with the waiting jobs' choices, as long as the
 //!    candidates then number at most [`EXHAUSTIVE`]. Past that no running job moves on that join,
 //!    and the waiting jobs' candidates are generated as on any event. A job submitted with no
 //!    items has no end the pool knows, as a service has none, and is not moved.
@@ -53,12 +60,16 @@
 //!    weighed once the trial is over.
 //! 2. **Remove** a candidate that breaks a constraint, with a typed reason: first any part's
 //!    eligibility over every part (no such device, the guard, the job's stamp, a pin, its
-//!    tolerance class, its edges' dtypes), then the memory each device offers, then a job's
-//!    need, a rate it must sustain, for every placed job. The guard compares levels: a part kept
-//!    at a level goes only on a device of a member trusted at least as far, and a member the
-//!    pool does not know is trusted at `outside`. The stamp keeps a job to the devices it names.
+//!    tolerance class, its edges' dtypes, a unit its member does not carry), which also keeps a
+//!    group off a device before listing (1, above), then the memory each device offers for every
+//!    part on it together, then a job's need, a rate it must sustain, for every placed job. The
+//!    guard compares levels: a part kept at a level goes only on a device of a member trusted at
+//!    least as far, and a member the pool does not know is trusted at `outside`. The stamp keeps
+//!    a job to the devices it names.
 //! 3. **Predict** each remaining candidate's score: the sum over jobs of their priority times
-//!    their rate, each rate divided by the job's best rate alone on the pool as it now is. A
+//!    their rate, each rate divided by the job's best rate alone on the pool as it now is, found
+//!    as its candidates would be: exhaustively where its placements on the devices its groups may
+//!    go on are within [`EXHAUSTIVE`], greedily past it. A
 //!    job's priority is its graph's, held to its stamp's ceiling. A waiting job's priority is
 //!    that times `1 + waited / AGING_SECONDS`: 2 at 60 s, 3 at 120 s. Once placed, its waiting
 //!    time starts again from 0. So of two jobs that want the same devices, of priorities p and
@@ -222,8 +233,13 @@ use mag_by::{
 /// only past [`TRIAL_DEADLINE`] times its seconds; loop 8 rates a device's parts a step each in
 /// turn, copies that share the items at the sum of their rates and those that do not on their
 /// first copy alone; loop 9 places a replicable part whose copies could not share the items as an
-/// atomic part is, on one device, a group of its own.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.9");
+/// atomic part is, on one device, a group of its own; loop 10 counts and lists a group only on
+/// the devices it may go on, every part of it eligible there and the device holding the group
+/// alone, records why the rest were kept off before listing (`Record::kept_off`, written for a job
+/// only where it differs), finds a job's best alone exhaustively wherever those placements are
+/// within the bound, which changes its scores where it was greedy before, and weighs a running
+/// job's move onto a device that joins only for the groups and copies that may go there.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.10");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -592,6 +608,10 @@ pub struct Pool {
     /// The devices freed and not yet weighed for a spread: freed by a move the loop made, or by a
     /// change whose run could list no spread, past [`EXHAUSTIVE`]. Kept from the changes alone.
     freed: BTreeSet<DeviceId>,
+    /// Each job's reasons for parts kept off devices before listing, as its last record that
+    /// carries it says them ([`Record::kept_off`]): a run writes a job's only where they differ.
+    /// Kept from the changes alone.
+    kept: BTreeMap<String, Vec<Removal>>,
 }
 
 /// One candidate under construction: the jobs as they would be, and what was left out.
@@ -651,6 +671,7 @@ impl Pool {
             measured: BTreeMap::new(),
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
+            kept: BTreeMap::new(),
         };
         for m in members {
             pool.add_member(m);
@@ -869,6 +890,7 @@ impl Pool {
             measured: self.measured.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
+            kept: self.kept.clone(),
         };
         trial.submit(graph.clone(), stamp.clone(), at).cloned()
     }
@@ -1173,6 +1195,7 @@ impl Pool {
                     greedy: false,
                     lowered: vec![],
                     trials: vec![],
+                    kept_off: Default::default(),
                 }
             }
             Change::Done { job } => {
@@ -1201,6 +1224,7 @@ impl Pool {
                     greedy: false,
                     lowered: vec![],
                     trials: vec![],
+                    kept_off: Default::default(),
                 }
             }
             Change::Step {
@@ -1242,6 +1266,7 @@ impl Pool {
                     greedy: false,
                     lowered: vec![],
                     trials: vec![],
+                    kept_off: Default::default(),
                 }
             }
             Change::Differs {
@@ -1260,6 +1285,7 @@ impl Pool {
                     greedy: false,
                     lowered: vec![],
                     trials: vec![],
+                    kept_off: Default::default(),
                 }
             }
             Change::Result {
@@ -1280,6 +1306,7 @@ impl Pool {
                     greedy: false,
                     lowered: vec![],
                     trials: vec![],
+                    kept_off: Default::default(),
                 }
             }
         };
@@ -1437,6 +1464,8 @@ impl Pool {
     fn finish(&mut self, job: &str, at: f64) -> Record {
         self.advance(at);
         self.jobs.retain(|j| j.graph.job.name != job);
+        // A job submitted again under its name has reasons of its own, from its submission.
+        self.kept.remove(job);
         self.run(Event::End { job: job.into() }, Vec::new(), None)
     }
 
@@ -1625,6 +1654,7 @@ impl Pool {
             measured: self.measured.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
+            kept: self.kept.clone(),
         };
         trial.advance(at);
         trial.members.push(Member {
@@ -1684,17 +1714,23 @@ impl Pool {
         let touched: Vec<usize> = (0..self.jobs.len())
             .filter(|&i| self.jobs[i].waiting())
             .collect();
-        let devices = self.offers.len();
-        // Counted, not built: a job of g groups has devices^g placements, each with its copies'
-        // ways to leave out the devices they contend for, and each job may wait. Where those ways
-        // pass the bound and one way a job does not, the copies leave nothing out, as before them.
+        // Counted, not built: a job has the product over its groups of the devices each may go on
+        // ([`Pool::group_devices`]) placements, each with its copies' ways to leave out the devices
+        // they contend for, and each job may wait. Where those ways pass the bound and one way a
+        // job does not, the copies leave nothing out, as before them.
+        let lists: Vec<Vec<Vec<usize>>> = (self.jobs.iter())
+            .map(|j| {
+                if j.waiting() {
+                    self.group_devices(j)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
         let count_with = |ways: &dyn Fn(usize) -> usize| {
             touched
                 .iter()
-                .map(|&i| {
-                    let placements = (devices as f64).powi(self.jobs[i].groups().len() as i32);
-                    placements * ways(i) as f64 + 1.0
-                })
+                .map(|&i| placements(&lists[i]) * ways(i) as f64 + 1.0)
                 .product::<f64>()
         };
         let leaving = count_with(&|i| self.leave_outs_at_most(i, &touched));
@@ -1753,8 +1789,29 @@ impl Pool {
         let built: Vec<Built> = if greedy {
             vec![self.greedy(&touched)]
         } else {
-            self.every_candidate(&touched, &shifts, leave)
+            self.every_candidate(&touched, &lists, &shifts, leave)
         };
+        // What was kept off before listing: each job touched, and each running job a join weighs
+        // moving onto the device that joined; written for a job only where it differs.
+        let mut kept_now: BTreeMap<String, Vec<Removal>> = BTreeMap::new();
+        for &i in &touched {
+            kept_now.insert(self.jobs[i].graph.job.name.clone(), self.kept_off(i));
+        }
+        if let Some(d) = &joined {
+            for i in 0..self.jobs.len() {
+                if self.movable(i) {
+                    kept_now.insert(self.jobs[i].graph.job.name.clone(), self.onto(i, d).2);
+                }
+            }
+        }
+        let mut kept_off: BTreeMap<String, Vec<Removal>> = BTreeMap::new();
+        for (job, reasons) in kept_now {
+            let last = self.kept.get(&job).map_or(&[][..], |v| v.as_slice());
+            if reasons != last {
+                kept_off.insert(job.clone(), reasons.clone());
+                self.kept.insert(job, reasons);
+            }
+        }
         let rates_now = self.rates(&self.jobs);
         // Each job that may move, at the rate measured where it runs: what a trial is budgeted
         // from.
@@ -1904,6 +1961,7 @@ impl Pool {
             greedy,
             lowered,
             trials: vec![],
+            kept_off,
         }
     }
 
@@ -1928,17 +1986,11 @@ impl Pool {
     /// job that waits, has no end the pool knows, has no item left, runs at no rate or is on
     /// trial, nor past [`EXHAUSTIVE`] such sets.
     fn shifts(&self, i: usize, d: &DeviceId) -> Vec<Vec<Place>> {
+        if !self.movable(i) {
+            return Vec::new();
+        }
         let j = &self.jobs[i];
-        if j.waiting() || j.items_left().is_none_or(|left| left == 0) || j.trial.is_some() {
-            return Vec::new();
-        }
-        if self.rates(&self.jobs)[j.graph.job.name.as_str()].0 <= 0.0 {
-            return Vec::new();
-        }
-        let groups = j.groups();
-        let copies: Vec<usize> = (0..j.graph.parts.len())
-            .filter(|&p| copied(&j.graph, p))
-            .collect();
+        let (groups, copies, _) = self.onto(i, d);
         let n = groups.len() + copies.len();
         if n >= usize::BITS as usize || (1usize << n) > EXHAUSTIVE {
             return Vec::new();
@@ -1967,6 +2019,90 @@ impl Pool {
             }
         }
         ways
+    }
+
+    /// Whether running job `i` may be moved onto a device that joins (J6): it is placed, has items
+    /// left and a rate, and is on no trial.
+    fn movable(&self, i: usize) -> bool {
+        let j = &self.jobs[i];
+        !(j.waiting() || j.items_left().is_none_or(|left| left == 0) || j.trial.is_some())
+            && self.rates(&self.jobs)[j.graph.job.name.as_str()].0 > 0.0
+    }
+
+    /// What of running job `i` may go onto device `d`: its groups that may (for which
+    /// [`Pool::group_kept_off`] gives none) and its parts in copies that may take a copy there;
+    /// and why the rest may not, in the order of the groups and then the copies.
+    fn onto(&self, i: usize, d: &DeviceId) -> (Vec<Vec<usize>>, Vec<usize>, Vec<Removal>) {
+        let j = &self.jobs[i];
+        let mut why = Vec::new();
+        let mut groups = Vec::new();
+        for group in j.groups() {
+            let kept = self.group_kept_off(j, &group, d);
+            if kept.is_empty() {
+                groups.push(group);
+            } else {
+                why.extend(kept);
+            }
+        }
+        let mut copies = Vec::new();
+        for p in (0..j.graph.parts.len()).filter(|&p| copied(&j.graph, p)) {
+            match self.eligibility(j, p, d) {
+                None => copies.push(p),
+                Some(r) => why.push(r),
+            }
+        }
+        (groups, copies, why)
+    }
+
+    /// Why `group` of `j` may not go on device `d`: each part the device may not take, with its
+    /// first reason; or, where every part may, its memory if the device cannot hold the group
+    /// alone. None where it may go there.
+    fn group_kept_off(&self, j: &Live, group: &[usize], d: &DeviceId) -> Vec<Removal> {
+        let parts: Vec<Removal> = group
+            .iter()
+            .filter_map(|&p| self.eligibility(j, p, d))
+            .collect();
+        if !parts.is_empty() {
+            return parts;
+        }
+        let memory: u64 = group.iter().map(|&p| j.graph.parts[p].memory_bytes).sum();
+        match self.offer(d) {
+            Some(o) if memory <= o.memory_bytes => Vec::new(),
+            Some(_) => vec![Removal::Alone {
+                parts: group
+                    .iter()
+                    .map(|&p| j.graph.parts[p].name.clone())
+                    .collect(),
+                device: d.clone(),
+            }],
+            None => vec![Removal::NoDevice { device: d.clone() }],
+        }
+    }
+
+    /// The devices, by their index in the pool's offers, each group of `j` may go on, in the order
+    /// of its groups: those no part of it is kept off ([`Pool::group_kept_off`]).
+    fn group_devices(&self, j: &Live) -> Vec<Vec<usize>> {
+        (j.groups().iter())
+            .map(|group| {
+                (self.offers.iter().enumerate())
+                    .filter(|(_, o)| self.group_kept_off(j, group, &o.device).is_empty())
+                    .map(|(d, _)| d)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Why waiting job `i`'s parts are kept off devices before listing: for each group and each
+    /// device it may not go on, in the pool's order, [`Pool::group_kept_off`].
+    fn kept_off(&self, i: usize) -> Vec<Removal> {
+        let j = &self.jobs[i];
+        let mut why = Vec::new();
+        for group in j.groups() {
+            for o in &self.offers {
+                why.extend(self.group_kept_off(j, &group, &o.device));
+            }
+        }
+        why
     }
 
     /// Whether running job `j`, its trial aside, would weigh a spread onto device `d`: it has an
@@ -2331,19 +2467,19 @@ impl Pool {
     fn every_candidate(
         &self,
         touched: &[usize],
+        lists: &[Vec<Vec<usize>>],
         shifts: &[(usize, Vec<Vec<Place>>)],
         leave: bool,
     ) -> Vec<Built> {
         // Each job's choices: None to wait, or a device per group.
         let mut combos: Vec<Vec<Option<Vec<usize>>>> = vec![Vec::new()];
         for &i in touched {
-            let groups = self.jobs[i].groups().len();
             let mut next = Vec::new();
             for prefix in &combos {
                 let mut wait = prefix.clone();
                 wait.push(None);
                 next.push(wait);
-                for devices in device_tuples(self.offers.len(), groups) {
+                for devices in device_tuples(&lists[i]) {
                     let mut p = prefix.clone();
                     p.push(Some(devices));
                     next.push(p);
@@ -2661,6 +2797,7 @@ impl Pool {
             measured: self.measured.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
+            kept: self.kept.clone(),
         }
     }
 
@@ -2909,8 +3046,9 @@ impl Pool {
         (score, band)
     }
 
-    /// The job's best rate alone on the pool as it now is, among the arrangements this step
-    /// lists for it (greedily past the bound).
+    /// The job's best rate alone on the pool as it now is, among the arrangements a run would list
+    /// for it alone: every one where its placements on the devices each group may go on are within
+    /// [`EXHAUSTIVE`], the greedy one past it.
     fn best_alone(&self, job: &Live) -> f64 {
         let mut alone = Pool {
             members: self.members.clone(),
@@ -2924,17 +3062,18 @@ impl Pool {
             measured: BTreeMap::new(),
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
+            kept: BTreeMap::new(),
         };
         alone.jobs[0]
             .arrangement
             .places
             .iter_mut()
             .for_each(|p| *p = Place::Waiting);
-        let groups = alone.jobs[0].groups().len();
-        let built = if (alone.offers.len() as f64).powi(groups as i32) > EXHAUSTIVE as f64 {
+        let lists = vec![alone.group_devices(&alone.jobs[0])];
+        let built = if placements(&lists[0]) > EXHAUSTIVE as f64 {
             vec![alone.greedy(&[0])]
         } else {
-            alone.every_candidate(&[0], &[], true)
+            alone.every_candidate(&[0], &lists, &[], true)
         };
         let name = job.graph.job.name.as_str();
         built
@@ -3092,12 +3231,12 @@ fn memory_used(jobs: &[Live], device: &DeviceId) -> u64 {
 }
 
 /// Every way to give each of `groups` groups one of `devices` devices, in order.
-fn device_tuples(devices: usize, groups: usize) -> Vec<Vec<usize>> {
+fn device_tuples(lists: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let mut out = vec![Vec::new()];
-    for _ in 0..groups {
+    for list in lists {
         let mut next = Vec::new();
         for prefix in &out {
-            for d in 0..devices {
+            for &d in list {
                 let mut p: Vec<usize> = prefix.clone();
                 p.push(d);
                 next.push(p);
@@ -3105,10 +3244,12 @@ fn device_tuples(devices: usize, groups: usize) -> Vec<Vec<usize>> {
         }
         out = next;
     }
-    if devices == 0 && groups > 0 {
-        out.clear();
-    }
     out
+}
+
+/// How many placements the lists of a job's groups make: the product of their lengths.
+fn placements(lists: &[Vec<usize>]) -> f64 {
+    lists.iter().map(|l| l.len() as f64).product()
 }
 
 #[cfg(test)]

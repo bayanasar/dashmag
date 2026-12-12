@@ -89,6 +89,7 @@ fn a_record_of_one_run() {
         greedy: false,
         lowered: vec!["member-b".into()],
         trials: vec![],
+        kept_off: Default::default(),
     };
     assert_eq!(r.candidates.len(), 2);
     for e in [

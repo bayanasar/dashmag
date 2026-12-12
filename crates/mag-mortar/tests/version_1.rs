@@ -19,10 +19,13 @@ fn v1(name: &str) -> PathBuf {
 
 /// Every record the loop made under version 1 is the record it makes now from the same changes
 /// read in version 2's words, in substance, up to the member lowered below the data of a job
-/// placed on it. In substance: every candidate logged is listed, each place holding the same
-/// devices (`label`'s `decode`, logged as copies on `house` alone, is now on `house`), the same
-/// moves, removed or not, the same score up to `lab`'s join, where `label`'s copies are rated as
-/// they run, and the same one chosen. Then
+/// placed on it. In substance: every candidate logged and not removed is listed, each place
+/// holding the same devices (`label`'s `decode`, logged as copies on `house` alone, is now on
+/// `house`), with the same moves and, up to `lab`'s join, where `label`'s copies are rated as they
+/// run, the same score; every candidate logged as removed is either listed, removed too, or not
+/// listed, its reason among those its job's parts are kept off by before listing (loop 10), as
+/// the ledger reads them; and the same one is chosen.
+/// Then
 /// the member lowered: version 1 left that job where it was, and the guard it then broke removed
 /// every candidate of that run and the next; now the job is taken off the member and placed
 /// again.
@@ -59,9 +62,19 @@ fn a_ledger_of_version_1_replays_to_the_records_it_logged_until_a_member_is_lowe
             .unwrap()
             .clone();
         for c in &logged.record.candidates {
-            let now = (record.candidates.iter())
-                .find(|n| substance(n) == substance(c))
-                .unwrap_or_else(|| panic!("entry {entry}: {c:?} not listed"));
+            let Some(now) = (record.candidates.iter()).find(|n| substance(n) == substance(c))
+            else {
+                // As the ledger reads it: written at this run, or at an earlier one, unchanged.
+                let kept = (c.arrangements.iter())
+                    .flat_map(|a| pool.ledger().kept_off(&a.job))
+                    .collect::<Vec<_>>();
+                let reason = c.removed.as_ref();
+                assert!(
+                    reason.is_some_and(|r| kept.contains(&r)),
+                    "entry {entry}: {c:?} not listed, and not kept off"
+                );
+                continue;
+            };
             assert_eq!(now.moves, c.moves, "entry {entry}");
             assert_eq!(now.removed.is_some(), c.removed.is_some(), "entry {entry}");
             if entry < 2 {

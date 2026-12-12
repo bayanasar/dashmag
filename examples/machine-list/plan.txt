@@ -1,9 +1,24 @@
-label-frames would be placed greedily: its candidates would number more than 500.
-Each group goes on the device that adds least to the busiest device's time.
-That scores 2.000, band ±100%.
+label-frames would be placed: of 13 candidates, 0 were removed and 13 scored.
+The best scores 2.000, band ±100%.
 
   decode  on server/1
   b0      on laptop/0, with chain model
   b1      on laptop/0, with chain model
   head    on workstation/0
   count   on server/1
+
+Kept off a device, and why:
+  laptop/0's measured bounds do not meet decode's tolerance class
+  server/0's measured bounds do not meet decode's tolerance class
+  workstation/0's measured bounds do not meet decode's tolerance class
+  server/1's measured bounds do not meet b0's tolerance class
+  workstation/1's measured bounds do not meet b0's tolerance class
+  server/1's measured bounds do not meet b1's tolerance class
+  workstation/1's measured bounds do not meet b1's tolerance class
+  head is pinned to a member or backend that laptop/0 is not
+  head is pinned to a member or backend that server/0 is not
+  head is pinned to a member or backend that server/1 is not
+  head is pinned to a member or backend that workstation/1 is not
+  laptop/0's measured bounds do not meet count's tolerance class
+  server/0's measured bounds do not meet count's tolerance class
+  workstation/0's measured bounds do not meet count's tolerance class

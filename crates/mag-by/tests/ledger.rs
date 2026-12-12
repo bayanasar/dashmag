@@ -56,6 +56,7 @@ fn record(event: Event, candidates: Vec<Candidate>, chosen: Option<usize>) -> Re
         greedy: false,
         lowered: vec![],
         trials: vec![],
+        kept_off: Default::default(),
     }
 }
 
@@ -151,6 +152,7 @@ fn sample() -> Ledger {
                     greedy: true,
                     lowered: vec!["b".into()],
                     trials: vec![],
+                    kept_off: Default::default(),
                     ..record(
                         Event::Join {
                             device: device("b", 1),
@@ -282,6 +284,7 @@ fn the_end_of_a_lease_is_written_and_read_back() {
             greedy: false,
             lowered: vec![],
             trials: vec![],
+            kept_off: Default::default(),
         },
     });
     let text = ledger.to_lines();
@@ -435,6 +438,71 @@ fn a_members_report_with_no_device_is_written_and_read_back() {
         let line = 1 + two.entries.len();
         assert!(
             matches!(err, LedgerError::Later { line: l, what: w, version: 3 } if l == line && w == what),
+            "{err:?}"
+        );
+    }
+}
+
+/// What a record says parts were kept off before listing, version 4's: written as `kept_off`,
+/// a job with no reason left written with an empty list, and read back, and the schema takes it.
+/// Under a header of version 3 a record that carries any, or an `alone` removal, is refused at its
+/// line.
+#[test]
+fn parts_kept_off_before_listing_are_written_and_read_back_and_are_version_4s() {
+    let alone = Removal::Alone {
+        parts: vec!["p".into(), "q".into()],
+        device: device("a", 0),
+    };
+    let mut ledger = sample();
+    let mut kept = record(Event::Arrival { job: "j".into() }, vec![], None);
+    kept.kept_off.insert("j".into(), vec![alone.clone()]);
+    kept.kept_off.insert("k".into(), vec![]);
+    ledger.entries.push(Entry {
+        at: 13.0,
+        change: Change::End { job: "x".into() },
+        record: kept.clone(),
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.contains(
+            r#""kept_off":{"j":[{"alone":{"parts":["p","q"],"device":{"member":"a","index":0}}}],"k":[]}"#
+        ),
+        "{last}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let line: Value = serde_json::from_str(last).unwrap();
+    assert!(validator().is_valid(&line), "{last}");
+    // None written: the field is left out.
+    assert!(!sample().to_lines().contains("kept_off"));
+
+    let mut only_none = kept.clone();
+    only_none.kept_off.remove("j");
+    let mut removed = record(Event::Arrival { job: "j".into() }, vec![], None);
+    let mut c = sample().entries[0].record.candidates[0].clone();
+    c.removed = Some(alone);
+    removed.candidates = vec![c];
+    for (r, what) in [
+        (kept, "parts kept off devices before listing (`kept_off`)"),
+        (
+            only_none,
+            "parts kept off devices before listing (`kept_off`)",
+        ),
+        (removed, "a group too large for a device alone (`alone`)"),
+    ] {
+        let mut three = sample();
+        three.entries.push(Entry {
+            at: 13.0,
+            change: Change::End { job: "x".into() },
+            record: r,
+        });
+        let lines = three
+            .to_lines()
+            .replacen(r#""version":4"#, r#""version":3"#, 1);
+        let err = Ledger::from_lines(&lines).unwrap_err();
+        let line = 1 + three.entries.len();
+        assert!(
+            matches!(err, LedgerError::Later { line: l, what: w, version: 4 } if l == line && w == what),
             "{err:?}"
         );
     }
@@ -637,6 +705,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
         greedy: false,
         lowered: vec![],
         trials: vec![],
+        kept_off: Default::default(),
     };
     let added = [
         (
@@ -755,6 +824,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
         greedy: false,
         lowered: vec![],
         trials: vec![],
+        kept_off: Default::default(),
     };
     // A join whose member says its units: only they are version 3's here.
     let join = Entry {
@@ -936,6 +1006,7 @@ fn a_header_member_carrying_units_and_a_version_3_record_are_refused_under_versi
                 greedy: false,
                 lowered: vec![],
                 trials: vec![],
+                kept_off: Default::default(),
             },
         });
         let err = Ledger::from_lines(&at_2(&recorded)).unwrap_err();

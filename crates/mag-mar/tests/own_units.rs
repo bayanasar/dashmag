@@ -41,12 +41,18 @@ mod test {
     const ELEMENTS: usize = 8;
     const ITEMS: usize = 4;
 
-    /// Each candidate in `record` removed for a unit its member does not carry: the part, and
-    /// the device's member.
+    /// Each part in `record` removed from a candidate, or kept off a device before listing, for
+    /// a unit the device's member does not carry: the part, and the device's member.
     fn removals(record: &serde_json::Value, found: &mut Vec<(String, String)>) {
         match record {
             serde_json::Value::Object(map) => {
-                if let Some(unit) = map.get("removed").and_then(|r| r.get("unit")) {
+                let removed = map.get("removed").into_iter();
+                let kept_off = (map.get("kept_off").and_then(|k| k.as_object()))
+                    .into_iter()
+                    .flat_map(|jobs| jobs.values())
+                    .filter_map(|reasons| reasons.as_array())
+                    .flatten();
+                for unit in removed.chain(kept_off).filter_map(|r| r.get("unit")) {
                     found.push((
                         unit["part"].as_str().unwrap().into(),
                         unit["device"]["member"].as_str().unwrap().into(),
@@ -134,8 +140,8 @@ mod test {
         let at = line.rsplit("answers at ").next().unwrap().to_string();
         workstation.says("serves the door");
 
-        // Submitted while only `mag-mar`'s own binary is in the pool: it waits, the place for
-        // `square` on the workstation's device removed for a unit its member does not carry.
+        // Submitted while only `mag-mar`'s own binary is in the pool: it waits, `square` kept off
+        // the workstation's device for a unit its member does not carry.
         let (code, said, answer) = submit_squares(&files, &start);
         assert_eq!(code, Some(3), "{said}");
         assert!(said.contains("`squares` waits"), "{said}");

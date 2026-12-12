@@ -542,8 +542,9 @@ fn pool_of(mibs: &[u64]) -> Pool {
 }
 
 /// The pool once a device of `kind` but of `mib` MiB joins at `at`, of a member `name` trusted no
-/// further than the kind asks. The loop places part by part, past `EXHAUSTIVE`.
-fn joined(pool: &Pool, kind: &DeviceKind, name: &str, mib: u64, at: f64) -> Pool {
+/// further than the kind asks, the join's run placing part by part past `EXHAUSTIVE` or not as
+/// `greedy` says.
+fn joined_as(pool: &Pool, kind: &DeviceKind, name: &str, mib: u64, at: f64, greedy: bool) -> Pool {
     let joining = mag_by::Offer {
         device: device(name, 0),
         backend: kind.backend.expect("the kinds here name a backend"),
@@ -554,12 +555,17 @@ fn joined(pool: &Pool, kind: &DeviceKind, name: &str, mib: u64, at: f64) -> Pool
     };
     let mut pool = pool.clone();
     let trust = kind.trust.unwrap_or(Outside);
-    let greedy = pool
+    let was = pool
         .join(Some(member(name, trust)), joining, at)
         .unwrap()
         .greedy;
-    assert!(greedy);
+    assert_eq!(was, greedy);
     pool
+}
+
+/// [`joined_as`], the join's run placing part by part, past `EXHAUSTIVE`.
+fn joined(pool: &Pool, kind: &DeviceKind, name: &str, mib: u64, at: f64) -> Pool {
+    joined_as(pool, kind, name, mib, at, true)
 }
 
 /// How many parts of `jobs` are on member `name`'s devices.
@@ -572,12 +578,25 @@ fn parts_on(pool: &Pool, jobs: &[&str], name: &str) -> usize {
 
 #[test]
 fn past_the_bound_the_kind_asked_for_places_the_job_part_by_part_wherever_its_id_sorts() {
-    // An MLP of seven parts of 16 MiB, its layers pinned to CUDA, ROCm and MLX, on a CUDA and a
-    // ROCm device of 1 GiB that offer no costs: no device is MLX, and it waits. With one device
-    // more the loop has 3^7 placements, past `EXHAUSTIVE`, so it places part by part, each where
-    // it adds least to the busiest device's time, and of equal times, every cost being the same
-    // estimate, on the first device in order. A device of `layer3`'s 16 MiB is given another
-    // part first, and has no room left for `layer3`.
+    // An MLP of nine parts of 16 MiB, three of its layers pinned to CUDA, ROCm and MLX, on a CUDA
+    // and a ROCm device of 1 GiB that offer no costs: no device is MLX, and it waits. With an MLX
+    // device more, each of its six parts not pinned may go on any of the three, and each pinned
+    // layer on one: 3^6 = 729 placements, past `EXHAUSTIVE`. So the loop places part by part,
+    // each where it adds least to the busiest device's time, and of equal times, every cost
+    // being the same estimate, on the first device in order. Worked by hand, the MLX device `X`
+    // first, between and last in order, b and d the pool's:
+    //
+    //   X, b, d: split on X, layer1 on b, relu1 on d, layer2 on d, relu2 on X (X and b tie at
+    //            two parts, X first): X holds 32 MiB before layer3.
+    //   b, X, d: split and layer1 on b, relu1 on X (X and d tie), layer2 on d, relu2 on X (X and
+    //            d tie again): X holds 32 MiB before layer3.
+    //   b, d, X: split and layer1 on b, relu1 and layer2 on d, relu2 on X, the one at no part:
+    //            X holds 16 MiB before layer3.
+    //
+    // Each of 16 and 32 MiB fails where `X` falls first, so the kind asked for, tried at
+    // layer3's 16 MiB and then doubled, is 64 MiB, the first memory that places it wherever `X`
+    // falls. The six parts' count of 3^6 needs each eligible on the three devices: had the loop
+    // counted only the four of the original MLP, 3^4 = 81, it would list them.
     let mut pool = Pool::new(
         vec![member("b", Owner), member("d", Owner)],
         vec![
@@ -595,6 +614,8 @@ fn past_the_bound_the_kind_asked_for_places_the_job_part_by_part_wherever_its_id
             part_of("layer2", 16, Some(Backend::Rocm)),
             part_of("relu2", 16, None),
             part_of("layer3", 16, Some(Backend::Mlx)),
+            part_of("relu3", 16, None),
+            part_of("scale", 16, None),
             part_of("sum", 16, None),
         ],
     );
@@ -616,7 +637,7 @@ fn past_the_bound_the_kind_asked_for_places_the_job_part_by_part_wherever_its_id
         assert!(placed(name, 64), "{name}");
     }
     // Half that places it last in order, where the trial's device was put before; first, it is
-    // given `split` and then `relu2`, and places nothing.
+    // given `split` and then `relu2`, and places nothing. A quarter places it nowhere.
     assert!(placed("e", 32) && !placed("a", 32));
     assert!(!placed("a", 16) && !placed("e", 16));
 }
@@ -624,13 +645,16 @@ fn past_the_bound_the_kind_asked_for_places_the_job_part_by_part_wherever_its_id
 #[test]
 fn a_device_last_in_order_can_be_given_more_than_one_first_so_every_place_is_tried() {
     // A part of 16 MiB pinned to CUDA, one of 16 MiB, two of 32 MiB, then one of 16 MiB pinned
-    // to MLX, on CUDA devices of 16, 32 and 16 MiB that offer no costs; past `EXHAUSTIVE` once a
-    // device joins. The parts of 32 MiB fit only on the pool's device of 32 MiB and the one that
-    // joins. First in order, a device of 64 MiB is given the second part and one of 32 MiB, and
-    // has room for the part on MLX. Last, it is given both parts of 32 MiB, the pool's device of
-    // 32 MiB taking the second part first, and has none. So the kind grows past 64 MiB, to the
-    // memory of every waiting part, 112 MiB, not to 128. The whole job's kind is no help: its
-    // first pin, CUDA, is its backend.
+    // to MLX, on CUDA devices of 16, 32 and 16 MiB that offer no costs. A device that joins of
+    // at least 32 MiB is listed for the parts of 32 MiB beside the pool's device of 32 MiB, and
+    // for nothing else of 32 MiB: 3 × 4 × 2 × 2 × 1 = 48 placements, within `EXHAUSTIVE`, so
+    // every place is tried wherever the device falls in order. The two parts of 32 MiB do not
+    // fit together on the pool's device of 32 MiB, so one goes on the device that joins, with
+    // the part on MLX: 48 MiB. The kind, tried at the part on MLX's 16 MiB and doubled, places
+    // nothing at 32 and is asked for at 64, wherever it falls. (Before loop 10 every device was
+    // counted for every part, 4^5 placements, past the bound, and placed part by part, a device
+    // last in order given both parts of 32 MiB: the kind grew to 112 MiB.) The whole job's kind
+    // is no help: its first pin, CUDA, is its backend.
     let mut pool = pool_of(&[16, 32, 16]);
     let j = chain_of(
         "j",
@@ -651,18 +675,75 @@ fn a_device_last_in_order_can_be_given_more_than_one_first_so_every_place_is_tri
         wanted,
         DeviceKind {
             backend: Some(Backend::Mlx),
-            memory_bytes: Some(112 * MIB),
+            memory_bytes: Some(64 * MIB),
             ..kind(0, true)
         }
     );
-    let placed = |name: &str, mib: u64| !waits(&joined(&pool, &wanted, name, mib, 2.0), "j");
+    let placed =
+        |name: &str, mib: u64| !waits(&joined_as(&pool, &wanted, name, mib, 2.0, false), "j");
     for name in ["a", "c", "e", "g"] {
-        assert!(placed(name, 112), "{name}");
-        assert_eq!(placed(name, 64), name <= "c", "{name}");
+        assert!(placed(name, 64) && placed(name, 48), "{name}");
+        assert!(!placed(name, 32), "{name}");
     }
 
-    // A job waiting for a device that has left, which the loop places nowhere, still counts
-    // in the most a kind grows to: every waiting part's memory, now 128 MiB.
+    // Its scores, a device of 64 MiB joining last at 1 s: `j` has waited 1 s and counts
+    // 1 + 1/60. Every cost is the same estimate, so an arrangement runs at a rate inverse to the
+    // most parts on one device. Alone on the pool with the device, `j` has 48 placements, so its
+    // best alone is found exhaustively: five parts on four devices, two at most on one (`s1` on
+    // `b`, `s2` on `f`, `l1` on `d`, `l2` and the part on MLX on `g`). The chosen candidate runs
+    // at that best, 1 + 1/60 = 1.0167. `s1` on `b`, `l1` on `d` and the rest on `g`, three parts
+    // there, runs at two thirds of it: 0.6778. Before loop 10, `j` alone counted 4^5 = 1024
+    // placements, past `EXHAUSTIVE`, its best alone was placed part by part, three on the device
+    // that joins, and that candidate scored 1.0167: the score falls by the ratio of the two
+    // bests, 1.5, only where the best alone turns exhaustive.
+    let mut after = pool.clone();
+    let joining = mag_by::Offer {
+        device: device("g", 0),
+        backend: Backend::Mlx,
+        memory_bytes: 64 * MIB,
+        tolerances: wanted.tolerances.clone(),
+        dtypes: wanted.dtypes.clone(),
+        costs: vec![],
+    };
+    let r = after
+        .join(Some(member("g", Owner)), joining, 1.0)
+        .unwrap()
+        .clone();
+    let counts = 1.0 + 1.0 / 60.0;
+    let best = r.candidates[r.chosen.unwrap()].score.unwrap();
+    assert!((best - counts).abs() < 1e-9, "{best}");
+    let three = ["b", "g", "d", "g", "g"].map(|m| Place::On(device(m, 0)));
+    let three = (r.candidates.iter())
+        .find(|c| c.arrangements[0].places == three)
+        .and_then(|c| c.score)
+        .unwrap();
+    assert!((three - counts * 2.0 / 3.0).abs() < 1e-9, "{three}");
+    assert_eq!(format!("{best:.4} {three:.4}"), "1.0167 0.6778");
+}
+
+#[test]
+fn a_job_waiting_for_a_device_that_has_left_still_counts_in_the_most_a_kind_grows_to() {
+    // A part of 8 MiB pinned to CUDA, one of 32 MiB and one of 16 MiB pinned to MLX, on a CUDA
+    // device of 8 MiB: the first fills it, and the two others go on a device that joins, 48 MiB.
+    // The kind for the part on MLX, tried at its 16 MiB and doubled, places nothing at 32, and
+    // grows next to the memory of every waiting part, 56 MiB, short of 64. The whole job's kind
+    // is no help: its first pin, CUDA, is its backend.
+    let mut pool = pool_of(&[8]);
+    let j = chain_of(
+        "j",
+        1,
+        vec![
+            part_of("s", 8, Some(Backend::Cuda)),
+            part_of("l", 32, None),
+            part_of("on-mlx", 16, Some(Backend::Mlx)),
+        ],
+    );
+    pool.submit(j, Stamp::default(), 0.0).unwrap();
+    assert!(waits(&pool, "j"));
+    assert_eq!(pool.wants(1.0).unwrap().memory_bytes, Some(56 * MIB));
+
+    // A job waiting for a device that has left, which the loop places nowhere, still counts in
+    // the most: 72 MiB, so the kind doubles to 64.
     let gone = Stamp {
         devices: Some(vec![device("gone", 0)]),
         ..Stamp::default()
@@ -670,14 +751,16 @@ fn a_device_last_in_order_can_be_given_more_than_one_first_so_every_place_is_tri
     let stuck = chain_of("stuck", 1, vec![part_of("p", 16, None)]);
     pool.submit(stuck, gone, 1.0).unwrap();
     let wanted = pool.wants(1.0).unwrap();
-    assert_eq!(wanted.memory_bytes, Some(128 * MIB));
-    assert!(!waits(&joined(&pool, &wanted, "g", 128, 2.0), "j"));
+    assert_eq!(wanted.memory_bytes, Some(64 * MIB));
+    assert!(!waits(&joined_as(&pool, &wanted, "g", 64, 2.0, false), "j"));
 }
 
 #[test]
 fn a_kinds_gain_is_the_least_of_those_wherever_its_device_falls() {
     // `j`, four parts of 32 MiB and one pinned to MLX, and `k`, of priority 2, one part of 32 MiB
-    // pinned to MLX, wait on devices of 96, 32 and 80 MiB that offer no costs; past `EXHAUSTIVE`.
+    // pinned to MLX, wait on devices of 96, 32 and 80 MiB that offer no costs. With a device of
+    // the whole's kind, every device holds each part of 32 MiB: (4^4 + 1) × (1 + 1) = 514
+    // candidates, past `EXHAUSTIVE`.
     // At 100 s their waits make them count 2.67 and 4.67. A device of 32 MiB runs `k` alone, at
     // its best rate: a gain of 4.67. One of 160 MiB, `j`'s whole, places both jobs, and gains
     // according to where it falls. Last in order it is given `j`'s part on MLX and `k`'s, `j`
@@ -718,8 +801,10 @@ fn a_kinds_gain_is_the_least_of_those_wherever_its_device_falls() {
         assert!(!waits(&after, "j") && !waits(&after, "k"), "{name}");
         assert_eq!(parts_on(&after, &["j", "k"], name), given, "{name}");
     }
+    // The device of 32 MiB computes in no dtype `j`'s edges carry, so `j` has no placement and
+    // only `k` is listed: 1 + 1 for `j`, waiting, times 1 + 1 for `k`, within the bound.
     for name in ["a", "g"] {
-        let after = joined(&pool, &small, name, 32, 100.0);
+        let after = joined_as(&pool, &small, name, 32, 100.0, false);
         assert!(waits(&after, "j") && !waits(&after, "k"), "{name}");
     }
 }
