@@ -33,7 +33,14 @@ fn a_graph_of_version_1_reads_as_the_same_graph() {
     now.parts[0].mark = Mark::Replicable;
     now.parts[0].note = Some("one copy per device that can take it".into());
     assert_eq!(g, now);
-    assert_eq!(g.to_json(), now.to_json());
+    // Written in version 2's words, it is the example's file with that part as version 1 had it.
+    let written = GRAPH_2
+        .replacen("\"mark\": \"atomic\"", "\"mark\": \"replicable\"", 1)
+        .replace(
+            "feeds b0, so copies of it could not share the frames: one device",
+            "one copy per device that can take it",
+        );
+    assert_eq!(g.to_json(), written);
     assert_eq!(
         g.inputs.iter().map(|i| i.keep).collect::<Vec<_>>(),
         [Owner, Outside]

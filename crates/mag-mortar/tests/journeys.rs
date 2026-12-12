@@ -997,6 +997,12 @@ fn a_leave_of_a_device_a_replicable_part_that_cannot_share_is_not_on_leaves_its_
         .unwrap()
         .clone();
     assert_eq!(pool.arrangement("j").unwrap().places, placed, "{r:#?}");
+    // Not taken off and placed again on the same devices: the leave's run weighs no arrangement
+    // of `j`.
+    assert!(
+        (r.candidates.iter()).all(|c| c.arrangements.iter().all(|a| a.job != "j")),
+        "{r:#?}"
+    );
 }
 
 /// The kept ledger's second record, with `label`'s priority p: `label` runs alone on `house`, 10
