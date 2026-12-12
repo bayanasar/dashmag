@@ -2959,17 +2959,27 @@ fn a_coordinator_ticks_while_a_job_waits_and_not_once_none_does() {
         read_ledger(&pool)
             .0
             .entries
-            .iter()
+            .into_iter()
             .filter(|e| e.change == Change::Tick)
-            .count()
+            .collect::<Vec<_>>()
     };
-    let begun = Instant::now();
-    let limit = begun + Duration::from_secs_f64(mag_mar::coordinator::TICK_SECONDS + 3.0);
-    while ticks() == 0 {
+    let limit = Instant::now() + Duration::from_secs_f64(mag_mar::coordinator::TICK_SECONDS + 3.0);
+    while ticks().is_empty() {
         assert!(Instant::now() < limit, "no tick within its seconds");
         thread::sleep(Duration::from_millis(100));
     }
-    assert!(begun.elapsed().as_secs_f64() > mag_mar::coordinator::TICK_SECONDS - 1.0);
+    // Its seconds after the submission, by the ledger's own times.
+    let (read, _) = read_ledger(&pool);
+    let submitted = (read.entries.iter())
+        .find(|e| matches!(e.change, Change::Submit { .. }))
+        .unwrap()
+        .at;
+    let ticked = ticks()[0].at - submitted;
+    assert!(
+        (mag_mar::coordinator::TICK_SECONDS - 0.5..mag_mar::coordinator::TICK_SECONDS + 3.0)
+            .contains(&ticked),
+        "{ticked}"
+    );
     // Ended, nothing waits: no tick follows over more than its seconds.
     assert_eq!(door(&start, &["end", "waits"]).code, Some(0));
     let after = ticks();

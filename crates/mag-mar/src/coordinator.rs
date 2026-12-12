@@ -756,40 +756,49 @@ impl LedgerFile {
 /// that holds no member, gets no tick.
 pub const TICK_SECONDS: f64 = 10.0;
 
-/// When the loop last ran, from the ledger's entries: what [`TICK_SECONDS`] counts from.
+/// When the loop last ran, from the ledger's entries: what [`TICK_SECONDS`] counts from. Kept as
+/// an [`Instant`], so that the wall clock set back or forward moves no tick.
 struct Timer {
-    /// The time of the last entry whose change ran the loop, or when the coordinator began.
-    ran_at: f64,
+    /// When the last entry whose change ran the loop was looked at, or what that comes to for the
+    /// ledger it began with.
+    ran: Instant,
     /// How many of the ledger's entries it has looked at.
     seen: usize,
 }
 
 impl Timer {
-    /// Counting from `at`, the ledger's entries so far looked at.
-    fn new(pool: &Pool, at: f64) -> Timer {
+    /// For a coordinator beginning at `at` on the wall clock, `now`: counting from the last entry
+    /// of the ledger it took up that ran the loop, as far back as [`TICK_SECONDS`], or from `now`
+    /// if there is none.
+    fn new(pool: &Pool, at: f64, now: Instant) -> Timer {
+        let entries = &pool.ledger().entries;
+        let ago = (entries.iter().rev())
+            .find(|e| runs_loop(&e.change))
+            .map_or(0.0, |e| (at - e.at).clamp(0.0, TICK_SECONDS));
         Timer {
-            ran_at: at,
-            seen: pool.ledger().entries.len(),
+            ran: now.checked_sub(Duration::from_secs_f64(ago)).unwrap_or(now),
+            seen: entries.len(),
         }
     }
 
-    /// Takes in the entries written since it last looked: one whose change runs the loop starts
-    /// the count again at its time.
-    fn look(&mut self, pool: &Pool) {
+    /// Takes in the entries written since it last looked, at `now`: one whose change runs the
+    /// loop starts the count again.
+    fn look(&mut self, pool: &Pool, now: Instant) {
         let entries = &pool.ledger().entries;
-        for e in &entries[self.seen.min(entries.len())..] {
-            if runs_loop(&e.change) {
-                self.ran_at = e.at;
-            }
+        if entries[self.seen.min(entries.len())..]
+            .iter()
+            .any(|e| runs_loop(&e.change))
+        {
+            self.ran = now;
         }
         self.seen = entries.len();
     }
 
     /// When the next tick is due: [`TICK_SECONDS`] after the loop last ran, while a job waits
     /// and the pool holds a member. None otherwise.
-    fn due(&self, pool: &Pool) -> Option<f64> {
+    fn due(&self, pool: &Pool) -> Option<Instant> {
         pool.waits_with_members()
-            .then_some(self.ran_at + TICK_SECONDS)
+            .then(|| self.ran + Duration::from_secs_f64(TICK_SECONDS))
     }
 }
 
@@ -3295,13 +3304,16 @@ pub(crate) fn run(
     // keeps up with them, and answers the door between them, only so. One that ends a trial by
     // going back moves its job ([`Keeper::moved`]): its members are told at once.
     let mut quiet = false;
-    let mut timer = Timer::new(&keeper.pool, now());
+    let mut timer = Timer::new(&keeper.pool, now(), Instant::now());
     loop {
         // A tick, once the loop has not run for its seconds while a job waits: checked on every
         // pass, so that steps and results arriving without pause do not hold it off. Written and
         // synced, as a report is, before any member is told what it placed.
-        timer.look(&keeper.pool);
-        if timer.due(&keeper.pool).is_some_and(|due| due <= now()) {
+        timer.look(&keeper.pool, Instant::now());
+        if timer
+            .due(&keeper.pool)
+            .is_some_and(|due| due <= Instant::now())
+        {
             let placed = |pool: &Pool| -> Vec<String> {
                 (pool.describe().jobs.iter())
                     .filter(|held| !held.arrangement.places.contains(&Place::Waiting))
@@ -3328,7 +3340,7 @@ pub(crate) fn run(
                     ),
                 );
             }
-            timer.look(&keeper.pool);
+            timer.look(&keeper.pool, Instant::now());
             quiet = false;
         }
         if !quiet {
@@ -3350,9 +3362,7 @@ pub(crate) fn run(
         quiet = false;
         // The next event, or the first deadline: of a device being given back, or of a member's
         // grace.
-        let ticks = timer.due(&keeper.pool).map(|due| {
-            Instant::now() + Duration::from_secs_f64((due - now()).clamp(0.0, TICK_SECONDS))
-        });
+        let ticks = timer.due(&keeper.pool);
         let first = giving
             .iter()
             .filter_map(|g| g.by)
@@ -4716,7 +4726,10 @@ mod tests {
     fn a_tick_is_due_its_seconds_after_the_loop_last_ran_while_a_job_waits() {
         let laptop = member("laptop", Trust::Site, 5.0);
         let mut pool = Pool::new(vec![laptop.clone()], vec![runs_tally("laptop")]);
-        let mut timer = Timer::new(&pool, 0.0);
+        // The ledger's times, counted on an `Instant` from `base` at 0.0.
+        let base = Instant::now();
+        let at = |t: f64| base + Duration::from_secs_f64(t);
+        let mut timer = Timer::new(&pool, 0.0, base);
         let submit = |graph: Graph| Change::Submit {
             graph,
             stamp: Default::default(),
@@ -4725,7 +4738,7 @@ mod tests {
         // `tally` runs on the laptop's one device; no job waits, so no tick is due.
         pool.apply(submit(graph(Trust::Site, None, None)), 100.0)
             .unwrap();
-        timer.look(&pool);
+        timer.look(&pool, at(100.0));
         assert_eq!(timer.due(&pool), None);
         // `big` needs more memory than any device has: it waits, and a tick is due 10 s after
         // its submission ran the loop.
@@ -4733,8 +4746,8 @@ mod tests {
         big.job.name = "big".into();
         big.parts[0].memory_bytes = 2 << 30;
         pool.apply(submit(big), 101.0).unwrap();
-        timer.look(&pool);
-        assert_eq!(timer.due(&pool), Some(101.0 + TICK_SECONDS));
+        timer.look(&pool, at(101.0));
+        assert_eq!(timer.due(&pool), Some(at(101.0 + TICK_SECONDS)));
         // A step runs no loop: the count stands.
         let step = Change::Step {
             job: "tally".into(),
@@ -4745,30 +4758,39 @@ mod tests {
             seconds: 0.5,
         };
         pool.apply(step, 105.0).unwrap();
-        timer.look(&pool);
+        timer.look(&pool, at(105.0));
         assert_eq!(pool.ledger().entries.len(), 3);
-        assert_eq!(timer.due(&pool), Some(101.0 + TICK_SECONDS));
+        assert_eq!(timer.due(&pool), Some(at(101.0 + TICK_SECONDS)));
         // A report runs it: the count starts again.
         pool.apply(Change::Report { member: laptop }, 107.0)
             .unwrap();
-        timer.look(&pool);
-        assert_eq!(timer.due(&pool), Some(107.0 + TICK_SECONDS));
+        timer.look(&pool, at(107.0));
+        assert_eq!(timer.due(&pool), Some(at(107.0 + TICK_SECONDS)));
         // And a tick does.
         pool.apply(Change::Tick, 117.0).unwrap();
-        timer.look(&pool);
-        assert_eq!(timer.due(&pool), Some(117.0 + TICK_SECONDS));
+        timer.look(&pool, at(117.0));
+        assert_eq!(timer.due(&pool), Some(at(117.0 + TICK_SECONDS)));
         // `big` ended: nothing waits, nothing is due.
         pool.apply(Change::End { job: "big".into() }, 120.0)
             .unwrap();
-        timer.look(&pool);
+        timer.look(&pool, at(120.0));
         assert_eq!(timer.due(&pool), None);
         // A pool that holds no member gets no tick, though a job waits.
         let mut alone = Pool::new(vec![], vec![]);
         alone
             .apply(submit(graph(Trust::Site, None, None)), 0.0)
             .unwrap();
-        let timer = Timer::new(&alone, 0.0);
+        let timer = Timer::new(&alone, 0.0, base);
         assert_eq!(timer.due(&alone), None);
+        // A coordinator started again 4 s after the ledger's last run of the loop, `big` waiting:
+        // the tick is due 6 s after it starts, and at once if it starts more than 10 s after.
+        let mut again = Pool::new(vec![member("laptop", Trust::Site, 5.0)], vec![]);
+        again
+            .apply(submit(graph(Trust::Site, None, None)), 100.0)
+            .unwrap();
+        let due = |at: f64| Timer::new(&again, at, base + Duration::from_secs(20)).due(&again);
+        assert_eq!(due(104.0), Some(base + Duration::from_secs(26)));
+        assert_eq!(due(130.0), Some(base + Duration::from_secs(20)));
     }
 
     #[test]

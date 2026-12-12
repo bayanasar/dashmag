@@ -905,7 +905,9 @@ On `main`, and re-runnable by anyone who checks it out.
   off, and a run that weighs no move of a running job. `mag-mar`'s `TICK_SECONDS`, 10 s
   (proposed), counts from the last change that ran the loop, a tick among them; a step, a result,
   a member's drop or what it runs, and the end of a lease run none, so a job stepping without pause
-  does not hold a tick off, the count checked on every pass of the coordinator's loop. A tick is
+  does not hold a tick off, the count checked on every pass of the coordinator's loop. It counts
+  on the monotonic clock, so the wall clock set back moves no tick, and a coordinator started again
+  counts from its ledger's last run of the loop, at most `TICK_SECONDS` back. A tick is
   due only while a job waits and the pool holds a member, and is written and synced, as a report
   is, before any member is told what it placed. A ledger of version 3 is written again whole as
   version 4 as a coordinator takes it up, its old lines kept beside it, as one of version 2 was.
@@ -914,8 +916,9 @@ On `main`, and re-runnable by anyone who checks it out.
   running job, and replaying the same, and `sweep` waiting at a tick 5 s after its submission and
   placed at the next, 10 s, its aging having made up 0.111 at 7.5 s; `probe.rs`, a tick past twice
   a trial's seconds ending it; `mag-mar`, the timer's count (from the submission, not a step, again
-  from a report and a tick, none with nothing waiting or no member), a coordinator writing a tick
-  within its seconds while a job waits and none once it ended, and a ledger of version 3 taken up
+  from a report and a tick, none with nothing waiting or no member, and on a start, from the
+  ledger's last run), a coordinator writing a tick its seconds after the submission by the ledger's
+  times while a job waits and none once it ended, and a ledger of version 3 taken up
   as version 4. Of 8 mutants planted by hand (a tick not advancing the time, running no loop, due
   with no member, due with nothing waiting, a step restarting the count, a tick not restarting it,
   the coordinator never ticking, and a tick read under version 3) all 8 were caught.
