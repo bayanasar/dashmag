@@ -56,14 +56,24 @@ something to start on each.
 
 ## Reading the plan
 
-    decode  copies on server/1, workstation/1
+    decode  on server/1
     b0      on laptop/0, with chain model
     b1      on laptop/0, with chain model
     head    on workstation/0
     count   on server/1
 
+- The plan's first line says the job was placed greedily. Five devices and four groups (`decode`,
+  the model's chain, `head` and `count`, each on one device) would make 5^4 + 1 = 626
+  candidates, more than the 500 the loop lists one by one, so each group goes on the device that
+  adds least to the busiest device's time. That is a loss: the plan lists no other candidate and
+  has no "Kept off a device, and why", so it no longer shows how many candidates were removed, nor
+  which device each part's tolerance or pin kept it off. Before loop 9 it listed 126, with `decode`
+  in copies on both CPUs. Counting a group's devices as only those its parts may go on, which
+  would list 2 × 3 × 1 × 2 + 1 = 13 here, is planned on its own.
 - `decode` and `count` ask for the reference's bits (`exact`). Only the CPUs are offered as
-  `exact` here, so they run there, one copy of `decode` on each.
+  `exact` here, so they run there. `decode` is marked atomic: it feeds the model's first block, so
+  copies of it could not share the frames, and the loop would place it on one device whatever its
+  mark.
 - `head` is pinned to CUDA, so it runs on the workstation's card.
 - The model's two blocks stay together, on the laptop. That is a tie, not a judgement: no cost
   is written, so every cost is the same guess, the laptop and the server score the same, and the
@@ -171,10 +181,10 @@ a member.
     coordinator. You poll it and decide; the pool never calls you.
   - `submit` says `` `label-frames` is placed `` and exits 0, once the job is in the ledger. It
     prints the loop's record, every candidate with why any was removed, which is long, and the
-    job's arrangement: the parts where [`plan.txt`](plan.txt) puts them, `decode` in copies on
-    `server/1` and `workstation/1`, the model's blocks on `laptop/0`, `head` on `workstation/0`
-    and `count` on `server/1`. A job that waits exits 3. With `--stamp stamp.json` after the
-    graph, the stamp file holds your stamp, such as `{"by": "you", "priority_ceiling": 1}`.
+    job's arrangement: the parts where [`plan.txt`](plan.txt) puts them, `decode` and `count` on
+    `server/1`, the model's blocks on `laptop/0` and `head` on `workstation/0`. A job that waits
+    exits 3. With `--stamp stamp.json` after the graph, the stamp file holds your stamp, such as
+    `{"by": "you", "priority_ceiling": 1}`.
   - `status` then says `1 jobs`, and shows `label-frames` with that arrangement, at priority 2,
     having waited 0 s.
   - `end label-frames` ends it, in the ledger before it answers, and `status` shows no job again.
@@ -203,12 +213,13 @@ a member.
     deadline to give a device back`. A kind no device is, such as
     `'{"backend":"cuda","memory_bytes":68719476736}'`, is refused as `no device in the pool is
     of the kind asked for`. Nothing refused is written.
-  - With `label-frames` then submitted and placed (`decode` in copies on `server/1` and
-    `workstation/1`, the blocks on `server/0`, `head` on `workstation/0`, `count` on
-    `server/1`), `take-back '{"backend":"flex"}' 60` asks for a CPU. Of the two, the
+  - With `label-frames` then submitted and placed (in this run, under loop 8, `decode` in copies
+    on `server/1` and `workstation/1`, the blocks on `server/0`, `head` on `workstation/0`,
+    `count` on `server/1`), `take-back '{"backend":"flex"}' 60` asks for a CPU. Of the two, the
     coordinator's comes last, so the pool gives up `server/1`, and the loop places the job
     again: `decode`'s one copy and `count` on `workstation/1`. `status` then says `3 members, 3
-    devices, 1 jobs`.
+    devices, 1 jobs`. Since loop 9 `decode` is placed on one CPU, not in copies; after the
+    take-back it goes on `workstation/1` all the same, the one CPU left that is `exact`.
 
   The door answers once the member says it gave the device back, or at the deadline, when the
   device is yours whatever the member says. Taking a machine back by name is not the door's:

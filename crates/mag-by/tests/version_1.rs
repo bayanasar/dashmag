@@ -3,8 +3,8 @@
 
 use mag_by::Trust::{Outside, Owner};
 use mag_by::{
-    Change, Description, Format, Graph, Ledger, LedgerError, PoolFileError, ReadError, Removal,
-    Stamp,
+    Change, Description, Format, Graph, Ledger, LedgerError, Mark, PoolFileError, ReadError,
+    Removal, Stamp,
 };
 use serde_json::Value;
 
@@ -21,12 +21,19 @@ fn edited(text: &str, change: impl FnOnce(&mut Value)) -> String {
 }
 
 /// The example graph as version 1 wrote it is the example as version 2 writes it: the frames and
-/// the head's weights kept at owner, the rest at outside, and the count released to outside.
+/// the head's weights kept at owner, the rest at outside, and the count released to outside. One
+/// part differs: since loop 9 the example marks `decode` atomic, since it feeds `b0` and copies of
+/// it could not share the frames, and the loop places it on one device whatever its mark; version 1
+/// marked it replicable, and its file stays as it was written.
 #[test]
 fn a_graph_of_version_1_reads_as_the_same_graph() {
     let g = Graph::from_json(GRAPH_1).unwrap();
-    assert_eq!(g, Graph::from_json(GRAPH_2).unwrap());
-    assert_eq!(g.to_json(), GRAPH_2);
+    let mut now = Graph::from_json(GRAPH_2).unwrap();
+    assert_eq!(now.parts[0].mark, Mark::Atomic);
+    now.parts[0].mark = Mark::Replicable;
+    now.parts[0].note = Some("one copy per device that can take it".into());
+    assert_eq!(g, now);
+    assert_eq!(g.to_json(), now.to_json());
     assert_eq!(
         g.inputs.iter().map(|i| i.keep).collect::<Vec<_>>(),
         [Owner, Outside]

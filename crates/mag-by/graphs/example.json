@@ -28,12 +28,12 @@
         "name": "decode-resize",
         "version": 1
       },
-      "mark": "replicable",
+      "mark": "atomic",
       "step": "item",
       "memory_bytes": 268435456,
       "weights": [],
       "tolerance": "exact",
-      "note": "one copy per device that can take it"
+      "note": "feeds b0, so copies of it could not share the frames: one device"
     },
     {
       "name": "b0",

@@ -4,7 +4,7 @@ digraph "label-frames" {
   edge [fontname="monospace"];
   "frames" [shape=ellipse, label="frames\n1.12 GiB\nkept at owner", color=red];
   "classes" [shape=ellipse, label="classes\n4 KiB"];
-  "decode" [shape=box3d, label="decode\ndecode-resize v1\nreplicable, stops each item", color=red];
+  "decode" [shape=box, label="decode\ndecode-resize v1\natomic, stops each item", color=red];
   "head" [shape=box, label="head\nclassify v1\natomic, stops each item", color=red];
   "count" [shape=box, label="count\ncount v1\natomic, stops each item", color=red];
   subgraph "cluster model" {
