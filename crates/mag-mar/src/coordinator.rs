@@ -748,7 +748,6 @@ impl LedgerFile {
     }
 }
 
-/// Seconds since 1970, the pool's time.
 /// How long the coordinator lets the pool go without a run of the loop while a job waits, in
 /// seconds: past it, it writes a tick ([`Change::Tick`]), so that a job's aging, or a tie with
 /// waiting, is weighed with nothing else happening (proposed). Counted from the last change that
@@ -759,8 +758,8 @@ pub const TICK_SECONDS: f64 = 10.0;
 /// When the loop last ran, from the ledger's entries: what [`TICK_SECONDS`] counts from. Kept as
 /// an [`Instant`], so that the wall clock set back or forward moves no tick.
 struct Timer {
-    /// When the last entry whose change ran the loop was looked at, or what that comes to for the
-    /// ledger it began with.
+    /// When the last entry whose change ran the loop was written, as far back as
+    /// [`TICK_SECONDS`], or what that comes to for the ledger it began with.
     ran: Instant,
     /// How many of the ledger's entries it has looked at.
     seen: usize,
@@ -825,6 +824,7 @@ fn runs_loop(change: &Change) -> bool {
     }
 }
 
+/// Seconds since 1970, the pool's time.
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3330,17 +3330,20 @@ pub(crate) fn run(
                     .into_iter()
                     .filter(|job| !before.contains(job))
                     .collect();
-                say(
-                    &name,
-                    format_args!(
-                        "ran the loop on its timer: {}",
-                        if now_placed.is_empty() {
-                            "a change chosen".to_string()
-                        } else {
-                            format!("`{}` placed", now_placed.join("`, `"))
-                        }
-                    ),
-                );
+                // Else what the run chose is a spread of a running job onto a device freed and not
+                // yet weighed, which any run weighs, or a candidate that places no waiting job
+                // whole.
+                let spread = record
+                    .chosen
+                    .is_some_and(|c| record.candidates[c].moves.contains(&mag_by::Move::Spread));
+                let what = if !now_placed.is_empty() {
+                    format!("`{}` placed", now_placed.join("`, `"))
+                } else if spread {
+                    "a running job spread onto a device freed and not yet weighed".to_string()
+                } else {
+                    "a candidate chosen that places no waiting job whole".to_string()
+                };
+                say(&name, format_args!("ran the loop on its timer: {what}"));
             }
             timer.look(&keeper.pool, now(), Instant::now());
             quiet = false;

@@ -921,9 +921,10 @@ On `main`, and re-runnable by anyone who checks it out.
   its records before unchanged, with one tick added before `scan` ends, so its replay and the
   validator read one;
   `mag-mortar`'s `journeys.rs`, a tick breaking the tie with waiting at 1.0042 and moving no
-  running job, and replaying the same, and `sweep` waiting at ticks 5 s and 7.4 s after its submission
-  and placed at the next, 10 s, its aging having made up 0.111 at 7.5 s; `probe.rs`, a tick past twice
-  a trial's seconds ending it; `mag-mar`, the timer's count (from the submission, not a step, again
+  running job, and replaying the same, and `sweep` waiting at ticks 5 s and 7.4 s after its
+  submission and placed at the next, 10 s, its aging having made up 0.111 at 7.5 s; `probe.rs`, a
+  tick past twice a trial's seconds ending it; `mag-mar`, the timer's count (from the submission,
+  not a step, again
   from a report and a tick, none with nothing waiting or no member, and on a start, from the
   ledger's last run), a coordinator writing a tick its seconds after the submission by the ledger's
   times while a job waits and none once it ended, and a ledger of version 3 taken up
@@ -2118,22 +2119,27 @@ On `main`, and re-runnable by anyone who checks it out.
   record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
   the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
   and on its failure.
-  Nothing runs the loop in a quiet pool (2026-12-12, the designer's answer on the issue on copies
-  that do not share): a step or a result does not; a report, a join, a submission, a leave or an end
-  does. So "at that run" has no bound in seconds, nor has a tie with waiting, which the loop breaks
-  only by the waiting job's aging at its next run: with a running job stepping and nothing else
-  happening, a job may wait with a device idle until some unrelated change comes. Since
-  2026-12-12 the coordinator runs the loop on a timer while a job waits (Sealed): that bounds when
-  the loop next runs, `TICK_SECONDS` at most, not how long a job waits, which its aging decides.
+  What runs the loop between changes (2026-12-12, the designer's answers on the issues on copies
+  that do not share and on the timer): a step or a result does not; a report, a join, a
+  submission, a leave or an end does. With no job waiting, nothing else does. With a job waiting
+  and a member held, the coordinator's timer does, `TICK_SECONDS` after the last run at most
+  (Sealed). So a tie with waiting, which the loop breaks only by the waiting job's aging, is
+  weighed again within that interval; that bounds when the loop next runs, not how long a job
+  waits, which its aging decides.
 - What the timer costs (2026-12-12): a line in the ledger every 10 s while a job waits, 360 an
   hour; with 16 devices a tick's record, every candidate listed, is some 3 kB, about 1 MB an hour
   and 25 MB a day of a job waiting all day (reasoned, not measured). Each is written and synced
   as a report is, so each stalls the coordinator for one sync, at a moment no event was waiting,
   as long as the syncs measured on the issue on the coordinator answering nothing while a line
-  syncs; the writer proposed there would remove it for ticks as for every line. A tick weighs no
-  move of a
-  running job, so a job that would gain by moving waits for a change that weighs moves. The
-  interval, 10 s, is proposed, not measured against a pool's cost.
+  syncs; the writer proposed there would remove it for ticks as for every line. At its worst: a
+  job that no device of the pool can ever hold waits for good, and is ticked, written and synced
+  every 10 s until someone ends it, and nothing tells such a job from one that waits its turn. A
+  tick weighs no move of a running job onto another device, so a job that would gain by moving
+  waits for a change that weighs moves; a spread onto a device freed and not yet weighed it weighs,
+  as any run does. The interval, 10 s, is proposed, not measured against a pool's cost.
+- A tick may come late by up to one interval where the wall clock is set back while a sync takes
+  longer than `TICK_SECONDS`: the count goes on the monotonic clock from when its loop looks, and
+  back from then by the entry's age on the wall clock (the model review of the timer's PR).
 - What a trial's deadline costs (2026-12-11, the designer's answer on the issue on a trial ended
   by another change): a member whose first step on a part moved comes later than twice the trial's
   seconds is judged on no step there, and sent back wherever going back pays its own stop, however
