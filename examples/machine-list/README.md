@@ -180,7 +180,8 @@ a member.
     members that have held no part for the coordinator's start file's `idle_seconds`, never the
     coordinator. You poll it and decide; the pool never calls you.
   - `submit` says `` `label-frames` is placed `` and exits 0, once the job is in the ledger. It
-    prints the loop's record, every candidate with why any was removed, which is long, and the
+    prints the loop's record, here the greedy one: one candidate, nothing removed (a record the
+    loop lists one by one gives every candidate with why any was removed, which is long). Then the
     job's arrangement: the parts where [`plan.txt`](plan.txt) puts them, `decode` and `count` on
     `server/1`, the model's blocks on `laptop/0` and `head` on `workstation/0`. A job that waits
     exits 3. With `--stamp stamp.json` after the graph, the stamp file holds your stamp, such as
@@ -219,7 +220,8 @@ a member.
     coordinator's comes last, so the pool gives up `server/1`, and the loop places the job
     again: `decode`'s one copy and `count` on `workstation/1`. `status` then says `3 members, 3
     devices, 1 jobs`. Since loop 9 `decode` is placed on one CPU, not in copies; after the
-    take-back it goes on `workstation/1` all the same, the one CPU left that is `exact`.
+    take-back it would go on `workstation/1` all the same, the one CPU left that is `exact`
+    (reasoned from the tolerance, not run again under loop 9).
 
   The door answers once the member says it gave the device back, or at the deadline, when the
   device is yours whatever the member says. Taking a machine back by name is not the door's:

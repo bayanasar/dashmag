@@ -867,8 +867,9 @@ On `main`, and re-runnable by anyone who checks it out.
   It counts into `devices^g`, so a graph with several such parts reaches the bound sooner, as
   `mag_by::Mark::Replicable`'s doc says, and a tie with waiting stays waiting until the job's aging
   breaks it at the loop's next run (choice (i): the loop commits only on a higher score).
-  `mag-mortar`'s tests: six fixtures whose replicable part fed another part now have it read the
-  input (`journeys.rs` two, `levels_and_stamps.rs` one, `spreads.rs` two through `wide` and one),
+  `mag-mortar`'s tests: five fixtures whose replicable part fed another part now have it read the
+  input (`journeys.rs` two, `levels_and_stamps.rs` one, `spreads.rs` two, `wide` and
+  `two_behind_a_blocker`),
   no assertion changed; without that, `wide`'s part became a third group, its count passing the
   bound (625 candidates, greedy) and another's going from 25 to 289, the count rule seen working.
   `journeys.rs`: the old test of `j`'s copies leaving out the MLX card, `r` now reading `a`'s
@@ -888,8 +889,9 @@ On `main`, and re-runnable by anyone who checks it out.
   candidates in place of 65, `decode` on `workstation/0`, still 2.000; the list-of-machines
   recipe's turns greedy (5^4 + 1 = 626, Not sealed), `decode` on `server/1`, and the plan command
   now says when it placed greedily. `mag-by`'s test of the version-1 graph reads it as the example
-  but for `decode`'s mark and note, the version-1 files staying as written. `mag-mar`'s test of each step naming its
-  device: `again`, reading `split` and feeding `sum`, on one of the server's two devices.
+  but for `decode`'s mark and note, the version-1 files staying as written. `mag-mar`'s test of
+  each step naming its device: `again`, reading `split` and feeding `sum`, on one of the server's
+  two devices.
   The graph and ledger schemas are written again for `Mark::Replicable`'s description alone: no
   field changes, so the closed graph version 2 and ledger version 3 are unchanged.
   Of 5 mutants planted by hand (`copied` ignoring `shares_items`, `shares_items` allowing an edge
@@ -2086,8 +2088,9 @@ On `main`, and re-runnable by anyone who checks it out.
   that do not share): a step or a result does not; a report, a join, a submission, a leave or an end
   does. So "at that run" has no bound in seconds, nor has a tie with waiting, which the loop breaks
   only by the waiting job's aging at its next run: with a running job stepping and nothing else
-  happening, a job may wait with a device idle until some unrelated change comes. Whether the
-  coordinator runs the loop on a timer while a job waits is planned on its own issue.
+  happening, a job may wait with a device idle until some unrelated change comes. The owner
+  decided on 2026-12-12 that the coordinator runs the loop on a timer while a job waits, and only
+  then; it is planned on its own issue.
 - What a trial's deadline costs (2026-12-11, the designer's answer on the issue on a trial ended
   by another change): a member whose first step on a part moved comes later than twice the trial's
   seconds is judged on no step there, and sent back wherever going back pays its own stop, however
@@ -2120,7 +2123,7 @@ On `main`, and re-runnable by anyone who checks it out.
   as it is placed, make 5^4 + 1 = 626 candidates, past `EXHAUSTIVE`'s 500. The plan lists one
   candidate and no "Kept off a device, and why", most of what the recipe showed, where it listed
   126 before. Counting a group's devices as only those its parts may go on, before listing, would
-  list 13 and bring the listing back: planned first on its own issue, next after this.
+  list 13 and bring the listing back: planned on its own issue.
 - A job with copies of any part is still placed again whole by a leave of a device only a copy is
   on: a leave of any device a job is on, a copy's included, sets every part of the job waiting
   (`remove_device`; 2026-12-12, the designer's answer on the issue on copies that do not share).
