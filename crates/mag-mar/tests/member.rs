@@ -2944,6 +2944,41 @@ fn two_parts_on(pool: &Pool, job: &str, on: [&str; 2]) -> PathBuf {
     path
 }
 
+/// The coordinator's timer: with a job waiting and nothing else happening, a tick is written
+/// within its seconds, and is in the ledger file, synced, when it is read; with no job waiting,
+/// none.
+#[test]
+fn a_coordinator_ticks_while_a_job_waits_and_not_once_none_does() {
+    let pool = Pool::new("ticks");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let (_coordinating, _) = coordinator_from(Program::command(Some(&start)));
+    // Pinned to a member the pool does not hold: it waits.
+    let graph = two_parts_on(&pool, "waits", ["nobody", "nobody"]);
+    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(3));
+    let ticks = || {
+        read_ledger(&pool)
+            .0
+            .entries
+            .iter()
+            .filter(|e| e.change == Change::Tick)
+            .count()
+    };
+    let begun = Instant::now();
+    let limit = begun + Duration::from_secs_f64(mag_mar::coordinator::TICK_SECONDS + 3.0);
+    while ticks() == 0 {
+        assert!(Instant::now() < limit, "no tick within its seconds");
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(begun.elapsed().as_secs_f64() > mag_mar::coordinator::TICK_SECONDS - 1.0);
+    // Ended, nothing waits: no tick follows over more than its seconds.
+    assert_eq!(door(&start, &["end", "waits"]).code, Some(0));
+    let after = ticks();
+    thread::sleep(Duration::from_secs_f64(
+        mag_mar::coordinator::TICK_SECONDS + 1.0,
+    ));
+    assert_eq!(ticks(), after);
+}
+
 #[test]
 fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_with() {
     let pool = Pool::new("placed");

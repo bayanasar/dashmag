@@ -749,6 +749,71 @@ impl LedgerFile {
 }
 
 /// Seconds since 1970, the pool's time.
+/// How long the coordinator lets the pool go without a run of the loop while a job waits, in
+/// seconds: past it, it writes a tick ([`Change::Tick`]), so that a job's aging, or a tie with
+/// waiting, is weighed with nothing else happening (proposed). Counted from the last change that
+/// ran the loop, a tick among them; a step or a result runs none. A pool with no job waiting, or
+/// that holds no member, gets no tick.
+pub const TICK_SECONDS: f64 = 10.0;
+
+/// When the loop last ran, from the ledger's entries: what [`TICK_SECONDS`] counts from.
+struct Timer {
+    /// The time of the last entry whose change ran the loop, or when the coordinator began.
+    ran_at: f64,
+    /// How many of the ledger's entries it has looked at.
+    seen: usize,
+}
+
+impl Timer {
+    /// Counting from `at`, the ledger's entries so far looked at.
+    fn new(pool: &Pool, at: f64) -> Timer {
+        Timer {
+            ran_at: at,
+            seen: pool.ledger().entries.len(),
+        }
+    }
+
+    /// Takes in the entries written since it last looked: one whose change runs the loop starts
+    /// the count again at its time.
+    fn look(&mut self, pool: &Pool) {
+        let entries = &pool.ledger().entries;
+        for e in &entries[self.seen.min(entries.len())..] {
+            if runs_loop(&e.change) {
+                self.ran_at = e.at;
+            }
+        }
+        self.seen = entries.len();
+    }
+
+    /// When the next tick is due: [`TICK_SECONDS`] after the loop last ran, while a job waits
+    /// and the pool holds a member. None otherwise.
+    fn due(&self, pool: &Pool) -> Option<f64> {
+        pool.waits_with_members()
+            .then_some(self.ran_at + TICK_SECONDS)
+    }
+}
+
+/// Whether the pool runs the loop on `change`: on all but what ran of a job, what a member says
+/// it holds or runs, and the end of a lease.
+fn runs_loop(change: &Change) -> bool {
+    match change {
+        Change::Step { .. }
+        | Change::Result { .. }
+        | Change::Dropped { .. }
+        | Change::Differs { .. }
+        | Change::Ended { .. } => false,
+        Change::Submit { .. }
+        | Change::End { .. }
+        | Change::Join { .. }
+        | Change::Leave { .. }
+        | Change::GiveUp { .. }
+        | Change::Report { .. }
+        | Change::Tick
+        | Change::Done { .. }
+        | Change::Failed { .. } => true,
+    }
+}
+
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3230,7 +3295,42 @@ pub(crate) fn run(
     // keeps up with them, and answers the door between them, only so. One that ends a trial by
     // going back moves its job ([`Keeper::moved`]): its members are told at once.
     let mut quiet = false;
+    let mut timer = Timer::new(&keeper.pool, now());
     loop {
+        // A tick, once the loop has not run for its seconds while a job waits: checked on every
+        // pass, so that steps and results arriving without pause do not hold it off. Written and
+        // synced, as a report is, before any member is told what it placed.
+        timer.look(&keeper.pool);
+        if timer.due(&keeper.pool).is_some_and(|due| due <= now()) {
+            let placed = |pool: &Pool| -> Vec<String> {
+                (pool.describe().jobs.iter())
+                    .filter(|held| !held.arrangement.places.contains(&Place::Waiting))
+                    .map(|held| held.arrangement.job.clone())
+                    .collect()
+            };
+            let before = placed(&keeper.pool);
+            if let Ok(record) = keeper.take(Change::Tick)?
+                && record.chosen.is_some()
+            {
+                let now_placed: Vec<String> = placed(&keeper.pool)
+                    .into_iter()
+                    .filter(|job| !before.contains(job))
+                    .collect();
+                say(
+                    &name,
+                    format_args!(
+                        "ran the loop on its timer: {}",
+                        if now_placed.is_empty() {
+                            "a change chosen".to_string()
+                        } else {
+                            format!("`{}` placed", now_placed.join("`, `"))
+                        }
+                    ),
+                );
+            }
+            timer.look(&keeper.pool);
+            quiet = false;
+        }
         if !quiet {
             keeper.refresh();
             tell(
@@ -3250,10 +3350,14 @@ pub(crate) fn run(
         quiet = false;
         // The next event, or the first deadline: of a device being given back, or of a member's
         // grace.
+        let ticks = timer.due(&keeper.pool).map(|due| {
+            Instant::now() + Duration::from_secs_f64((due - now()).clamp(0.0, TICK_SECONDS))
+        });
         let first = giving
             .iter()
             .filter_map(|g| g.by)
             .chain(away.values().flatten().copied())
+            .chain(ticks)
             .min();
         // Lines noted and not synced are synced once no event waits: many results that arrive
         // together share one sync.
@@ -4604,6 +4708,67 @@ mod tests {
             })
             .collect();
         device
+    }
+
+    /// The timer's count: from the last change that ran the loop, a tick among them, never a
+    /// step; due only while a job waits and the pool holds a member.
+    #[test]
+    fn a_tick_is_due_its_seconds_after_the_loop_last_ran_while_a_job_waits() {
+        let laptop = member("laptop", Trust::Site, 5.0);
+        let mut pool = Pool::new(vec![laptop.clone()], vec![runs_tally("laptop")]);
+        let mut timer = Timer::new(&pool, 0.0);
+        let submit = |graph: Graph| Change::Submit {
+            graph,
+            stamp: Default::default(),
+            items: vec![],
+        };
+        // `tally` runs on the laptop's one device; no job waits, so no tick is due.
+        pool.apply(submit(graph(Trust::Site, None, None)), 100.0)
+            .unwrap();
+        timer.look(&pool);
+        assert_eq!(timer.due(&pool), None);
+        // `big` needs more memory than any device has: it waits, and a tick is due 10 s after
+        // its submission ran the loop.
+        let mut big = graph(Trust::Site, None, None);
+        big.job.name = "big".into();
+        big.parts[0].memory_bytes = 2 << 30;
+        pool.apply(submit(big), 101.0).unwrap();
+        timer.look(&pool);
+        assert_eq!(timer.due(&pool), Some(101.0 + TICK_SECONDS));
+        // A step runs no loop: the count stands.
+        let step = Change::Step {
+            job: "tally".into(),
+            part: "split".into(),
+            item: 0,
+            device: offer("laptop", 0).device,
+            arrangement: pool.arranged("tally").unwrap(),
+            seconds: 0.5,
+        };
+        pool.apply(step, 105.0).unwrap();
+        timer.look(&pool);
+        assert_eq!(pool.ledger().entries.len(), 3);
+        assert_eq!(timer.due(&pool), Some(101.0 + TICK_SECONDS));
+        // A report runs it: the count starts again.
+        pool.apply(Change::Report { member: laptop }, 107.0)
+            .unwrap();
+        timer.look(&pool);
+        assert_eq!(timer.due(&pool), Some(107.0 + TICK_SECONDS));
+        // And a tick does.
+        pool.apply(Change::Tick, 117.0).unwrap();
+        timer.look(&pool);
+        assert_eq!(timer.due(&pool), Some(117.0 + TICK_SECONDS));
+        // `big` ended: nothing waits, nothing is due.
+        pool.apply(Change::End { job: "big".into() }, 120.0)
+            .unwrap();
+        timer.look(&pool);
+        assert_eq!(timer.due(&pool), None);
+        // A pool that holds no member gets no tick, though a job waits.
+        let mut alone = Pool::new(vec![], vec![]);
+        alone
+            .apply(submit(graph(Trust::Site, None, None)), 0.0)
+            .unwrap();
+        let timer = Timer::new(&alone, 0.0);
+        assert_eq!(timer.due(&alone), None);
     }
 
     #[test]

@@ -953,6 +953,49 @@ fn j1_a_replicable_part_that_feeds_another_part_goes_on_one_device() {
 }
 
 #[test]
+fn a_tick_breaks_a_tie_with_waiting_as_a_report_does_and_moves_no_running_job() {
+    // The tie of `j1_a_part_that_cannot_share_goes_on_one_device…`, broken by the coordinator's
+    // timer 0.5 s later, no member reporting: 0.5 + (1 + 0.5 / 60) × 0.5 = 1.0042.
+    let (mut pool, r) = beside_other("a");
+    assert_eq!(r.chosen, None);
+    let r = pool.apply(mag_by::Change::Tick, 1.5).unwrap().clone();
+    assert_eq!(r.event, mag_by::Event::Tick);
+    let chosen = &r.candidates[r.chosen.expect("`j` placed")];
+    let want = 0.5 + (1.0 + 0.5 / 60.0) * 0.5;
+    assert!((chosen.score.unwrap() - want).abs() < 1e-9, "{chosen:#?}");
+    assert_eq!(
+        pool.arrangement("j").unwrap().places,
+        [Place::On(device("a", 0)), Place::On(device("b", 0))]
+    );
+    // `other` runs: no candidate of the tick's run moves it, nor lists it.
+    assert!(
+        (r.candidates.iter()).all(|c| c.arrangements.iter().all(|a| a.job != "other")),
+        "{r:#?}"
+    );
+    // A replay reads the ticks and makes the same records.
+    let again = Pool::replay(pool.ledger()).unwrap();
+    assert_eq!(again.describe(), pool.describe());
+}
+
+#[test]
+fn a_tick_takes_a_waiting_job_once_its_aging_has_made_up_what_it_costs_a_running_one() {
+    // `sweep` waits beside `label` at priority 3 until its aging makes up 0.111, at 7.5 s. With
+    // nothing else happening, a tick at 5 s leaves it waiting and the next, 10 s, places it: at
+    // most one interval after the time its aging says.
+    let (mut pool, r) = label_and_sweep(3);
+    assert_eq!(r.chosen, None);
+    let r = pool.apply(mag_by::Change::Tick, 5.0).unwrap().clone();
+    assert_eq!(r.chosen, None);
+    assert_eq!(pool.arrangement("sweep").unwrap().places, [Place::Waiting]);
+    let r = pool.apply(mag_by::Change::Tick, 10.0).unwrap().clone();
+    assert!(r.chosen.is_some(), "{r:#?}");
+    assert_eq!(
+        pool.arrangement("sweep").unwrap().places,
+        [Place::Copies(vec![device("house", 0), device("rented", 0)])]
+    );
+}
+
+#[test]
 fn a_leave_of_a_device_a_replicable_part_that_cannot_share_is_not_on_leaves_its_job_running() {
     // `r` reads what `p` makes, so it is placed on one device, `a`, the first of the two MLX
     // cards it is pinned to, and `p` on the CUDA card `b`. Under loop 8 `r` was placed as copies
@@ -1005,6 +1048,52 @@ fn a_leave_of_a_device_a_replicable_part_that_cannot_share_is_not_on_leaves_its_
     );
 }
 
+/// `label`, priority `p`, runs on `house`, and `sweep`, priority 1 and no end the pool knows,
+/// arrives at 0.0 (the kept ledger's second record).
+fn label_and_sweep(p: u32) -> (Pool, mag_by::Record) {
+    let mut pool = Pool::new(
+        vec![member("house", Owner), member("rented", Outside)],
+        vec![
+            offer(
+                device("house", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 0.05), ("c", 0.05)],
+            ),
+            offer(
+                device("rented", 0),
+                Backend::Cuda,
+                80,
+                &[("u", 0.01), ("c", 0.01)],
+            ),
+        ],
+    );
+    let label = job(
+        "label",
+        p,
+        vec![input("frames", Owner)],
+        vec![
+            part("detect", "u", Mark::Atomic, 4),
+            part("count", "c", Mark::Atomic, 1),
+        ],
+        vec![
+            edge("frames", Some("detect")),
+            edge("detect", Some("count")),
+            edge("count", None),
+        ],
+    );
+    pool.submit(label, Stamp::default(), 0.0).unwrap();
+    let sweep = job(
+        "sweep",
+        1,
+        vec![input("grid", Outside)],
+        vec![part("try", "u", Mark::Replicable, 2)],
+        vec![edge("grid", Some("try")), edge("try", None)],
+    );
+    let r = pool.submit(sweep, Stamp::default(), 0.0).unwrap().clone();
+    (pool, r)
+}
+
 /// The kept ledger's second record, with `label`'s priority p: `label` runs alone on `house`, 10
 /// items a second, and `sweep`, priority 1 and no end the pool knows, arrives in copies. On `house`
 /// and `rented`, `house` runs a step of each in turn, 0.15 s: `label` 6.67, and `sweep` 6.67 + 100
@@ -1013,49 +1102,7 @@ fn a_leave_of_a_device_a_replicable_part_that_cannot_share_is_not_on_leaves_its_
 /// aging makes up the 0.111, at 7.5 s: 0.889 × (1 + 7.5 / 60) = 1.0.
 #[test]
 fn j1_a_job_with_no_end_shares_a_running_job_s_device_only_where_the_score_says() {
-    let arrive = |p: u32| {
-        let mut pool = Pool::new(
-            vec![member("house", Owner), member("rented", Outside)],
-            vec![
-                offer(
-                    device("house", 0),
-                    Backend::Cuda,
-                    16,
-                    &[("u", 0.05), ("c", 0.05)],
-                ),
-                offer(
-                    device("rented", 0),
-                    Backend::Cuda,
-                    80,
-                    &[("u", 0.01), ("c", 0.01)],
-                ),
-            ],
-        );
-        let label = job(
-            "label",
-            p,
-            vec![input("frames", Owner)],
-            vec![
-                part("detect", "u", Mark::Atomic, 4),
-                part("count", "c", Mark::Atomic, 1),
-            ],
-            vec![
-                edge("frames", Some("detect")),
-                edge("detect", Some("count")),
-                edge("count", None),
-            ],
-        );
-        pool.submit(label, Stamp::default(), 0.0).unwrap();
-        let sweep = job(
-            "sweep",
-            1,
-            vec![input("grid", Outside)],
-            vec![part("try", "u", Mark::Replicable, 2)],
-            vec![edge("grid", Some("try")), edge("try", None)],
-        );
-        let r = pool.submit(sweep, Stamp::default(), 0.0).unwrap().clone();
-        (pool, r)
-    };
+    let arrive = label_and_sweep;
     let both = Place::Copies(vec![device("house", 0), device("rented", 0)]);
 
     let (pool, r) = arrive(2);

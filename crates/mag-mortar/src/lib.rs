@@ -789,6 +789,12 @@ impl Pool {
         self.ledger.entries.iter().map(|e| &e.record)
     }
 
+    /// Whether a job the pool holds waits, a part of it with no place, while the pool holds a
+    /// member: what a coordinator's timer runs the loop for.
+    pub fn waits_with_members(&self) -> bool {
+        !self.members.is_empty() && self.jobs.iter().any(Live::waiting)
+    }
+
     /// Where a job's parts are, if the pool holds it.
     pub fn arrangement(&self, job: &str) -> Option<&Arrangement> {
         self.jobs

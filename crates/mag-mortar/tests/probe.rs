@@ -304,6 +304,21 @@ fn a_trial_ends_with_its_own_step_past_its_seconds_or_any_change_past_twice_them
 }
 
 #[test]
+fn a_tick_past_twice_a_trial_s_seconds_ends_it_as_any_change_does() {
+    // As the report above: a device that tells no step, a tick past the trial's seconds ends
+    // nothing, and one past twice them, 9.9 s, ends it, in a pool where nothing else happens.
+    let mut run = tried();
+    run.t += 6.0;
+    assert!(run.apply(Change::Tick).trials.is_empty());
+    run.t += 4.0;
+    let r = run.apply(Change::Tick);
+    let t = ended(&r);
+    assert!(t.rate_measured < 1.0 / 10.0, "{t:?}");
+    assert!(t.went_back);
+    assert_eq!(run.places(), [on("a")]);
+}
+
+#[test]
 fn another_job_s_submission_between_the_seconds_and_the_deadline_ends_no_trial() {
     let mut run = tried();
     run.t += 6.0;
