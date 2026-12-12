@@ -781,15 +781,17 @@ impl Timer {
         }
     }
 
-    /// Takes in the entries written since it last looked, at `now`: one whose change runs the
-    /// loop starts the count again.
-    fn look(&mut self, pool: &Pool, now: Instant) {
+    /// Takes in the entries written since it last looked, at `now`, `at` on the wall clock: one
+    /// whose change runs the loop starts the count again from when it was written, as far back as
+    /// [`TICK_SECONDS`], so that a long sync before the coordinator looks again holds no tick off.
+    fn look(&mut self, pool: &Pool, at: f64, now: Instant) {
         let entries = &pool.ledger().entries;
-        if entries[self.seen.min(entries.len())..]
+        if let Some(e) = entries[self.seen.min(entries.len())..]
             .iter()
-            .any(|e| runs_loop(&e.change))
+            .rfind(|e| runs_loop(&e.change))
         {
-            self.ran = now;
+            let ago = (at - e.at).clamp(0.0, TICK_SECONDS);
+            self.ran = now.checked_sub(Duration::from_secs_f64(ago)).unwrap_or(now);
         }
         self.seen = entries.len();
     }
@@ -3309,7 +3311,7 @@ pub(crate) fn run(
         // A tick, once the loop has not run for its seconds while a job waits: checked on every
         // pass, so that steps and results arriving without pause do not hold it off. Written and
         // synced, as a report is, before any member is told what it placed.
-        timer.look(&keeper.pool, Instant::now());
+        timer.look(&keeper.pool, now(), Instant::now());
         if timer
             .due(&keeper.pool)
             .is_some_and(|due| due <= Instant::now())
@@ -3340,7 +3342,7 @@ pub(crate) fn run(
                     ),
                 );
             }
-            timer.look(&keeper.pool, Instant::now());
+            timer.look(&keeper.pool, now(), Instant::now());
             quiet = false;
         }
         if !quiet {
@@ -4738,7 +4740,7 @@ mod tests {
         // `tally` runs on the laptop's one device; no job waits, so no tick is due.
         pool.apply(submit(graph(Trust::Site, None, None)), 100.0)
             .unwrap();
-        timer.look(&pool, at(100.0));
+        timer.look(&pool, 100.0, at(100.0));
         assert_eq!(timer.due(&pool), None);
         // `big` needs more memory than any device has: it waits, and a tick is due 10 s after
         // its submission ran the loop.
@@ -4746,7 +4748,7 @@ mod tests {
         big.job.name = "big".into();
         big.parts[0].memory_bytes = 2 << 30;
         pool.apply(submit(big), 101.0).unwrap();
-        timer.look(&pool, at(101.0));
+        timer.look(&pool, 101.0, at(101.0));
         assert_eq!(timer.due(&pool), Some(at(101.0 + TICK_SECONDS)));
         // A step runs no loop: the count stands.
         let step = Change::Step {
@@ -4758,22 +4760,32 @@ mod tests {
             seconds: 0.5,
         };
         pool.apply(step, 105.0).unwrap();
-        timer.look(&pool, at(105.0));
+        timer.look(&pool, 105.0, at(105.0));
         assert_eq!(pool.ledger().entries.len(), 3);
         assert_eq!(timer.due(&pool), Some(at(101.0 + TICK_SECONDS)));
         // A report runs it: the count starts again.
         pool.apply(Change::Report { member: laptop }, 107.0)
             .unwrap();
-        timer.look(&pool, at(107.0));
+        timer.look(&pool, 107.0, at(107.0));
         assert_eq!(timer.due(&pool), Some(at(107.0 + TICK_SECONDS)));
+        // Looked at 12 s after the report, as after a long sync: due at once, not 10 s later; and
+        // 4 s after, 6 s from then.
+        let late = |looked: f64| {
+            let mut late = Timer::new(&pool, 0.0, base);
+            late.seen -= 1;
+            late.look(&pool, looked, at(looked));
+            late.due(&pool)
+        };
+        assert_eq!(late(119.0), Some(at(119.0)));
+        assert_eq!(late(111.0), Some(at(117.0)));
         // And a tick does.
         pool.apply(Change::Tick, 117.0).unwrap();
-        timer.look(&pool, at(117.0));
+        timer.look(&pool, 117.0, at(117.0));
         assert_eq!(timer.due(&pool), Some(at(117.0 + TICK_SECONDS)));
         // `big` ended: nothing waits, nothing is due.
         pool.apply(Change::End { job: "big".into() }, 120.0)
             .unwrap();
-        timer.look(&pool, at(120.0));
+        timer.look(&pool, 120.0, at(120.0));
         assert_eq!(timer.due(&pool), None);
         // A pool that holds no member gets no tick, though a job waits.
         let mut alone = Pool::new(vec![], vec![]);

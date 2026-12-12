@@ -907,11 +907,14 @@ On `main`, and re-runnable by anyone who checks it out.
   a member's drop or what it runs, and the end of a lease run none, so a job stepping without pause
   does not hold a tick off, the count checked on every pass of the coordinator's loop. It counts
   on the monotonic clock, so the wall clock set back moves no tick, and a coordinator started again
-  counts from its ledger's last run of the loop, at most `TICK_SECONDS` back. A tick is
+  counts from its ledger's last run of the loop, at most `TICK_SECONDS` back, as it counts from
+  when an entry was written, not from when its loop next looked, after a long sync. A tick is
   due only while a job waits and the pool holds a member, and is written and synced, as a report
   is, before any member is told what it placed. A ledger of version 3 is written again whole as
   version 4 as a coordinator takes it up, its old lines kept beside it, as one of version 2 was.
-  Tests: `mag-by`'s `ledger.rs` writes and reads a tick back, and refuses one under version 3;
+  Tests: `mag-by`'s `ledger.rs` writes and reads a tick back, and refuses one under version 3; the
+  kept ledger holds one, before `scan` ends, and is written again as version 4, which the validator
+  takes;
   `mag-mortar`'s `journeys.rs`, a tick breaking the tie with waiting at 1.0042 and moving no
   running job, and replaying the same, and `sweep` waiting at a tick 5 s after its submission and
   placed at the next, 10 s, its aging having made up 0.111 at 7.5 s; `probe.rs`, a tick past twice

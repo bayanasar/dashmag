@@ -319,6 +319,8 @@ fn written() -> Pool {
             }],
         },
     );
+    // A run on the coordinator's timer, nothing else having happened (ledger version 4).
+    next(&mut pool, Change::Tick);
     next(&mut pool, Change::End { job: "scan".into() });
     pool
 }
