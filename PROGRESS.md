@@ -897,6 +897,28 @@ On `main`, and re-runnable by anyone who checks it out.
   Of 5 mutants planted by hand (`copied` ignoring `shares_items`, `shares_items` allowing an edge
   in from a part, and an edge out to a part, a part not copied left out of the groups, and the
   copies' leave-outs not counting a device the job's own group is on) all 5 were caught.
+- The coordinator runs the loop on a timer while a job waits (2026-12-12, the owner's decision and
+  the designer's answers on the issue on the timer): `mag_by::Change::Tick`, recorded as
+  `Event::Tick`, in ledger version 4, which only adds it to version 3 and is open; the loop's
+  number does not move, no ledger before holding a tick. `mag-mortar` takes a tick as a report
+  with no member: the time advanced, the trials past their deadline ended, what is unsound taken
+  off, and a run that weighs no move of a running job. `mag-mar`'s `TICK_SECONDS`, 10 s
+  (proposed), counts from the last change that ran the loop, a tick among them; a step, a result,
+  a member's drop or what it runs, and the end of a lease run none, so a job stepping without pause
+  does not hold a tick off, the count checked on every pass of the coordinator's loop. A tick is
+  due only while a job waits and the pool holds a member, and is written and synced, as a report
+  is, before any member is told what it placed. A ledger of version 3 is written again whole as
+  version 4 as a coordinator takes it up, its old lines kept beside it, as one of version 2 was.
+  Tests: `mag-by`'s `ledger.rs` writes and reads a tick back, and refuses one under version 3;
+  `mag-mortar`'s `journeys.rs`, a tick breaking the tie with waiting at 1.0042 and moving no
+  running job, and replaying the same, and `sweep` waiting at a tick 5 s after its submission and
+  placed at the next, 10 s, its aging having made up 0.111 at 7.5 s; `probe.rs`, a tick past twice
+  a trial's seconds ending it; `mag-mar`, the timer's count (from the submission, not a step, again
+  from a report and a tick, none with nothing waiting or no member), a coordinator writing a tick
+  within its seconds while a job waits and none once it ended, and a ledger of version 3 taken up
+  as version 4. Of 8 mutants planted by hand (a tick not advancing the time, running no loop, due
+  with no member, due with nothing waiting, a step restarting the count, a tick not restarting it,
+  the coordinator never ticking, and a tick read under version 3) all 8 were caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2088,9 +2110,14 @@ On `main`, and re-runnable by anyone who checks it out.
   that do not share): a step or a result does not; a report, a join, a submission, a leave or an end
   does. So "at that run" has no bound in seconds, nor has a tie with waiting, which the loop breaks
   only by the waiting job's aging at its next run: with a running job stepping and nothing else
-  happening, a job may wait with a device idle until some unrelated change comes. The owner
-  decided on 2026-12-12 that the coordinator runs the loop on a timer while a job waits, and only
-  then; it is planned on its own issue.
+  happening, a job may wait with a device idle until some unrelated change comes. Since
+  2026-12-12 the coordinator runs the loop on a timer while a job waits (Sealed): that bounds when
+  the loop next runs, `TICK_SECONDS` at most, not how long a job waits, which its aging decides.
+- What the timer costs (2026-12-12): a line in the ledger every 10 s while a job waits, 360 an
+  hour; with 16 devices a tick's record, every candidate listed, is some 3 kB, about 1 MB an hour
+  and 25 MB a day of a job waiting all day (reasoned, not measured). A tick weighs no move of a
+  running job, so a job that would gain by moving waits for a change that weighs moves. The
+  interval, 10 s, is proposed, not measured against a pool's cost.
 - What a trial's deadline costs (2026-12-11, the designer's answer on the issue on a trial ended
   by another change): a member whose first step on a part moved comes later than twice the trial's
   seconds is judged on no step there, and sent back wherever going back pays its own stop, however

@@ -142,7 +142,10 @@ refuses is left out and returned with why.
 
 Of the same version, the ledger wins on where parts are. A member that joins says what its
 runners run, and where that differs from what the ledger places on it the host tells the pool so,
-`Change::Differs` (ledger version 3): the loop does not run on it, and no part moves. A job the
+`Change::Differs` (ledger version 3): the loop does not run on it, and no part moves. A tick,
+`Change::Tick` (ledger version 4), is a run on the coordinator's timer while a job waits, taken as
+a report with no member: the time advanced, a trial past its deadline ended, and a run that weighs
+no move of a running job. A job the
 ledger places a part of on the member under an arrangement the member runs no runner of, as after
 its program was started again, begins its runners again: `Pool::arranged` is the place of the
 entry that last changed where the job's parts are, or that began its runners again, so its number

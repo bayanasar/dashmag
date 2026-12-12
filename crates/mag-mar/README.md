@@ -450,6 +450,12 @@ program (`mag_mar::coordinator`):
   already holds it as it reports: the pool holds the member, at the stricter of its reports. A
   joined member's fetch rate (`Control::FetchRate`) is written as a report too.
   Such a member holds its control channel, is told it joined, and its leave is answered at once.
+- **It runs the loop on a timer while a job waits.** Once `TICK_SECONDS` (10 s) have passed since
+  the last change that ran the loop, while a job waits and the pool holds a member, it writes
+  `Change::Tick` (ledger version 4) and syncs it, as a report, before any member is told what it
+  placed: a job's aging, or a tie with waiting, is weighed with nothing else happening. A step or
+  a result runs no loop, so a job stepping without pause does not hold a tick off. A tick weighs
+  no move of a running job.
 - **It records a leave, then acknowledges it.** On `Leave`, one `Change::Leave` per device the
   member joined with is applied, the lines are written and synced, and only then does the
   coordinator close its way of the channel. That close is what the member waits for, within its
