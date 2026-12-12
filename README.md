@@ -206,11 +206,12 @@ draw your own, with Graphviz installed:
 
 [`mag-mortar`](crates/mag-mortar) holds the placement loop, run on what each device offers given as
 data: on every arrival, end, join or leave it lists the ways to place the jobs waiting, and on a
-join the ways to move a running job onto the device that joined, removes those that break memory,
-a part's tolerance and dtypes, a pin, a job's need, the devices the job's stamp allows, or the
-guard that keeps data off machines trusted below its level, scores the rest from the devices'
-measured costs and the jobs' priorities, commits the best, and records every candidate with why
-any was left out. A running job moves only when the seconds it would save on its items left are
+join the ways to move a running job onto the device that joined, each part only on the devices
+its tolerance and dtypes, a pin, the devices the job's stamp allows, the guard that keeps data off
+machines trusted below its level and the memory for its group alone let it go on; removes those
+that break memory together or a job's need; scores the rest from the devices' measured costs and
+the jobs' priorities, commits the best, and records every candidate with why any was left out,
+and each part kept off a device with the first reason why. A running job moves only when the seconds it would save on its items left are
 more than the seconds the move stops it, which the record gives with their bands. Its tests hold
 it to the cases it is designed for: a job on the fastest device that holds it, copies wherever they fit, a pinned job waiting for its backend, the
 higher priority of two first, a stamped job only on its devices, and no data on a machine trusted
@@ -223,7 +224,7 @@ To see it decide, plan the example graph on a pool of four devices described in 
         crates/mag-by/pools/example.json crates/mag-by/graphs/example.json
 
 ```text
-label-frames would be placed: of 257 candidates, 244 were removed and 13 scored.
+label-frames would be placed: of 13 candidates, 0 were removed and 13 scored.
 The best scores 2.000, band ±5%.
 
   decode  on workstation/0
@@ -238,7 +239,9 @@ Kept off a device, and why:
   ...
 ```
 
-The rented card is the fastest and gets nothing: every part reads the frames kept at owner. `head`
+The candidates counted are those listed; a part kept off a device before listing is under Kept
+off, with the first reason why. The rented card is the fastest and gets nothing: every part reads
+the frames kept at owner. `head`
 is pinned to CUDA, and the chain's two blocks stay together. The whole output is
 [`plans/example.txt`](crates/mag-mortar/plans/example.txt); `--json` prints the loop's record.
 The command plans and keeps nothing.

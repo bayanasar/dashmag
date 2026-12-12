@@ -62,14 +62,8 @@ something to start on each.
     head    on workstation/0
     count   on server/1
 
-- The plan's first line says the job was placed greedily. Five devices and four groups (`decode`,
-  the model's chain, `head` and `count`, each on one device) would make 5^4 + 1 = 626
-  candidates, more than the 500 the loop lists one by one, so each group goes on the device that
-  adds least to the busiest device's time. That is a loss: the plan lists no other candidate and
-  has no "Kept off a device, and why", so it no longer shows how many candidates were removed, nor
-  which device each part's tolerance or pin kept it off. Before loop 9 it listed 126, with `decode`
-  in copies on both CPUs. Counting a group's devices as only those its parts may go on, which
-  would list 2 × 3 × 1 × 2 + 1 = 13 here, is planned on its own.
+- Each group is counted only on the devices it may go on, 2 × 3 × 1 × 2 + 1 = 13 candidates, all
+  listed; the rest are under "Kept off a device, and why", with the first reason why.
 - `decode` and `count` ask for the reference's bits (`exact`). Only the CPUs are offered as
   `exact` here, so they run there. `decode` is marked atomic: it feeds the model's first block, so
   copies of it could not share the frames, and the loop would place it on one device whatever its
@@ -180,8 +174,8 @@ a member.
     members that have held no part for the coordinator's start file's `idle_seconds`, never the
     coordinator. You poll it and decide; the pool never calls you.
   - `submit` says `` `label-frames` is placed `` and exits 0, once the job is in the ledger. It
-    prints the loop's record, here the greedy one: one candidate, nothing removed (a record the
-    loop lists one by one gives every candidate with why any was removed, which is long). Then the
+    prints the loop's record: the 13 candidates listed, with their scores, and in `kept_off` each
+    part's devices it may not go on, with the first reason why. Then the
     job's arrangement: the parts where [`plan.txt`](plan.txt) puts them, `decode` and `count` on
     `server/1`, the model's blocks on `laptop/0` and `head` on `workstation/0`. A job that waits
     exits 3. With `--stamp stamp.json` after the graph, the stamp file holds your stamp, such as

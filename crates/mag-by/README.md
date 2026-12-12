@@ -20,7 +20,8 @@ feature is on.
   member trusted below its level. The host gives the levels, and mag only compares them.
 - The pool's words: a member and its devices, the offer each device makes, where a job's parts
   are, the events the placement loop runs on and the record of each run, with every candidate
-  and why any was removed; a pool's `Description`, as an author reads it; and its `Ledger`, the
+  listed and why any was removed, and each part kept off a device before listing with the first
+  reason why (`Record::kept_off`, with its one reader, `kept_off`); a pool's `Description`, as an author reads it; and its `Ledger`, the
   changes a pool was told with the record of each, from which the pool is replayed, whose header
   names the version of `mag-mortar` that wrote it and the ledger it follows.
 - The host's words: the `Stamp` the host puts on a submission (who submitted it, which mag never

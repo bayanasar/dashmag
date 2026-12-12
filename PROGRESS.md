@@ -887,7 +887,7 @@ On `main`, and re-runnable by anyone who checks it out.
   The example graph marks `decode` atomic, as the loop places it (it feeds `b0`); the mark moves no
   count, an atomic part being a group too, and the DOT and SVG are drawn again. Its plan lists 257
   candidates in place of 65, `decode` on `workstation/0`, still 2.000; the list-of-machines
-  recipe's turns greedy (5^4 + 1 = 626, Not sealed), `decode` on `server/1`, and the plan command
+  recipe's turns greedy (5^4 + 1 = 626, listed again since loop 10), `decode` on `server/1`, and the plan command
   now says when it placed greedily. `mag-by`'s test of the version-1 graph reads it as the example
   but for `decode`'s mark and note, the version-1 files staying as written. `mag-mar`'s test of
   each step naming its device: `again`, reading `split` and feeding `sum`, on one of the server's
@@ -932,6 +932,52 @@ On `main`, and re-runnable by anyone who checks it out.
   with no member, due with nothing waiting, a step restarting the count, a tick not restarting it,
   the coordinator never ticking, nor woken for one, a run counted from when it was looked at, a
   start counted from the start, and a tick read under version 3) all 11 were caught.
+- The loop counts and lists a group only on the devices it may go on (2026-12-12, `mag-mortar` loop
+  10; the designer's answers on the issue on counting a group's eligible devices): every part of it
+  eligible there and the device's memory holding the group alone. A job's placements are the
+  product of those lists, so the bound of 500 is reached only by what could be placed: the example
+  lists 13 candidates where it listed 257, 244 of them removed, and the list-of-machines recipe 13
+  where it was greedy (5^4 + 1 = 626). What a part was kept off goes in the record's `kept_off`, a
+  job's reasons by job, each part with its first reason (`eligibility`'s), or the group's memory
+  alone, a new `Removal::Alone`; `Removal::Memory` now reads "has not the memory for all the parts
+  that would be on it". It is written for a job only where it differs from the job's last record
+  that carries it, a job present with no reason meaning none are left; its one reader,
+  `mag_by::kept_off` (`Ledger::kept_off`), takes the last record since the job's submission that
+  carries it. It depends only on the job, the offers and the members' trust and units. A job's best
+  rate alone is found as its candidates are, exhaustively where those placements are within the
+  bound, so its scores fall where it was greedy before: in `asks.rs` a candidate with three parts
+  on one device scores 0.6778 where it scored 1.0167, the best alone 1.5 times the greedy one. J6
+  weighs onto a device that joins only the groups and copies that may go there, the rest in
+  `kept_off`. `kept_off` and `alone` join ledger version 4, still open, and are refused under a
+  header of version 3; a ledger loop 9 wrote is followed under loop 10 as a ledger of another
+  loop, as before.
+  Sizes (`mag plan --json`, compact): the example's record falls from 93,704 bytes (257
+  candidates) to 4,810 (13; its `kept_off` 9 entries, 774 bytes); the recipe's rises from 393
+  (greedy, 1 candidate) to 4,965 (13; 14 entries, 986 bytes).
+  Breaking: the loop's number is 10; records lose the candidates removed for eligibility and gain
+  `kept_off` and `alone`; scores change for a job whose best alone turns exhaustive; a plan's
+  first line counts only what was listed; the example's and the recipe's kept plans change, the
+  example's gaining a reason it never showed (the guard on `b1` for `rented/0`).
+  Tests: `mag-by` writes and reads `kept_off` back, an empty entry included, the schema taking it,
+  and refuses it, and `alone`, under version 3. `mag-mortar`: twelve tests that read a reason off a
+  removed candidate, and `mag-mar`'s of a unit of one's own, read it from what was kept off; a job kept off its one device by a unit its member
+  does not carry, a tick leaving it unchanged, and a report that the member carries the unit
+  writing the job with none, while it still waits for memory; a job submitted again under an
+  ended job's name, its reasons written again with it; a job listed exhaustively, 48
+  placements where every device would give 1024, scored 1.000 against its exhaustive best alone;
+  `asks.rs` asking for 64 MiB where it asked 112 and keeping its fixture, the greedy ask's MLP
+  grown to nine parts, 3^6 = 729 placements, its 64 MiB worked by hand, and a job waiting for a
+  device that left counting in the most a kind grows to, 56 MiB then 64; `spreads.rs`'s bound
+  tests rebuilt on jobs whose need no device meets, still reaching 729, 243 and 486, and 5 × 256;
+  `moves.rs`, a group whose unit the joined member lacks not weighed there, 4 candidates where loop
+  9 listed 8, 4 removed; `version_1.rs` in substance, a candidate logged as removed either listed
+  or kept off; and a ledger loop 9 wrote in version 3, read with no `kept_off`, replaying to its
+  records but for the 84 candidates no longer listed. Of 13 mutants planted by hand (a device
+  kept off with no entry, an entry for a device listed, one part's eligibility taken for its
+  group's, `Alone` given where `Memory` is due and the reverse, J6 not filtering, `kept_off`
+  written on every record, a job whose reasons all went written as unchanged, the best alone
+  counting every device, no reset at a job's end, the reader not stopping at the job's submission,
+  and `kept_off` and `alone` read under version 3) all 13 were caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2127,11 +2173,13 @@ On `main`, and re-runnable by anyone who checks it out.
   weighed again within that interval; that bounds when the loop next runs, not how long a job
   waits, which its aging decides.
 - What the timer costs (2026-12-12): a line in the ledger every 10 s while a job waits, 360 an
-  hour; with 16 devices a tick's record, every candidate listed, is some 3 kB, about 1 MB an hour
-  and 25 MB a day of a job waiting all day (reasoned, not measured). Each is written and synced
-  as a report is, so each stalls the coordinator for one sync, at a moment no event was waiting,
-  as long as the syncs measured on the issue on the coordinator answering nothing while a line
-  syncs; the writer proposed there would remove it for ticks as for every line. At its worst: a
+  hour. With 16 devices of one member each, measured: a job waiting its turn, every device full,
+  writes a tick line of 2,913 bytes, about 1 MB an hour and 25 MB a day of a job waiting all day;
+  a job no device can hold, 207 bytes a tick since loop 10 (2,911 before), its 16 reasons written
+  once, with its submission (1,494 bytes). Each is written and synced as a report is, so each
+  stalls the coordinator for one sync, at a moment no event was waiting, as long as the syncs
+  measured on the issue on the coordinator answering nothing while a line syncs; the writer
+  proposed there would remove it for ticks as for every line. At its worst: a
   job that no device of the pool can ever hold waits for good, and is ticked, written and synced
   every 10 s until someone ends it, and nothing tells such a job from one that waits its turn. A
   tick weighs no move of a running job onto another device, so a job that would gain by moving
@@ -2167,12 +2215,9 @@ On `main`, and re-runnable by anyone who checks it out.
   M-1's wait, where `infer` waited ten seconds beside `atomic` with the workstation free, goes: for
   a job handed its items the workstation alone is chosen (loop 6), and for one with no end copies on
   both are placed at once at 1.151.
-- Since loop 9 the list-of-machines recipe's plan is greedy (2026-12-12, the designer's answer on
-  the issue on copies that do not share): five devices and four groups, `decode` now marked atomic
-  as it is placed, make 5^4 + 1 = 626 candidates, past `EXHAUSTIVE`'s 500. The plan lists one
-  candidate and no "Kept off a device, and why", most of what the recipe showed, where it listed
-  126 before. Counting a group's devices as only those its parts may go on, before listing, would
-  list 13 and bring the listing back: planned on its own issue.
+- A job whose placements on the devices its groups may go on still pass the bound keeps a greedy
+  best alone (2026-12-12, loop 10): where the greedy placement misses the best, the job's rate
+  alone is underestimated and its scores overestimated by that ratio, with no bound on it.
 - A job with copies of any part is still placed again whole by a leave of a device only a copy is
   on: a leave of any device a job is on, a copy's included, sets every part of the job waiting
   (`remove_device`; 2026-12-12, the designer's answer on the issue on copies that do not share).
