@@ -922,9 +922,10 @@ On `main`, and re-runnable by anyone who checks it out.
   from a report and a tick, none with nothing waiting or no member, and on a start, from the
   ledger's last run), a coordinator writing a tick its seconds after the submission by the ledger's
   times while a job waits and none once it ended, and a ledger of version 3 taken up
-  as version 4. Of 8 mutants planted by hand (a tick not advancing the time, running no loop, due
+  as version 4. Of 11 mutants planted by hand (a tick not advancing the time, running no loop, due
   with no member, due with nothing waiting, a step restarting the count, a tick not restarting it,
-  the coordinator never ticking, and a tick read under version 3) all 8 were caught.
+  the coordinator never ticking, nor woken for one, a run counted from when it was looked at, a
+  start counted from the start, and a tick read under version 3) all 11 were caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
