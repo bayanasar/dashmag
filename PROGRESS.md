@@ -3561,9 +3561,10 @@ On `main`, and re-runnable by anyone who checks it out.
   The input gradient goes through its transposed convolution, a GEMM per image and channel with an
   inner dimension of 1; the weight gradient through Burn's generic grouped path, a serial loop over
   every channel.
-  A depthwise backward in Flex was written and measured outside the repository (2026-12-08, under
-  another job's load): its kernels several times faster, the step on main some 2% faster. The owner
-  decided on 2026-12-09 that it is not posted upstream; the patch is not kept in the repository.
+  A depthwise backward in Flex was written and measured outside the repository (2026-12-08), under
+  another job's load, so no figure of it is recorded; the step's gain was not told apart from the
+  run-to-run spread. The owner decided on 2026-12-09 that it is not posted upstream; the patch is
+  not kept in the repository.
 - One frame's time of MobileNetV3-Small on Flex at a board's thread count, four to six cores, the
   gateway's model against the Burn module, carried to the fourth stage and owed by the fifth, which
   removed the module: on the AMD Ryzen 9 9900X the Burn module is the faster at 1, 2 and 4 threads
