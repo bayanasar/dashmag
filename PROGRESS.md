@@ -961,12 +961,13 @@ On `main`, and re-runnable by anyone who checks it out.
   first line counts only what was listed; the example's and the recipe's kept plans change, the
   example's gaining a reason it never showed (the guard on `b1` for `rented/0`).
   Tests: `mag-by` writes and reads `kept_off` back, an empty entry included, the schema taking it,
-  and refuses it, and `alone`, under version 3. `mag-mortar`: twelve tests that read a reason off a
-  removed candidate, and `mag-mar`'s of a unit of one's own, read it from what was kept off; a job
-  kept off its one device by a unit its member does not carry, a tick leaving it unchanged, and a
-  report that the member carries the unit writing the job with none, while it still waits for
-  memory; a job submitted again under an ended job's name, its reasons written again with it; a job
-  listed exhaustively, 48 placements where every device would give 1024, scored 1.000 against its
+  and refuses it, and `alone`, under version 3. `mag-mortar`: a chain kept off a device one of its
+  parts may not go on, that part named alone; twelve tests that read a reason off a removed
+  candidate, and `mag-mar`'s of a unit of one's own, read it from what was kept off; a job kept off
+  its one device by a unit its member does not carry, a tick leaving it unchanged, and a report that
+  the member carries the unit writing the job with none, while it still waits for memory; a job
+  submitted again under an ended job's name, its reasons written again with it; a job listed
+  exhaustively, 48 placements where every device would give 1024, scored 1.000 against its
   exhaustive best alone; `asks.rs` asking for 64 MiB where it asked 112 and keeping its fixture, the
   greedy ask's MLP grown to nine parts, 3^6 = 729 placements, its 64 MiB worked by hand, and a job
   waiting for a device that left counting in the most a kind grows to, 56 MiB then 64;
@@ -976,13 +977,13 @@ On `main`, and re-runnable by anyone who checks it out.
   devices, and a copy too large for the device that joins kept off it; `version_1.rs` in substance,
   a candidate logged as removed either listed or kept off; and a ledger loop 9 wrote in version 3,
   read with no `kept_off`, replaying to its records but for the 84 candidates no longer listed. Of
-  15 mutants planted by hand (a device kept off with no entry, an entry for a device listed, one
+  16 mutants planted by hand (a device kept off with no entry, an entry for a device listed, one
   part's eligibility taken for its group's, `Alone` given where `Memory` is due and the reverse, J6
   not filtering, `kept_off` written on every record, a job whose reasons all went written as
   unchanged, the best alone counting every device, no reset at a job's end, the reader not stopping
   at the job's submission, `kept_off` and `alone` read under version 3, a join writing a running
-  job's reasons for the joined device alone, and a copy's memory unchecked on it) all 15 were
-  caught.
+  job's reasons for the joined device alone, and a copy's memory unchecked on it, and, from the
+  review, a group kept off only where every part of it is ineligible) all 16 were caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
