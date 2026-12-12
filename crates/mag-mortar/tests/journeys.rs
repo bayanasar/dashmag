@@ -160,7 +160,7 @@ fn j1_a_copy_and_an_atomic_part_share_two_cards_between_them() {
             part("r", "r", Mark::Replicable, 10),
             part("p", "u", Mark::Atomic, 10),
         ],
-        vec![edge("items", Some("r")), edge("r", Some("p"))],
+        vec![edge("items", Some("r")), edge("items", Some("p"))],
     );
     pool.submit(g, Stamp::default(), 0.0).unwrap();
     assert_eq!(
@@ -777,7 +777,7 @@ fn arrive_beside_a_job_on_every_device(n: u32) -> mag_by::Record {
         vec![
             edge("items", Some("a")),
             edge("a", Some("b")),
-            edge("b", Some("r")),
+            edge("items", Some("r")),
         ],
     );
     pool.apply(submit_items(wide, 1000), 1.0).unwrap().clone()
@@ -812,15 +812,9 @@ fn j1_the_ways_copies_leave_devices_out_count_toward_the_bound_on_candidates() {
     }));
 }
 
-#[test]
-fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
-    // `other` runs on the MLX card. `j`'s atomic part is pinned to MLX, so it goes there too.
-    // Its replicable part `r` reads what `a` makes, so its copies do not share the items: on
-    // both cards they run on the first, the MLX card, a third part there, and score 33.3 / 100
-    // + 33.3 / 50 = 1.000, no more than waiting (`j` alone runs 50 a second at best, since `r`'s
-    // copies on every card run on the MLX card beside `a`). Leaving the MLX card out of the
-    // copies, though `j`'s own part is there, puts `r` on the CUDA card: 50 / 100 + 50 / 50 =
-    // 1.500.
+/// `other` runs on the MLX card, and `j`'s atomic part is pinned to it, so it goes there too.
+/// Each part costs 0.01 s a step on either card.
+fn beside_other(r_reads: &str) -> (Pool, mag_by::Record) {
     let costs = [("u", 0.01), ("r", 0.01)];
     let mut pool = Pool::new(
         vec![member("a", Owner), member("b", Owner)],
@@ -848,11 +842,33 @@ fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
             pinned(part("a", "u", Mark::Atomic, 1), Pin::Backend(Backend::Mlx)),
             part("r", "r", Mark::Replicable, 1),
         ],
-        vec![edge("items", Some("a")), edge("a", Some("r"))],
+        vec![edge("items", Some("a")), edge(r_reads, Some("r"))],
     );
-    let r = pool.apply(submit_items(j, 1000), 1.0).unwrap();
+    let r = pool.apply(submit_items(j, 1000), 1.0).unwrap().clone();
+    (pool, r)
+}
+
+#[test]
+fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
+    // `r` reads the input, so its copies share the items. `j` alone runs 50 a second at best: `a`
+    // and a copy of `r` on the MLX card run 50 each, and the copy on the CUDA card adds 100 to
+    // `r`, not to `a`. With `other`, copies on both cards make the MLX card run three parts, 33.3
+    // each: 33.3 / 100 + 33.3 / 50 = 1.000, no more than waiting. The MLX card holds `other`, so
+    // it is contended, though `j`'s own atomic part is there too, and the copies may leave it
+    // out: `r` on the CUDA card alone, `other` and `a` at 50, `r` at 100, and `j` at 50:
+    // 50 / 100 + 50 / 50 = 1.500.
+    let (pool, r) = beside_other("items");
     let chosen = &r.candidates[r.chosen.expect("`j` placed")];
     assert!((chosen.score.unwrap() - 1.5).abs() < 1e-9, "{chosen:#?}");
+    let both = r.candidates.iter().find(|c| {
+        c.arrangements.iter().any(|a| {
+            a.job == "j" && a.places[1] == Place::Copies(vec![device("a", 0), device("b", 0)])
+        })
+    });
+    assert!(
+        (both.unwrap().score.unwrap() - 1.0).abs() < 1e-9,
+        "{both:#?}"
+    );
     assert_eq!(
         pool.arrangement("j").unwrap().places,
         [
@@ -860,6 +876,127 @@ fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
             Place::Copies(vec![device("b", 0)])
         ]
     );
+}
+
+#[test]
+fn j1_a_part_that_cannot_share_goes_on_one_device_and_a_tie_with_waiting_waits_a_run() {
+    // `r` reads what `a` makes, so its copies could not share the items, and it is placed as an
+    // atomic part is. `j` alone runs 100 a second at best, `a` on the MLX card and `r` on the CUDA
+    // card. Beside `other`, the MLX card runs `other` and `a` at 50 each, `r` runs 100, and `j`
+    // 50: 50 / 100 + 50 / 100 = 1.000, the same as waiting, and the loop commits only on a higher
+    // score. At the next run, a report 0.5 s later, `j` has waited 0.5 s: 0.5 + (1 + 0.5 / 60) ×
+    // 0.5 = 1.0042.
+    let (mut pool, r) = beside_other("a");
+    assert_eq!(r.chosen, None);
+    let placed = |r: &mag_by::Record| {
+        r.candidates
+            .iter()
+            .find(|c| {
+                c.arrangements.iter().any(|a| {
+                    a.job == "j"
+                        && a.places == [Place::On(device("a", 0)), Place::On(device("b", 0))]
+                })
+            })
+            .and_then(|c| c.score)
+            .unwrap()
+    };
+    assert!((placed(&r) - 1.0).abs() < 1e-9, "{r:#?}");
+    assert!(
+        (r.candidates[0].score.unwrap() - 1.0).abs() < 1e-9,
+        "{r:#?}"
+    );
+    let report = mag_by::Change::Report {
+        member: member("b", Owner),
+    };
+    let r = pool.apply(report, 1.5).unwrap().clone();
+    let want = 0.5 + (1.0 + 0.5 / 60.0) * 0.5;
+    assert!((placed(&r) - want).abs() < 1e-9, "{r:#?}");
+    assert!(r.chosen.is_some());
+    assert_eq!(
+        pool.arrangement("j").unwrap().places,
+        [Place::On(device("a", 0)), Place::On(device("b", 0))]
+    );
+}
+
+#[test]
+fn j1_a_replicable_part_that_feeds_another_part_goes_on_one_device() {
+    // `r` reads the input, but `p` reads what `r` makes: copies of `r` could not share the items,
+    // so `r` is placed as an atomic part is, on one device, and it and `p` go on one card each.
+    let costs = [("u", 0.01), ("r", 0.01)];
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &costs),
+            offer(device("b", 0), Backend::Cuda, 16, &costs),
+        ],
+    );
+    let j = job(
+        "j",
+        1,
+        vec![input("items", Owner)],
+        vec![
+            part("r", "r", Mark::Replicable, 1),
+            part("p", "u", Mark::Atomic, 1),
+        ],
+        vec![
+            edge("items", Some("r")),
+            edge("r", Some("p")),
+            edge("p", None),
+        ],
+    );
+    pool.apply(submit_items(j, 1000), 0.0).unwrap();
+    let places = &pool.arrangement("j").unwrap().places;
+    assert!(
+        places.iter().all(|p| matches!(p, Place::On(_))) && places[0] != places[1],
+        "{places:?}"
+    );
+}
+
+#[test]
+fn a_leave_of_a_device_a_replicable_part_that_cannot_share_is_not_on_leaves_its_job_running() {
+    // `r` reads what `p` makes, so it is placed on one device, `a`, the first of the two MLX
+    // cards it is pinned to, and `p` on the CUDA card `b`. Under loop 8 `r` was placed as copies
+    // on `a` and `c`, running on `a` alone, and `c`'s leave unplaced the whole job, to begin
+    // again. Now `j` holds nothing on `c`, and `c`'s leave leaves it where it is.
+    let costs = [("u", 0.01), ("r", 0.01)];
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Mlx, 16, &costs),
+            offer(device("b", 0), Backend::Cuda, 16, &costs),
+            offer(device("c", 0), Backend::Mlx, 16, &costs),
+        ],
+    );
+    let j = job(
+        "j",
+        1,
+        vec![input("items", Owner)],
+        vec![
+            pinned(part("p", "u", Mark::Atomic, 1), Pin::Backend(Backend::Cuda)),
+            pinned(
+                part("r", "r", Mark::Replicable, 1),
+                Pin::Backend(Backend::Mlx),
+            ),
+        ],
+        vec![
+            edge("items", Some("p")),
+            edge("p", Some("r")),
+            edge("r", None),
+        ],
+    );
+    pool.apply(submit_items(j, 1000), 0.0).unwrap();
+    let placed = [Place::On(device("b", 0)), Place::On(device("a", 0))];
+    assert_eq!(pool.arrangement("j").unwrap().places, placed);
+    let r = pool
+        .apply(
+            mag_by::Change::Leave {
+                device: device("c", 0),
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(pool.arrangement("j").unwrap().places, placed, "{r:#?}");
 }
 
 /// The kept ledger's second record, with `label`'s priority p: `label` runs alone on `house`, 10

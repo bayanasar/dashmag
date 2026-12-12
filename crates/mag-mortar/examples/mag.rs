@@ -100,14 +100,26 @@ fn explain(graph: &Graph, record: &Record) -> String {
             let chosen = &record.candidates[c];
             let score = chosen.score.expect("a chosen candidate is scored");
             let band = chosen.band.unwrap_or(0.0);
-            writeln!(
-                out,
-                "{job} would be placed: of {all} candidates, {removed} were removed and {} \
-                 scored.\nThe best scores {score:.3}, band ±{:.0}%.",
-                all - removed,
-                band * 100.0
-            )
-            .unwrap();
+            if record.greedy {
+                writeln!(
+                    out,
+                    "{job} would be placed greedily: its candidates would number more than {}.\n\
+                     Each group goes on the device that adds least to the busiest device's time.\n\
+                     That scores {score:.3}, band ±{:.0}%.",
+                    mag_mortar::EXHAUSTIVE,
+                    band * 100.0
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    out,
+                    "{job} would be placed: of {all} candidates, {removed} were removed and {} \
+                     scored.\nThe best scores {score:.3}, band ±{:.0}%.",
+                    all - removed,
+                    band * 100.0
+                )
+                .unwrap();
+            }
             writeln!(out).unwrap();
             let width = graph.parts.iter().map(|p| p.name.len()).max().unwrap_or(0);
             let places = &chosen.arrangements[0].places;

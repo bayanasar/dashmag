@@ -831,10 +831,11 @@ fn an_edge_is_priced_at_the_rate_of_the_member_that_takes_its_tensors() {
 }
 
 #[test]
-fn an_edge_to_copies_on_several_members_is_priced_at_the_slowest_of_them() {
-    // `f` and `g`'s one copy on `a` share an edge of 1 MiB an item; `b` joining takes a second
-    // copy of `g`, and the edge begins to cross. Its tensors then go to both members, so it is
-    // timed at the slower rate they state, 2.8 MB/s, not the faster, 1 GB/s.
+fn an_edge_to_a_part_moved_onto_a_member_is_priced_at_that_member_s_rate() {
+    // `f` and `g` on `a` share an edge of 1 MiB an item. `g` reads what `f` makes, so though it is
+    // marked replicable it is placed on one device. The candidate moving `g` onto `b` as `b` joins
+    // makes the edge begin to cross, and its tensors go to `b`: it is timed at `b`'s rate, 2.8
+    // MB/s, not `a`'s, 1 GB/s.
     let mut run = Run::new();
     let stating = |name: &str, rate: f64| mag_by::Member {
         fetch_bytes_per_second: Some(rate),
@@ -862,16 +863,9 @@ fn an_edge_to_copies_on_several_members_is_priced_at_the_slowest_of_them() {
         vec![edge("x", Some("f")), between, edge("g", None)],
     );
     run.submit(pair, Some(1000));
-    assert_eq!(
-        run.places("pair"),
-        [on("a"), Place::Copies(vec![device("a", 0)])]
-    );
+    assert_eq!(run.places("pair"), [on("a"), on("a")]);
     let r = run.join("b", &[("v", 0.001)]);
-    let m = placing(
-        &r,
-        "pair",
-        &[on("a"), Place::Copies(vec![device("a", 0), device("b", 0)])],
-    );
+    let m = placing(&r, "pair", &[on("a"), on("b")]);
     let want = (1 << 20) as f64 / 2.8e6 + CROSSING_SECONDS;
     assert!(close(m.crossing_begins_seconds, want), "{m:?}");
 }

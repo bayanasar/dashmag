@@ -1349,7 +1349,7 @@
         },
         {
           "const": "replicable",
-          "description": "As many copies as there are devices to hold them, each pulling items from one queue.",
+          "description": "As many copies as there are devices to hold them, each pulling items from one queue.\n\nOnly a part whose copies share the job's items is placed so ([`Graph::shares_items`]):\nevery edge into it from an input, every edge out of it a result. A part marked replicable\nthat cannot share is placed as an atomic part and counts as a group, exactly as if it were\nmarked atomic, so a graph with several such parts reaches the bound on candidates sooner\n(`mag-mortar`'s `EXHAUSTIVE`). The mark changes what the graph tells its reader, not the\nplan.",
           "type": "string"
         }
       ]

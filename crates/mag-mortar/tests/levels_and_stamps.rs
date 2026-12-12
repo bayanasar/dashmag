@@ -173,7 +173,7 @@ fn a_stamped_job_is_never_placed_outside_its_devices() {
             part("a", "u", Mark::Atomic, 1),
             part("r", "u", Mark::Replicable, 1),
         ],
-        vec![edge("items", Some("r")), edge("r", Some("a"))],
+        vec![edge("items", Some("r")), edge("items", Some("a"))],
     );
     let mut pool = four_cards();
     let r = pool.submit(g, stamped(&allowed), 0.0).unwrap().clone();

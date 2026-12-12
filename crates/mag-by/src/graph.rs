@@ -220,6 +220,13 @@ pub enum Mark {
     #[default]
     Atomic,
     /// As many copies as there are devices to hold them, each pulling items from one queue.
+    ///
+    /// Only a part whose copies share the job's items is placed so ([`Graph::shares_items`]):
+    /// every edge into it from an input, every edge out of it a result. A part marked replicable
+    /// that cannot share is placed as an atomic part and counts as a group, exactly as if it were
+    /// marked atomic, so a graph with several such parts reaches the bound on candidates sooner
+    /// (`mag-mortar`'s `EXHAUSTIVE`). The mark changes what the graph tells its reader, not the
+    /// plan.
     Replicable,
 }
 
@@ -505,17 +512,24 @@ impl Graph {
     /// sum of its copies' rates. A part placed as copies with an edge from or to another part
     /// runs on its first copy alone, through every item, as one placed on a device does; its
     /// other copies hold its memory. The members run the parts so (`mag-mar`), and the loop rates
-    /// them so (`mag-mortar`).
+    /// them so (`mag-mortar`). Since loop 9 the loop places no such part as copies, but a ledger
+    /// written before may hold one.
     pub fn shares(&self, part: usize, place: &Place) -> bool {
+        matches!(place, Place::Copies(_)) && self.shares_items(part)
+    }
+
+    /// Whether copies of the part of index `part` would share the job's items, from the graph
+    /// alone, before it has a place: every edge into it is from an input of the job, and every
+    /// edge out of it is a result. [`Graph::shares`] is this and a place of copies.
+    pub fn shares_items(&self, part: usize) -> bool {
         let Some(name) = self.parts.get(part).map(|p| p.name.as_str()) else {
             return false;
         };
         let is_input = |from: &str| self.inputs.iter().any(|i| i.name == from);
-        matches!(place, Place::Copies(_))
-            && self.edges.iter().all(|e| {
-                (e.to.as_deref() != Some(name) || is_input(&e.from))
-                    && (e.from != name || e.to.is_none())
-            })
+        self.edges.iter().all(|e| {
+            (e.to.as_deref() != Some(name) || is_input(&e.from))
+                && (e.from != name || e.to.is_none())
+        })
     }
 
     /// Whether the graph is well formed: names unique and not empty, at least one part, each part

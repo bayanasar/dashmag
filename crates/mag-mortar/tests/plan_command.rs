@@ -97,19 +97,33 @@ fn the_machine_list_recipe_s_plan_is_the_kept_one() {
 
 #[test]
 fn the_recipe_s_plan_says_it_is_a_guess_and_keeps_each_part_where_it_may_run() {
+    // Five devices and four groups, `decode` one of them: 5^4 + 1 = 626 candidates pass the bound
+    // of 500, so the loop places the job greedily, one candidate, and the plan says so. Greedy
+    // removes no candidate by name, so nothing is listed as kept off. A change that lists the
+    // recipe's candidates again fails here, to be noticed.
+    let json = plan(&recipe("pool.json"), &graph_file(), &["--json"]).stdout;
+    let record: Record = serde_json::from_str(&json).unwrap();
+    assert!(record.greedy);
+    assert_eq!(record.candidates.len(), 1);
     let out = plan(&recipe("pool.json"), &graph_file(), &[]).stdout;
+    assert!(
+        out.starts_with(
+            "label-frames would be placed greedily: its candidates would number more than 500.\n"
+        ),
+        "{out}"
+    );
+    assert!(!out.contains("Kept off"), "{out}");
     // No cost is written, so every cost is an estimate and the band is the widest.
     assert!(out.contains("band \u{b1}100%"), "{out}");
-    // The exact parts on the CPUs, the chain on one card, head on the CUDA card.
+    // The exact parts on a CPU, the chain on one card, head on the CUDA card.
     for line in [
-        "  decode  copies on server/1, workstation/1\n",
+        "  decode  on server/1\n",
         "  count   on server/1\n",
         "  head    on workstation/0\n",
     ] {
         assert!(out.contains(line), "no line {line:?} in\n{out}");
     }
-    let (placed, _) = out.split_once("Kept off").unwrap();
-    let chain: Vec<&str> = placed
+    let chain: Vec<&str> = out
         .lines()
         .filter(|l| l.contains("with chain model"))
         .collect();

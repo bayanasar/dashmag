@@ -494,7 +494,7 @@ fn two_behind_a_blocker(n: u32) -> Record {
                 part("a", "u", Mark::Atomic, 1),
                 part("r", "u", Mark::Replicable, 1),
             ],
-            vec![edge("items", Some("a")), edge("a", Some("r"))],
+            vec![edge("items", Some("a")), edge("items", Some("r"))],
         );
         pool.apply(submit_items(g, 1000), 0.0).unwrap();
         assert_eq!(places(&pool, name), [Place::Waiting, Place::Waiting]);
@@ -568,7 +568,7 @@ fn the_count_takes_all_at_once_as_a_way_where_two_or_more_are_contended() {
         vec![
             edge("items", Some("a")),
             edge("a", Some("b")),
-            edge("b", Some("r")),
+            edge("items", Some("r")),
         ],
     );
     let r = pool.apply(submit_items(wide, 1000), 1.0).unwrap().clone();

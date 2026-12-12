@@ -11,24 +11,25 @@
 //! jobs that might move onto it:
 //!
 //! 1. **Generate** candidate arrangements: each touched job either waits or is placed. A chain's
-//!    parts go together on one device, and each other atomic part on one device. A replicable
-//!    part then gets a copy on every device that may take it and has room for it beside what
-//!    is placed there (running jobs' parts and the candidate's own); a device left out is
-//!    recorded with why. Beside that candidate, for a job whose end the pool knows, where a device
-//!    the part's copies would take is one another job's part is placed on, or one another job
-//!    placed in the same candidate wants for its groups, the copies also leave out each such
-//!    device alone, and, for two or more, all of them at once: so a replicable job may take the
-//!    devices no one else contends for rather than share a busy one or wait, and spread back onto
-//!    one once it is freed (below). Those that would leave a part no copy, or repeat another's
-//!    arrangement, are not listed. A job with no end the pool knows leaves no device out, since
-//!    nothing would bring one back to it. When the candidates number at most [`EXHAUSTIVE`] every
-//!    one is listed, each job's ways to leave devices out counted at most (`1 + c + [c >= 2]` for
-//!    `c` devices it may contend for: those another job holds, or every device when another job
-//!    is placed with it); where those ways pass the bound and one way a job does not, each job has
-//!    one way, copies on every device, as before the ways; past that, counted without being
-//!    built, the jobs are placed one at a time, highest priority first, each group of a job on
-//!    the device that adds least to the busiest device's time, copies on every device, and the
-//!    record says so.
+//!    parts go together on one device, and each other atomic part on one device, as does a
+//!    replicable part whose copies could not share the items ([`mag_by::Graph::shares_items`]),
+//!    each a group of its own. A replicable part that shares them then gets a copy on every device
+//!    that may take it and has room for it beside what is placed there (running jobs' parts and the
+//!    candidate's own); a device left out is recorded with why. Beside that candidate, for a job
+//!    whose end the pool knows, where a device the part's copies would take is one another job's
+//!    part is placed on, or one another job placed in the same candidate wants for its groups, the
+//!    copies also leave out each such device alone, and, for two or more, all of them at once: so a
+//!    replicable job may take the devices no one else contends for rather than share a busy one or
+//!    wait, and spread back onto one once it is freed (below). Those that would leave a part no
+//!    copy, or repeat another's arrangement, are not listed. A job with no end the pool knows
+//!    leaves no device out, since nothing would bring one back to it. When the candidates number at
+//!    most [`EXHAUSTIVE`] every one is listed, each job's ways to leave devices out counted at most
+//!    (`1 + c + [c >= 2]` for `c` devices it may contend for: those another job holds, or every
+//!    device when another job is placed with it); where those ways pass the bound and one way a job
+//!    does not, each job has one way, copies on every device, as before the ways; past that,
+//!    counted without being built, the jobs are placed one at a time, highest priority first, each
+//!    group of a job on the device that adds least to the busiest device's time, copies on every
+//!    device, and the record says so.
 //!
 //!    On a device's join, and only then (J6), each running job whose end the pool knows, with
 //!    items left, either stays where it is or moves one or more of its groups onto the device
@@ -220,8 +221,9 @@ use mag_by::{
 /// ends a trial past its seconds with the job's own step or result alone, and with any change
 /// only past [`TRIAL_DEADLINE`] times its seconds; loop 8 rates a device's parts a step each in
 /// turn, copies that share the items at the sum of their rates and those that do not on their
-/// first copy alone.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.8");
+/// first copy alone; loop 9 places a replicable part whose copies could not share the items as an
+/// atomic part is, on one device, a group of its own.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.9");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -552,8 +554,8 @@ impl Live {
                     .collect()
             })
             .collect();
-        for (i, p) in g.parts.iter().enumerate() {
-            if p.mark == Mark::Atomic && !groups.iter().any(|gr| gr.contains(&i)) {
+        for i in 0..g.parts.len() {
+            if !copied(g, i) && !groups.iter().any(|gr| gr.contains(&i)) {
                 groups.push(vec![i]);
             }
         }
@@ -929,7 +931,7 @@ impl Pool {
             let mut sets = j.groups();
             sets.extend(
                 (0..j.graph.parts.len())
-                    .filter(|&p| j.graph.parts[p].mark == Mark::Replicable)
+                    .filter(|&p| copied(&j.graph, p))
                     .map(|p| vec![p]),
             );
             sets.push((0..j.graph.parts.len()).collect());
@@ -1919,7 +1921,7 @@ impl Pool {
         }
         let groups = j.groups();
         let copies: Vec<usize> = (0..j.graph.parts.len())
-            .filter(|&p| j.graph.parts[p].mark == Mark::Replicable)
+            .filter(|&p| copied(&j.graph, p))
             .collect();
         let n = groups.len() + copies.len();
         if n >= usize::BITS as usize || (1usize << n) > EXHAUSTIVE {
@@ -2428,7 +2430,7 @@ impl Pool {
     /// holds now, or, with another job placed beside it, any device.
     fn leave_outs_at_most(&self, i: usize, touched: &[usize]) -> usize {
         let job = &self.jobs[i];
-        if !job.graph.parts.iter().any(|p| p.mark == Mark::Replicable) || job.items.is_none() {
+        if !(0..job.graph.parts.len()).any(|p| copied(&job.graph, p)) || job.items.is_none() {
             return 1;
         }
         let held = |d: &DeviceId| {
@@ -2454,7 +2456,7 @@ impl Pool {
     /// want, whether or not its own groups are there too. None for a job with no replicable part.
     fn contended(&self, built: &Built, i: usize, later: &[DeviceId]) -> Vec<DeviceId> {
         let job = &built.jobs[i];
-        if !job.graph.parts.iter().any(|p| p.mark == Mark::Replicable) || job.items.is_none() {
+        if !(0..job.graph.parts.len()).any(|p| copied(&job.graph, p)) || job.items.is_none() {
             return Vec::new();
         }
         self.offers
@@ -2486,7 +2488,7 @@ impl Pool {
             }
         }
         let parts: Vec<usize> = (0..built.jobs[i].graph.parts.len())
-            .filter(|&p| built.jobs[i].graph.parts[p].mark == Mark::Replicable)
+            .filter(|&p| copied(&built.jobs[i].graph, p))
             .collect();
         for p in parts {
             let mut copies = Vec::new();
@@ -2928,6 +2930,13 @@ impl Pool {
     }
 }
 
+/// Whether part `p` of `graph` is placed as copies: replicable, and its copies would share the
+/// job's items ([`mag_by::Graph::shares_items`]). A replicable part that cannot share is placed as
+/// an atomic part is, on one device.
+fn copied(graph: &Graph, p: usize) -> bool {
+    graph.parts[p].mark == Mark::Replicable && graph.shares_items(p)
+}
+
 /// A part's cost on a device, by its index and the device, from the cost stated or estimated.
 type CostBy<'a> = dyn Fn(usize, &DeviceId, Cost) -> Cost + 'a;
 
@@ -2941,9 +2950,9 @@ fn members_of(place: &Place) -> BTreeSet<&str> {
 
 /// The seconds an item of job `j` spends on the edges between its parts that begin to cross from
 /// one member to another with its parts at `places`, and on those that cross now and would stop,
-/// and the members that take those edges' tensors: each edge's bytes at the slowest `rate` of the
-/// members its tensors go to, where it crosses, and [`CROSSING_SECONDS`]. Only the edges that
-/// change: the rate model times no edge.
+/// and the members that take those edges' tensors: each edge's bytes at the `rate` of the member
+/// its tensors go to, where it crosses, and [`CROSSING_SECONDS`]. Only the edges that change: the
+/// rate model times no edge.
 fn crossings<'a>(
     j: &'a Live,
     places: &'a [Place],
@@ -2957,7 +2966,10 @@ fn crossings<'a>(
     let (mut begins, mut stops, mut takers) = (0.0, 0.0, BTreeSet::new());
     let mut crossing = |places: &'a [Place], b: usize, bytes: u64| {
         let to = members_of(&places[b]);
-        // A part waiting takes on no member: the estimate.
+        // Since loop 9 `to` holds at most one member: only a part whose copies share the items is
+        // placed as copies, and no edge from another part goes into one. The slowest of several
+        // is kept for a place that would hold more. A part waiting takes on no member: the
+        // estimate.
         let slowest = (to.iter())
             .map(|m| rate(m))
             .reduce(f64::min)

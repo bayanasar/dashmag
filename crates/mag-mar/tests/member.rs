@@ -5225,9 +5225,9 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
 /// `spread`: `split`, `again` and `sum`, each pinned to the server, from the input `numbers` of
 /// 1024 `f32`s an item to the job's result. `split` and `sum` take 14 GiB each, more than both
 /// together fit on either of the server's devices (16 and 24 GiB), so each is placed on one of its
-/// own; `again`, `split` once more and replicable, is placed as copies on both, and since an edge
-/// comes into it from `split` and goes out of it to `sum`, its copies do not share the items: it
-/// runs on its first copy alone. Its path.
+/// own. `again`, `split` once more, is marked replicable, but an edge comes into it from `split`
+/// and goes out of it to `sum`, so its copies could not share the items: it is placed as an atomic
+/// part is, on one device. Its path.
 fn spread_on_the_server(pool: &Pool) -> PathBuf {
     let part = |name: &str, unit: &str, mark: &str, memory_bytes: u64| {
         serde_json::json!({
@@ -5283,7 +5283,7 @@ fn each_step_names_the_device_its_part_runs_on_among_its_members_devices() {
     coordinating.says("`spread` is done, its 3 results in");
 
     // Where the pool placed each part at the submission: `split` and `sum` on one device of the
-    // server's each, `again` as copies on both.
+    // server's each, and `again` on one of the two.
     let entries = read_ledger(&pool).0.entries;
     let submit = entries
         .iter()
@@ -5300,15 +5300,12 @@ fn each_step_names_the_device_its_part_runs_on_among_its_members_devices() {
         Place::On(device) => device.clone(),
         other => panic!("{other:?}"),
     };
-    let (split, sum) = (on(0), on(2));
+    let (split, again, sum) = (on(0), on(1), on(2));
     assert_ne!(split, sum, "{places:?}");
-    let Place::Copies(copies) = &places[1] else {
-        panic!("{places:?}")
-    };
-    assert_eq!(copies.len(), 2, "{places:?}");
+    assert!(again == split || again == sum, "{places:?}");
 
-    // Each step names the device its part runs on: `split`'s and `sum`'s their own, and
-    // `again`'s its first copy's. Some are said after the job is done: waited for, within 10 s.
+    // Each step names the device its part runs on, each part's own. Some are said after the job
+    // is done: waited for, within 10 s.
     let limit = Instant::now() + Duration::from_secs(10);
     let steps = loop {
         let mut steps: Vec<(String, DeviceId, u64)> = read_ledger(&pool)
@@ -5331,12 +5328,7 @@ fn each_step_names_the_device_its_part_runs_on_among_its_members_devices() {
     let ran = |part: &str, device: &DeviceId| -> Vec<(String, DeviceId, u64)> {
         (0..3).map(|i| (part.into(), device.clone(), i)).collect()
     };
-    let mut want = [
-        ran("again", &copies[0]),
-        ran("split", &split),
-        ran("sum", &sum),
-    ]
-    .concat();
+    let mut want = [ran("again", &again), ran("split", &split), ran("sum", &sum)].concat();
     want.sort();
     assert_eq!(steps, want);
 }

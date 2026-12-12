@@ -1,6 +1,7 @@
 //! Files of version 1 mean to the loop what they meant: a ledger version 1 wrote replays to the
-//! records it logged, until a member is lowered below a job placed on it, which the loop now
-//! places again; and the example files as version 1 wrote them plan as the kept plan says.
+//! records it logged, in substance, until a member is lowered below a job placed on it, which the
+//! loop now places again; and the example files as version 1 wrote them plan as the kept plan
+//! says.
 
 #[path = "../examples/mag.rs"]
 mod example;
@@ -17,43 +18,72 @@ fn v1(name: &str) -> PathBuf {
 }
 
 /// Every record the loop made under version 1 is the record it makes now from the same changes
-/// read in version 2's words, up to `lab`'s join, where `label`'s copies are rated as they run:
-/// its scores differ there, its choice does not. Then the member lowered below the data of a job
-/// placed on it: version 1 left that job where it was, and the guard it then broke removed every
-/// candidate of that run and the next; now the job is taken off the member and placed again.
+/// read in version 2's words, in substance, up to the member lowered below the data of a job
+/// placed on it. In substance: every candidate logged is listed, each place holding the same
+/// devices (`label`'s `decode`, logged as copies on `house` alone, is now on `house`), the same
+/// moves, removed or not, the same score up to `lab`'s join, where `label`'s copies are rated as
+/// they run, and the same one chosen. Then
+/// the member lowered: version 1 left that job where it was, and the guard it then broke removed
+/// every candidate of that run and the next; now the job is taken off the member and placed
+/// again.
 #[test]
 fn a_ledger_of_version_1_replays_to_the_records_it_logged_until_a_member_is_lowered_under_a_job() {
     let text = std::fs::read_to_string(v1("ledger.jsonl")).unwrap();
     let read = Ledger::from_lines(&text).unwrap();
     assert_eq!(read.version, 1);
+    // Entry 0, `label`'s submission: `decode` feeds `count`, so its copies could not share the
+    // items, and since loop 9 it is placed on one device, not as copies. The record differs.
     assert!(matches!(
         Pool::replay(&read.ledger),
-        Err(ReplayError::Differs { entry: 2 })
+        Err(ReplayError::Differs { entry: 0 })
     ));
     let mut head = read.ledger.clone();
-    head.entries.truncate(2);
+    head.entries.clear();
     let mut pool = Pool::replay(&head).unwrap();
-    assert_eq!(pool.ledger(), &head);
-    // Entry 2: `lab` joins. `label`'s `decode` feeds `count`, so its copies do not share the
-    // items and run on the first, on `house`: `label` runs 50 a second at best, where version 1
-    // rated its copies over `house` and `lab` at 100. Its term doubles in every candidate
-    // (waiting 1.000 there, 2.000 now), and the same candidates are listed and the same chosen.
-    let joined = &read.ledger.entries[2];
-    let record = pool
-        .apply(joined.change.clone(), joined.at)
-        .unwrap()
-        .clone();
-    let arrangements = |r: &mag_by::Record| -> Vec<_> {
-        r.candidates
-            .iter()
-            .map(|c| c.arrangements.clone())
+    let devices = |p: &Place| -> Vec<mag_by::DeviceId> {
+        match p {
+            Place::On(d) => vec![d.clone()],
+            Place::Copies(ds) => ds.clone(),
+            Place::Waiting => Vec::new(),
+        }
+    };
+    let substance = |c: &mag_by::Candidate| -> Vec<(String, Vec<Vec<mag_by::DeviceId>>)> {
+        (c.arrangements.iter())
+            .map(|a| (a.job.clone(), a.places.iter().map(devices).collect()))
             .collect()
     };
-    assert_eq!(arrangements(&record), arrangements(&joined.record));
-    assert_eq!(record.chosen, joined.record.chosen);
-    let waiting = |r: &mag_by::Record| r.candidates[0].score.unwrap();
-    assert!((waiting(&joined.record) - 1.0).abs() < 1e-9);
-    assert!((waiting(&record) - 2.0).abs() < 1e-9);
+    for entry in 0..3 {
+        let logged = &read.ledger.entries[entry];
+        let record = pool
+            .apply(logged.change.clone(), logged.at)
+            .unwrap()
+            .clone();
+        for c in &logged.record.candidates {
+            let now = (record.candidates.iter())
+                .find(|n| substance(n) == substance(c))
+                .unwrap_or_else(|| panic!("entry {entry}: {c:?} not listed"));
+            assert_eq!(now.moves, c.moves, "entry {entry}");
+            assert_eq!(now.removed.is_some(), c.removed.is_some(), "entry {entry}");
+            if entry < 2 {
+                assert_eq!(now.score, c.score, "entry {entry}");
+            }
+        }
+        let chosen = |r: &mag_by::Record| r.chosen.map(|i| substance(&r.candidates[i]));
+        assert_eq!(chosen(&record), chosen(&logged.record), "entry {entry}");
+        // Entry 2: `lab` joins. Since loop 8 `label`'s `decode`, which does not share, runs on
+        // one device, `house`: `label` runs 50 a second at best, where version 1 rated its
+        // copies over `house` and `lab` at 100. Its term doubles in every candidate (waiting
+        // 1.000 there, 2.000 now).
+        if entry == 2 {
+            let waiting = |r: &mag_by::Record| r.candidates[0].score.unwrap();
+            assert!((waiting(&logged.record) - 1.0).abs() < 1e-9);
+            assert!((waiting(&record) - 2.0).abs() < 1e-9);
+        }
+    }
+    assert_eq!(
+        pool.arrangement("label").unwrap().places,
+        [Place::On(house(0)), Place::On(rented(0))]
+    );
     assert_eq!(
         pool.arrangement("served").unwrap().places,
         [Place::On(lab(0))]
@@ -92,11 +122,23 @@ fn a_ledger_of_version_1_replays_to_the_records_it_logged_until_a_member_is_lowe
     );
 }
 
-fn lab(index: u32) -> mag_by::DeviceId {
+fn device(member: &str, index: u32) -> mag_by::DeviceId {
     mag_by::DeviceId {
-        member: "lab".into(),
+        member: member.into(),
         index,
     }
+}
+
+fn lab(index: u32) -> mag_by::DeviceId {
+    device("lab", index)
+}
+
+fn house(index: u32) -> mag_by::DeviceId {
+    device("house", index)
+}
+
+fn rented(index: u32) -> mag_by::DeviceId {
+    device("rented", index)
 }
 
 #[test]
