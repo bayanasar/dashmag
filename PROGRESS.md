@@ -3552,13 +3552,18 @@ On `main`, and re-runnable by anyone who checks it out.
   (2026-12-04): past that memory what stops a kind is not its memory, and the host is not told what
   it is.
   The issue on `Pool::wants` asked it to name what stops it there; that is not built.
-- Depthwise convolution's backward on Flex is 1.35 s of a 3.0 s training step against 0.13 s for its
-  forward (`cargo run --release -p dash-ops --example depthwise_backward`, `dash-train`'s until
-  2026-11-30): Flex has a depthwise path for the forward only.
+- Depthwise convolution's backward on Flex took 1.35 s of `dash-train`'s 3.0 s training step,
+  against 0.13 s for its forward (2026-10-21, the Burn module, batch 128 on 10 cores; `cargo run
+  --release -p dash-ops --example depthwise_backward`, `dash-train`'s until 2026-11-30): Flex has a
+  depthwise path for the forward only. `dash-train` is gone; the step on main is the gateway's
+  model's, 5.73 to 5.83 s idle on 2026-11-30, 2.11 to 2.16 times the Burn module's (the fourth
+  stage, above), and how its share of depthwise backward compares is not measured.
   The input gradient goes through its transposed convolution, a GEMM per image and channel with an
   inner dimension of 1; the weight gradient through Burn's generic grouped path, a serial loop over
   every channel.
-  A depthwise backward kernel in Flex would take most of it; not started.
+  A depthwise backward in Flex was written and measured outside the repository (2026-12-08, under
+  another job's load): its kernels several times faster, the step on main some 2% faster. The owner
+  decided on 2026-12-09 that it is not posted upstream; the patch is not kept in the repository.
 - One frame's time of MobileNetV3-Small on Flex at a board's thread count, four to six cores, the
   gateway's model against the Burn module, carried to the fourth stage and owed by the fifth, which
   removed the module: on the AMD Ryzen 9 9900X the Burn module is the faster at 1, 2 and 4 threads
