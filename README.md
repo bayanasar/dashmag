@@ -206,16 +206,16 @@ draw your own, with Graphviz installed:
 
 [`mag-mortar`](crates/mag-mortar) holds the placement loop, run on what each device offers given as
 data: on every arrival, end, join or leave it lists the ways to place the jobs waiting, and on a
-join the ways to move a running job onto the device that joined, each part only on the devices
-its tolerance and dtypes, a pin, the devices the job's stamp allows, the guard that keeps data off
-machines trusted below its level and the memory for its group alone let it go on; removes those
-that break memory together or a job's need; scores the rest from the devices' measured costs and
-the jobs' priorities, commits the best, and records every candidate with why any was left out,
-and each part kept off a device with the first reason why. A running job moves only when the seconds it would save on its items left are
-more than the seconds the move stops it, which the record gives with their bands. Its tests hold
-it to the cases it is designed for: a job on the fastest device that holds it, copies wherever they fit, a pinned job waiting for its backend, the
-higher priority of two first, a stamped job only on its devices, and no data on a machine trusted
-below its level.
+join the ways to move a running job onto the device that joined, each part only on the devices its
+tolerance and dtypes, a pin, the devices the job's stamp allows, the guard that keeps data off
+machines trusted below its level and the memory for its group alone let it go on; removes those that
+break memory together or a job's need; scores the rest from the devices' measured costs and the
+jobs' priorities, commits the best, and records every candidate with why any was left out, and each
+part kept off a device with the first reason why. A running job moves only when the seconds it would
+save on its items left are more than the seconds the move stops it, which the record gives with
+their bands. Its tests hold it to the cases it is designed for: a job on the fastest device that
+holds it, copies wherever they fit, a pinned job waiting for its backend, the higher priority of two
+first, a stamped job only on its devices, and no data on a machine trusted below its level.
 
 To see it decide, plan the example graph on a pool of four devices described in a file,
 [`pools/example.json`](crates/mag-by/pools/example.json), one of them a fast rented card:

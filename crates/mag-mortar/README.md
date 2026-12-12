@@ -7,16 +7,16 @@ the pool against the others. mag keeps no server of its own, and this crate does
 
 On every change the pool is told (a job arrives or ends, a device joins or leaves) the loop lists
 the ways to place the jobs waiting, each part only on the devices it may go on: a constraint (a
-part's tolerance and dtypes, a pin, the devices its host's stamp allows, a unit the member's
-program does not carry, the guard, which keeps data kept at a level of trust off every member
-trusted below it, and the device's memory for the part's group alone) keeps it off the rest. It
-removes the ways that break the memory of every part on a device together or a job's need, scores
-the rest from the costs the devices offer, commits the best, and records every candidate listed
-and why any was removed, and each part kept off a device with the first reason why, for a job
-only where that differs from its last record that says. A job arrives with the host's stamp, and its priority is held to the stamp's ceiling.
-A member's report that lowers its trust or changes its units, or an offer that changes, takes
-every job a part of which is no longer eligible where it is off its devices, to be placed again
-in the same run: a part never stays where it may no longer be.
+part's tolerance and dtypes, a pin, the devices its host's stamp allows, a unit the member's program
+does not carry, the guard, which keeps data kept at a level of trust off every member trusted below
+it, and the device's memory for the part's group alone) keeps it off the rest. It removes the ways
+that break the memory of every part on a device together or a job's need, scores the rest from the
+costs the devices offer, commits the best, and records every candidate listed and why any was
+removed, and each part kept off a device with the first reason why, for a job only where that
+differs from its last record that says. A job arrives with the host's stamp, and its priority is
+held to the stamp's ceiling. A member's report that lowers its trust or changes its units, or an
+offer that changes, takes every job a part of which is no longer eligible where it is off its
+devices, to be placed again in the same run: a part never stays where it may no longer be.
 
 A device that joins may also take a running job (J6). On a join, and only then, each running job
 whose end the pool knows (its submission handed in its items) may move one or more of its parts onto
@@ -147,7 +147,8 @@ runners run, and where that differs from what the ledger places on it the host t
 `Change::Differs` (ledger version 3): the loop does not run on it, and no part moves. A tick,
 `Change::Tick` (ledger version 4), is a run on the coordinator's timer while a job waits, taken as
 a report with no member: the time advanced, a trial past its deadline ended, and a run that weighs
-no move of a running job. A job the
+no move of a running job onto another device; a spread onto a device freed and not yet weighed it
+weighs, as any run does. A job the
 ledger places a part of on the member under an arrangement the member runs no runner of, as after
 its program was started again, begins its runners again: `Pool::arranged` is the place of the
 entry that last changed where the job's parts are, or that began its runners again, so its number

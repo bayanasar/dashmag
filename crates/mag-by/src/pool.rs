@@ -252,10 +252,12 @@ pub enum Event {
     /// A member's lease ended on a certificate: the loop does not run on it.
     LeaseEnded { member: String },
     /// A member reported itself offering no device, or the rate it fetches at while joined: no
-    /// running job is weighed for a move on it, as on [`Event::Join`] (version 3).
+    /// running job is weighed for a move onto another device on it, as on [`Event::Join`]; a
+    /// spread onto a device freed and not yet weighed is, as on any run (version 3).
     Reported { member: String },
     /// The coordinator's timer ran the loop while a job waited ([`Change::Tick`]): as on a report,
-    /// no running job is weighed for a move on it (version 4).
+    /// no running job is weighed for a move onto another device on it; a spread onto a device
+    /// freed and not yet weighed is, as on any run (version 4).
     Tick,
     /// The host took a device back by need, and the pool gave up `device`: then it is as
     /// [`Event::Leave`]. `weighed` is every device that met the need, with the score the pool
@@ -694,7 +696,9 @@ pub struct Record {
     /// touched (the jobs waiting, and a running job a join weighs moving onto the device that
     /// joined, its copies' reasons for that device following its groups') whose reasons differ
     /// from its last record's that carries it: a job present with its reasons now, or with none,
-    /// where none are left. A job absent is unchanged. So a job's
+    /// where none are left. A job absent is unchanged, or was not touched by this run: a running
+    /// job's reasons are those of the last run that touched it, and may name a device that has
+    /// left since. So a job's
     /// reasons are those of the last record since its submission that carries it, none if no
     /// record does ([`kept_off`], the one reader). The rule holds as long as the reasons depend
     /// only on the job, the offers and the members' trust and units, as they do.
@@ -839,11 +843,13 @@ pub enum Change {
     /// it fetches at ([`crate::Control::FetchRate`]), its member as the pool holds it with that
     /// rate. The pool holds the member at the stricter of its reports, as it holds a join's, and
     /// at the later's units and fetch rate, each where it states one (version 3). Unlike a join,
-    /// it weighs no move of a running job ([`Event::Reported`]).
+    /// it weighs no move of a running job onto another device; a spread onto a device freed and
+    /// not yet weighed it weighs, as any run does ([`Event::Reported`]).
     Report { member: Member },
     /// Nothing changed but the time: the coordinator runs the loop on its timer while a job waits,
     /// so that the job's aging, or a tie with waiting, is weighed without waiting for another
-    /// change. As a report, it weighs no move of a running job ([`Event::Tick`]; version 4).
+    /// change. As a report, it weighs no move of a running job onto another device; a spread onto
+    /// a device freed and not yet weighed it weighs, as any run does ([`Event::Tick`]; version 4).
     Tick,
     /// A member's lease ended on the certificate of `serial`, in hexadecimal, as the member said
     /// when it left: a join on that certificate is refused for the pool's life, by any coordinator

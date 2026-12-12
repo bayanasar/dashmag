@@ -145,7 +145,8 @@ the rate again
 from the one it last said (`member::RESTATE_FACTOR`: within it, the 100% band the pool gives a
 fetch's seconds holds a stale rate's error), and it joins again stating the one it last said. The
 coordinator writes that word as the member's report (`Change::Report`), the member as the pool
-holds it with the new rate, which weighs no move of a running job as a join does; so a member that
+holds it with the new rate, which weighs no move of a running job onto another device as a join
+does (a spread onto a device freed and not yet weighed it weighs, as any run does); so a member that
 joins again as the pool holds it writes no join, and a coordinator started again is not followed
 by a move for a rate. The pool prices a move that has it fetch at that rate. The holder gives
 a blob only to the member the coordinator named its reader for that job, announced at the blob's
@@ -455,7 +456,8 @@ program (`mag_mar::coordinator`):
   `Change::Tick` (ledger version 4) and syncs it, as a report, before any member is told what it
   placed: a job's aging, or a tie with waiting, is weighed with nothing else happening. A step or
   a result runs no loop, so a job stepping without pause does not hold a tick off. A tick weighs
-  no move of a running job.
+  no move of a running job onto another device; a spread onto a device freed and not yet weighed
+  it weighs, as any run does.
 - **It records a leave, then acknowledges it.** On `Leave`, one `Change::Leave` per device the
   member joined with is applied, the lines are written and synced, and only then does the
   coordinator close its way of the channel. That close is what the member waits for, within its

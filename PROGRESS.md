@@ -886,9 +886,10 @@ On `main`, and re-runnable by anyone who checks it out.
   entry 2, and the same chosen; entry 3 as before. The kept ledger differs in `written_by` alone.
   The example graph marks `decode` atomic, as the loop places it (it feeds `b0`); the mark moves no
   count, an atomic part being a group too, and the DOT and SVG are drawn again. Its plan lists 257
-  candidates in place of 65, `decode` on `workstation/0`, still 2.000; the list-of-machines
-  recipe's turns greedy (5^4 + 1 = 626, listed again since loop 10), `decode` on `server/1`, and the plan command
-  now says when it placed greedily. `mag-by`'s test of the version-1 graph reads it as the example
+  candidates in place of 65, `decode` on `workstation/0`, still 2.000; the list-of-machines recipe's
+  turns greedy (5^4 + 1 = 626, listed again since loop 10), `decode` on `server/1`, and the plan
+  command now says when it placed greedily. `mag-by`'s test of the version-1 graph reads it as the
+  example
   but for `decode`'s mark and note, the version-1 files staying as written. `mag-mar`'s test of
   each step naming its device: `again`, reading `split` and feeding `sum`, on one of the server's
   two devices.
@@ -902,7 +903,8 @@ On `main`, and re-runnable by anyone who checks it out.
   `Event::Tick`, in ledger version 4, which only adds it to version 3 and is open; the loop's
   number does not move, no ledger before holding a tick. `mag-mortar` takes a tick as a report
   with no member: the time advanced, the trials past their deadline ended, what is unsound taken
-  off, and a run that weighs no move of a running job. `mag-mar`'s `TICK_SECONDS`, 10 s
+  off, and a run that weighs no move of a running job onto another device (a spread onto a device
+  freed and not yet weighed it weighs, as any run does). `mag-mar`'s `TICK_SECONDS`, 10 s
   (proposed), counts from the last change that ran the loop, a tick among them; a step, a result,
   a member's drop or what it runs, and the end of a lease run none, so a job stepping without pause
   does not hold a tick off, the count checked on every pass of the coordinator's loop. It counts
@@ -960,26 +962,27 @@ On `main`, and re-runnable by anyone who checks it out.
   example's gaining a reason it never showed (the guard on `b1` for `rented/0`).
   Tests: `mag-by` writes and reads `kept_off` back, an empty entry included, the schema taking it,
   and refuses it, and `alone`, under version 3. `mag-mortar`: twelve tests that read a reason off a
-  removed candidate, and `mag-mar`'s of a unit of one's own, read it from what was kept off; a job kept off its one device by a unit its member
-  does not carry, a tick leaving it unchanged, and a report that the member carries the unit
-  writing the job with none, while it still waits for memory; a job submitted again under an
-  ended job's name, its reasons written again with it; a job listed exhaustively, 48
-  placements where every device would give 1024, scored 1.000 against its exhaustive best alone;
-  `asks.rs` asking for 64 MiB where it asked 112 and keeping its fixture, the greedy ask's MLP
-  grown to nine parts, 3^6 = 729 placements, its 64 MiB worked by hand, and a job waiting for a
-  device that left counting in the most a kind grows to, 56 MiB then 64; `spreads.rs`'s bound
-  tests rebuilt on jobs whose need no device meets, still reaching 729, 243 and 486, and 5 × 256;
-  `moves.rs`, a group whose unit the joined member lacks not weighed there, 4 candidates where loop
-  9 listed 8, 4 removed, a join keeping a running job's reasons for the other devices, and a copy
-  too large for the device that joins kept off it; `version_1.rs` in substance, a candidate logged as removed either listed
-  or kept off; and a ledger loop 9 wrote in version 3, read with no `kept_off`, replaying to its
-  records but for the 84 candidates no longer listed. Of 15 mutants planted by hand (a device
-  kept off with no entry, an entry for a device listed, one part's eligibility taken for its
-  group's, `Alone` given where `Memory` is due and the reverse, J6 not filtering, `kept_off`
-  written on every record, a job whose reasons all went written as unchanged, the best alone
-  counting every device, no reset at a job's end, the reader not stopping at the job's submission,
-  `kept_off` and `alone` read under version 3, a join writing a running job's reasons for the
-  joined device alone, and a copy's memory unchecked on it) all 15 were caught.
+  removed candidate, and `mag-mar`'s of a unit of one's own, read it from what was kept off; a job
+  kept off its one device by a unit its member does not carry, a tick leaving it unchanged, and a
+  report that the member carries the unit writing the job with none, while it still waits for
+  memory; a job submitted again under an ended job's name, its reasons written again with it; a job
+  listed exhaustively, 48 placements where every device would give 1024, scored 1.000 against its
+  exhaustive best alone; `asks.rs` asking for 64 MiB where it asked 112 and keeping its fixture, the
+  greedy ask's MLP grown to nine parts, 3^6 = 729 placements, its 64 MiB worked by hand, and a job
+  waiting for a device that left counting in the most a kind grows to, 56 MiB then 64;
+  `spreads.rs`'s bound tests rebuilt on jobs whose need no device meets, still reaching 729, 243 and
+  486, and 5 × 256; `moves.rs`, a group whose unit the joined member lacks not weighed there, 4
+  candidates where loop 9 listed 8, 4 removed, a join keeping a running job's reasons for the other
+  devices, and a copy too large for the device that joins kept off it; `version_1.rs` in substance,
+  a candidate logged as removed either listed or kept off; and a ledger loop 9 wrote in version 3,
+  read with no `kept_off`, replaying to its records but for the 84 candidates no longer listed. Of
+  15 mutants planted by hand (a device kept off with no entry, an entry for a device listed, one
+  part's eligibility taken for its group's, `Alone` given where `Memory` is due and the reverse, J6
+  not filtering, `kept_off` written on every record, a job whose reasons all went written as
+  unchanged, the best alone counting every device, no reset at a job's end, the reader not stopping
+  at the job's submission, `kept_off` and `alone` read under version 3, a join writing a running
+  job's reasons for the joined device alone, and a copy's memory unchecked on it) all 15 were
+  caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is

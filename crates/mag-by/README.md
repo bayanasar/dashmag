@@ -18,12 +18,12 @@ feature is on.
   `Graph::keeps` carries the levels to everything computed from them, the highest among what a
   part reads, unless a part releases an output to a lower level; nothing is to be placed on a
   member trusted below its level. The host gives the levels, and mag only compares them.
-- The pool's words: a member and its devices, the offer each device makes, where a job's parts
-  are, the events the placement loop runs on and the record of each run, with every candidate
-  listed and why any was removed, and each part kept off a device before listing with the first
-  reason why (`Record::kept_off`, with its one reader, `kept_off`); a pool's `Description`, as an author reads it; and its `Ledger`, the
-  changes a pool was told with the record of each, from which the pool is replayed, whose header
-  names the version of `mag-mortar` that wrote it and the ledger it follows.
+- The pool's words: a member and its devices, the offer each device makes, where a job's parts are,
+  the events the placement loop runs on and the record of each run, with every candidate listed and
+  why any was removed, and each part kept off a device before listing with the first reason why
+  (`Record::kept_off`, with its one reader, `kept_off`); a pool's `Description`, as an author reads
+  it; and its `Ledger`, the changes a pool was told with the record of each, from which the pool is
+  replayed, whose header names the version of `mag-mortar` that wrote it and the ledger it follows.
 - The host's words: the `Stamp` the host puts on a submission (who submitted it, which mag never
   reads; the devices it may use; a ceiling on its priority), which a submission carries into the
   ledger; a `TakeBack`, by name (a device or a member) or by need (a `DeviceKind`: what a

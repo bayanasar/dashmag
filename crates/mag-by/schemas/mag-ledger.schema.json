@@ -286,7 +286,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A member's report, with no device: it joined offering none, or, joined, it said the rate\nit fetches at ([`crate::Control::FetchRate`]), its member as the pool holds it with that\nrate. The pool holds the member at the stricter of its reports, as it holds a join's, and\nat the later's units and fetch rate, each where it states one (version 3). Unlike a join,\nit weighs no move of a running job ([`Event::Reported`]).",
+          "description": "A member's report, with no device: it joined offering none, or, joined, it said the rate\nit fetches at ([`crate::Control::FetchRate`]), its member as the pool holds it with that\nrate. The pool holds the member at the stricter of its reports, as it holds a join's, and\nat the later's units and fetch rate, each where it states one (version 3). Unlike a join,\nit weighs no move of a running job onto another device; a spread onto a device freed and\nnot yet weighed it weighs, as any run does ([`Event::Reported`]).",
           "properties": {
             "report": {
               "additionalProperties": false,
@@ -308,7 +308,7 @@
         },
         {
           "const": "tick",
-          "description": "Nothing changed but the time: the coordinator runs the loop on its timer while a job waits,\nso that the job's aging, or a tie with waiting, is weighed without waiting for another\nchange. As a report, it weighs no move of a running job ([`Event::Tick`]; version 4).",
+          "description": "Nothing changed but the time: the coordinator runs the loop on its timer while a job waits,\nso that the job's aging, or a tie with waiting, is weighed without waiting for another\nchange. As a report, it weighs no move of a running job onto another device; a spread onto\na device freed and not yet weighed it weighs, as any run does ([`Event::Tick`]; version 4).",
           "type": "string"
         },
         {
@@ -900,7 +900,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A member reported itself offering no device, or the rate it fetches at while joined: no\nrunning job is weighed for a move on it, as on [`Event::Join`] (version 3).",
+          "description": "A member reported itself offering no device, or the rate it fetches at while joined: no\nrunning job is weighed for a move onto another device on it, as on [`Event::Join`]; a\nspread onto a device freed and not yet weighed is, as on any run (version 3).",
           "properties": {
             "reported": {
               "additionalProperties": false,
@@ -922,7 +922,7 @@
         },
         {
           "const": "tick",
-          "description": "The coordinator's timer ran the loop while a job waited ([`Change::Tick`]): as on a report,\nno running job is weighed for a move on it (version 4).",
+          "description": "The coordinator's timer ran the loop while a job waited ([`Change::Tick`]): as on a report,\nno running job is weighed for a move onto another device on it; a spread onto a device\nfreed and not yet weighed is, as on any run (version 4).",
           "type": "string"
         },
         {
@@ -1800,7 +1800,7 @@
             },
             "type": "array"
           },
-          "description": "Why parts were kept off devices before any candidate was listed, for each job the run\ntouched (the jobs waiting, and a running job a join weighs moving onto the device that\njoined, its copies' reasons for that device following its groups') whose reasons differ\nfrom its last record's that carries it: a job present with its reasons now, or with none,\nwhere none are left. A job absent is unchanged. So a job's\nreasons are those of the last record since its submission that carries it, none if no\nrecord does ([`kept_off`], the one reader). The rule holds as long as the reasons depend\nonly on the job, the offers and the members' trust and units, as they do.\n\nFor each group of the job (a chain, or a part) and each device it may not go on: each part\nthe device may not take, with the first reason why as the loop checks them (eligibility:\npin, unit, stamp, guard, tolerance, dtypes); or, where every part may, the group's memory\nalone ([`Removal::Alone`]). In the order of the group, the pool's devices, and the group's\nparts (version 4; none before).",
+          "description": "Why parts were kept off devices before any candidate was listed, for each job the run\ntouched (the jobs waiting, and a running job a join weighs moving onto the device that\njoined, its copies' reasons for that device following its groups') whose reasons differ\nfrom its last record's that carries it: a job present with its reasons now, or with none,\nwhere none are left. A job absent is unchanged, or was not touched by this run: a running\njob's reasons are those of the last run that touched it, and may name a device that has\nleft since. So a job's\nreasons are those of the last record since its submission that carries it, none if no\nrecord does ([`kept_off`], the one reader). The rule holds as long as the reasons depend\nonly on the job, the offers and the members' trust and units, as they do.\n\nFor each group of the job (a chain, or a part) and each device it may not go on: each part\nthe device may not take, with the first reason why as the loop checks them (eligibility:\npin, unit, stamp, guard, tolerance, dtypes); or, where every part may, the group's memory\nalone ([`Removal::Alone`]). In the order of the group, the pool's devices, and the group's\nparts (version 4; none before).",
           "type": "object"
         },
         "lowered": {

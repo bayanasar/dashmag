@@ -337,3 +337,44 @@ fn a_part_is_not_placed_on_a_member_whose_program_does_not_carry_its_unit() {
         pool.ledger()
     );
 }
+
+/// A chain goes only on a device every part of it may go on: one part pinned away from a device
+/// keeps the whole chain off it, and the record names that part alone.
+#[test]
+fn a_chain_is_kept_off_a_device_one_of_its_parts_may_not_go_on() {
+    // `p`, pinned to CUDA, and `q`, free, in one chain, on two CUDA cards and a ROCm one: the
+    // chain may go on `a` or `c`, 2 placements and waiting, 3 candidates; `b` is kept off for
+    // `p`'s pin, and `q`, which `b` would take, is named nowhere.
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+            offer(device("b", 0), Backend::Rocm, 16, &[("u", 0.01)]),
+            offer(device("c", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+        ],
+    );
+    let mut g = job(
+        "chained",
+        1,
+        vec![],
+        vec![
+            pinned(part("p", "u", Mark::Atomic, 1), Pin::Backend(Backend::Cuda)),
+            part("q", "u", Mark::Atomic, 1),
+        ],
+        vec![edge("p", Some("q"))],
+    );
+    g.chains.push(mag_by::Chain {
+        name: "pq".into(),
+        parts: vec!["p".into(), "q".into()],
+    });
+    let r = pool.submit(g, Stamp::default(), 0.0).unwrap().clone();
+    assert_eq!(r.candidates.len(), 3, "{r:#?}");
+    assert!(r.candidates.iter().all(|c| c.removed.is_none()));
+    assert_eq!(
+        pool.ledger().kept_off("chained"),
+        [Removal::Pin {
+            part: "p".into(),
+            device: device("b", 0)
+        }]
+    );
+}
