@@ -856,6 +856,45 @@ On `main`, and re-runnable by anyone who checks it out.
   the first alone, a copy's cost halved, a part at its fastest copy's rate, a job at its fastest
   part's, and in `shares` an edge in from a part allowed, an edge out to a part allowed, a part on
   one device sharing) all 8 were caught.
+- A replicable part whose copies could not share the job's items is placed on one device, as an
+  atomic part is, a group of its own (2026-12-12, `mag-mortar` loop 9; the designer's answers on the
+  issue on copies that do not share): `mag_by::Graph::shares_items` reads the graph alone, every
+  edge in from an input and every edge out a result, and `Graph::shares` is that and a place of
+  copies, one edge test; the loop's one helper, `copied`, is that and the mark. Such a part had
+  copies standing by that ran nothing, saved only a fetch the loop does not price, and placed the
+  job again on their own device's leave; now it has none, and a leave of a device it is not on
+  leaves the job running. Spreads and leave-outs apply only to parts that share, the only copies.
+  It counts into `devices^g`, so a graph with several such parts reaches the bound sooner, as
+  `mag_by::Mark::Replicable`'s doc says, and a tie with waiting stays waiting until the job's aging
+  breaks it at the loop's next run (choice (i): the loop commits only on a higher score).
+  `mag-mortar`'s tests: six fixtures whose replicable part fed another part now have it read the
+  input (`journeys.rs` two, `levels_and_stamps.rs` one, `spreads.rs` two through `wide` and one),
+  no assertion changed; without that, `wide`'s part became a third group, its count passing the
+  bound (625 candidates, greedy) and another's going from 25 to 289, the count rule seen working.
+  `journeys.rs`: the old test of `j`'s copies leaving out the MLX card, `r` now reading `a`'s
+  output, tests the tie, 1.0 against 1.0 waiting at the submission and `j` placed at 1.0042 by a
+  report 0.5 s later; a new test keeps what it tested, `r` reading the input and its copies leaving
+  out the MLX card that `other` and `j`'s own pinned part hold, 1.500 against 1.000 for copies on
+  both; a part reading the input and feeding another goes on one device; and a leave of a device
+  such a part is not on leaves its job where it was. `moves.rs`: an edge to a part moved onto a
+  member priced at that member's rate (`crossings` keeps its slowest of several, a comment saying
+  its place holds one member since loop 9). `version_1.rs` differs from entry 0 (`label`'s
+  `decode`, feeding `count`, on `house` where copies on `house` alone were logged), compared in
+  substance through entry 2: every candidate logged listed with the same devices for each place,
+  the same moves, removed or not, the same scores through entry 1 and the waiting score doubled at
+  entry 2, and the same chosen; entry 3 as before. The kept ledger differs in `written_by` alone.
+  The example graph marks `decode` atomic, as the loop places it (it feeds `b0`); the mark moves no
+  count, an atomic part being a group too, and the DOT and SVG are drawn again. Its plan lists 257
+  candidates in place of 65, `decode` on `workstation/0`, still 2.000; the list-of-machines
+  recipe's turns greedy (5^4 + 1 = 626, Not sealed), `decode` on `server/1`, and the plan command
+  now says when it placed greedily. `mag-by`'s test of the version-1 graph reads it as the example
+  but for `decode`'s mark and note, the version-1 files staying as written. `mag-mar`'s test of each step naming its
+  device: `again`, reading `split` and feeding `sum`, on one of the server's two devices.
+  The graph and ledger schemas are written again for `Mark::Replicable`'s description alone: no
+  field changes, so the closed graph version 2 and ledger version 3 are unchanged.
+  Of 5 mutants planted by hand (`copied` ignoring `shares_items`, `shares_items` allowing an edge
+  in from a part, and an edge out to a part, a part not copied left out of the groups, and the
+  copies' leave-outs not counting a device the job's own group is on) all 5 were caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2043,6 +2082,12 @@ On `main`, and re-runnable by anyone who checks it out.
   record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
   the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
   and on its failure.
+  Nothing runs the loop in a quiet pool (2026-12-12, the designer's answer on the issue on copies
+  that do not share): a step or a result does not; a report, a join, a submission, a leave or an end
+  does. So "at that run" has no bound in seconds, nor has a tie with waiting, which the loop breaks
+  only by the waiting job's aging at its next run: with a running job stepping and nothing else
+  happening, a job may wait with a device idle until some unrelated change comes. Whether the
+  coordinator runs the loop on a timer while a job waits is planned on its own issue.
 - What a trial's deadline costs (2026-12-11, the designer's answer on the issue on a trial ended
   by another change): a member whose first step on a part moved comes later than twice the trial's
   seconds is judged on no step there, and sent back wherever going back pays its own stop, however
@@ -2070,15 +2115,17 @@ On `main`, and re-runnable by anyone who checks it out.
   M-1's wait, where `infer` waited ten seconds beside `atomic` with the workstation free, goes: for
   a job handed its items the workstation alone is chosen (loop 6), and for one with no end copies on
   both are placed at once at 1.151.
-- A replicable part whose copies do not share the items runs on its first copy, by device order
-  (loop 8).
-  Its other copies hold its memory and weights: they save the fetch of the weights when the job is
-  placed again, which the loop does not price, and they restart the job when their own device
-  leaves, since a leave of any device a job is on places the whole job again.
-  No copy is ever handed the part in place: `mag-mar`'s idle copy taking over is the end-game of
-  copies that share the items.
-  Placing such a part on one device, as an atomic part, with no copy standing by, is agreed and
-  planned on the issue on copies that do not share (2026-12-11).
+- Since loop 9 the list-of-machines recipe's plan is greedy (2026-12-12, the designer's answer on
+  the issue on copies that do not share): five devices and four groups, `decode` now marked atomic
+  as it is placed, make 5^4 + 1 = 626 candidates, past `EXHAUSTIVE`'s 500. The plan lists one
+  candidate and no "Kept off a device, and why", most of what the recipe showed, where it listed
+  126 before. Counting a group's devices as only those its parts may go on, before listing, would
+  list 13 and bring the listing back: planned first on its own issue, next after this.
+- A job with copies of any part is still placed again whole by a leave of a device only a copy is
+  on: a leave of any device a job is on, a copy's included, sets every part of the job waiting
+  (`remove_device`; 2026-12-12, the designer's answer on the issue on copies that do not share).
+  Since loop 9 a part whose copies could not share the items has none (Sealed), so only a part that
+  shares does.
 - A part's memory peak is not measured: `dash_mag::device_memory` is a total, not a peak, so the
   predicted-against-measured record of a move's trial and the door's status give seconds a step
   alone.
