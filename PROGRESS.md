@@ -912,12 +912,17 @@ On `main`, and re-runnable by anyone who checks it out.
   due only while a job waits and the pool holds a member, and is written and synced, as a report
   is, before any member is told what it placed. A ledger of version 3 is written again whole as
   version 4 as a coordinator takes it up, its old lines kept beside it, as one of version 2 was.
-  Tests: `mag-by`'s `ledger.rs` writes and reads a tick back, and refuses one under version 3; the
-  kept ledger holds one, before `scan` ends, and is written again as version 4, which the validator
-  takes;
+  Breaking: a coordinator of this version writes a ledger of version 3 again as version 4 at its
+  first take-up, whether or not a tick is ever written, and nothing that reads only versions 1 to
+  3 reads it after; its lines of version 3 are kept beside it, at the ledger's path with `.1` (or
+  the first of `.2`, `.3`, ... that nothing is at).
+  Tests: `mag-by`'s `ledger.rs` writes and reads a tick back, and refuses one under version 3; a
+  ledger of version 3 with no tick reads as before; the kept ledger is written again as version 4,
+  its records before unchanged, with one tick added before `scan` ends, so its replay and the
+  validator read one;
   `mag-mortar`'s `journeys.rs`, a tick breaking the tie with waiting at 1.0042 and moving no
-  running job, and replaying the same, and `sweep` waiting at a tick 5 s after its submission and
-  placed at the next, 10 s, its aging having made up 0.111 at 7.5 s; `probe.rs`, a tick past twice
+  running job, and replaying the same, and `sweep` waiting at ticks 5 s and 7.4 s after its submission
+  and placed at the next, 10 s, its aging having made up 0.111 at 7.5 s; `probe.rs`, a tick past twice
   a trial's seconds ending it; `mag-mar`, the timer's count (from the submission, not a step, again
   from a report and a tick, none with nothing waiting or no member, and on a start, from the
   ledger's last run), a coordinator writing a tick its seconds after the submission by the ledger's
@@ -2122,7 +2127,11 @@ On `main`, and re-runnable by anyone who checks it out.
   the loop next runs, `TICK_SECONDS` at most, not how long a job waits, which its aging decides.
 - What the timer costs (2026-12-12): a line in the ledger every 10 s while a job waits, 360 an
   hour; with 16 devices a tick's record, every candidate listed, is some 3 kB, about 1 MB an hour
-  and 25 MB a day of a job waiting all day (reasoned, not measured). A tick weighs no move of a
+  and 25 MB a day of a job waiting all day (reasoned, not measured). Each is written and synced
+  as a report is, so each stalls the coordinator for one sync, at a moment no event was waiting,
+  as long as the syncs measured on the issue on the coordinator answering nothing while a line
+  syncs; the writer proposed there would remove it for ticks as for every line. A tick weighs no
+  move of a
   running job, so a job that would gain by moving waits for a change that weighs moves. The
   interval, 10 s, is proposed, not measured against a pool's cost.
 - What a trial's deadline costs (2026-12-11, the designer's answer on the issue on a trial ended

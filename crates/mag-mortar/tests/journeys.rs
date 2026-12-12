@@ -979,14 +979,17 @@ fn a_tick_breaks_a_tie_with_waiting_as_a_report_does_and_moves_no_running_job() 
 
 #[test]
 fn a_tick_takes_a_waiting_job_once_its_aging_has_made_up_what_it_costs_a_running_one() {
-    // `sweep` waits beside `label` at priority 3 until its aging makes up 0.111, at 7.5 s. With
-    // nothing else happening, a tick at 5 s leaves it waiting and the next, 10 s, places it: at
-    // most one interval after the time its aging says.
+    // `sweep` waits beside `label` at priority 3 until its aging makes up 0.111, at 7.5 s, with
+    // nothing else happening.
     let (mut pool, r) = label_and_sweep(3);
     assert_eq!(r.chosen, None);
-    let r = pool.apply(mag_by::Change::Tick, 5.0).unwrap().clone();
-    assert_eq!(r.chosen, None);
-    assert_eq!(pool.arrangement("sweep").unwrap().places, [Place::Waiting]);
+    // Its aging turns between the ticks at 7.4 s and 10 s, and the first tick after places it, 10 s
+    // after the last change that ran the loop: at most one interval after the turn.
+    for at in [5.0, 7.4] {
+        let r = pool.apply(mag_by::Change::Tick, at).unwrap().clone();
+        assert_eq!(r.chosen, None, "{at}");
+        assert_eq!(pool.arrangement("sweep").unwrap().places, [Place::Waiting]);
+    }
     let r = pool.apply(mag_by::Change::Tick, 10.0).unwrap().clone();
     assert!(r.chosen.is_some(), "{r:#?}");
     assert_eq!(
