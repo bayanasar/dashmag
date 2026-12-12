@@ -970,14 +970,16 @@ On `main`, and re-runnable by anyone who checks it out.
   device that left counting in the most a kind grows to, 56 MiB then 64; `spreads.rs`'s bound
   tests rebuilt on jobs whose need no device meets, still reaching 729, 243 and 486, and 5 × 256;
   `moves.rs`, a group whose unit the joined member lacks not weighed there, 4 candidates where loop
-  9 listed 8, 4 removed; `version_1.rs` in substance, a candidate logged as removed either listed
+  9 listed 8, 4 removed, a join keeping a running job's reasons for the other devices, and a copy
+  too large for the device that joins kept off it; `version_1.rs` in substance, a candidate logged as removed either listed
   or kept off; and a ledger loop 9 wrote in version 3, read with no `kept_off`, replaying to its
-  records but for the 84 candidates no longer listed. Of 13 mutants planted by hand (a device
+  records but for the 84 candidates no longer listed. Of 15 mutants planted by hand (a device
   kept off with no entry, an entry for a device listed, one part's eligibility taken for its
   group's, `Alone` given where `Memory` is due and the reverse, J6 not filtering, `kept_off`
   written on every record, a job whose reasons all went written as unchanged, the best alone
   counting every device, no reset at a job's end, the reader not stopping at the job's submission,
-  and `kept_off` and `alone` read under version 3) all 13 were caught.
+  `kept_off` and `alone` read under version 3, a join writing a running job's reasons for the
+  joined device alone, and a copy's memory unchecked on it) all 15 were caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is

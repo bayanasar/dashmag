@@ -1006,3 +1006,54 @@ fn a_rate_a_joined_member_reports_moves_nothing_and_prices_the_moves_weighed_aft
     assert!(m.gain_seconds > m.stop_seconds, "{m:?}");
     assert_eq!(places, [fast]);
 }
+
+#[test]
+fn a_join_keeps_a_running_job_s_reasons_for_the_other_devices() {
+    // `p`, pinned to CUDA, is kept off the ROCm device `a` and runs on `b`. `c`, CUDA and
+    // faster, joins and takes it; the job's reasons are still the pin on `a`, unchanged, so not
+    // written, where the join's own device alone would have given none.
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Rocm, 16, &[("u", 0.1)]),
+            offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.1)]),
+        ],
+    );
+    let mut g = map(None);
+    g.parts[0].pin = Some(Pin::Backend(Backend::Cuda));
+    let r = run.submit(g, Some(1000));
+    let pin = mag_by::Removal::Pin {
+        part: "f".into(),
+        device: device("a", 0),
+    };
+    assert_eq!(r.kept_off["map"], std::slice::from_ref(&pin));
+    let r = run.join("c", &[("u", 0.01)]);
+    assert_eq!(run.places("map"), [on("c")]);
+    assert!(!r.kept_off.contains_key("map"), "{:?}", r.kept_off);
+    assert_eq!(run.pool.ledger().kept_off("map"), [pin]);
+}
+
+#[test]
+fn a_copy_too_large_for_the_device_that_joins_is_kept_off_it() {
+    // A replicable part of 4 GiB in copies on `a`; a device of 2 GiB joins: no copy is weighed
+    // there, and the record says why.
+    let mut run = Run::new();
+    let mut copies = map(None);
+    copies.parts[0].mark = Mark::Replicable;
+    copies.parts[0].memory_bytes = 4 << 30;
+    run.submit(copies, Some(1000));
+    assert_eq!(run.places("map"), [Place::Copies(vec![device("a", 0)])]);
+    let r = run.apply(Change::Join {
+        member: None,
+        offer: offer(device("b", 0), Backend::Cuda, 2, &[("u", 0.01)]),
+    });
+    assert_eq!(r.candidates.len(), 1, "{r:#?}");
+    assert_eq!(
+        r.kept_off["map"],
+        [mag_by::Removal::Alone {
+            parts: vec!["f".into()],
+            device: device("b", 0)
+        }]
+    );
+}

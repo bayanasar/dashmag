@@ -692,8 +692,9 @@ pub struct Record {
     pub trials: Vec<Trial>,
     /// Why parts were kept off devices before any candidate was listed, for each job the run
     /// touched (the jobs waiting, and a running job a join weighs moving onto the device that
-    /// joined) whose reasons differ from its last record's that carries it: a job present with
-    /// its reasons now, or with none, where none are left. A job absent is unchanged. So a job's
+    /// joined, its copies' reasons for that device following its groups') whose reasons differ
+    /// from its last record's that carries it: a job present with its reasons now, or with none,
+    /// where none are left. A job absent is unchanged. So a job's
     /// reasons are those of the last record since its submission that carries it, none if no
     /// record does ([`kept_off`], the one reader). The rule holds as long as the reasons depend
     /// only on the job, the offers and the members' trust and units, as they do.

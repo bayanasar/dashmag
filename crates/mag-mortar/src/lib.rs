@@ -1797,10 +1797,14 @@ impl Pool {
         for &i in &touched {
             kept_now.insert(self.jobs[i].graph.job.name.clone(), self.kept_off(i));
         }
+        // A running job a join weighs: its groups' reasons on every device, as a waiting job's,
+        // then its copies' on the device that joined.
         if let Some(d) = &joined {
             for i in 0..self.jobs.len() {
                 if self.movable(i) {
-                    kept_now.insert(self.jobs[i].graph.job.name.clone(), self.onto(i, d).2);
+                    let mut why = self.kept_off(i);
+                    why.extend(self.copies_kept_off(i, d).into_iter().map(|(_, r)| r));
+                    kept_now.insert(self.jobs[i].graph.job.name.clone(), why);
                 }
             }
         }
@@ -2044,14 +2048,34 @@ impl Pool {
                 why.extend(kept);
             }
         }
-        let mut copies = Vec::new();
-        for p in (0..j.graph.parts.len()).filter(|&p| copied(&j.graph, p)) {
-            match self.eligibility(j, p, d) {
-                None => copies.push(p),
-                Some(r) => why.push(r),
-            }
-        }
+        let kept = self.copies_kept_off(i, d);
+        let copies = (0..j.graph.parts.len())
+            .filter(|&p| copied(&j.graph, p) && !kept.iter().any(|(k, _)| *k == p))
+            .collect();
+        why.extend(kept.into_iter().map(|(_, r)| r));
         (groups, copies, why)
+    }
+
+    /// Why running job `i`'s parts in copies may not take a copy on device `d`: each part not
+    /// eligible there, with its first reason, or one eligible whose memory the device does not
+    /// hold alone ([`Removal::Alone`]); each with the part's index, in the order of the graph's
+    /// parts.
+    fn copies_kept_off(&self, i: usize, d: &DeviceId) -> Vec<(usize, Removal)> {
+        let j = &self.jobs[i];
+        let alone = self.offer(d).map_or(0, |o| o.memory_bytes);
+        (0..j.graph.parts.len())
+            .filter(|&p| copied(&j.graph, p))
+            .filter_map(|p| {
+                let part = &j.graph.parts[p];
+                let why = self.eligibility(j, p, d).or_else(|| {
+                    (part.memory_bytes > alone).then(|| Removal::Alone {
+                        parts: vec![part.name.clone()],
+                        device: d.clone(),
+                    })
+                });
+                why.map(|r| (p, r))
+            })
+            .collect()
     }
 
     /// Why `group` of `j` may not go on device `d`: each part the device may not take, with its
@@ -3232,6 +3256,10 @@ fn memory_used(jobs: &[Live], device: &DeviceId) -> u64 {
 
 /// Every way to give each of `groups` groups one of `devices` devices, in order.
 fn device_tuples(lists: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    // A group that may go nowhere: no placement, and no prefix built before finding so.
+    if lists.iter().any(Vec::is_empty) {
+        return Vec::new();
+    }
     let mut out = vec![Vec::new()];
     for list in lists {
         let mut next = Vec::new();
