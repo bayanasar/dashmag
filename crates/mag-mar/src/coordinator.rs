@@ -148,7 +148,7 @@
 //!   that its steps are recorded, to give a device back, its leave acknowledged; and so does a
 //!   result counted to its sender, and the door's answer to a submission, an end or a take-back;
 //! - a copy's pull is answered once the last decision is synced, an entry taken or recorded or a
-//!   step or result that moved a job ([`Keeper::decided`]), and not the steps and results noted
+//!   step or result that moved a job (`Keeper::decided`), and not the steps and results noted
 //!   since: the items it gives are free items of an arrangement already told, and it never says
 //!   that there are none;
 //! - the pool's status, and a refusal, wrote nothing, and are answered at once.
