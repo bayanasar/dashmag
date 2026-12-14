@@ -480,32 +480,31 @@ program (`mag_mar::coordinator`):
   recorded: they run on and dial again, and a coordinator that takes up the ledger awaits them.
 - **A ledger line that cannot be written stops it**, with exit status 3. Nothing after the last
   line written was acknowledged or answered, and the members find their channels cut short.
-- **One thread keeps the pool.** Each member's channel and each connection at the door is heard
-  on a thread of its own, and hands what it hears to the one thread that holds the `Pool` and
-  the ledger, as an event; the door's connection waits for its answer. A member's probe
+- **One thread keeps the pool.** Each member's channel and each connection at the door is heard on
+  a thread of its own, and hands what it hears to the one thread that holds the `Pool` and the
+  ledger, as an event; the door's connection waits for its answer. A member's probe
   (`mag_by::Fetch::Probe`) is the one word it does not hand on: the thread its probe channel is
   served on, as a job's channel the coordinator gives blobs on is, makes the bytes and sends them,
   so that 8 MB sent never stalls the thread that writes the ledger, and nothing of it reaches the
-  pool. So the pool takes one
-  change at a time, in the order the events come, and its lines are written in that order: a
-  submission while members join is one more event between their joins. They are written on a
-  thread of their own, the ledger's writer, which writes and syncs together whatever waits, and
-  the coordinator goes on taking changes while a line syncs. What rests on a line waits for that
-  line's sync, and nothing else does: each word to a member, its own runners' and the door's
-  answers wait, in the order they were made, for the ledger's entries as they were when each was
-  made (a member told it joined, what is placed on it, that its steps are recorded, a result
-  counted, a submission or an end answered); a copy's pull is answered once the last decision is
-  synced (a placement, an end, a join, a leave, a tick or a report), not the steps and results
-  since, since the items it gives are free items of an arrangement already told; and the pool's
-  status, and a refusal, are answered at once. A word never goes before one made before it to
-  the same place. The door's requests come on a queue of their own, taken before
-  the events waiting, so the door is answered within an event however many results wait before
-  it; and a submission's files are read and synced into the store on the door's thread, before
-  its request reaches the pool, so that the pool takes results while they are. A step or a result
-  that ends no job and moves none changes nothing placed, and the pool is not worked through
-  again for it; one that ends a trial by going back moves its job, and its members are told at
-  once. The coordinator already took its members' words this way, and a lock around the pool
-  would add nothing.
+  pool. So the pool takes one change at a time, in the order the events come, and its lines are
+  written in that order: a submission while members join is one more event between their joins.
+  They are written on a thread of their own, the ledger's writer, which writes and syncs together
+  whatever waits, and the coordinator goes on taking changes while a line syncs. What rests on a
+  line waits for that line's sync, and nothing else does: each word to a member, its own runners'
+  and the door's answers wait, in the order they were made, for the ledger's entries as they were
+  when each was made (a member told it joined, what is placed on it, that its steps are recorded,
+  a result counted, a submission or an end answered); a copy's pull is answered once the last
+  decision is synced (a placement, an end, a join, a leave, a tick or a report, or a step or
+  result that moved a job), not the steps and results since, since the items it gives are free
+  items of an arrangement already told; and the pool's status, and a refusal, are answered at
+  once. A word never goes before one made before it to the same place. The door's requests come on
+  a queue of their own, taken before the events waiting, so the door is answered within an event
+  however many results wait before it; and a submission's files are read and synced into the store
+  on the door's thread, before its request reaches the pool, so that the pool takes results while
+  they are. A step or a result that ends no job and moves none changes nothing placed, and the
+  pool is not worked through again for it; one that ends a trial by going back moves its job, and
+  its members are told at once. The coordinator already took its members' words this way, and a
+  lock around the pool would add nothing.
 
 **Not settled: the trust of a member that joins later.** A member the coordinator's start file
 does not list is known only by its own join, and a machine holding a certificate the host meant

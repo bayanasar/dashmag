@@ -1015,20 +1015,24 @@ On `main`, and re-runnable by anyone who checks it out.
   counted and the step told recorded only once released; a pull taken after a join waiting for
   the join's sync; the door's status answered while a submission and its end are held, neither
   answered nor told to the member until released, the ledger on the disk unchanged meanwhile, and
-  the second word made against the first; a member's time to give a device back counted from
-  when it is told, not while its leave is held, and from its channel's end if it goes before
-  it is told; a submission taken before the notice and synced
-  with the coordinator's leave answered before it returns; a pull not held for a join again that
-  records nothing; and a word whose entries are synced waiting behind one made before it. The two copies tests held to a time, `copies_at_different_speeds_...` and
-  `an_idle_copy_takes_over_...`, are back on the disk (`Files::in_memory` is gone): 30 of 30
-  each, on ext4, with 18 busy loops on 20 threads. That disk does not show the stall: the code
-  before passes there too, 30 of 30 each, and 10 of 10 each with four writers syncing 256 MB
-  apiece beside it, as fast as this code within 0.1 s. The syncs of up to 2.6 s were on the CI
-  machine, whose runs of these two tests are the ones that tell.
-  Of 6 mutants planted by hand (a word sent before its entries are synced, a word sent once its
-  own are before one held before it, a result counted before its sync, what a member was told set
-  as the word goes rather than as it is made, a pull waiting for the ledger's length, and a pull
-  waiting for nothing) all 6 were caught.
+  the second word made against the first; a member's time to give a device back counted from when
+  it is told, not while its leave is held, and from its channel's end if it goes before it is
+  told; a submission taken before the notice and synced with the coordinator's leave answered, its
+  answer written to the door's connection before the coordinator returns (100 of 100 runs on two
+  cores with two busy loops pinned to them; without the wait for the answer to be written, 17 of
+  50 failed there); a pull not held for a join again that records nothing; and a word whose
+  entries are synced waiting behind one made before it. The two copies tests held to a time,
+  `copies_at_different_speeds_...` and `an_idle_copy_takes_over_...`, are back on the disk
+  (`Files::in_memory` is gone): 30 of 30 each, on ext4, with 18 busy loops on 20 threads. That
+  disk does not show the stall: the code before passes there too, 30 of 30 each, and 10 of 10 each
+  with four writers syncing 256 MB apiece beside it, as fast as this code within 0.1 s. The syncs
+  of up to 2.6 s were on the CI machine, whose runs of these two tests are the ones that tell.
+  Of 10 mutants planted by hand all 10 were caught: a word sent before its entries are synced, a
+  word sent once its own are before one held before it, a result counted before its sync, what a
+  member was told set as the word goes rather than as it is made, a pull waiting for the ledger's
+  length, a pull waiting for nothing, a give-back's deadline counted from the take-back, no
+  deadline once a member's channel ends, no answer to the door on the notice (20 of 20 runs
+  failed), and no wait for the door's answers to be written (17 of 50).
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2234,6 +2238,11 @@ On `main`, and re-runnable by anyone who checks it out.
   tick weighs no move of a running job onto another device, so a job that would gain by moving
   waits for a change that weighs moves; a spread onto a device freed and not yet weighed it weighs,
   as any run does. The interval, 10 s, is proposed, not measured against a pool's cost.
+- While a sync of the ledger is slow, the lines handed to its writer and the words held for it
+  have no bound (2026-12-14, the review of the coordinator's writer): the coordinator goes on
+  taking changes, each line and word kept in memory until the sync ends. Right while syncs are
+  short; on slow shared storage the Slurm recipe says to keep the coordinator's state directory on
+  its node's local disk.
 - A tick may come late by up to one interval where the wall clock is set back while a sync takes
   longer than `TICK_SECONDS`: the count goes on the monotonic clock from when its loop looks, and
   back from then by the entry's age on the wall clock (the model review of the timer's PR).

@@ -293,8 +293,12 @@ mod unix {
     /// Answers the door on threads of its own, each connection on one: reads its request, has
     /// `answer` answer it, and writes the answer. `answer` returns `None` when the coordinator
     /// has stopped without answering, and the connection is then closed with no answer.
-    pub(crate) fn serve<F>(door: &Door, name: String, answer: F) -> io::Result<()>
+    /// `written` is called once for each answer `answer` gave, once it is written to its
+    /// connection or the connection failed, so that the coordinator can wait for it before it
+    /// returns.
+    pub(crate) fn serve<W, F>(door: &Door, name: String, written: W, answer: F) -> io::Result<()>
     where
+        W: Fn() + Clone + Send + 'static,
         F: Fn(DoorRequest) -> Option<DoorAnswer> + Clone + Send + 'static,
     {
         let listener = door.listener.try_clone()?;
@@ -303,9 +307,10 @@ mod unix {
                 match stream {
                     Ok(stream) => {
                         let answer = answer.clone();
+                        let written = written.clone();
                         let name = name.clone();
                         thread::spawn(move || {
-                            if let Err(e) = answer_one(stream, answer) {
+                            if let Err(e) = answer_one(stream, answer, written) {
                                 say(&name, format_args!("the door: a request failed ({e})"));
                             }
                         });
@@ -320,10 +325,22 @@ mod unix {
         Ok(())
     }
 
-    fn answer_one<F>(stream: UnixStream, answer: F) -> io::Result<()>
+    /// Calls its function once it is dropped: an answer the coordinator gave is written, or its
+    /// connection failed on the way.
+    struct Written<W: Fn()>(W);
+
+    impl<W: Fn()> Drop for Written<W> {
+        fn drop(&mut self) {
+            (self.0)()
+        }
+    }
+
+    fn answer_one<F, W>(stream: UnixStream, answer: F, written: W) -> io::Result<()>
     where
         F: Fn(DoorRequest) -> Option<DoorAnswer>,
+        W: Fn(),
     {
+        let mut given = None;
         stream.set_read_timeout(Some(REQUEST_WAIT))?;
         let mut line = Vec::new();
         BufReader::new((&stream).take(REQUEST_LIMIT + 1)).read_until(b'\n', &mut line)?;
@@ -335,7 +352,13 @@ mod unix {
             })
         } else {
             match serde_json::from_slice::<DoorRequest>(&line) {
-                Ok(request) => answer(request),
+                Ok(request) => {
+                    let reply = answer(request);
+                    if reply.is_some() {
+                        given = Some(Written(written));
+                    }
+                    reply
+                }
                 Err(e) => Some(DoorAnswer::Refused {
                     refusal: DoorRefusal::Unreadable {
                         error: e.to_string(),
@@ -353,6 +376,7 @@ mod unix {
         // a socket closed with bytes of the request still unread, as after a request too long,
         // ends the asker's reading as reset, and the asker loses the answer it had.
         stream.shutdown(std::net::Shutdown::Write)?;
+        drop(given);
         drain(&stream);
         Ok(())
     }

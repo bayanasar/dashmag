@@ -166,7 +166,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1076,6 +1076,44 @@ struct Holding {
     own_told: Option<Placed>,
     /// The door's answers, each on a connection of its own, so in no order between them.
     doors: Vec<(usize, mpsc::Sender<DoorAnswer>, DoorAnswer)>,
+    /// The answers handed to the door's threads and not yet written to their connections.
+    unwritten: Arc<Unwritten>,
+}
+
+/// How long the coordinator, on its notice, waits for the door's threads to write the answers it
+/// handed them before it returns: an answer is a line, written at once unless its asker has
+/// stopped reading, and a program that returned first would close the connection unanswered.
+const ANSWERS_WRITTEN: Duration = Duration::from_secs(2);
+
+/// A count of the answers the coordinator handed to the door's threads and they have not yet
+/// written (or failed to write) to their connections.
+#[derive(Default)]
+struct Unwritten {
+    handed: Mutex<usize>,
+    written: Condvar,
+}
+
+impl Unwritten {
+    fn handed(&self) {
+        *self.handed.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+    }
+
+    /// One answer is written to its connection, or its connection failed.
+    fn written(&self) {
+        let mut handed = self.handed.lock().unwrap_or_else(|e| e.into_inner());
+        *handed = handed.saturating_sub(1);
+        self.written.notify_all();
+    }
+
+    /// Waits until every answer handed is written, at most `limit`: whether they all were.
+    fn all_written(&self, limit: Duration) -> bool {
+        let handed = self.handed.lock().unwrap_or_else(|e| e.into_inner());
+        let (handed, _) = self
+            .written
+            .wait_timeout_while(handed, limit, |handed| *handed > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        *handed == 0
+    }
 }
 
 /// Holds for each member whose steps taken on its channel are synced up to `synced`, more of them
@@ -1205,7 +1243,11 @@ fn answer_doors(name: &str, synced: usize, holding: &mut Holding) {
     holding.doors = later;
     for (_, reply, answer) in now {
         say(name, format_args!("the door: {}", told(&answer)));
-        let _ = reply.send(answer);
+        // Counted before it is sent, so that the door's thread never counts it written first.
+        holding.unwritten.handed();
+        if reply.send(answer).is_err() {
+            holding.unwritten.written();
+        }
     }
 }
 
@@ -3529,38 +3571,45 @@ pub(crate) fn run(
             let _ = events.send(Event::Notice);
         });
     }
+    let unwritten = Arc::new(Unwritten::default());
     #[cfg(unix)]
     {
         let events = events_tx.clone();
         let doors = doors_tx.clone();
         let (trust, store) = (keeper.trust, keeper.store.clone());
-        crate::door::serve(&door, name.clone(), move |request| {
-            let handed = match &request {
-                DoorRequest::Submit {
-                    graph,
-                    inputs,
-                    weights,
-                    ..
-                } => Some(Box::new(hand_in_reading(
-                    graph,
-                    inputs,
-                    weights,
-                    trust,
-                    store.as_deref(),
-                ))),
-                _ => None,
-            };
-            let (reply, answer) = mpsc::channel();
-            doors
-                .send(Event::Door {
-                    request,
-                    handed,
-                    reply,
-                })
-                .ok()?;
-            events.send(Event::Knock).ok()?;
-            answer.recv().ok()
-        })
+        let written = unwritten.clone();
+        crate::door::serve(
+            &door,
+            name.clone(),
+            move || written.written(),
+            move |request| {
+                let handed = match &request {
+                    DoorRequest::Submit {
+                        graph,
+                        inputs,
+                        weights,
+                        ..
+                    } => Some(Box::new(hand_in_reading(
+                        graph,
+                        inputs,
+                        weights,
+                        trust,
+                        store.as_deref(),
+                    ))),
+                    _ => None,
+                };
+                let (reply, answer) = mpsc::channel();
+                doors
+                    .send(Event::Door {
+                        request,
+                        handed,
+                        reply,
+                    })
+                    .ok()?;
+                events.send(Event::Knock).ok()?;
+                answer.recv().ok()
+            },
+        )
         .map_err(|error| MemberError::Door {
             path: start.door.clone(),
             error: crate::door::DoorError::Io(error),
@@ -3624,7 +3673,10 @@ pub(crate) fn run(
     );
 
     let mut members: BTreeMap<u64, Attached> = BTreeMap::new();
-    let mut holding = Holding::default();
+    let mut holding = Holding {
+        unwritten,
+        ..Holding::default()
+    };
     let mut giving: Vec<Giving> = Vec::new();
     // The certificates members left on, each with its member: a join on one is refused. In the
     // ledger, so that one started again on it refuses them too.
@@ -3855,6 +3907,17 @@ pub(crate) fn run(
                 // What the door was promised and is now on the disk, it is told: a submission
                 // synced with the leave is there when the coordinator starts again.
                 answer_doors(&name, keeper.synced, &mut holding);
+                // Written to their connections, not only handed to the door's threads: the
+                // program exits once this returns.
+                if !holding.unwritten.all_written(ANSWERS_WRITTEN) {
+                    say(
+                        &name,
+                        format_args!(
+                            "returns with an answer of the door not written within {} s",
+                            ANSWERS_WRITTEN.as_secs()
+                        ),
+                    );
+                }
                 return Ok(Ended::Coordinator);
             }
             Event::Opened { id, peer, sending } => {
