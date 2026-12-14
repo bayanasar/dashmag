@@ -114,4 +114,9 @@ a tenth of a CPU (so that a part is still running when its lease is preempted):
 - **GPUs under Slurm are not tried**: GRES, and a device plugin's view of a node.
 - **The door's take-back by need is not tried here.** It is the same command as on a list of
   machines.
+- **The ledger's storage bounds how fast the coordinator answers.** It writes its ledger on a
+  thread of its own and goes on taking changes while a line syncs, but every word that rests on a
+  line (a member told it joined or what is placed on it, a result counted, a submission answered)
+  waits for that line's sync: on shared storage a slow sync holds every word that waits on it.
+  Keep the coordinator's state directory on its node's local disk.
 - **It does not run in CI.** It is run by hand, and the figures above are from one run.

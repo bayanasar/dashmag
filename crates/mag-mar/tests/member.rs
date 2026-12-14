@@ -7435,10 +7435,27 @@ fn join_server(devices: u32) -> Control {
 
 /// [`WithCopies`], the server offering `devices` devices.
 fn with_copies_on(name: &str, job: &str, n: usize, devices: u32) -> WithCopies {
+    with_copies_held(name, job, n, devices, false).0
+}
+
+/// The same, and the hold on the coordinator's ledger writer, if `held`: while it is on, nothing
+/// the coordinator hands its writer is written.
+fn with_copies_held(
+    name: &str,
+    job: &str,
+    n: usize,
+    devices: u32,
+    held: bool,
+) -> (WithCopies, Hold, PathBuf) {
     let pool = Pool::new(name);
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
     with_state(&pool, &start);
-    let (coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let hold = Hold(pool.dir.join("hold"));
+    let mut command = Program::command(Some(&start));
+    if held {
+        command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
+    }
+    let (coordinating, at) = coordinator_from(command);
     let on_server = pool.credentials("server");
     let mut control = join_on(on_server.clone(), &at, &join_server(devices));
     let items = numbered_items(&pool, n);
@@ -7454,14 +7471,18 @@ fn with_copies_on(name: &str, job: &str, n: usize, devices: u32) -> WithCopies {
     );
     let work = placed.work.remove(0);
     assert_eq!(work.pending, (0..n as u64).collect::<Vec<_>>());
-    WithCopies {
-        coordinating,
-        control,
-        on_server,
-        at,
-        work,
-        _pool: pool,
-    }
+    (
+        WithCopies {
+            coordinating,
+            control,
+            on_server,
+            at,
+            work,
+            _pool: pool,
+        },
+        hold,
+        start,
+    )
 }
 
 /// The pull of the copy on `device` of `sum` of `work`'s job, holding nothing.
@@ -7730,6 +7751,263 @@ fn a_result_is_counted_to_its_sender_only_once_its_ledger_line_is_synced() {
             .collect();
         assert_eq!(written, (0..=item).collect::<Vec<_>>());
     }
+}
+
+// A sync held: what rests on a line waits for it, and what does not, does not.
+
+/// A file at the place the coordinator's `HOLD_SYNC` names: while it is there, the coordinator's
+/// ledger writer holds what it was handed, written and synced once it is gone.
+struct Hold(PathBuf);
+
+impl Hold {
+    fn on(&self) {
+        std::fs::write(&self.0, b"").unwrap();
+    }
+
+    fn off(&self) {
+        std::fs::remove_file(&self.0).unwrap();
+    }
+}
+
+/// How long a test waits to see that a word held is not said: long beside the coordinator's
+/// answers when nothing is held, a few milliseconds here.
+const HELD: Duration = Duration::from_millis(600);
+
+/// The words read on `channel`'s receiving half, on a thread of their own, so that a test can
+/// wait for one with a limit; and its sending half.
+fn words_of<W>(channel: mag_mar::TlsChannel) -> (mag_mar::TlsSender, mpsc::Receiver<W>)
+where
+    W: serde::de::DeserializeOwned + Send + 'static,
+{
+    let (sending, mut receiving) = channel.split();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        while let Ok(word) = receiving.recv_word::<W>() {
+            if tx.send(word).is_err() {
+                return;
+            }
+        }
+    });
+    (sending, rx)
+}
+
+/// The next `Given` in `words` within `within`, past any other word: its device and items.
+fn given_within(
+    words: &mpsc::Receiver<Control>,
+    within: Duration,
+) -> Option<(DeviceId, Vec<[u64; 2]>)> {
+    let by = Instant::now() + within;
+    loop {
+        match words.recv_timeout(by.saturating_duration_since(Instant::now())) {
+            Ok(Control::Given { device, items, .. }) => return Some((device, items)),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The next `Recorded` in `words` within `within`, past any other word.
+fn recorded_within(words: &mpsc::Receiver<Control>, within: Duration) -> Option<u64> {
+    let by = Instant::now() + within;
+    loop {
+        match words.recv_timeout(by.saturating_duration_since(Instant::now())) {
+            Ok(Control::Recorded { steps }) => return Some(steps),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The result of `sum` for `item` under `arrangement`.
+fn sum_of(item: u64, arrangement: u64) -> mag_by::Tensor {
+    mag_by::Tensor {
+        from: "sum".into(),
+        to: None,
+        step: item,
+        arrangement,
+        dtype: Dtype::F32,
+        shape: vec![],
+        bytes: 4,
+    }
+}
+
+#[test]
+fn while_a_sync_is_held_a_pull_is_answered_and_a_result_and_a_step_wait_for_it() {
+    let (
+        WithCopies {
+            mut coordinating,
+            control,
+            on_server,
+            at,
+            work,
+            _pool,
+        },
+        hold,
+        _,
+    ) = with_copies_held("held-noted", "noted", 4, 1, true);
+    let copy = device("server", 0);
+    let (mut to, words) = words_of::<Control>(control);
+    to.send_word(&pull(&work, copy.clone())).unwrap();
+    assert_eq!(
+        given_within(&words, limit()),
+        Some((copy.clone(), vec![[0, 1]]))
+    );
+    hold.on();
+    // Item 0's result and its step, noted: neither counted nor told recorded while their lines
+    // are held.
+    let (mut results, taken) = words_of::<Taken>(open_on(on_server, &at, "noted"));
+    results
+        .send_tensor(&sum_of(0, work.arrangement), &0f32.to_le_bytes())
+        .unwrap();
+    to.send_word(&Control::Stepped {
+        job: "noted".into(),
+        part: "sum".into(),
+        item: 0,
+        device: copy.clone(),
+        arrangement: work.arrangement,
+        seconds: 0.01,
+    })
+    .unwrap();
+    coordinating.says("takes the result of `sum` for item 0 of `noted` from `server`: 1 of 4");
+    // A pull is answered while they are held: the items it gives rest on the arrangement, synced
+    // long since, and on no result or step.
+    to.send_word(&pull(&work, copy.clone())).unwrap();
+    assert_eq!(
+        given_within(&words, limit()),
+        Some((copy.clone(), vec![[1, 3]]))
+    );
+    assert_eq!(recorded_within(&words, HELD), None);
+    assert!(taken.recv_timeout(HELD).is_err());
+    // Released: written, then counted and told.
+    hold.off();
+    assert_eq!(taken.recv_timeout(limit()).unwrap(), Taken { tensors: 1 });
+    assert_eq!(recorded_within(&words, limit()), Some(1));
+    let results = |ledger: &Ledger| {
+        ledger
+            .entries
+            .iter()
+            .filter(|e| matches!(e.change, Change::Result { .. }))
+            .count()
+    };
+    assert_eq!(results(&read_ledger(&_pool).0), 1);
+}
+
+#[test]
+fn while_a_sync_is_held_a_pull_waits_for_a_decision_taken_before_it() {
+    let (
+        WithCopies {
+            mut coordinating,
+            control,
+            at,
+            work,
+            _pool,
+            ..
+        },
+        hold,
+        start,
+    ) = with_copies_held("held-taken", "taken", 4, 1, true);
+    let copy = device("server", 0);
+    let (mut to, words) = words_of::<Control>(control);
+    to.send_word(&pull(&work, copy.clone())).unwrap();
+    assert_eq!(
+        given_within(&words, limit()),
+        Some((copy.clone(), vec![[0, 1]]))
+    );
+    hold.on();
+    // The laptop's join, taken and not yet synced (the pool's status, which waits on no line,
+    // names it): a decision, which a pull taken after it waits for, whatever it gives; and the
+    // coordinator says it joined only once its line is synced.
+    let laptop = say_on(
+        _pool.credentials("laptop"),
+        &at,
+        &join_with("laptop", Trust::Site, 4 << 30, None),
+    );
+    let by = Instant::now() + limit();
+    while !status_at(&start).members.iter().any(|m| m.name == "laptop") {
+        assert!(Instant::now() < by, "the join not taken");
+        thread::sleep(Duration::from_millis(20));
+    }
+    to.send_word(&pull_holding(&work, copy.clone(), &[0]))
+        .unwrap();
+    assert_eq!(given_within(&words, HELD), None);
+    assert!(!coordinating.says_within("`laptop` joined", Duration::from_millis(200)));
+    hold.off();
+    assert_eq!(given_within(&words, limit()), Some((copy, vec![[1, 2]])));
+    coordinating.says("`laptop` joined");
+    drop(laptop);
+}
+
+#[test]
+fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_placement_wait() {
+    let pool = Pool::new("held-door");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let hold = Hold(pool.dir.join("hold"));
+    let mut command = Program::command(Some(&start));
+    command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
+    let (_coordinating, at) = coordinator_from(command);
+    let control = join_on(pool.credentials("server"), &at, &join_server(1));
+    let (_to, words) = words_of::<Control>(control);
+    let items = numbered_items(&pool, 2);
+    let graph = copies_graph(&pool, "first");
+    let entries = read_ledger(&pool).0.entries.len();
+    hold.on();
+    // A submission and its end, each answered once its line is synced: neither is, while held.
+    let asked = |args: Vec<String>| {
+        let start = start.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let _ = tx.send(door(&start, &args));
+        });
+        rx
+    };
+    let mut submit = vec!["submit".to_string(), path(&graph).to_string()];
+    for item in &items {
+        submit.extend(["--item".to_string(), "numbers".into(), path(item).into()]);
+    }
+    // The pool's status rests on no line: it is answered while they are held, each submission in
+    // it once taken.
+    let taken = |jobs: usize| {
+        let by = Instant::now() + limit();
+        while status_at(&start).jobs.len() < jobs {
+            assert!(Instant::now() < by, "not taken");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let taken_end = || {
+        let by = Instant::now() + limit();
+        while !status_at(&start).jobs.is_empty() {
+            assert!(Instant::now() < by, "its end not taken");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let first = asked(submit);
+    taken(1);
+    let second = asked(vec!["end".into(), "first".into()]);
+    taken_end();
+    assert!(first.recv_timeout(HELD).is_err());
+    assert!(second.try_recv().is_err());
+    // Nothing placed on the server is told it before its line is on the disk.
+    assert!(words.recv_timeout(HELD).is_err());
+    assert_eq!(read_ledger(&pool).0.entries.len(), entries);
+    hold.off();
+    for answer in [first, second] {
+        let asked = answer.recv_timeout(limit()).unwrap();
+        assert_eq!(asked.code, Some(0), "{}", asked.said);
+    }
+    // Two words, the second made against the first as it was held, not against what the server
+    // had heard then: the job placed, then nothing.
+    let one = placed_of(words.recv_timeout(limit()).unwrap());
+    assert_eq!(
+        one.work
+            .iter()
+            .map(|w| w.graph.job.name.as_str())
+            .collect::<Vec<_>>(),
+        ["first"]
+    );
+    let two = placed_after(words.recv_timeout(limit()).unwrap(), &one);
+    assert!(two.jobs.is_empty(), "{two:?}");
 }
 
 // A move on trial whose steps end it by going back.

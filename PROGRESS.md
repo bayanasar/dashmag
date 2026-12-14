@@ -984,6 +984,43 @@ On `main`, and re-runnable by anyone who checks it out.
   at the job's submission, `kept_off` and `alone` read under version 3, a join writing a running
   job's reasons for the joined device alone, and a copy's memory unchecked on it, and, from the
   review, a group kept off only where every part of it is ineligible) all 16 were caught.
+- The coordinator writes its ledger on a thread of its own, and what rests on a line waits for
+  that line's sync, nothing else (2026-12-13, the designer's answers on the issue on the
+  coordinator answering nothing while a line syncs). Before, every line but a step's or a
+  result's was written and synced before the next change was taken, and the coordinator answered
+  nothing meanwhile: a sync of up to 2.6 s on the CI image held every member's results, its
+  pulls and the door. Now the coordinator hands each run of lines, in order, to the ledger's
+  writer, which writes and syncs together whatever waits, the store's blobs first, and says how
+  many entries are synced. Each word it says waits, in the order it was made, for the ledger's
+  entries as they were when it was made: a member told it joined, the blobs above its trust,
+  what is placed on it (each word made against the one before it, as it was held, not as it was
+  heard), that its steps are recorded, told to give a device back, its leave acknowledged; its
+  own runners' placement; a result counted to its sender; and the door's answer to a submission,
+  an end or a take-back. A copy's pull is answered once the last decision is synced, an entry
+  taken or recorded (a placement, an end, a join, a leave, a tick, a report) or a step or result
+  that moved a job, and not the steps and results noted since: the items it gives are free items
+  of an arrangement already told, and none says "nothing more", so a crash that loses those
+  results frees their items again, which are given again, each result still counted once. The
+  pool's status, and a refusal, are answered at once. A word never goes before one made before it
+  to the same place. What the coordinator says of a line, "written", it says once that line is
+  synced: a member joined, a job done or failed, a report, a difference in what a member runs. A line the writer cannot write stops the coordinator, nothing held then
+  said; on its notice the coordinator returns once its own leave is synced. The ledger's format,
+  the wire, `mag-by` and `mag-mortar` are unchanged, and so is "written before acknowledged".
+  The Slurm recipe says that the ledger's storage bounds how fast the coordinator answers, and to
+  keep its state directory on its node's local disk.
+  Tests: in `mag-mar`, with a sync held by a test-only hook (`HOLD_SYNC`, a file that holds the
+  writer while it is there), a pull answered while a result and a step are held, the result
+  counted and the step told recorded only once released; a pull taken after a join waiting for
+  the join's sync; the door's status answered while a submission and its end are held, neither
+  answered nor told to the member until released, the ledger on the disk unchanged meanwhile, and
+  the second word made against the first; and a word whose entries are synced waiting behind one
+  made before it. The two copies tests held to a time, `copies_at_different_speeds_...` and
+  `an_idle_copy_takes_over_...`, are back on the disk (`Files::in_memory` is gone): 30 of 30
+  each, on ext4, with 18 busy loops on 20 threads.
+  Of 6 mutants planted by hand (a word sent before its entries are synced, a word sent once its
+  own are before one held before it, a result counted before its sync, what a member was told set
+  as the word goes rather than as it is made, a pull waiting for the ledger's length, and a pull
+  waiting for nothing) all 6 were caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2182,10 +2219,8 @@ On `main`, and re-runnable by anyone who checks it out.
   hour. With 16 devices of one member each, measured: a job waiting its turn, every device full,
   writes a tick line of 2,913 bytes, about 1 MB an hour and 25 MB a day of a job waiting all day;
   a job no device can hold, 207 bytes a tick since loop 10 (2,911 before), its 16 reasons written
-  once, with its submission (1,494 bytes). Each is written and synced as a report is, so each
-  stalls the coordinator for one sync, at a moment no event was waiting, as long as the syncs
-  measured on the issue on the coordinator answering nothing while a line syncs; the writer
-  proposed there would remove it for ticks as for every line. At its worst: a
+  once, with its submission (1,494 bytes). Each is written and synced as a report is, on the
+  ledger's writer's thread, and holds only what rests on it. At its worst: a
   job that no device of the pool can ever hold waits for good, and is ticked, written and synced
   every 10 s until someone ends it, and nothing tells such a job from one that waits its turn. A
   tick weighs no move of a running job onto another device, so a job that would gain by moving

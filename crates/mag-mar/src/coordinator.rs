@@ -134,14 +134,28 @@
 //! and the ledger, as an event, and the door's waits for its answer. A probe is sent on its
 //! channel's own thread and handed on to none: 8 MB sent on the thread that writes the ledger would
 //! stall every event behind it. So the pool takes one change
-//! at a time, in the order the events come, and the ledger's lines are written in that order,
-//! each synced before the next change is taken, but steps and results, synced together once no
-//! event waits: a submission while members join is one more event between theirs. The door's
-//! requests are on a queue of their own, taken first, and a submission's files are read into the
-//! store on the door's thread, so that neither waits behind the other.
+//! at a time, in the order the events come, and the ledger's lines are written in that order: a
+//! submission while members join is one more event between theirs. The door's requests are on a
+//! queue of their own, taken first, and a submission's files are read into the store on the
+//! door's thread, so that neither waits behind the other.
 //!
-//! A ledger line that cannot be written stops the coordinator at once, with nothing after the
-//! last line written acknowledged or answered.
+//! **The ledger is written on a thread of its own** (`write_away`), which writes and syncs
+//! together whatever it was handed, the store's blobs first, while the pool goes on taking
+//! changes. Steps and results are handed over once no event waits; every other line as it is
+//! taken. What rests on a line waits for its sync, and nothing else does:
+//! - each word to a member, and to the coordinator's own runners, waits, in the order it was made,
+//!   for the ledger's entries as they were when it was made: told it joined, what is placed on it,
+//!   that its steps are recorded, to give a device back, its leave acknowledged; and so does a
+//!   result counted to its sender, and the door's answer to a submission, an end or a take-back;
+//! - a copy's pull is answered once the last decision is synced, an entry taken or recorded or a
+//!   step or result that moved a job ([`Keeper::decided`]), and not the steps and results noted
+//!   since: the items it gives are free items of an arrangement already told, and it never says
+//!   that there are none;
+//! - the pool's status, and a refusal, wrote nothing, and are answered at once.
+//!
+//! A word never goes before one made before it to the same place. A ledger line that cannot be
+//! written stops the coordinator at once, with nothing after the last line synced acknowledged or
+//! answered.
 //!
 //! Not built yet: a member cut off from the coordinator for its grace stopping its parts, so that
 //! the pool placing them again at the grace's end never has a part live in two places.
@@ -732,13 +746,16 @@ impl LedgerFile {
     /// Writes the entries of `ledger` not yet written, each as its line, and syncs them. Returns
     /// once they are on the disk, as far as the system can say.
     pub fn write(&mut self, ledger: &Ledger) -> io::Result<()> {
-        let mut text = String::new();
-        for e in &ledger.entries[self.written..] {
-            text.push_str(&Ledger::line(e));
-        }
+        let text = lines(&ledger.entries[self.written..]);
+        self.append(&text, ledger.entries.len())
+    }
+
+    /// Appends `text`, the lines of the entries after those written, and syncs them: `entries`
+    /// written then.
+    fn append(&mut self, text: &str, entries: usize) -> io::Result<()> {
         self.file.write_all(text.as_bytes())?;
         self.file.sync_data()?;
-        self.written = ledger.entries.len();
+        self.written = entries;
         Ok(())
     }
 
@@ -746,6 +763,80 @@ impl LedgerFile {
     pub fn path(&self) -> &str {
         &self.path
     }
+}
+
+/// The lines of `entries`, in order.
+fn lines(entries: &[mag_by::Entry]) -> String {
+    entries.iter().map(Ledger::line).collect()
+}
+
+/// Names a file that, while it is there, holds the ledger's writer before it writes what it was
+/// handed: for the tests, which hold a sync so, to see what waits on it and what does not. Read
+/// once, as the coordinator starts.
+pub const HOLD_SYNC: &str = "MAG_MAR_HOLD_SYNC";
+
+/// The lines of the ledger's entries after those handed before, and how many entries the ledger
+/// holds with them.
+struct Lines {
+    text: String,
+    entries: usize,
+}
+
+/// Where the keeper's lines go: written and synced on its own thread, before the writer starts
+/// and in the tests; or handed to the writer's thread.
+enum Writing {
+    Here(LedgerFile),
+    Away {
+        path: String,
+        lines: mpsc::Sender<Lines>,
+    },
+}
+
+/// Writes the ledger's lines on a thread of its own, as the keeper hands them over, in order:
+/// whatever waits is written together, the store's blobs synced first, so that no line on the
+/// disk names a blob that is not, then the lines appended and synced; then it says how many
+/// entries are synced ([`Event::Synced`]). A line it cannot write it says ([`Event::Unwritten`])
+/// and writes nothing more, and the coordinator stops.
+fn write_away(
+    mut file: LedgerFile,
+    store: Option<Arc<Store>>,
+    lines: mpsc::Receiver<Lines>,
+    events: mpsc::Sender<Event>,
+    hold: Option<std::path::PathBuf>,
+) {
+    thread::spawn(move || {
+        while let Ok(first) = lines.recv() {
+            let (mut text, mut entries) = (first.text, first.entries);
+            let more = |text: &mut String, entries: &mut usize| {
+                while let Ok(next) = lines.try_recv() {
+                    text.push_str(&next.text);
+                    *entries = next.entries;
+                }
+            };
+            more(&mut text, &mut entries);
+            if let Some(hold) = &hold {
+                while hold.exists() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                more(&mut text, &mut entries);
+            }
+            let written = match &store {
+                Some(store) => store.sync(),
+                None => Ok(()),
+            }
+            .and_then(|()| file.append(&text, entries));
+            let said = match written {
+                Ok(()) => events.send(Event::Synced(entries)),
+                Err(error) => {
+                    let _ = events.send(Event::Unwritten(error));
+                    return;
+                }
+            };
+            if said.is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// How long the coordinator lets the pool go without a run of the loop while a job waits, in
@@ -867,6 +958,10 @@ enum Event {
     Result(Arrived, Arc<Written>),
     /// A step a part on the coordinator's own devices ran.
     Stepped(Control),
+    /// The ledger's writer synced its entries up to this many.
+    Synced(usize),
+    /// The ledger's writer could not write a line: the coordinator stops.
+    Unwritten(io::Error),
 }
 
 /// A device the coordinator told its member to give back, for a take-back at the door, and the
@@ -877,21 +972,23 @@ struct Giving {
     device: DeviceId,
     /// The deadline, unless it is too far to be kept as an instant.
     by: Option<Instant>,
-    /// The record of the device's leave, in the ledger already.
+    /// The record of the device's leave, in the ledger already, and the ledger's entries after
+    /// it, which the answer waits to be synced.
     record: Record,
+    need: usize,
     reply: mpsc::Sender<DoorAnswer>,
 }
 
 impl Giving {
-    /// Answers the door: the device is taken back, given back or not.
-    fn answer(self, name: &str, given_back: bool) {
+    /// Answers the door, once the device's leave is synced: the device is taken back, given back
+    /// or not.
+    fn answer(self, holding: &mut Holding, given_back: bool) {
         let answer = DoorAnswer::TakenBack {
             device: self.device,
             record: self.record,
             given_back,
         };
-        say(name, format_args!("the door: {}", told(&answer)));
-        let _ = self.reply.send(answer);
+        holding.doors.push((self.need, self.reply, answer));
     }
 }
 
@@ -928,25 +1025,187 @@ struct Attached {
     /// been told are recorded ([`Control::Recorded`]).
     steps: u64,
     recorded: u64,
+    /// For each step taken, the ledger's entries after it and the steps taken then: told as
+    /// recorded once those entries are synced.
+    steps_at: VecDeque<(usize, u64)>,
+    /// What waits to be said on this channel, in order, each with the ledger's entries it waits
+    /// to be synced: a word never goes before one made before it ([`release`]).
+    held: VecDeque<(usize, Held)>,
+    /// Its receiving half ended while a close was held for it: kept until that is said, then
+    /// dropped.
+    gone: bool,
 }
 
-/// Tells each member whose steps taken on its channel are now all written and synced, more of
-/// them than it was told before, that they are recorded ([`Control::Recorded`]). Called after a
-/// sync, which writes every step taken. A member whose channel fails to take the word is told
-/// again after the next sync, if its channel lasts; if not, it says those steps again when it
-/// joins again.
-fn recorded(members: &mut BTreeMap<u64, Attached>) {
+/// A word held for a member's channel until what it rests on is synced.
+enum Held {
+    /// A word, and what is said once it is.
+    Word(Control, Option<String>),
+    /// The close that acknowledges its leave, and what is said when it is closed or is not.
+    Close { closed: String, not: String },
+}
+
+/// What waits for the coordinator's own member, in order, each with the ledger's entries it
+/// waits to be synced: what is placed on it, which its runners and the channels other members
+/// open to it go by, and the answers to its copies' pulls.
+enum Own {
+    Placed(Placed),
+    Given(Control),
+}
+
+/// What the coordinator holds until it is synced: each member's words ([`Attached::held`]), its
+/// own member's ([`Own`]), and the door's answers, each with the entries it waits for.
+#[derive(Default)]
+struct Holding {
+    own: VecDeque<(usize, Own)>,
+    /// What was last held for its own member, said or not.
+    own_told: Option<Placed>,
+    /// The door's answers, each on a connection of its own, so in no order between them.
+    doors: Vec<(usize, mpsc::Sender<DoorAnswer>, DoorAnswer)>,
+}
+
+/// Holds for each member whose steps taken on its channel are synced up to `synced`, more of them
+/// than it was told before, the word that they are recorded ([`Control::Recorded`]). A member
+/// whose channel fails to take it says those steps again when it joins again.
+fn recorded(members: &mut BTreeMap<u64, Attached>, synced: usize) {
     for m in members.values_mut() {
-        if m.steps == m.recorded {
-            continue;
+        let mut steps = None;
+        while let Some(&(need, n)) = m.steps_at.front() {
+            if need > synced {
+                break;
+            }
+            steps = Some((need, n));
+            m.steps_at.pop_front();
         }
-        if let Some(sending) = m.sending.as_mut()
-            && sending
-                .send_word(&Control::Recorded { steps: m.steps })
-                .is_ok()
-        {
-            m.recorded = m.steps;
+        if let Some((need, steps)) = steps.filter(|&(_, n)| n > m.recorded) {
+            m.held
+                .push_back((need, Held::Word(Control::Recorded { steps }, None)));
+            m.recorded = steps;
         }
+    }
+}
+
+/// Says what is held whose entries are synced, `synced` at least, in the order it was held:
+/// each member's words on its channel, its own member's to its runners, and the door's answers.
+/// A member whose channel fails to take a word is held nothing more on it, and will be told
+/// everything again ([`Attached::told`]): whether it heard is not known. Returns whether one
+/// failed so.
+fn release(
+    name: &str,
+    synced: usize,
+    members: &mut BTreeMap<u64, Attached>,
+    holding: &mut Holding,
+    own: &Mutex<Placed>,
+    mut runners: Option<&mut Runners>,
+) -> bool {
+    let mut failed = false;
+    // A step said again writes no line: it is told as recorded on the next release, not only on
+    // a sync.
+    recorded(members, synced);
+    for m in members.values_mut() {
+        for held in due(&mut m.held, synced) {
+            match held {
+                Held::Word(word, then) => {
+                    let said = m.sending.as_mut().map(|s| s.send_word(&word));
+                    if let (Some(Ok(())), Some(then)) = (&said, then) {
+                        say(name, then);
+                    }
+                    if let Some(Err(e)) = said {
+                        say(
+                            name,
+                            format_args!(
+                                "could not tell `{}` {} ({e})",
+                                m.peer.member,
+                                what_word(&word)
+                            ),
+                        );
+                        // Nothing more is said on it: what was due after this word is dropped
+                        // with what is still held.
+                        m.told = None;
+                        m.held.clear();
+                        failed = true;
+                        break;
+                    }
+                }
+                Held::Close { closed, not } => match m.sending.take().map(Sender::close) {
+                    Some(Ok(())) => say(name, closed),
+                    Some(Err(e)) => say(name, format_args!("{not} ({e})")),
+                    None => {}
+                },
+            }
+        }
+    }
+    for held in due(&mut holding.own, synced) {
+        match held {
+            Own::Placed(placed) => {
+                *own.lock().unwrap_or_else(|e| e.into_inner()) = placed.clone();
+                if let Some(runners) = runners.as_mut() {
+                    runners.update(&placed);
+                }
+            }
+            Own::Given(Control::Given {
+                job,
+                submission,
+                arrangement,
+                part,
+                device,
+                items,
+            }) => match runners.as_mut() {
+                Some(runners) => {
+                    let items = items.iter().flat_map(|&[first, end]| first..end).collect();
+                    runners.given((&job, submission, arrangement), &part, &device, items);
+                }
+                None => say(
+                    name,
+                    format_args!(
+                        "could not give `{part}` of `{job}` on {device} its items: given again \
+                         once it pulls holding none of them"
+                    ),
+                ),
+            },
+            Own::Given(_) => {}
+        }
+    }
+    members.retain(|_, m| !(m.gone && m.held.is_empty()));
+    // Each answer to the door goes on a connection of its own: none waits behind another's.
+    let (now, later) = std::mem::take(&mut holding.doors)
+        .into_iter()
+        .partition(|(need, ..)| *need <= synced);
+    holding.doors = later;
+    for (_, reply, answer) in now {
+        say(name, format_args!("the door: {}", told(&answer)));
+        let _ = reply.send(answer);
+    }
+    failed
+}
+
+/// Takes from `held`, in order, what may go once the ledger's entries are synced up to `synced`:
+/// the words at its front whose entries are synced, up to the first that waits. A word whose own
+/// entries are synced still waits behind one made before it that waits.
+fn due<T>(held: &mut VecDeque<(usize, T)>, synced: usize) -> Vec<T> {
+    let mut due = Vec::new();
+    while held.front().is_some_and(|(need, _)| *need <= synced) {
+        if let Some((_, t)) = held.pop_front() {
+            due.push(t);
+        }
+    }
+    due
+}
+
+/// What a word held for a member says, for what is said when it could not be said.
+fn what_word(word: &Control) -> String {
+    match word {
+        Control::Placed { .. } => "what is placed on it".into(),
+        Control::Joined => "it joined".into(),
+        Control::Drop { .. } => "the blobs above its trust".into(),
+        Control::GiveBack { device, .. } => format!("to give {device} back"),
+        Control::Recorded { steps } => format!("that its {steps} steps are recorded"),
+        Control::Given {
+            job, part, device, ..
+        } => format!(
+            "the items of `{part}` of `{job}` on {device}: given again once it pulls holding \
+             none of them"
+        ),
+        other => format!("{other:?}"),
     }
 }
 
@@ -964,14 +1223,15 @@ fn answers_at(came_from: Option<SocketAddr>, port: Option<u16>) -> Option<String
 /// it and its own parts. The coordinator is announced to each member at the address that member
 /// reached it at. The blobs each part reads are `data`'s, which the coordinator holds, and each
 /// job's work is `works`'.
+#[allow(clippy::too_many_arguments)]
 fn tell(
-    name: &str,
     members: &mut BTreeMap<u64, Attached>,
     pool: &Description,
     data: &BTreeMap<String, Data>,
     works: &BTreeMap<String, Work>,
     me: &Announced,
-    own: &Mutex<Placed>,
+    holding: &mut Holding,
+    need: usize,
 ) {
     let trust = |member: &str| {
         pool.members
@@ -1001,8 +1261,11 @@ fn tell(
             .unwrap_or_default()
     };
     let work = |job: &str| works.get(job).cloned();
-    *own.lock().unwrap_or_else(|e| e.into_inner()) =
-        Placed::of(&me.member, pool, announce, reads, &me.member, work);
+    let mine = Placed::of(&me.member, pool, announce, reads, &me.member, work);
+    if holding.own_told.as_ref() != Some(&mine) {
+        holding.own.push_back((need, Own::Placed(mine.clone())));
+        holding.own_told = Some(mine);
+    }
     for m in members.values_mut().filter(|m| m.joined.is_some()) {
         let reached = m.reached.map(|a| a.to_string());
         let placed = Placed::of(
@@ -1022,103 +1285,39 @@ fn tell(
         if m.told.as_ref() == Some(&placed) {
             continue;
         }
-        // Only what the last word on this channel did not say: a job's items once.
+        // Only what the last word on this channel did not say: a job's items once. Held until
+        // the lines it rests on are synced, and the next word made against it: a word that
+        // cannot be said makes the next say everything again ([`release`]).
         let word = placed.word(m.told.as_ref());
-        match m.sending.as_mut().map(|s| s.send_word(&word)) {
-            Some(Ok(())) => {
-                say(
-                    name,
-                    format_args!(
-                        "tells `{}` what is placed on it: {} jobs, shared with {}",
-                        m.peer.member,
-                        placed.jobs.len(),
-                        sharing(&placed)
-                    ),
-                );
-                m.told = Some(placed);
-            }
-            Some(Err(e)) => {
-                // Whether it heard is not known: the next word says everything again.
-                m.told = None;
-                say(
-                    name,
-                    format_args!(
-                        "could not tell `{}` what is placed on it ({e})",
-                        m.peer.member
-                    ),
-                );
-            }
-            None => {}
-        }
+        let then = format!(
+            "tells `{}` what is placed on it: {} jobs, shared with {}",
+            m.peer.member,
+            placed.jobs.len(),
+            sharing(&placed)
+        );
+        m.held.push_back((need, Held::Word(word, Some(then))));
+        m.told = Some(placed);
     }
 }
 
-/// Says each answer to a pull the keeper holds ([`Keeper::answers`]), a [`Control::Given`], on
-/// the control channel it goes on, or hands it to the runner of a copy on the coordinator's own
-/// devices (`On` none). One that cannot be said is lost with its channel: its copy pulls again
-/// once its member joins again, holding none of its items, and they come free then.
-fn give(
-    members: &mut BTreeMap<u64, Attached>,
-    mut runners: Option<&mut Runners>,
-    keeper: &mut Keeper,
-) {
-    loop {
-        let answers = std::mem::take(&mut keeper.answers);
-        if answers.is_empty() {
-            return;
-        }
-        for (on, word) in answers {
-            give_one(members, runners.as_deref_mut(), keeper, on, word);
-        }
-    }
-}
-
-/// Says one answer to a pull, as [`give`] does.
-fn give_one(
-    members: &mut BTreeMap<u64, Attached>,
-    mut runners: Option<&mut Runners>,
-    keeper: &mut Keeper,
-    on: On,
-    word: Control,
-) {
-    {
-        let said = match (on, &word) {
-            (
-                None,
-                Control::Given {
-                    job,
-                    submission,
-                    arrangement,
-                    part,
-                    device,
-                    items,
-                },
-            ) => match runners.as_mut() {
-                Some(runners) => {
-                    let items = items.iter().flat_map(|&[first, end]| first..end).collect();
-                    runners.given((job, *submission, *arrangement), part, device, items);
-                    true
-                }
-                None => false,
-            },
-            (Some(id), _) => members
-                .get_mut(&id)
-                .and_then(|m| m.sending.as_mut())
-                .is_some_and(|s| s.send_word(&word).is_ok()),
-            (None, _) => false,
-        };
-        if !said
-            && let Control::Given {
-                job, part, device, ..
-            } = &word
-        {
-            say(
-                &keeper.name,
-                format_args!(
-                    "could not give `{part}` of `{job}` on {device} its items: given again once \
-                     it pulls holding none of them"
+/// Holds each answer to a pull the keeper holds ([`Keeper::answers`]), a [`Control::Given`], for
+/// the control channel it goes on, or for the runner of a copy on the coordinator's own devices
+/// (`On` none), until the last decision is synced ([`Keeper::decided`]): not the steps and
+/// results noted since, on which nothing it gives rests. One that cannot be said is lost with its
+/// channel: its copy pulls again once its member joins again, holding none of its items, and they
+/// come free then.
+fn give(members: &mut BTreeMap<u64, Attached>, holding: &mut Holding, keeper: &mut Keeper) {
+    let need = keeper.decided;
+    for (on, word) in std::mem::take(&mut keeper.answers) {
+        match on {
+            None => holding.own.push_back((need, Own::Given(word))),
+            Some(id) => match members.get_mut(&id) {
+                Some(m) => m.held.push_back((need, Held::Word(word, None))),
+                None => say(
+                    &keeper.name,
+                    format_args!("could not give {}", what_word(&word)),
                 ),
-            );
+            },
         }
     }
 }
@@ -1196,7 +1395,15 @@ fn hear(id: u64, mut receiving: TlsReceiver, events: mpsc::Sender<Event>) {
 struct Keeper {
     name: String,
     pool: Pool,
-    ledger: LedgerFile,
+    ledger: Writing,
+    /// How many of the ledger's entries were handed to be written, and how many are synced.
+    handed: usize,
+    synced: usize,
+    /// The ledger's entries after the last change taken or recorded ([`Keeper::take`],
+    /// [`Keeper::record`]), or noted and moving a job: what an answer to a pull waits for. A pull
+    /// waits for every decision, and for no step or result noted: the items it gives are free
+    /// items of an arrangement already told.
+    decided: usize,
     /// The start file's idle time, after which the pool offers a member back.
     idle_seconds: f64,
     /// Its own member's trust: what it may keep, and hand back.
@@ -1235,9 +1442,12 @@ struct Keeper {
     /// The answers to copies' pulls not yet said, each with the channel it goes on: said, or
     /// handed to its runner, after each event ([`give`]).
     answers: Vec<(On, Control)>,
-    /// The results taken since the last sync, each counted on its channel once its line is
-    /// synced ([`Keeper::sync`]).
-    written: Vec<Arc<Written>>,
+    /// The results taken and not yet counted, each with the ledger's entries after it: counted on
+    /// its channel once those are synced ([`Keeper::count`]).
+    written: Vec<(usize, Arc<Written>)>,
+    /// What the coordinator says of a line it wrote, each with the ledger's entries after it:
+    /// said once those are synced, so that "written" is so when it is said.
+    said: Vec<(usize, String)>,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -1866,8 +2076,9 @@ fn step_time(
 }
 
 impl Keeper {
-    /// Applies `changes` to the pool, then writes and syncs their lines. Only once this returns
-    /// may they be acknowledged.
+    /// Applies `changes` to the pool, then hands their lines to be written and synced. Only once
+    /// the ledger's entries after them are synced ([`Keeper::len`], [`Keeper::synced`]) may they
+    /// be acknowledged.
     fn record(&mut self, changes: Vec<Change>) -> Result<(), MemberError> {
         for change in changes {
             let what = describe(&change);
@@ -1875,7 +2086,13 @@ impl Keeper {
                 say(&self.name, format_args!("the pool refused {what} ({e})"));
             }
         }
+        self.decided = self.len();
         self.sync()
+    }
+
+    /// How many entries the ledger holds: what a word made now waits to be synced.
+    fn len(&self) -> usize {
+        self.pool.ledger().entries.len()
     }
 
     /// Applies `changes` to the pool, and leaves their lines to be written later: steps and
@@ -1900,6 +2117,8 @@ impl Keeper {
                         .any(|job| self.pool.arranged(job) == Some(entry))
                     {
                         self.moved += 1;
+                        // It places the job anew: a pull of its new arrangement waits for it.
+                        self.decided = self.len();
                     }
                 }
                 Err(e) => say(&self.name, format_args!("the pool refused {what} ({e})")),
@@ -1907,34 +2126,102 @@ impl Keeper {
         }
     }
 
-    /// Writes and syncs every line not yet written, the blobs they name synced first.
+    /// Hands every line not yet handed to be written and synced, the blobs they name synced
+    /// first: on this thread, written before it returns, or to the writer's, which says when they
+    /// are synced ([`Event::Synced`]). Then counts each result whose line is synced.
     fn sync(&mut self) -> Result<(), MemberError> {
-        let path: String = self.ledger.path().into();
-        // A blob not synced leaves its line unwritten: the ledger is what fails.
-        let unwritten = |error| MemberError::LedgerUnwritten {
-            path: path.clone(),
-            error,
-        };
-        if let Some(store) = &self.store {
-            store.sync().map_err(unwritten)?;
+        let len = self.len();
+        if self.handed < len {
+            match &mut self.ledger {
+                Writing::Here(file) => {
+                    let path: String = file.path().into();
+                    // A blob not synced leaves its line unwritten: the ledger is what fails.
+                    let unwritten = |error| MemberError::LedgerUnwritten {
+                        path: path.clone(),
+                        error,
+                    };
+                    if let Some(store) = &self.store {
+                        store.sync().map_err(unwritten)?;
+                    }
+                    file.write(self.pool.ledger()).map_err(unwritten)?;
+                    self.synced = len;
+                }
+                Writing::Away { lines: to, .. } => {
+                    let text = lines(&self.pool.ledger().entries[self.handed..]);
+                    // A writer that stopped has said why, as an event: the coordinator stops on it.
+                    let _ = to.send(Lines { text, entries: len });
+                }
+            }
+            self.handed = len;
         }
-        self.ledger.write(self.pool.ledger()).map_err(unwritten)?;
-        // Every result taken before this is in the ledger now, or was already: each is counted to
-        // its sender, which drops it.
-        for written in self.written.drain(..) {
-            written.done();
-        }
+        self.count();
         Ok(())
     }
 
-    /// Applies one change to the pool, and if the pool takes it, writes and syncs its line: the
-    /// record of the loop's run on it, or why the pool refused it, which writes nothing. Only once
-    /// this returns may it be answered.
+    /// Takes the writer's word that the ledger's entries are synced up to `entries`.
+    fn synced(&mut self, entries: usize) {
+        self.synced = self.synced.max(entries);
+        self.count();
+    }
+
+    /// Counts to its sender each result taken whose line is synced, or that was in the ledger
+    /// already: it drops it.
+    fn count(&mut self) {
+        let synced = self.synced;
+        self.written.retain(|(need, written)| {
+            if *need <= synced {
+                written.done();
+            }
+            *need > synced
+        });
+        let name = &self.name;
+        self.said.retain(|(need, what)| {
+            if *need <= synced {
+                say(name, what);
+            }
+            *need > synced
+        });
+    }
+
+    /// Says `what`, of the lines written so far, once they are synced: at once if they are.
+    fn says_written(&mut self, what: impl fmt::Display) {
+        self.said.push((self.len(), what.to_string()));
+        self.count();
+    }
+
+    /// Hands the lines on to a writer of their own thread from now on, which says on `events`
+    /// when they are synced, held while a file is at `hold`.
+    fn write_away(&mut self, events: mpsc::Sender<Event>, hold: Option<std::path::PathBuf>) {
+        let (to, from) = mpsc::channel();
+        let path = match &self.ledger {
+            Writing::Here(file) => file.path().to_string(),
+            Writing::Away { .. } => return,
+        };
+        let Writing::Here(file) =
+            std::mem::replace(&mut self.ledger, Writing::Away { path, lines: to })
+        else {
+            return;
+        };
+        write_away(file, self.store.clone(), from, events, hold);
+    }
+
+    /// Where the ledger is.
+    fn path(&self) -> &str {
+        match &self.ledger {
+            Writing::Here(file) => file.path(),
+            Writing::Away { path, .. } => path,
+        }
+    }
+
+    /// Applies one change to the pool, and if the pool takes it, hands its line to be written and
+    /// synced: the record of the loop's run on it, or why the pool refused it, which writes
+    /// nothing. Only once the ledger's entries after it are synced may it be answered.
     fn take(&mut self, change: Change) -> Result<Result<Record, ChangeError>, MemberError> {
         let record = match self.pool.apply(change, now()) {
             Ok(record) => record.clone(),
             Err(e) => return Ok(Err(e)),
         };
+        self.decided = self.len();
         self.sync()?;
         Ok(Ok(record))
     }
@@ -2021,7 +2308,7 @@ impl Keeper {
                 ),
                 (None, None) => continue,
             };
-            say(&self.name, format_args!("`{member}` {what}"));
+            self.says_written(format_args!("`{member}` {what}"));
         }
         Ok(())
     }
@@ -2413,12 +2700,9 @@ impl Keeper {
             trust,
             blobs,
         })? {
-            Ok(_) => say(
-                &self.name,
-                format_args!(
-                    "`{who}` held {n} blobs kept above its trust {trust}, and removes them: written"
-                ),
-            ),
+            Ok(_) => self.says_written(format_args!(
+                "`{who}` held {n} blobs kept above its trust {trust}, and removes them: written"
+            )),
             Err(e) => say(
                 &self.name,
                 format_args!(
@@ -2458,12 +2742,9 @@ impl Keeper {
             ..known
         };
         match self.take(Change::Report { member })? {
-            Ok(_) => say(
-                &self.name,
-                format_args!(
-                    "`{who}` fetches at {bytes_per_second} bytes a second: its report written"
-                ),
-            ),
+            Ok(_) => self.says_written(format_args!(
+                "`{who}` fetches at {bytes_per_second} bytes a second: its report written"
+            )),
             Err(e) => say(
                 &self.name,
                 format_args!("`{who}`'s fetch rate, and the pool refused it ({e})"),
@@ -2544,10 +2825,7 @@ impl Keeper {
             job: job.into(),
             failure: failure.clone(),
         })? {
-            Ok(_) => say(
-                &self.name,
-                format_args!("`{job}` failed: {failure}. It ends, written"),
-            ),
+            Ok(_) => self.says_written(format_args!("`{job}` failed: {failure}. It ends, written")),
             Err(e) => say(
                 &self.name,
                 format_args!("`{job}` failed ({failure}), and the pool refused its end ({e})"),
@@ -2592,9 +2870,17 @@ impl Keeper {
     /// by hash in the store, and counted once, by the part that made it and its item. When the
     /// job has every result of every item, it is done: it ends, its end written to the ledger,
     /// and its results are kept. It is counted on the channel it came on (`written`) once the
-    /// ledger is next synced, whether this counts it or one before it did, or it is not taken.
+    /// ledger's entries after it are synced, whether this counts it or one before it did, or it
+    /// is not taken.
     fn result(&mut self, arrived: Arrived, written: Arc<Written>) -> Result<(), MemberError> {
-        self.written.push(written);
+        let taken = self.take_result(arrived);
+        // Counted once the ledger's entries after it are synced: its own line, or one before it
+        // that counted it, and the job's end if it is done.
+        self.written.push((self.len(), written));
+        taken
+    }
+
+    fn take_result(&mut self, arrived: Arrived) -> Result<(), MemberError> {
         let Arrived {
             job,
             submission,
@@ -2707,12 +2993,9 @@ impl Keeper {
             .collect::<Vec<_>>()
             .join(", ");
         match self.take(Change::Done { job: job.clone() })? {
-            Ok(_) => say(
-                &self.name,
-                format_args!(
-                    "`{job}` is done, its {wanted} results in ({steps}): it ends, written"
-                ),
-            ),
+            Ok(_) => self.says_written(format_args!(
+                "`{job}` is done, its {wanted} results in ({steps}): it ends, written"
+            )),
             Err(e) => say(
                 &self.name,
                 format_args!("`{job}` is done, and the pool refused its end ({e})"),
@@ -3079,7 +3362,10 @@ pub(crate) fn run(
     let mut keeper = Keeper {
         name: name.clone(),
         pool,
-        ledger,
+        handed: ledger.written,
+        synced: ledger.written,
+        decided: ledger.written,
+        ledger: Writing::Here(ledger),
         idle_seconds: start.idle_seconds,
         trust: me.trust,
         store,
@@ -3093,6 +3379,7 @@ pub(crate) fn run(
         levels_lost: BTreeSet::new(),
         answers: Vec::new(),
         written: Vec::new(),
+        said: Vec::new(),
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
@@ -3192,6 +3479,13 @@ pub(crate) fn run(
     }
 
     let (events_tx, events) = mpsc::channel();
+    // From here the ledger's lines are written on a thread of their own, and what is said waits
+    // for them there, not here: the coordinator goes on taking changes, and answers what rests on
+    // nothing unsynced, while a sync is slow.
+    keeper.write_away(
+        events_tx.clone(),
+        std::env::var_os(HOLD_SYNC).map(std::path::PathBuf::from),
+    );
     // The door's requests, apart: taken before the events waiting, so that the door is answered
     // within an event, however many steps and results wait before it.
     let (doors_tx, doors) = mpsc::channel::<Event>();
@@ -3296,6 +3590,7 @@ pub(crate) fn run(
     );
 
     let mut members: BTreeMap<u64, Attached> = BTreeMap::new();
+    let mut holding = Holding::default();
     let mut giving: Vec<Giving> = Vec::new();
     // The certificates members left on, each with its member: a join on one is refused. In the
     // ledger, so that one started again on it refuses them too.
@@ -3350,20 +3645,27 @@ pub(crate) fn run(
         }
         if !quiet {
             keeper.refresh();
+            let need = keeper.len();
             tell(
-                &name,
                 &mut members,
                 &keeper.pool.describe(),
                 &keeper.data,
                 &keeper.works(),
                 &me_announced,
-                &own,
+                &mut holding,
+                need,
             );
-            if let Some(runners) = runners.as_mut() {
-                let now = own.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                runners.update(&now);
-            }
         }
+        // What waits on nothing unsynced goes now; a member that could not take a word is told
+        // everything again on the next pass.
+        let mut failed = release(
+            &name,
+            keeper.synced,
+            &mut members,
+            &mut holding,
+            &own,
+            runners.as_mut(),
+        );
         quiet = false;
         // The next event, or the first deadline: of a device being given back, or of a member's
         // grace.
@@ -3384,7 +3686,6 @@ pub(crate) fn run(
             Ok(event) => Some(event),
             Err(mpsc::TryRecvError::Empty) => {
                 keeper.sync()?;
-                recorded(&mut members);
                 None
             }
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -3404,7 +3705,7 @@ pub(crate) fn run(
                             .partition(|g| g.by.is_some_and(|by| by <= now));
                         giving = waiting;
                         for g in passed {
-                            g.answer(&name, false);
+                            g.answer(&mut holding, false);
                         }
                         let gone: Vec<String> = away
                             .iter()
@@ -3436,6 +3737,7 @@ pub(crate) fn run(
         let routine = matches!(
             &event,
             Event::Knock
+                | Event::Synced(_)
                 | Event::Stepped(_)
                 | Event::Result(..)
                 | Event::Said {
@@ -3488,11 +3790,33 @@ pub(crate) fn run(
                                 keeper.dropped(&who, blobs)?;
                             }
                         }
+                        Event::Synced(entries) => keeper.synced(entries),
+                        Event::Unwritten(error) => {
+                            return Err(MemberError::LedgerUnwritten {
+                                path: keeper.path().into(),
+                                error,
+                            });
+                        }
                         _ => {}
                     }
                 }
-                // Written and synced with the leave, or alone when it holds no device.
+                // Written and synced with the leave, or alone when it holds no device, before it
+                // returns.
                 keeper.record(leaves(&mine))?;
+                let len = keeper.len();
+                while keeper.synced < len {
+                    match events.recv() {
+                        Ok(Event::Synced(entries)) => keeper.synced(entries),
+                        Ok(Event::Unwritten(error)) => {
+                            return Err(MemberError::LedgerUnwritten {
+                                path: keeper.path().into(),
+                                error,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(_) => unreachable!("the taking thread holds a sender"),
+                    }
+                }
                 return Ok(Ended::Coordinator);
             }
             Event::Opened { id, peer, sending } => {
@@ -3516,6 +3840,9 @@ pub(crate) fn run(
                         told: None,
                         steps: 0,
                         recorded: 0,
+                        steps_at: VecDeque::new(),
+                        held: VecDeque::new(),
+                        gone: false,
                     },
                 );
             }
@@ -3594,36 +3921,28 @@ pub(crate) fn run(
                 keeper.record(changes)?;
                 keeper.compare(&who, &placed, &runs)?;
                 if back {
-                    say(
-                        &name,
-                        format_args!(
-                            "`{who}` joined again with {} devices, at trust {}: {} held already, \
+                    keeper.says_written(format_args!(
+                        "`{who}` joined again with {} devices, at trust {}: {} held already, \
                              {joins} joined, {left} left{}",
-                            devices.len(),
-                            recorded.trust,
-                            devices.len() - joins,
-                            if reported { ", its report written" } else { "" }
-                        ),
-                    );
+                        devices.len(),
+                        recorded.trust,
+                        devices.len() - joins,
+                        if reported { ", its report written" } else { "" }
+                    ));
                 } else {
-                    say(
-                        &name,
-                        format_args!(
-                            "`{who}` joined with {} devices, at trust {}{}",
-                            devices.len(),
-                            recorded.trust,
-                            if reported { ": its report written" } else { "" }
-                        ),
-                    );
+                    keeper.says_written(format_args!(
+                        "`{who}` joined with {} devices, at trust {}{}",
+                        devices.len(),
+                        recorded.trust,
+                        if reported { ": its report written" } else { "" }
+                    ));
                 }
                 if let Some(m) = members.get_mut(&id) {
                     m.joined = Some(devices);
                     m.address = answers_at(m.came_from, port);
-                    // Written and synced first: only now is the member told it is in.
-                    if let Some(Err(e)) = m.sending.as_mut().map(|s| s.send_word(&Control::Joined))
-                    {
-                        say(&name, format_args!("`{who}` was not told it joined ({e})"));
-                    }
+                    // Told it is in once its join is synced, and not before.
+                    let need = keeper.len();
+                    m.held.push_back((need, Held::Word(Control::Joined, None)));
                     // The blobs above its trust, which it may have fetched when that was higher:
                     // after each join, so that one that missed the word is told again.
                     let drops = keeper.drops(&who);
@@ -3634,25 +3953,15 @@ pub(crate) fn run(
                             _ => 0,
                         })
                         .sum();
-                    for word in &drops {
-                        if let Some(Err(e)) = m.sending.as_mut().map(|s| s.send_word(word)) {
-                            say(
-                                &name,
-                                format_args!(
-                                    "`{who}` was not told the blobs above its trust ({e})"
-                                ),
-                            );
-                            break;
-                        }
-                    }
-                    if named > 0 {
-                        say(
-                            &name,
-                            format_args!(
-                                "tells `{who}` the {named} blobs kept above its trust, to hold none \
-                                 of them"
-                            ),
-                        );
+                    let count = drops.len();
+                    for (i, word) in drops.into_iter().enumerate() {
+                        let then = (i + 1 == count && named > 0).then(|| {
+                            format!(
+                                "tells `{who}` the {named} blobs kept above its trust, to hold \
+                                 none of them"
+                            )
+                        });
+                        m.held.push_back((need, Held::Word(word, then)));
                     }
                 }
             }
@@ -3666,7 +3975,6 @@ pub(crate) fn run(
                 let who = m.peer.member.clone();
                 let joined = m.joined.is_some();
                 let devices = m.joined.take().unwrap_or_default();
-                let sending = m.sending.take();
                 let mut changes = leaves(&devices);
                 if joined {
                     let serial = m.peer.serial_hex();
@@ -3676,24 +3984,23 @@ pub(crate) fn run(
                         serial,
                     });
                 }
-                // Written and synced first: the close below is the acknowledgement.
+                // Synced first: the close is the acknowledgement, held until then.
                 keeper.record(changes)?;
                 // Leaving, it gives back every device, the one it was told to give back too.
                 let (left, waiting) = giving.into_iter().partition(|g| g.id == id);
                 giving = waiting;
                 for g in left {
-                    g.answer(&name, true);
+                    g.answer(&mut holding, true);
                 }
-                match sending.map(Sender::close) {
-                    Some(Ok(())) => say(
-                        &name,
-                        format_args!("`{who}` left, its {} devices recorded", devices.len()),
-                    ),
-                    Some(Err(e)) => say(
-                        &name,
-                        format_args!("`{who}` left, recorded, and was not told ({e})"),
-                    ),
-                    None => {}
+                if let Some(m) = members.get_mut(&id) {
+                    let need = keeper.len();
+                    m.held.push_back((
+                        need,
+                        Held::Close {
+                            closed: format!("`{who}` left, its {} devices recorded", devices.len()),
+                            not: format!("`{who}` left, recorded, and was not told"),
+                        },
+                    ));
                 }
             }
             Event::Door {
@@ -3701,21 +4008,27 @@ pub(crate) fn run(
                 handed,
                 reply,
             } => {
-                // Written and synced first: the answer is sent, and a member told to give a
-                // device back, only once `door` returns.
-                let (device, deadline_seconds, record) =
-                    match keeper.door(request, handed.map(|h| *h))? {
-                        Answering::Now(answer) => {
-                            say(&name, format_args!("the door: {}", told(&answer)));
-                            let _ = reply.send(answer);
-                            continue;
-                        }
-                        Answering::GiveBack {
-                            device,
-                            deadline_seconds,
-                            record,
-                        } => (device, deadline_seconds, record),
-                    };
+                // Synced first: the answer, and the word to a member to give a device back, wait
+                // for what `door` wrote, and only for that. An answer that wrote nothing, the
+                // pool's status or a refusal, goes at once.
+                let before = keeper.len();
+                let answering = keeper.door(request, handed.map(|h| *h))?;
+                let need = if keeper.len() > before {
+                    keeper.len()
+                } else {
+                    0
+                };
+                let (device, deadline_seconds, record) = match answering {
+                    Answering::Now(answer) => {
+                        holding.doors.push((need, reply, answer));
+                        continue;
+                    }
+                    Answering::GiveBack {
+                        device,
+                        deadline_seconds,
+                        record,
+                    } => (device, deadline_seconds, record),
+                };
                 let by = Duration::try_from_secs_f64(deadline_seconds)
                     .ok()
                     .and_then(|d| Instant::now().checked_add(d));
@@ -3727,6 +4040,7 @@ pub(crate) fn run(
                     device: device.clone(),
                     by,
                     record,
+                    need,
                     reply,
                 };
                 let Some((&id, m)) = holder else {
@@ -3745,7 +4059,7 @@ pub(crate) fn run(
                             format_args!("holds no channel to {device}'s member, to tell it"),
                         );
                     }
-                    g.answer(&name, own);
+                    g.answer(&mut holding, own);
                     continue;
                 };
                 // Its leave is in the ledger: neither it nor this coordinator's notice records it
@@ -3757,32 +4071,25 @@ pub(crate) fn run(
                     device: device.clone(),
                     deadline_seconds,
                 };
-                match m.sending.as_mut().map(|s| s.send_word(&word)) {
-                    Some(Ok(())) => {
-                        say(
-                            &name,
-                            format_args!(
-                                "tells `{}` to give {device} back within {deadline_seconds} s",
-                                m.peer.member
-                            ),
-                        );
-                        g.id = id;
-                        giving.push(g);
-                    }
-                    told => {
-                        say(
-                            &name,
-                            format_args!(
-                                "could not tell `{}` to give {device} back ({})",
-                                m.peer.member,
-                                match told {
-                                    Some(Err(e)) => e.to_string(),
-                                    _ => "its channel is closed".into(),
-                                }
-                            ),
-                        );
-                        g.answer(&name, false);
-                    }
+                if m.sending.is_some() {
+                    // Told once its leave is synced; a word it cannot take leaves the door's
+                    // answer to the deadline.
+                    let then = format!(
+                        "tells `{}` to give {device} back within {deadline_seconds} s",
+                        m.peer.member
+                    );
+                    m.held.push_back((need, Held::Word(word, Some(then))));
+                    g.id = id;
+                    giving.push(g);
+                } else {
+                    say(
+                        &name,
+                        format_args!(
+                            "could not tell `{}` to give {device} back (its channel is closed)",
+                            m.peer.member
+                        ),
+                    );
+                    g.answer(&mut holding, false);
                 }
             }
             Event::Said {
@@ -3796,7 +4103,7 @@ pub(crate) fn run(
                             &name,
                             format_args!("`{}` gave {device} back", who.unwrap_or_default()),
                         );
-                        giving.swap_remove(i).answer(&name, true);
+                        giving.swap_remove(i).answer(&mut holding, true);
                     }
                     None => say(
                         &name,
@@ -3817,6 +4124,8 @@ pub(crate) fn run(
                         let who = m.peer.member.clone();
                         m.steps += 1;
                         keeper.stepped(&who, word)?;
+                        // Told as recorded once its line, and every line before it, is synced.
+                        m.steps_at.push_back((keeper.len(), m.steps));
                     }
                     None => {
                         if let Control::Stepped { job, .. } = &word {
@@ -3899,10 +4208,24 @@ pub(crate) fn run(
                     ),
                 );
             }
+            Event::Synced(entries) => keeper.synced(entries),
+            Event::Unwritten(error) => {
+                return Err(MemberError::LedgerUnwritten {
+                    path: keeper.path().into(),
+                    error,
+                });
+            }
             Event::Ended { id, error } => {
-                let Some(m) = members.remove(&id) else {
+                let Some(mut m) = members.remove(&id) else {
                     continue;
                 };
+                // A member that left closes its own way at once, and waits for the coordinator's
+                // close, held until its leave is synced: its sending half is kept for that.
+                if m.held.iter().any(|(_, h)| matches!(h, Held::Close { .. })) {
+                    m.gone = true;
+                    members.insert(id, m);
+                    continue;
+                }
                 if m.joined.is_none() {
                     continue;
                 }
@@ -3930,14 +4253,21 @@ pub(crate) fn run(
             }
         }
         // The answers to the copies' pulls this event made, or a result it took.
-        give(&mut members, runners.as_mut(), &mut keeper);
-        // A step or a result that moved a job is synced before its members are told: the
-        // arrangement they are told is in the ledger, as after any other change that moves one.
+        give(&mut members, &mut holding, &mut keeper);
+        // A step or a result that moved a job is handed to be synced at once: its members are
+        // told the arrangement once it is in the ledger, as after any other change that moves one.
         if keeper.moved != moved {
             keeper.sync()?;
-            recorded(&mut members);
         }
-        quiet = routine && keeper.finished == finished && keeper.moved == moved;
+        failed |= release(
+            &name,
+            keeper.synced,
+            &mut members,
+            &mut holding,
+            &own,
+            runners.as_mut(),
+        );
+        quiet = routine && keeper.finished == finished && keeper.moved == moved && !failed;
     }
 }
 
@@ -4296,7 +4626,10 @@ mod tests {
         let mut keeper = Keeper {
             name: "workstation".into(),
             pool,
-            ledger,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
             idle_seconds: 900.0,
             trust: Trust::Owner,
             store: Some(store),
@@ -4310,6 +4643,7 @@ mod tests {
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
             written: Vec::new(),
+            said: Vec::new(),
         };
         let submit = |keeper: &mut Keeper| {
             let request = DoorRequest::Submit {
@@ -4530,7 +4864,10 @@ mod tests {
         let mut keeper = Keeper {
             name: "workstation".into(),
             pool,
-            ledger,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
             idle_seconds: 900.0,
             trust: Trust::Site,
             store: Some(Arc::new(temp.store())),
@@ -4544,6 +4881,7 @@ mod tests {
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
             written: Vec::new(),
+            said: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4579,7 +4917,10 @@ mod tests {
         let mut keeper = Keeper {
             name: "workstation".into(),
             pool,
-            ledger,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
             idle_seconds: 900.0,
             trust: Trust::Site,
             store: Some(Arc::new(temp.store())),
@@ -4593,6 +4934,7 @@ mod tests {
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
             written: Vec::new(),
+            said: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4667,7 +5009,10 @@ mod tests {
         let mut keeper = Keeper {
             name: "workstation".into(),
             pool,
-            ledger,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
             idle_seconds: 900.0,
             trust: Trust::Owner,
             store: Some(Arc::new(temp.store())),
@@ -4681,6 +5026,7 @@ mod tests {
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
             written: Vec::new(),
+            said: Vec::new(),
         };
         assert_eq!(
             keeper.drops("lab"),
@@ -4728,6 +5074,21 @@ mod tests {
 
     /// The timer's count: from the last change that ran the loop, a tick among them, never a
     /// step; due only while a job waits and the pool holds a member.
+    #[test]
+    fn a_word_held_goes_once_its_entries_are_synced_and_never_before_one_held_before_it() {
+        // Placed after entry 5, then told recorded after entry 3: the second, its own entries
+        // synced, waits behind the first.
+        let mut held: VecDeque<(usize, &str)> = VecDeque::from([(5, "placed"), (3, "recorded")]);
+        assert!(due(&mut held, 4).is_empty());
+        assert_eq!(held.len(), 2);
+        assert_eq!(due(&mut held, 5), ["placed", "recorded"]);
+        assert!(held.is_empty());
+        // What waits on nothing goes at once, in order.
+        let mut held = VecDeque::from([(0, "a"), (2, "b"), (9, "c")]);
+        assert_eq!(due(&mut held, 2), ["a", "b"]);
+        assert_eq!(held, [(9, "c")]);
+    }
+
     #[test]
     fn a_tick_is_due_its_seconds_after_the_loop_last_ran_while_a_job_waits() {
         let laptop = member("laptop", Trust::Site, 5.0);
@@ -4833,7 +5194,10 @@ mod tests {
         let mut keeper = Keeper {
             name: "workstation".into(),
             pool,
-            ledger,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
             idle_seconds: 900.0,
             trust: Trust::Owner,
             store: Some(Arc::new(temp.store())),
@@ -4847,6 +5211,7 @@ mod tests {
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
             written: Vec::new(),
+            said: Vec::new(),
         };
         let submit = Change::Submit {
             graph: g.clone(),
@@ -4889,7 +5254,10 @@ mod tests {
         let mut keeper = Keeper {
             name: "workstation".into(),
             pool,
-            ledger,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
             idle_seconds: 900.0,
             trust: Trust::Site,
             store: Some(Arc::new(temp.store())),
@@ -4903,6 +5271,7 @@ mod tests {
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
             written: Vec::new(),
+            said: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
@@ -4995,7 +5364,10 @@ mod tests {
         let mut keeper = Keeper {
             name: "workstation".into(),
             pool,
-            ledger,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
             idle_seconds: 900.0,
             trust: Trust::Site,
             store: Some(Arc::new(temp.store())),
@@ -5009,6 +5381,7 @@ mod tests {
             levels_lost: BTreeSet::new(),
             answers: Vec::new(),
             written: Vec::new(),
+            said: Vec::new(),
         };
         let submit = Change::Submit {
             graph: graph(Trust::Site, None, None),
