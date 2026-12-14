@@ -1757,9 +1757,26 @@ On `main`, and re-runnable by anyone who checks it out.
   the Burn module's step 0.875, 0.871 and 0.873 s (0.866 to 0.905), the gateway's model's 0.686,
   0.691 and 0.685 s (0.682 to 0.706), 0.78 to 0.79 times the Burn module's; inference 0.049 to 0.056
   s against 0.060 to 0.062.
-  Where the gateway's model spends its step on Flex, more than twice the Burn module's, has not been
-  taken apart: `vjp` runs the forward and the backward pass together, so the two are not timed apart
-  as the Burn module's are.
+  Where the gateway's model spends its step on Flex, taken apart (2026-12-14 UTC, at 12e51b98, the
+  same CPU, a 1-minute load under 1.5 at each start; `cargo run --release -p dash-models --example
+  train_step_parts`): each of its 107 operations timed on its own at its shape in the step, at a
+  batch of 128 and one head, the median of five, forward alone and with its gradient through `vjp`,
+  one value read back after each. Their sum is 103.1% of the whole `vjp`'s 5.10 s, which the parts
+  cover so. By kind, forward and backward: batch norm in training (34) 0.38 and 2.23 s, 49.6% of
+  the sum; the pointwise convolutions (22) 0.05 and 0.57 s, 11.7%; hard swish (18) 0.29 and 0.28 s,
+  10.9%; relu (5) 0.17 and 0.20 s, 7.1%; the depthwise convolutions, 5x5 (8) and 3x3 (3), 0.04 and
+  0.54 s, 11.0%; the stem 4.6%, squeeze-and-excitation 4.5%, the rest under 1%. AdamW's update is
+  8.7 ms.
+  Batch norm and the activations run no faster on twenty threads than on one
+  (`RAYON_NUM_THREADS=1`, the median of three): batch norm 2.49 s on one against 2.61, hard swish
+  0.51 against 0.57, relu 0.34 against 0.37, where the convolutions take 1.3 to 2.4 times as long
+  on one (depthwise 5x5 0.73 s against 0.31, the pointwise ones 0.94 against 0.62). So 3.55 s of
+  the parts' 5.26 s does not gain from the threads. `relu` on `[128, 72, 56, 56]` reads and writes
+  231 MB in 78 ms, about 3 GB a second; why these kernels do not gain, serial or held by something
+  else, is not taken apart.
+  The whole step on main, `train_step_bench` at a batch of 128 idle the same hour: 5.669 s, the
+  median of steps 2 to 11 (5.589 to 5.817), as on 2026-11-30; the 6.4 to 6.6 s of 2026-12-08, taken
+  under another job's load, is not a slower step on main, though what made it slower is not known.
   What the stage leaves out: the step is held to a bound on Flex only, and with `cuda` and on MLX
   its differences are printed and held to none; the step's time at a board's thread count is not
   taken (Open).
@@ -3660,7 +3677,8 @@ On `main`, and re-runnable by anyone who checks it out.
   --release -p dash-ops --example depthwise_backward`, `dash-train`'s until 2026-11-30): Flex has a
   depthwise path for the forward only. `dash-train` is gone; the step on main is the gateway's
   model's, 5.73 to 5.83 s idle on 2026-11-30, 2.11 to 2.16 times the Burn module's (the fourth
-  stage, above), and how its share of depthwise backward compares is not measured.
+  stage, above). Depthwise backward is no longer its largest share: 0.54 s of a `vjp` of 5.10 s on
+  2026-12-14, where batch norm's backward is 2.23 s (the fourth stage, above).
   The input gradient goes through its transposed convolution, a GEMM per image and channel with an
   inner dimension of 1; the weight gradient through Burn's generic grouped path, a serial loop over
   every channel.
