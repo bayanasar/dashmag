@@ -1016,11 +1016,15 @@ On `main`, and re-runnable by anyone who checks it out.
   the join's sync; the door's status answered while a submission and its end are held, neither
   answered nor told to the member until released, the ledger on the disk unchanged meanwhile, and
   the second word made against the first; a member's time to give a device back counted from
-  when it is told, not while its leave is held; a submission taken before the notice and synced
+  when it is told, not while its leave is held, and from its channel's end if it goes before
+  it is told; a submission taken before the notice and synced
   with the coordinator's leave answered before it returns; a pull not held for a join again that
   records nothing; and a word whose entries are synced waiting behind one made before it. The two copies tests held to a time, `copies_at_different_speeds_...` and
   `an_idle_copy_takes_over_...`, are back on the disk (`Files::in_memory` is gone): 30 of 30
-  each, on ext4, with 18 busy loops on 20 threads.
+  each, on ext4, with 18 busy loops on 20 threads. That disk does not show the stall: the code
+  before passes there too, 30 of 30 each, and 10 of 10 each with four writers syncing 256 MB
+  apiece beside it, as fast as this code within 0.1 s. The syncs of up to 2.6 s were on the CI
+  machine, whose runs of these two tests are the ones that tell.
   Of 6 mutants planted by hand (a word sent before its entries are synced, a word sent once its
   own are before one held before it, a result counted before its sync, what a member was told set
   as the word goes rather than as it is made, a pull waiting for the ledger's length, and a pull

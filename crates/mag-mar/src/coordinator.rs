@@ -4256,6 +4256,12 @@ pub(crate) fn run(
                 let Some(mut m) = members.remove(&id) else {
                     continue;
                 };
+                // Told to give a device back, or about to be: what would tell it goes with its
+                // channel, and the door's answer is left to the deadline, which runs from now.
+                giving
+                    .iter_mut()
+                    .filter(|g| g.id == id)
+                    .for_each(Giving::told);
                 // A member that left closes its own way at once, and waits for the coordinator's
                 // close, held until its leave is synced: its sending half is kept for that.
                 if m.held.iter().any(|(_, h)| matches!(h, Held::Close { .. })) {

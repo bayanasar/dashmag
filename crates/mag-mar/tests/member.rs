@@ -8032,12 +8032,13 @@ fn while_a_sync_is_held_a_member_s_time_to_give_a_device_back_does_not_run() {
     ledger_of(&pool, 1);
     let (mut to, words) = words_of::<Control>(server);
     hold.on();
-    // Within 2 s; the device's leave held longer than that: the server is not told meanwhile,
-    // and its second does not run.
+    // Within 2 s; the device's leave, once taken, held longer than that: the server is not told
+    // meanwhile, and its seconds do not run.
     let asking = {
         let start = start.clone();
         thread::spawn(move || take_back(&start, "{}", "2"))
     };
+    taken_back(&start, &device("server", 0));
     assert!(words.recv_timeout(Duration::from_secs(3)).is_err());
     hold.off();
     assert_eq!(
@@ -8054,6 +8055,58 @@ fn while_a_sync_is_held_a_member_s_time_to_give_a_device_back_does_not_run() {
     let (taken, _, given_back, said, _) = asking.join().unwrap();
     assert_eq!(taken, device("server", 0));
     assert!(given_back, "{said}");
+}
+
+/// Waits until the pool's status, which waits on no line, no longer offers `device`: its
+/// take-back is taken.
+fn taken_back(start: &Path, device: &DeviceId) {
+    let by = Instant::now() + limit();
+    while offered(&status_at(start)).contains(device) {
+        assert!(Instant::now() < by, "{device} not taken back");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_member_gone_before_it_is_told_to_give_a_device_back_is_answered_for_at_the_deadline() {
+    let pool = Pool::new("held-give-back-gone");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let hold = Hold(pool.dir.join("hold"));
+    let mut command = Program::command(Some(&start));
+    command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
+    let (mut coordinating, at) = coordinator_from(command);
+    let server = join_as(
+        &pool,
+        "server",
+        &at,
+        &Control::Join {
+            member: member("server", Trust::Owner, GIVE_BACK),
+            offers: vec![offer("server", 0, 16 << 30)],
+            port: None,
+            runs: vec![],
+        },
+    );
+    ledger_of(&pool, 1);
+    hold.on();
+    let (tx, asked) = mpsc::channel();
+    {
+        let start = start.clone();
+        thread::spawn(move || {
+            let _ = tx.send(take_back(&start, "{}", "2"));
+        })
+    };
+    taken_back(&start, &device("server", 0));
+    // Gone while the word that would tell it waits for the leave's sync: the word goes with its
+    // channel, and the door is answered at the deadline, from then.
+    drop(server);
+    coordinating.says("`server` went without leaving");
+    hold.off();
+    let (taken, _, given_back, said, took) = asked
+        .recv_timeout(Duration::from_secs(10))
+        .expect("not answered");
+    assert_eq!(taken, device("server", 0));
+    assert!(!given_back, "{said}");
+    assert!(took >= Duration::from_millis(1900), "{took:?}");
 }
 
 #[test]
