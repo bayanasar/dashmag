@@ -970,8 +970,12 @@ struct Giving {
     /// The member's control channel.
     id: u64,
     device: DeviceId,
-    /// The deadline, unless it is too far to be kept as an instant.
+    /// The member's seconds to give it back, counted from when it is told: the word waits for
+    /// the device's leave to be synced, and the member's time does not run meanwhile.
+    seconds: f64,
+    /// The deadline, once the member is told, unless it is too far to be kept as an instant.
     by: Option<Instant>,
+    told: bool,
     /// The record of the device's leave, in the ledger already, and the ledger's entries after
     /// it, which the answer waits to be synced.
     record: Record,
@@ -980,6 +984,17 @@ struct Giving {
 }
 
 impl Giving {
+    /// Its deadline counts from now: the member is told, or what would have told it was
+    /// dropped, and the door's answer is then left to the deadline.
+    fn told(&mut self) {
+        if !self.told {
+            self.told = true;
+            self.by = Duration::try_from_secs_f64(self.seconds)
+                .ok()
+                .and_then(|d| Instant::now().checked_add(d));
+        }
+    }
+
     /// Answers the door, once the device's leave is synced: the device is taken back, given back
     /// or not.
     fn answer(self, holding: &mut Holding, given_back: bool) {
@@ -1096,16 +1111,23 @@ fn release(
     holding: &mut Holding,
     own: &Mutex<Placed>,
     mut runners: Option<&mut Runners>,
+    giving: &mut [Giving],
 ) -> bool {
     let mut failed = false;
     // A step said again writes no line: it is told as recorded on the next release, not only on
     // a sync.
     recorded(members, synced);
-    for m in members.values_mut() {
+    for (&id, m) in members.iter_mut() {
         for held in due(&mut m.held, synced) {
             match held {
                 Held::Word(word, then) => {
                     let said = m.sending.as_mut().map(|s| s.send_word(&word));
+                    if let Control::GiveBack { device, .. } = &word {
+                        giving
+                            .iter_mut()
+                            .filter(|g| g.id == id && g.device == *device)
+                            .for_each(Giving::told);
+                    }
                     if let (Some(Ok(())), Some(then)) = (&said, then) {
                         say(name, then);
                     }
@@ -1122,6 +1144,10 @@ fn release(
                         // with what is still held.
                         m.told = None;
                         m.held.clear();
+                        giving
+                            .iter_mut()
+                            .filter(|g| g.id == id)
+                            .for_each(Giving::told);
                         failed = true;
                         break;
                     }
@@ -1166,7 +1192,13 @@ fn release(
         }
     }
     members.retain(|_, m| !(m.gone && m.held.is_empty()));
-    // Each answer to the door goes on a connection of its own: none waits behind another's.
+    answer_doors(name, synced, holding);
+    failed
+}
+
+/// Answers the door where what it waits for is synced up to `synced`. Each answer goes on a
+/// connection of its own: none waits behind another's.
+fn answer_doors(name: &str, synced: usize, holding: &mut Holding) {
     let (now, later) = std::mem::take(&mut holding.doors)
         .into_iter()
         .partition(|(need, ..)| *need <= synced);
@@ -1175,7 +1207,6 @@ fn release(
         say(name, format_args!("the door: {}", told(&answer)));
         let _ = reply.send(answer);
     }
-    failed
 }
 
 /// Takes from `held`, in order, what may go once the ledger's entries are synced up to `synced`:
@@ -2080,13 +2111,16 @@ impl Keeper {
     /// the ledger's entries after them are synced ([`Keeper::len`], [`Keeper::synced`]) may they
     /// be acknowledged.
     fn record(&mut self, changes: Vec<Change>) -> Result<(), MemberError> {
+        let before = self.len();
         for change in changes {
             let what = describe(&change);
             if let Err(e) = self.pool.apply(change, now()) {
                 say(&self.name, format_args!("the pool refused {what} ({e})"));
             }
         }
-        self.decided = self.len();
+        if self.len() > before {
+            self.decided = self.len();
+        }
         self.sync()
     }
 
@@ -3665,6 +3699,7 @@ pub(crate) fn run(
             &mut holding,
             &own,
             runners.as_mut(),
+            &mut giving,
         );
         quiet = false;
         // The next event, or the first deadline: of a device being given back, or of a member's
@@ -3817,6 +3852,9 @@ pub(crate) fn run(
                         Err(_) => unreachable!("the taking thread holds a sender"),
                     }
                 }
+                // What the door was promised and is now on the disk, it is told: a submission
+                // synced with the leave is there when the coordinator starts again.
+                answer_doors(&name, keeper.synced, &mut holding);
                 return Ok(Ended::Coordinator);
             }
             Event::Opened { id, peer, sending } => {
@@ -4029,16 +4067,15 @@ pub(crate) fn run(
                         record,
                     } => (device, deadline_seconds, record),
                 };
-                let by = Duration::try_from_secs_f64(deadline_seconds)
-                    .ok()
-                    .and_then(|d| Instant::now().checked_add(d));
                 let holder = members
                     .iter_mut()
                     .find(|(_, m)| m.joined.as_ref().is_some_and(|d| d.contains(&device)));
                 let mut g = Giving {
                     id: 0,
                     device: device.clone(),
-                    by,
+                    seconds: deadline_seconds,
+                    by: None,
+                    told: false,
                     record,
                     need,
                     reply,
@@ -4266,6 +4303,7 @@ pub(crate) fn run(
             &mut holding,
             &own,
             runners.as_mut(),
+            &mut giving,
         );
         quiet = routine && keeper.finished == finished && keeper.moved == moved && !failed;
     }
@@ -4852,6 +4890,60 @@ mod tests {
         for not in ["", ".", "..", "a/b", "/tmp/x", "a\\b", "c:x", "a\0b"] {
             assert!(!plain_name(not), "{not:?}");
         }
+    }
+
+    #[test]
+    fn a_pull_waits_for_what_was_decided_and_not_for_a_step_noted_or_nothing_recorded() {
+        let temp = Temp::new("decided");
+        let path = temp.0.join("ledger.jsonl");
+        let path = path.to_str().unwrap();
+        let pool = Pool::new(vec![], vec![]);
+        let ledger = LedgerFile::create(path, pool.ledger()).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
+            idle_seconds: 900.0,
+            trust: Trust::Site,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            moved: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
+            written: Vec::new(),
+            said: Vec::new(),
+        };
+        let submit = Change::Submit {
+            graph: graph(Trust::Site, None, None),
+            stamp: Default::default(),
+            items: vec![],
+        };
+        assert!(keeper.take(submit).unwrap().is_ok());
+        let decided = keeper.len();
+        assert_eq!(keeper.decided, decided);
+        // A step noted moves nothing; a join again that changes nothing records nothing.
+        keeper.note(vec![Change::Step {
+            job: "tally".into(),
+            part: "split".into(),
+            item: 0,
+            device: DeviceId {
+                member: "laptop".into(),
+                index: 0,
+            },
+            arrangement: 0,
+            seconds: 0.5,
+        }]);
+        keeper.record(vec![]).unwrap();
+        assert_eq!(keeper.len(), decided + 1);
+        assert_eq!(keeper.decided, decided);
     }
 
     #[test]

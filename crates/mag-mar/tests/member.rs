@@ -8010,6 +8010,89 @@ fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_place
     assert!(two.jobs.is_empty(), "{two:?}");
 }
 
+#[test]
+fn while_a_sync_is_held_a_member_s_time_to_give_a_device_back_does_not_run() {
+    let pool = Pool::new("held-give-back");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let hold = Hold(pool.dir.join("hold"));
+    let mut command = Program::command(Some(&start));
+    command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
+    let (_coordinating, at) = coordinator_from(command);
+    let server = join_as(
+        &pool,
+        "server",
+        &at,
+        &Control::Join {
+            member: member("server", Trust::Owner, GIVE_BACK),
+            offers: vec![offer("server", 0, 16 << 30)],
+            port: None,
+            runs: vec![],
+        },
+    );
+    ledger_of(&pool, 1);
+    let (mut to, words) = words_of::<Control>(server);
+    hold.on();
+    // Within 2 s; the device's leave held longer than that: the server is not told meanwhile,
+    // and its second does not run.
+    let asking = {
+        let start = start.clone();
+        thread::spawn(move || take_back(&start, "{}", "2"))
+    };
+    assert!(words.recv_timeout(Duration::from_secs(3)).is_err());
+    hold.off();
+    assert_eq!(
+        words.recv_timeout(limit()).unwrap(),
+        Control::GiveBack {
+            device: device("server", 0),
+            deadline_seconds: 2.0
+        }
+    );
+    to.send_word(&Control::GaveBack {
+        device: device("server", 0),
+    })
+    .unwrap();
+    let (taken, _, given_back, said, _) = asking.join().unwrap();
+    assert_eq!(taken, device("server", 0));
+    assert!(given_back, "{said}");
+}
+
+#[test]
+fn a_submission_taken_while_a_sync_is_held_is_answered_though_the_notice_comes_before_its_sync() {
+    let pool = Pool::new("held-notice");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let hold = Hold(pool.dir.join("hold"));
+    let mut command = Program::command(Some(&start));
+    command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
+    let (mut coordinating, _) = coordinator_from(command);
+    let graph = graph_file(&pool, "tally", false);
+    hold.on();
+    let asking = {
+        let start = start.clone();
+        thread::spawn(move || door(&start, &["submit", path(&graph)]))
+    };
+    let by = Instant::now() + limit();
+    while status_at(&start).jobs.is_empty() {
+        assert!(Instant::now() < by, "not taken");
+        thread::sleep(Duration::from_millis(20));
+    }
+    // The notice, before the submission's line is synced: the coordinator syncs it with its own
+    // leave, and answers the door before it returns.
+    coordinating.notice();
+    thread::sleep(Duration::from_millis(300));
+    hold.off();
+    let asked = asking.join().unwrap();
+    assert_eq!(asked.code, Some(0), "{}", asked.said);
+    let (status, _) = coordinating.exits(limit());
+    assert_eq!(status.code(), Some(0), "{:#?}", coordinating.said);
+    assert!(
+        read_ledger(&pool)
+            .0
+            .entries
+            .iter()
+            .any(|e| matches!(e.change, Change::Submit { .. }))
+    );
+}
+
 // A move on trial whose steps end it by going back.
 
 /// `member`'s device 0, of `memory_bytes`, with `sum` at `seconds` a step: stated, or estimated

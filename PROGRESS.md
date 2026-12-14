@@ -1003,7 +1003,9 @@ On `main`, and re-runnable by anyone who checks it out.
   results frees their items again, which are given again, each result still counted once. The
   pool's status, and a refusal, are answered at once. A word never goes before one made before it
   to the same place. What the coordinator says of a line, "written", it says once that line is
-  synced: a member joined, a job done or failed, a report, a difference in what a member runs. A line the writer cannot write stops the coordinator, nothing held then
+  synced: a member joined, a job done or failed, a report, a difference in what a member runs.
+  A member told to give a device back has its seconds from when the word goes, not from when the
+  take-back was taken. A line the writer cannot write stops the coordinator, nothing held then
   said; on its notice the coordinator returns once its own leave is synced. The ledger's format,
   the wire, `mag-by` and `mag-mortar` are unchanged, and so is "written before acknowledged".
   The Slurm recipe says that the ledger's storage bounds how fast the coordinator answers, and to
@@ -1013,8 +1015,10 @@ On `main`, and re-runnable by anyone who checks it out.
   counted and the step told recorded only once released; a pull taken after a join waiting for
   the join's sync; the door's status answered while a submission and its end are held, neither
   answered nor told to the member until released, the ledger on the disk unchanged meanwhile, and
-  the second word made against the first; and a word whose entries are synced waiting behind one
-  made before it. The two copies tests held to a time, `copies_at_different_speeds_...` and
+  the second word made against the first; a member's time to give a device back counted from
+  when it is told, not while its leave is held; a submission taken before the notice and synced
+  with the coordinator's leave answered before it returns; a pull not held for a join again that
+  records nothing; and a word whose entries are synced waiting behind one made before it. The two copies tests held to a time, `copies_at_different_speeds_...` and
   `an_idle_copy_takes_over_...`, are back on the disk (`Files::in_memory` is gone): 30 of 30
   each, on ext4, with 18 busy loops on 20 threads.
   Of 6 mutants planted by hand (a word sent before its entries are synced, a word sent once its
