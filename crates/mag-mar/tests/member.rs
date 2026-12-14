@@ -8092,18 +8092,21 @@ fn a_member_gone_before_it_is_told_to_give_a_device_back_is_answered_for_at_the_
     {
         let start = start.clone();
         thread::spawn(move || {
-            let _ = tx.send(take_back(&start, "{}", "2"));
+            let answer = take_back(&start, "{}", "2");
+            let _ = tx.send((answer, Instant::now()));
         })
     };
     taken_back(&start, &device("server", 0));
     // Gone while the word that would tell it waits for the leave's sync: the word goes with its
     // channel, and the door is answered at the deadline, from then.
+    let gone = Instant::now();
     drop(server);
     coordinating.says("`server` went without leaving");
     hold.off();
-    let (taken, _, given_back, said, took) = asked
+    let ((taken, _, given_back, said, _), answered) = asked
         .recv_timeout(Duration::from_secs(10))
         .expect("not answered");
+    let took = answered - gone;
     assert_eq!(taken, device("server", 0));
     assert!(!given_back, "{said}");
     assert!(took >= Duration::from_millis(1900), "{took:?}");
