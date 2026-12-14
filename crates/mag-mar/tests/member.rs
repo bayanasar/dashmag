@@ -8140,6 +8140,12 @@ fn a_submission_taken_while_a_sync_is_held_is_answered_though_the_notice_comes_b
     assert_eq!(asked.code, Some(0), "{}", asked.said);
     let (status, _) = coordinating.exits(limit());
     assert_eq!(status.code(), Some(0), "{:#?}", coordinating.said);
+    // The answer was written before the coordinator returned, not left behind at its limit.
+    assert!(
+        !coordinating.said("not written within"),
+        "{:#?}",
+        coordinating.said
+    );
     assert!(
         read_ledger(&pool)
             .0
