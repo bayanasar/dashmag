@@ -1126,10 +1126,11 @@ On `main`, and re-runnable by anyone who checks it out.
   its fallback go: a holder has at most one way a set, and where the starved job's placements pass
   the bound the run is greedy and nothing is squeezed, as before. So a job that needs two of a
   holder's devices at once is served as one that needs one, where it does not fit, and a job whose
-  parts in copies pass the bound in choices is served only where they fit on one device together;
-  one set serves one job, so two starved jobs that want different devices of one holder are served
-  one a run; and a part in copies is given one device, whatever its priority: one copy places it, a
-  squeeze takes for nothing more, and more devices come to it only as a spread onto a device freed.
+  parts in copies pass the bound in choices is served only where one device freed is all it still
+  lacks; one set serves one job, so two starved jobs that want different devices of one holder are
+  served one a run; and a part in copies is given one device, whatever its priority: one copy places
+  it, a squeeze takes for nothing more, and more devices come to it only as a spread onto a device
+  freed.
   Breaking: the loop's number is 12, and the kept ledger is written again for it (`written_by`
   alone changes). Under loop 11 a starved job in copies could be given several of a holder's
   devices at once, where the score preferred it; under loop 12 it gets one. Worked on a pool of
@@ -2369,8 +2370,8 @@ On `main`, and re-runnable by anyone who checks it out.
   squeeze places the waiting job once its aged priority pays the charge (Sealed, loops 11 and 12).
   Where the waiting job's placements pass the bound, the run is greedy and nothing is squeezed; and
   a waiting job with several parts in copies whose choices of one device a part pass the bound
-  has each device alone: it is placed only where its parts in copies fit together on one device
-  freed (Sealed, loop 12).
+  has each device alone: it is placed only where one device freed is all it still lacks (Sealed,
+  loop 12).
   Aging does not preempt; preempting a running job, priced as a move at a step boundary with its
   record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
   the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
