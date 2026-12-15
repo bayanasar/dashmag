@@ -203,7 +203,8 @@ fn a_squeeze_never_leaves_a_part_without_a_copy() {
         assert!(matches!(&held.places[0], Place::Copies(on) if on.len() == 1));
     }
     // A holder with a single copy has nothing to give up: `blocker` on b's card alone, the
-    // other two too small for it, is never squeezed.
+    // other two too small for it, is never squeezed. From loop 13 a last copy is no longer the
+    // end of the matter: once `low` clears the bar, it stops `blocker` (`stops.rs`).
     let mut pool = Pool::new(
         vec![member("a", Owner), member("b", Owner)],
         vec![
@@ -223,6 +224,17 @@ fn a_squeeze_never_leaves_a_part_without_a_copy() {
         let r = pool.apply(Change::Tick, at).unwrap();
         assert!(squeezes(r).is_empty(), "{r:#?}");
     }
+    assert!(matches!(
+        pool.arrangement("low").unwrap().places[0],
+        Place::Copies(_)
+    ));
+    assert_eq!(
+        pool.arrangement("blocker").unwrap().places,
+        [Place::Waiting]
+    );
+    let last = &pool.ledger().entries.last().unwrap().record;
+    let chosen = &last.candidates[last.chosen.unwrap()];
+    assert!(chosen.moves.contains(&Move::Stop), "{last:#?}");
 }
 
 #[test]

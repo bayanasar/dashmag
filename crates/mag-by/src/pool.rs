@@ -41,8 +41,9 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 ///
 /// Version 4 only adds to version 3: a run of the loop on the coordinator's timer while a job
 /// waits ([`Change::Tick`], [`Event::Tick`]); the parts kept off devices before listing
-/// ([`Record::kept_off`]) and a group too large for a device alone ([`Removal::Alone`]); and the
-/// copies a candidate takes off a running job ([`Move::Squeeze`]). It is open.
+/// ([`Record::kept_off`]) and a group too large for a device alone ([`Removal::Alone`]); the
+/// copies a candidate takes off a running job ([`Move::Squeeze`]); and a running job stopped
+/// ([`Move::Stop`]). It is open.
 pub const LEDGER_VERSION: u64 = 4;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -329,6 +330,10 @@ pub enum Move {
     /// are (version 4): each copy taken, as its part's name and its device, in the order of the
     /// parts and then of the devices.
     Squeeze { taken: Vec<(String, DeviceId)> },
+    /// A running job with no end stopped whole, every part of it waiting, for a starved job no
+    /// candidate without a stop places, on a device it held (version 4). Its [`Moved`] has rate 0
+    /// and a gain of 0 by rule.
+    Stop,
     /// The arrival, or a job of lower priority, left in the queue.
     Wait,
     /// A running job's parts onto a device that joined, its other parts where they are (J6,
@@ -550,11 +555,12 @@ pub struct Moved {
     pub stop_seconds: f64,
     /// How far the seconds stopped may be from `stop_seconds`, either way.
     pub stop_band_seconds: f64,
-    /// The seconds saved on its items left: `items_left / rate_now` less `items_left / rate`.
+    /// The seconds saved on its items left: `items_left / rate_now` less `items_left / rate`. For
+    /// a [`Move::Stop`] it is 0 by rule, and nothing reads it: its rate is 0.
     pub gain_seconds: f64,
     /// How far the seconds saved may be from `gain_seconds`, either way, from the bands of the
     /// costs each rate was taken from: wide where a cost is an estimate, as on a device the
-    /// job's parts never ran on.
+    /// job's parts never ran on. For a [`Move::Stop`], 0 by rule.
     pub gain_band_seconds: f64,
     /// Where the two figures' bands overlap ([`Moved::overlaps`]): the seconds a trial of the
     /// move may take, 5% of the job's remaining time at the rate measured where it runs now. A

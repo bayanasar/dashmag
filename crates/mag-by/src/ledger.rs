@@ -355,6 +355,14 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     {
         return Some("a candidate that takes copies off a running job (`squeeze`)");
     }
+    if entry
+        .record
+        .candidates
+        .iter()
+        .any(|c| c.moves.contains(&crate::Move::Stop))
+    {
+        return Some("a candidate that stops a running job (`stop`)");
+    }
     None
 }
 

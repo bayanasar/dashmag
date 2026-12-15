@@ -1501,6 +1501,11 @@
           "type": "object"
         },
         {
+          "const": "stop",
+          "description": "A running job with no end stopped whole, every part of it waiting, for a starved job no\ncandidate without a stop places, on a device it held (version 4). Its [`Moved`] has rate 0\nand a gain of 0 by rule.",
+          "type": "string"
+        },
+        {
           "const": "wait",
           "description": "The arrival, or a job of lower priority, left in the queue.",
           "type": "string"
@@ -1539,12 +1544,12 @@
           "type": "number"
         },
         "gain_band_seconds": {
-          "description": "How far the seconds saved may be from `gain_seconds`, either way, from the bands of the\ncosts each rate was taken from: wide where a cost is an estimate, as on a device the\njob's parts never ran on.",
+          "description": "How far the seconds saved may be from `gain_seconds`, either way, from the bands of the\ncosts each rate was taken from: wide where a cost is an estimate, as on a device the\njob's parts never ran on. For a [`Move::Stop`], 0 by rule.",
           "format": "double",
           "type": "number"
         },
         "gain_seconds": {
-          "description": "The seconds saved on its items left: `items_left / rate_now` less `items_left / rate`.",
+          "description": "The seconds saved on its items left: `items_left / rate_now` less `items_left / rate`. For\na [`Move::Stop`] it is 0 by rule, and nothing reads it: its rate is 0.",
           "format": "double",
           "type": "number"
         },

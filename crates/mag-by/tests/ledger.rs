@@ -508,6 +508,43 @@ fn parts_kept_off_before_listing_are_written_and_read_back_and_are_version_4s() 
     }
 }
 
+/// A stop, version 4's too (loop 13): written as its name, read back, and the schema takes it.
+/// Under a header of version 3 a record with a candidate that stops a job is refused at its line.
+#[test]
+fn a_stop_is_written_as_its_name_and_is_version_4s() {
+    let mut ledger = sample();
+    let mut stopped = record(Event::Arrival { job: "j".into() }, vec![], None);
+    let mut c = sample().entries[0].record.candidates[0].clone();
+    c.moves.push(Move::Stop);
+    stopped.candidates = vec![c];
+    ledger.entries.push(Entry {
+        at: 13.0,
+        change: Change::End { job: "x".into() },
+        record: stopped,
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(last.contains(r#""stop"]"#), "{last}");
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let line: Value = serde_json::from_str(last).unwrap();
+    assert!(validator().is_valid(&line), "{last}");
+
+    let lines = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let err = Ledger::from_lines(&lines).unwrap_err();
+    let line = ledger.entries.len() + 1;
+    assert!(
+        matches!(
+            err,
+            LedgerError::Later {
+                line: l,
+                what: "a candidate that stops a running job (`stop`)",
+                version: 4
+            } if l == line
+        ),
+        "{err:?}"
+    );
+}
+
 /// A squeeze, version 4's: written with the copies it takes, each its part and device, read back,
 /// and the schema takes it. Under a header of version 3 a record with a candidate that squeezes
 /// is refused at its line.

@@ -291,14 +291,25 @@ use mag_by::{
 /// squeezes a running job with no end, taking its copies off the devices a waiting job with no
 /// other placement is placed on; loop 12 takes a squeeze's sets of devices from the waiting job's
 /// placements, and gives a part in copies one device, where loop 11 counted every set of the
-/// devices it may use.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.12");
+/// devices it may use; loop 13 stops a running job with no end whole for a starved job no
+/// candidate without a stop places, past a bar of [`STOP_BAR`] and the floor of a job a stop
+/// placed.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.13");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
 
 /// A waiting job's priority grows by its own value every this many seconds (proposed).
 pub const AGING_SECONDS: f64 = 60.0;
+
+/// A starved job stops a running job with no end only where its aged priority is at least this
+/// many times the running job's priority (loop 13, proposed).
+pub const STOP_BAR: f64 = 2.0;
+
+/// A job a stop placed is not stopped itself until it has held its devices for the longer of
+/// [`AGING_SECONDS`] and this many times the `stop_seconds` of the jobs that stop stopped (loop
+/// 13, proposed): a stop is then at most a twentieth of a turn.
+pub const STOP_FLOOR_TIMES: f64 = 20.0;
 
 /// The band given to an estimated cost, relative: wide, so that it is probed and not trusted.
 pub const ESTIMATE_BAND: f64 = 1.0;
@@ -489,6 +500,11 @@ struct Live {
     trace: BTreeMap<(usize, DeviceId), Tally>,
     /// The trial of the move that placed it, while it lasts.
     trial: Option<OnTrial>,
+    /// When the floor of a stop that placed it ends, until it waits again: from the record of the
+    /// entry that placed it, its time and the figures of the jobs its choice stopped
+    /// ([`floor_ends`]). Kept from the changes alone, so [`Pool::replay`], which compares each
+    /// record with the one logged, reaches the same.
+    floor_end: Option<f64>,
 }
 
 /// The steps told of a part or a unit on a device: how many, and their seconds summed and
@@ -1386,6 +1402,10 @@ impl Pool {
                 .map(|(_, places)| places);
             if was != Some(&job.arrangement.places) {
                 job.arranged = entry;
+                // A job that waits again has no floor: a stop that places it again gives it one.
+                if job.waiting() {
+                    job.floor_end = None;
+                }
                 // Its runners begin again: the steps they ran are what was lost, and their trace
                 // begins again. A trial ends with any move but its own.
                 job.steps.clear();
@@ -1507,6 +1527,7 @@ impl Pool {
             steps: BTreeMap::new(),
             trace: BTreeMap::new(),
             trial: None,
+            floor_end: None,
         };
         live.best_alone = self.best_alone(&live);
         self.advance(at);
@@ -1840,7 +1861,10 @@ impl Pool {
             (0..self.jobs.len())
                 .map(|i| {
                     let mut ways = joined.as_ref().map_or(Vec::new(), |d| self.shifts(i, d));
-                    let squeezes = self.squeezes(i, &wanted);
+                    let mut squeezes = self.squeezes(i, &wanted);
+                    if self.stoppable(i, &starved, &wanted) {
+                        squeezes.push(vec![Place::Waiting; self.jobs[i].arrangement.places.len()]);
+                    }
                     for way in spreads.iter().flat_map(|s| s[i].iter()).chain(&squeezes) {
                         if !ways.contains(way) {
                             ways.push(way.clone());
@@ -1868,6 +1892,26 @@ impl Pool {
         // A squeeze is listed only where a starved job is placed on every device it takes.
         let built: Vec<Built> = (built.into_iter())
             .filter(|b| squeezes_used(b, &starved))
+            .collect();
+        // A stop is listed only for a starved job no candidate without a stop places, kept and
+        // not removed (loop 13): a squeeze, or a placement beside what runs, comes first.
+        let stops = |b: &Built| b.migrated.iter().any(|(_, m)| *m == Move::Stop);
+        let unserved: Vec<usize> = if built.iter().any(stops) {
+            (starved.iter().copied())
+                .filter(|&k| {
+                    !built.iter().any(|b| {
+                        !stops(b)
+                            && !b.jobs[k].waiting()
+                            && b.no_copy.is_none()
+                            && self.removal(&b.jobs).is_none()
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let built: Vec<Built> = (built.into_iter())
+            .filter(|b| self.stops_used(b, &unserved))
             .collect();
         // What was kept off before listing: each job touched, and each running job a join weighs
         // moving onto the device that joined; written for a job only where it differs.
@@ -1918,6 +1962,12 @@ impl Pool {
                 arrangements.push(b.jobs[i].arrangement.clone());
                 moves.push(m.clone());
                 let (mut figures, band) = self.moved(i, &b.jobs, &rates_now);
+                // A stopped job gains nothing, by rule: its rate is 0, and its gain would be no
+                // number at all.
+                if *m == Move::Stop {
+                    figures.gain_seconds = 0.0;
+                    figures.gain_band_seconds = 0.0;
+                }
                 // Where its bands overlap the move is tried, for a share of its remaining time.
                 if figures.overlaps() && self.jobs[i].items_left().is_some() {
                     let measured = measured_now.get(&i).map_or(0.0, |&(rate, _)| rate);
@@ -1930,8 +1980,10 @@ impl Pool {
                 rates.push((figures.rate, band));
                 moved.push(figures);
             }
-            // A job a candidate would stop altogether is no way to move it.
-            if moved.iter().any(|m| m.rate <= 0.0) {
+            // A job a candidate would stop altogether is no way to move it, but for a stop.
+            if (moved.iter().zip(&b.migrated))
+                .any(|(m, (_, how))| m.rate <= 0.0 && *how != Move::Stop)
+            {
                 continue;
             }
             // Where the prediction cannot say that a move pays and a trial is too dear, the job
@@ -1973,15 +2025,44 @@ impl Pool {
         let (current, _) = self.score(&self.jobs);
         let chosen = best.filter(|&(_, s)| s > current).map(|(i, _)| i);
         if let Some(c) = chosen {
+            let mut placed_now: Vec<usize> = Vec::new();
             for (k, &j) in touched.iter().enumerate() {
                 let placed = candidates[c].arrangements[k].clone();
                 if !placed.places.iter().any(|p| matches!(p, Place::Waiting)) {
+                    if self.jobs[j].waiting() {
+                        placed_now.push(j);
+                    }
                     self.jobs[j].waited = 0.0;
                 }
                 self.jobs[j].arrangement = placed;
             }
+            // Each job placed on a device a stopped job held is placed by the stop, and has its
+            // floor from this entry.
+            let freed: Vec<DeviceId> = (migrated[c].iter().enumerate())
+                .filter(|&(k, _)| candidates[c].moves[touched.len() + k] == Move::Stop)
+                .flat_map(|(_, &j)| self.jobs[j].arrangement.places.iter().flat_map(devices_of))
+                .cloned()
+                .collect();
+            let floor_end = floor_ends(self.now, &candidates[c]);
+            for &j in &placed_now {
+                let job = &mut self.jobs[j];
+                if job
+                    .arrangement
+                    .places
+                    .iter()
+                    .flat_map(devices_of)
+                    .any(|d| freed.contains(d))
+                {
+                    job.floor_end = Some(floor_end);
+                }
+            }
             for (k, &j) in migrated[c].iter().enumerate() {
                 let placed = candidates[c].arrangements[touched.len() + k].clone();
+                // A job stopped waits again, its wait counted from 0, with no floor.
+                if candidates[c].moves[touched.len() + k] == Move::Stop {
+                    self.jobs[j].floor_end = None;
+                    self.jobs[j].waited = 0.0;
+                }
                 let back = std::mem::replace(&mut self.jobs[j].arrangement, placed).places;
                 if let Some(seconds) = candidates[c].moved[k].trial_seconds {
                     let moved = self.jobs[j]
@@ -2337,6 +2418,44 @@ impl Pool {
             copied(&j.graph, p)
                 && self.eligibility(j, p, &o.device).is_none()
                 && j.graph.parts[p].memory_bytes <= o.memory_bytes
+        })
+    }
+
+    /// Whether running job `i` may be stopped (loop 13): no end the pool knows, not on trial,
+    /// past its floor if a stop placed it, and holding a device where a starved job, whose aged
+    /// priority is at least [`STOP_BAR`] times its own, does not fit beside what is held.
+    fn stoppable(&self, i: usize, starved: &[usize], wanted: &[BTreeSet<DeviceId>]) -> bool {
+        let j = &self.jobs[i];
+        if j.waiting() || j.items_left().is_some() || j.trial.is_some() {
+            return false;
+        }
+        if j.floor_end.is_some_and(|end| self.now < end) {
+            return false;
+        }
+        let held: Vec<&DeviceId> = j.arrangement.places.iter().flat_map(devices_of).collect();
+        starved.iter().any(|&k| {
+            self.priority(&self.jobs[k]) >= STOP_BAR * self.priority(j)
+                && wanted
+                    .iter()
+                    .any(|set| held.iter().any(|d| set.contains(*d)))
+        })
+    }
+
+    /// Whether each job `built` stops has one of `starved`, whose aged priority is at least
+    /// [`STOP_BAR`] times its own, placed on a device it held.
+    fn stops_used(&self, built: &Built, starved: &[usize]) -> bool {
+        built.migrated.iter().all(|(i, m)| {
+            *m != Move::Stop || {
+                let h = &self.jobs[*i];
+                let held: Vec<&DeviceId> =
+                    h.arrangement.places.iter().flat_map(devices_of).collect();
+                starved.iter().any(|&k| {
+                    self.priority(&self.jobs[k]) >= STOP_BAR * self.priority(h)
+                        && (built.jobs[k].arrangement.places.iter())
+                            .flat_map(devices_of)
+                            .any(|d| held.contains(&d))
+                })
+            }
         })
     }
 
@@ -2833,7 +2952,8 @@ impl Pool {
         let hows: Vec<Vec<Move>> = (shifts.iter())
             .map(|(i, options)| (options.iter()).map(|o| how(&self.jobs[*i], o)).collect())
             .collect();
-        let squeezing = |s: usize, c: usize| matches!(hows[s][c], Move::Squeeze { .. });
+        let squeezing =
+            |s: usize, c: usize| matches!(hows[s][c], Move::Squeeze { .. } | Move::Stop);
         let mut out = Vec::new();
         for combo in &combos {
             // The devices each job's groups go on in this combination.
@@ -3572,6 +3692,9 @@ fn spreadable(j: &Live, p: usize) -> bool {
 /// the copies it takes; only copies added, a spread; a group moved, a migration.
 fn how(j: &Live, places: &[Place]) -> Move {
     let was = &j.arrangement.places;
+    if !j.waiting() && places.iter().all(|p| *p == Place::Waiting) {
+        return Move::Stop;
+    }
     let taken: Option<Vec<(String, DeviceId)>> = (was.iter().zip(places))
         .enumerate()
         .map(|(p, (was, will))| match (was, will) {
@@ -3592,6 +3715,20 @@ fn how(j: &Live, places: &[Place]) -> Move {
         None if regrouped => Move::Migrate,
         None => Move::Spread,
     }
+}
+
+/// When the floor of a job placed by `chosen`, a candidate with a stop chosen at `at`, ends: `at`
+/// plus the longer of [`AGING_SECONDS`] and [`STOP_FLOOR_TIMES`] the summed `stop_seconds` of the
+/// jobs it stops. Each figure is in the record, so the floor is too.
+fn floor_ends(at: f64, chosen: &Candidate) -> f64 {
+    let cost: f64 = (chosen.moved.iter())
+        .filter(|m| {
+            (chosen.arrangements.iter().zip(&chosen.moves))
+                .any(|(a, how)| a.job == m.job && *how == Move::Stop)
+        })
+        .map(|m| m.stop_seconds)
+        .fold(0.0, |a, b| a + b);
+    at + AGING_SECONDS.max(STOP_FLOOR_TIMES * cost)
 }
 
 /// Whether each device a squeeze in `built` takes has a part of one of the `starved` jobs placed
