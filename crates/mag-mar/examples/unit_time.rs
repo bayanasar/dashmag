@@ -22,8 +22,16 @@ fn main() {
         .nth(1)
         .map(|r| r.parse().expect("ROUNDS is a count"))
         .unwrap_or(20);
+    assert!(rounds > 0, "ROUNDS is at least 1");
+    // Made here and not found, readable and writable by this user alone (on Unix): one that
+    // exists already is refused, so that no file another user put there is written through.
     let dir = std::env::temp_dir().join(format!("unit-time-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .expect("a directory of its own in the temporary directory");
     let registry = Registry::builtin();
     let carried = registry.carried();
     println!("unit, weights, least ms, median ms, most ms ({rounds} rounds)");
@@ -59,11 +67,16 @@ fn main() {
             })
             .collect();
         ms.sort_by(f64::total_cmp);
+        let n = ms.len();
+        let median = if n % 2 == 1 {
+            ms[n / 2]
+        } else {
+            (ms[n / 2 - 1] + ms[n / 2]) / 2.0
+        };
         println!(
-            "{label}, {bytes} B, {:.4}, {:.4}, {:.4}",
+            "{label}, {bytes} B, {:.4}, {median:.4}, {:.4}",
             ms[0],
-            ms[ms.len() / 2],
-            ms[ms.len() - 1]
+            ms[n - 1]
         );
     };
     time("split", "split", &[]);

@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Change, Mark, Move, Pin, Place, Record};
+use mag_by::{Backend, Change, DeviceId, Mark, Move, Pin, Place, Record};
 use mag_mortar::{AGING_SECONDS, Pool};
 
 /// A fast CUDA card of 16 GiB, a ROCm card of 32 and an Apple GPU of 24, all on members of the
@@ -633,4 +633,79 @@ fn a_holder_s_devices_no_waiting_job_may_use_are_not_counted_toward_the_bound() 
     assert!(c.moves.contains(&Move::Squeeze {
         taken: vec![("r".into(), device("m9", 0))]
     }));
+}
+
+#[test]
+fn a_holder_s_sets_are_counted_before_those_that_leave_a_part_no_copy_are_dropped() {
+    // Nine cards of 16 GiB: three CUDA, two each of ROCm, Flex and MLX. `h`, with no end, has
+    // four replicable parts of 4 GiB, each pinned to a backend, so a copy of one on each card.
+    // `w`, with no end, needs a whole card for a copy and may use all nine. Of the 2^9 − 1 sets
+    // of those cards, 7 × 3 × 3 × 3 − 1 = 188 keep each part a copy, few enough to list; but the
+    // sets are counted as 2^9 − 1 = 511 (the loop compares 2^9 with the bound), past it, so none
+    // is listed (the designer's count: a
+    // waiting job here waits until a device is freed).
+    let names: Vec<(String, Backend)> = [
+        (Backend::Cuda, 3),
+        (Backend::Rocm, 2),
+        (Backend::Flex, 2),
+        (Backend::Mlx, 2),
+    ]
+    .into_iter()
+    .flat_map(|(b, n)| (0..n).map(move |k| (format!("{b:?}{k}").to_lowercase(), b)))
+    .collect();
+    let mut pool = Pool::new(
+        names.iter().map(|(m, _)| member(m, Owner)).collect(),
+        (names.iter())
+            .map(|(m, b)| offer(device(m, 0), *b, 16, &[("r", 0.01)]))
+            .collect(),
+    );
+    let backends = [Backend::Cuda, Backend::Rocm, Backend::Flex, Backend::Mlx];
+    let h = job(
+        "h",
+        1,
+        vec![input("items", Outside)],
+        (backends.iter().enumerate())
+            .map(|(k, b)| {
+                pinned(
+                    part(&format!("r{k}"), "r", Mark::Replicable, 4),
+                    Pin::Backend(*b),
+                )
+            })
+            .collect(),
+        (0..backends.len())
+            .flat_map(|k| {
+                [
+                    edge("items", Some(&format!("r{k}"))),
+                    edge(&format!("r{k}"), None),
+                ]
+            })
+            .collect(),
+    );
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    let held = pool.arrangement("h").unwrap().places.clone();
+    for (k, b) in backends.iter().enumerate() {
+        let on: Vec<DeviceId> = (names.iter())
+            .filter(|(_, nb)| nb == b)
+            .map(|(m, _)| device(m, 0))
+            .collect();
+        assert_eq!(held[k], Place::Copies(on));
+    }
+    let w = job(
+        "w",
+        1,
+        vec![input("items", Outside)],
+        vec![part("c", "r", Mark::Replicable, 16)],
+        vec![edge("items", Some("c"))],
+    );
+    for at in [1.0, 3600.0] {
+        let r = if at == 1.0 {
+            pool.submit(w.clone(), Stamp::default(), at)
+                .unwrap()
+                .clone()
+        } else {
+            pool.apply(Change::Tick, at).unwrap().clone()
+        };
+        assert!(squeezes(&r).is_empty(), "{r:#?}");
+        assert_eq!(pool.arrangement("w").unwrap().places, [Place::Waiting]);
+    }
 }

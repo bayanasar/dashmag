@@ -82,11 +82,13 @@
 //!    device that holds a part's last copy is never taken. For a holder with copies on `c` devices,
 //!    of which the waiting jobs may use `w` that hold no part's last copy, that is at most
 //!    `2^w − 1` sets, less the one taking all `c` where `w = c`; past [`EXHAUSTIVE`] such sets none
-//!    of its squeezes is weighed. On J14's pool, a holder on the 24 and 32 GiB cards and a job
-//!    that may use both: 2 sets, each alone. A squeeze is priced and scored as a move of a job
-//!    with no end (3, below), with no bar, no floor and no trial: nothing undoes it, since the
-//!    squeezed job still runs and gets a device back only when one is freed. Each running job
-//!    takes one of its ways in a candidate, so two holders may be squeezed in one.
+//!    of its squeezes is weighed, the sets counted so before those that would leave a part no copy
+//!    are dropped: from `w = 9` none is weighed, however few keep each part a copy. On J14's
+//!    pool, a holder on the 24 and 32 GiB cards and a job that may use both: 2 sets, each alone.
+//!    A squeeze is priced and scored as a move of a job with no end (3, below), with no bar, no
+//!    floor and no trial: nothing undoes it, since the squeezed job still runs and gets a device
+//!    back only when one is freed. Each running job takes one of its ways in a candidate, so two
+//!    holders may be squeezed in one.
 //! 2. **Remove** a candidate that breaks a constraint, with a typed reason: first any part's
 //!    eligibility over every part (no such device, the guard, the job's stamp, a pin, its
 //!    tolerance class, its edges' dtypes, a unit its member does not carry), which also keeps a
