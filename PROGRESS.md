@@ -2345,9 +2345,9 @@ On `main`, and re-runnable by anyone who checks it out.
   a job handed its items the workstation alone is chosen (loop 6), and for one with no end copies on
   both are placed at once at 1.151.
 - A squeeze's and a spread's charge is `weigh`'s as it is (loop 11; the designer's planning on the
-  issue on squeezes), with two departures from what a move of copies loses, not charged: a step in
-  flight is charged on each device of a member, where a member loses one; and a result made and not
-  yet sent, and each copy's unit made again where it is started, are lost and not charged.
+  issue on squeezes), with two departures from what a move of copies loses: a step in flight is
+  charged once a member, where each copy's device loses one; and a result made and not yet sent,
+  and each copy's unit made again where it is started, are lost and not charged.
   Making a unit again, its weights already in the store (2026-12-15, `mag-mar`'s
   `examples/unit_time.rs`, the median of 20, on the CPU and on an idle RTX 5070 Ti): the list-of-
   machines recipe's units, `split`, `sum` and `relu` under 1 µs, `linear` of 64 by 64 0.009 ms on
