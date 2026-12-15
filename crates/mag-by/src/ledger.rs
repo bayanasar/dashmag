@@ -346,6 +346,15 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     {
         return Some("a group too large for a device alone (`alone`)");
     }
+    let squeeze = |m: &crate::Move| matches!(m, crate::Move::Squeeze { .. });
+    if entry
+        .record
+        .candidates
+        .iter()
+        .any(|c| c.moves.iter().any(squeeze))
+    {
+        return Some("a candidate that takes copies off a running job (`squeeze`)");
+    }
     None
 }
 

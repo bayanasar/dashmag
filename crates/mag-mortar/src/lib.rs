@@ -1835,9 +1835,10 @@ impl Pool {
             let mut moves = b.moves;
             let mut moved: Vec<Moved> = Vec::new();
             let mut rates: Vec<(f64, f64)> = Vec::new();
-            for &(i, m) in &b.migrated {
+            for (i, m) in &b.migrated {
+                let i = *i;
                 arrangements.push(b.jobs[i].arrangement.clone());
-                moves.push(m);
+                moves.push(m.clone());
                 let (mut figures, band) = self.moved(i, &b.jobs, &rates_now);
                 // Where its bands overlap the move is tried, for a share of its remaining time.
                 if figures.overlaps() {

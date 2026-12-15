@@ -111,7 +111,10 @@ fn a_record_of_one_run() {
     ] {
         assert_ne!(e, r.event);
     }
-    for m in [Move::Share, Move::Squeeze, Move::Wait] {
+    let squeeze = Move::Squeeze {
+        taken: vec![("p".into(), device("a", 1))],
+    };
+    for m in [Move::Share, squeeze, Move::Wait] {
         assert_ne!(m, Move::Fit);
     }
     // Each reason a candidate can be removed for.

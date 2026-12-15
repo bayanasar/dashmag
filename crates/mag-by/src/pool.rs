@@ -40,7 +40,9 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// acceptance on 2026-12-11: a record added after it is version 4.
 ///
 /// Version 4 only adds to version 3: a run of the loop on the coordinator's timer while a job
-/// waits ([`Change::Tick`], [`Event::Tick`]). It is open.
+/// waits ([`Change::Tick`], [`Event::Tick`]); the parts kept off devices before listing
+/// ([`Record::kept_off`]) and a group too large for a device alone ([`Removal::Alone`]); and the
+/// copies a candidate takes off a running job ([`Move::Squeeze`]). It is open.
 pub const LEDGER_VERSION: u64 = 4;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -306,12 +308,15 @@ pub struct Weighed {
 }
 
 /// How a candidate changes the current arrangement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",
     derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
 )]
-#[cfg_attr(feature = "graph", serde(rename_all = "snake_case"))]
+#[cfg_attr(
+    feature = "graph",
+    serde(rename_all = "snake_case", deny_unknown_fields)
+)]
 pub enum Move {
     /// Waiting parts onto devices with memory free.
     Fit,
@@ -319,8 +324,11 @@ pub enum Move {
     Spread,
     /// Parts into the memory another job leaves free on a device.
     Share,
-    /// A running job's parts off a device, onto fewer devices or a smaller variant.
-    Squeeze,
+    /// Copies of a running job's replicable parts taken off devices a waiting job is placed on
+    /// in the same candidate, the job keeping a copy of each part and its other parts where they
+    /// are (version 4): each copy taken, as its part's name and its device, in the order of the
+    /// parts and then of the devices.
+    Squeeze { taken: Vec<(String, DeviceId)> },
     /// The arrival, or a job of lower priority, left in the queue.
     Wait,
     /// A running job's parts onto a device that joined, its other parts where they are (J6,

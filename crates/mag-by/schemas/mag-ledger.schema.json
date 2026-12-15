@@ -1466,9 +1466,39 @@
           "type": "string"
         },
         {
-          "const": "squeeze",
-          "description": "A running job's parts off a device, onto fewer devices or a smaller variant.",
-          "type": "string"
+          "additionalProperties": false,
+          "description": "Copies of a running job's replicable parts taken off devices a waiting job is placed on\nin the same candidate, the job keeping a copy of each part and its other parts where they\nare (version 4): each copy taken, as its part's name and its device, in the order of the\nparts and then of the devices.",
+          "properties": {
+            "squeeze": {
+              "additionalProperties": false,
+              "properties": {
+                "taken": {
+                  "items": {
+                    "maxItems": 2,
+                    "minItems": 2,
+                    "prefixItems": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "$ref": "#/$defs/DeviceId"
+                      }
+                    ],
+                    "type": "array"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "taken"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "squeeze"
+          ],
+          "type": "object"
         },
         {
           "const": "wait",

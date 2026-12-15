@@ -508,6 +508,57 @@ fn parts_kept_off_before_listing_are_written_and_read_back_and_are_version_4s() 
     }
 }
 
+/// A squeeze, version 4's: written with the copies it takes, each its part and device, read back,
+/// and the schema takes it. Under a header of version 3 a record with a candidate that squeezes
+/// is refused at its line.
+#[test]
+fn a_squeeze_is_written_with_the_copies_it_takes_and_is_version_4s() {
+    let mut ledger = sample();
+    let mut squeezed = record(Event::Arrival { job: "j".into() }, vec![], None);
+    let mut c = sample().entries[0].record.candidates[0].clone();
+    c.moves.push(Move::Squeeze {
+        taken: vec![("r".into(), device("a", 1)), ("s".into(), device("a", 1))],
+    });
+    squeezed.candidates = vec![c];
+    ledger.entries.push(Entry {
+        at: 13.0,
+        change: Change::End { job: "x".into() },
+        record: squeezed,
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.contains(
+            r#"{"squeeze":{"taken":[["r",{"member":"a","index":1}],["s",{"member":"a","index":1}]]}}"#
+        ),
+        "{last}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let line: Value = serde_json::from_str(last).unwrap();
+    assert!(validator().is_valid(&line), "{last}");
+    // A field it does not know is refused.
+    let unknown = last.replacen(r#""taken":"#, r#""more":1,"taken":"#, 1);
+    let line: Value = serde_json::from_str(&unknown).unwrap();
+    assert!(!validator().is_valid(&line), "{unknown}");
+    let lines = text.replacen(last, &unknown, 1);
+    assert!(Ledger::from_lines(&lines).is_err());
+
+    let lines = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let err = Ledger::from_lines(&lines).unwrap_err();
+    let line = ledger.entries.len() + 1;
+    assert!(
+        matches!(
+            err,
+            LedgerError::Later {
+                line: l,
+                what: "a candidate that takes copies off a running job (`squeeze`)",
+                version: 4
+            } if l == line
+        ),
+        "{err:?}"
+    );
+}
+
 /// The coordinator's timer, version 4's one word: a tick and its record are written as `"tick"`
 /// and read back, and the schema takes them. Under a header of version 3 each is refused at its
 /// line; a ledger of version 3 with none reads as it did.
