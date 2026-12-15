@@ -73,19 +73,23 @@
 //!    On every run, a waiting job that may go somewhere but has no placement that touches no
 //!    running job (every candidate of it alone, the running jobs where they are, is removed) may
 //!    have a running job with no end the pool knows squeezed for it (loop 11, [`Move::Squeeze`]):
-//!    its copies of its replicable parts taken off a nonempty set of the devices that job may use
-//!    (its groups' devices, and those a copy of its parts may take), each part keeping one copy at
-//!    least, its other parts where they are. A job with an end, or on trial, is never squeezed.
+//!    its copies of its parts whose copies share the items ([`Graph::shares`]) taken off a
+//!    nonempty set of the devices that job may use (its groups' devices, and those a copy of its
+//!    parts may take), each part keeping one copy at least, its other parts where they are. A
+//!    part in copies that do not share, which runs on its first copy alone, is never taken from;
+//!    since loop 9 none is placed so, and a ledger an earlier loop wrote is followed, its jobs
+//!    placed again. A job with an end, or on trial, is never squeezed.
 //!    Each such set is a way of the running job, listed with its other ways; a squeeze is made
 //!    before the waiting jobs are placed, so that they may take the devices it frees, and a
 //!    candidate is listed only where a squeezed-for job is placed on every device it takes. A
 //!    device that holds a part's last copy is never taken. For a holder with copies on `c` devices,
 //!    of which the waiting jobs may use `w` that hold no part's last copy, that is `2^w − 1` sets
 //!    counted, of which the one taking all `c` where `w = c` is never listed; past [`EXHAUSTIVE`]
-//!    such sets none of its squeezes is weighed, the sets counted so before those that would leave
-//!    a part no copy are dropped: from `w = 9` none is weighed, however few keep each part a
-//!    copy. On J14's pool, a holder on the 24 and 32 GiB cards and a job that may use both: 2
-//!    sets, each alone.
+//!    such sets, counted so before those that would leave a part no copy are dropped, from
+//!    `w = 9`, its sets are each of those devices alone, as a spread past the bound has one way
+//!    a device: a waiting job that fits on one such device is served, and one that needs two at
+//!    once still waits (the designer's ruling on the PR). On J14's pool, a holder on the 24 and
+//!    32 GiB cards and a job that may use both: 2 sets, each alone.
 //!    A squeeze is priced and scored as a move of a job with no end (3, below), with no bar, no
 //!    floor and no trial: nothing undoes it, since the squeezed job still runs and gets a device
 //!    back only when one is freed. Each running job takes one of its ways in a candidate, so two
@@ -2218,40 +2222,49 @@ impl Pool {
 
     /// The places running job `i` with no end may take by giving up copies on devices `wanted`
     /// (loop 11): for each nonempty set of the devices in `wanted` that hold a copy of one of its
-    /// replicable parts and no part's last copy, its copies there taken off, each part keeping
-    /// one copy at least, its other parts where they are. None for a job with an end or on
-    /// trial, nor past [`EXHAUSTIVE`] sets of those devices.
+    /// parts whose copies share the items ([`Graph::shares`]) and no such part's last copy, its
+    /// copies of those parts there taken off, each part keeping one copy at least, its other
+    /// parts where they are; past [`EXHAUSTIVE`] such sets, each of those devices alone. None for
+    /// a job with an end or on trial. A part in copies that do not share is never taken from: it
+    /// runs on its first copy alone.
     fn squeezes(&self, i: usize, wanted: &BTreeSet<DeviceId>) -> Vec<Vec<Place>> {
         let j = &self.jobs[i];
         if j.waiting() || j.items_left().is_some() || j.trial.is_some() {
             return Vec::new();
         }
-        // The devices it may give up: those wanted that hold a copy, and hold no part's last.
+        let places = &j.arrangement.places;
+        // Its parts it may give copies of up: those whose copies share the items.
+        let sharing = |p: usize| j.graph.shares(p, &places[p]);
+        let copies_on = |p: usize, d: &DeviceId| {
+            sharing(p) && matches!(&places[p], Place::Copies(on) if on.contains(d))
+        };
+        // The devices it may give up: those wanted that hold such a copy, and no such part's last.
         let held: Vec<&DeviceId> = (self.offers.iter())
             .map(|o| &o.device)
             .filter(|d| wanted.contains(*d))
+            .filter(|d| (0..places.len()).any(|p| copies_on(p, d)))
             .filter(|d| {
-                (j.arrangement.places.iter())
-                    .any(|p| matches!(p, Place::Copies(on) if on.contains(*d)))
-            })
-            .filter(|d| {
-                !(j.arrangement.places.iter())
-                    .any(|p| matches!(p, Place::Copies(on) if on.len() == 1 && on.contains(*d)))
+                !(0..places.len()).any(|p| {
+                    copies_on(p, d) && matches!(&places[p], Place::Copies(on) if on.len() == 1)
+                })
             })
             .collect();
         let n = held.len();
-        if n == 0 || n >= usize::BITS as usize || (1usize << n) > EXHAUSTIVE {
-            return Vec::new();
-        }
+        // Each set of the devices as the indices into `held` it takes: every nonempty one, or
+        // past the bound, counted as `2^n − 1`, each device alone.
+        let sets: Vec<Vec<usize>> = if n >= usize::BITS as usize || (1usize << n) > EXHAUSTIVE {
+            (0..n).map(|k| vec![k]).collect()
+        } else {
+            (1..(1usize << n))
+                .map(|set| (0..n).filter(|k| set & (1 << k) != 0).collect())
+                .collect()
+        };
         let mut ways = Vec::new();
-        for set in 1..(1usize << n) {
-            let taken: Vec<&DeviceId> = (0..n)
-                .filter(|k| set & (1 << k) != 0)
-                .map(|k| held[k])
-                .collect();
-            let places: Vec<Place> = (j.arrangement.places.iter())
-                .map(|p| match p {
-                    Place::Copies(on) => {
+        for set in sets {
+            let taken: Vec<&DeviceId> = set.iter().map(|&k| held[k]).collect();
+            let places: Vec<Place> = (places.iter().enumerate())
+                .map(|(p, place)| match place {
+                    Place::Copies(on) if sharing(p) => {
                         Place::Copies(on.iter().filter(|d| !taken.contains(d)).cloned().collect())
                     }
                     other => other.clone(),
@@ -2278,7 +2291,7 @@ impl Pool {
                 None => self.free_for_no_end(d),
             }
             && self.rates(&self.jobs)[j.graph.job.name.as_str()].0 > 0.0
-            && (0..j.graph.parts.len()).any(|p| self.may_copy(j, p, d))
+            && (0..j.graph.parts.len()).any(|p| spreadable(j, p) && self.may_copy(j, p, d))
     }
 
     /// Whether a job with no end may spread onto device `d`: no job holds a part on it, and no
@@ -2321,7 +2334,7 @@ impl Pool {
             return Vec::new();
         }
         let copies: Vec<usize> = (0..j.graph.parts.len())
-            .filter(|&p| matches!(j.arrangement.places[p], Place::Copies(_)))
+            .filter(|&p| matches!(j.arrangement.places[p], Place::Copies(_)) && spreadable(j, p))
             .collect();
         let r = copies.len();
         let at_most = (lacking.len() as f64) * (2f64.powi(r.min(64) as i32) - 1.0)
@@ -3416,7 +3429,13 @@ fn kind_order(k: &DeviceKind) -> KindKey {
     )
 }
 
-/// The devices a place uses.
+/// Whether a spread of running job `j` may add a copy of its part `p`: any part in copies for a
+/// job with an end; for one with no end (loop 11), only a part whose copies share the items
+/// ([`Graph::shares`]), since a part in copies that do not share runs on its first copy alone.
+fn spreadable(j: &Live, p: usize) -> bool {
+    j.items_left().is_some() || j.graph.shares(p, &j.arrangement.places[p])
+}
+
 /// How moving running job `j` to `places` changes it: only copies taken off is a squeeze, with
 /// the copies it takes; only copies added, a spread; a group moved, a migration.
 fn how(j: &Live, places: &[Place]) -> Move {
@@ -3457,6 +3476,7 @@ fn squeezes_used(built: &Built, starved: &[usize]) -> bool {
     })
 }
 
+/// The devices a place uses.
 fn devices_of(place: &Place) -> Vec<&DeviceId> {
     match place {
         Place::Waiting => Vec::new(),

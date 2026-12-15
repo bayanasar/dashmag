@@ -320,8 +320,9 @@ fn cards(n: u32, gib: u64) -> Pool {
 fn a_device_holding_a_part_s_last_copy_is_not_counted_toward_the_bound() {
     // `holder` has `a` on all 9 cards, and `b1` to `b8` each with its one copy pinned to cards 1
     // to 8. `big` fits a card only once 32 GiB are free there, which only taking `a` off card 9
-    // gives. Counted over every card that holds a copy, the 2^9 sets would pass `EXHAUSTIVE` and
-    // none would be weighed; cards 1 to 8 hold a part's last copy, so one set is counted: card 9.
+    // gives. Cards 1 to 8 hold a part's last copy, so one set is counted: card 9. (Counted over
+    // every card that holds a copy, the 2^9 sets would pass `EXHAUSTIVE`, each card alone, and
+    // card 9 still the one listed: the test with a job that needs two cards tells the two apart.)
     let mut pool = cards(9, 32);
     let mut parts = vec![part("a", "r", Mark::Replicable, 10)];
     let mut edges = vec![edge("items", Some("a"))];
@@ -602,8 +603,9 @@ fn a_job_with_no_end_does_not_spread_onto_a_device_another_job_still_holds() {
 #[test]
 fn a_holder_s_devices_no_waiting_job_may_use_are_not_counted_toward_the_bound() {
     // `h`, with no end, has a copy of 8 GiB on each of nine cards of 16 GiB. `w`, 16 GiB pinned
-    // to `m9`, may use only `m9`: one device counted, 1 set, listed. Counting all nine would be
-    // 2^9 = 512 sets, past the bound, and nothing would be listed.
+    // to `m9`, may use only `m9`: one device counted, 1 set, listed. (Counting all nine would be
+    // past the bound, each card alone, and `m9` still the one listed: the test with a job that
+    // needs two cards tells the two apart.)
     let mut pool = cards(9, 16);
     let h = job(
         "h",
@@ -636,14 +638,14 @@ fn a_holder_s_devices_no_waiting_job_may_use_are_not_counted_toward_the_bound() 
 }
 
 #[test]
-fn a_holder_s_sets_are_counted_before_those_that_leave_a_part_no_copy_are_dropped() {
+fn past_the_bound_each_device_a_waiting_job_may_use_is_a_set_alone() {
     // Nine cards of 16 GiB: three CUDA, two each of ROCm, Flex and MLX. `h`, with no end, has
     // four replicable parts of 4 GiB, each pinned to a backend, so a copy of one on each card.
-    // `w`, with no end, needs a whole card for a copy and may use all nine. Of the 2^9 − 1 sets
-    // of those cards, 7 × 3 × 3 × 3 − 1 = 188 keep each part a copy, few enough to list; but the
-    // sets are counted as 2^9 − 1 = 511 (the loop compares 2^9 with the bound), past it, so none
-    // is listed (the designer's count: a
-    // waiting job here waits until a device is freed).
+    // `w`, with no end, needs a whole card for a copy and may use all nine. The sets are counted
+    // as 2^9 − 1 = 511 (the loop compares 2^9 with the bound), past it, so each card is a set
+    // alone (the designer's ruling on the PR): 9 squeezes listed, each keeping each part a copy,
+    // and `w` placed by one. Before, none was listed, though 188
+    // of the 511 sets kept each part a copy, and `w` waited until a card was freed.
     let names: Vec<(String, Backend)> = [
         (Backend::Cuda, 3),
         (Backend::Rocm, 2),
@@ -697,15 +699,195 @@ fn a_holder_s_sets_are_counted_before_those_that_leave_a_part_no_copy_are_droppe
         vec![part("c", "r", Mark::Replicable, 16)],
         vec![edge("items", Some("c"))],
     );
-    for at in [1.0, 3600.0] {
-        let r = if at == 1.0 {
-            pool.submit(w.clone(), Stamp::default(), at)
-                .unwrap()
-                .clone()
-        } else {
-            pool.apply(Change::Tick, at).unwrap().clone()
-        };
-        assert!(squeezes(&r).is_empty(), "{r:#?}");
-        assert_eq!(pool.arrangement("w").unwrap().places, [Place::Waiting]);
+    let r = pool.submit(w, Stamp::default(), 1.0).unwrap().clone();
+    let listed = squeezes(&r);
+    assert_eq!(listed.len(), 9, "{r:#?}");
+    for c in listed {
+        let taken = (r.candidates[c].moves.iter()).find_map(|m| match m {
+            Move::Squeeze { taken } => Some(taken),
+            _ => None,
+        });
+        assert_eq!(taken.unwrap().len(), 1, "one device a set");
     }
+    // Chosen at once: `h` runs at its slowest part's rate, 200 items a second on two cards, and
+    // a CUDA card taken leaves its CUDA part two copies, at that rate too; so it loses only the
+    // stop, and `w` gains a card.
+    let c = &r.candidates[r.chosen.expect("a squeeze is chosen")];
+    let taken = (c.moves.iter())
+        .find_map(|m| match m {
+            Move::Squeeze { taken } => Some(taken),
+            _ => None,
+        })
+        .expect("the chosen candidate squeezes");
+    assert_eq!(taken.len(), 1);
+    let card = taken[0].1.member.as_str();
+    assert!(card.starts_with("cuda"), "{taken:?}");
+    assert_eq!(pool.arrangement("w").unwrap().places, copies(&[(card, 0)]));
+}
+
+#[test]
+fn a_part_with_edges_an_old_ledger_placed_as_copies_is_placed_again_and_never_squeezed() {
+    // A ledger an earlier loop wrote, of version 3, holds `chain`, with no end: its replicable
+    // part `r`, which feeds `s`, placed as copies on both cards (before loop 9 the loop placed
+    // such a part so; it runs on its first copy alone). A pool that takes the ledger up follows
+    // it: the jobs are submitted again and placed by this loop, which places `r` on one card. So
+    // no pool holds a part in copies that do not share, and the rule that a squeeze or spread of
+    // a job with no end takes only a part whose copies share has nothing to act on here.
+    let mut old = cards(2, 16);
+    let chain = job(
+        "chain",
+        1,
+        vec![input("items", Outside)],
+        vec![
+            part("r", "r", Mark::Replicable, 4),
+            part("s", "u", Mark::Atomic, 4),
+        ],
+        vec![
+            edge("items", Some("r")),
+            edge("r", Some("s")),
+            edge("s", None),
+        ],
+    );
+    old.submit(chain, Stamp::default(), 0.0).unwrap();
+    let mut ledger = old.ledger().clone();
+    ledger.written_by = Some("0.0.1+loop.8".into());
+    let record = &mut ledger.entries[0].record;
+    let c = record.chosen.unwrap();
+    record.candidates[c].arrangements[0].places[0] =
+        Place::Copies(vec![device("m1", 0), device("m2", 0)]);
+    let (mut pool, refused) = Pool::follow(&ledger, "ledger.jsonl.1", 10.0);
+    assert!(refused.is_empty(), "{refused:?}");
+    let places = pool.arrangement("chain").unwrap().places.clone();
+    assert!(matches!(places[0], Place::On(_)), "{places:?}");
+    // A job that needs a whole card waits beside it, and nothing is squeezed for it.
+    let w = job(
+        "w",
+        1,
+        vec![input("items", Outside)],
+        vec![part("c", "r", Mark::Replicable, 16)],
+        vec![edge("items", Some("c"))],
+    );
+    let r = pool.submit(w, Stamp::default(), 11.0).unwrap();
+    assert!(squeezes(r).is_empty(), "{r:#?}");
+}
+
+/// A job that needs two whole cards of 16 GiB at once: `p` pinned to `m1`, `q` to `second` or,
+/// with none, on any card.
+fn needs_two(second: Option<&str>) -> mag_by::Graph {
+    let q = part("q", "u", Mark::Atomic, 16);
+    job(
+        "w",
+        1,
+        vec![input("items", Owner)],
+        vec![
+            pinned(part("p", "u", Mark::Atomic, 16), Pin::Member("m1".into())),
+            match second {
+                Some(m) => pinned(q, Pin::Member(m.into())),
+                None => q,
+            },
+        ],
+        vec![
+            edge("items", Some("p")),
+            edge("p", Some("q")),
+            edge("q", None),
+        ],
+    )
+}
+
+/// The squeezes of `r` not removed, each as the devices it takes.
+fn takings(r: &Record) -> Vec<Vec<DeviceId>> {
+    squeezes(r)
+        .into_iter()
+        .filter(|&c| r.candidates[c].removed.is_none())
+        .map(|c| {
+            (r.candidates[c].moves.iter())
+                .find_map(|m| match m {
+                    Move::Squeeze { taken } => Some(taken.iter().map(|(_, d)| d.clone()).collect()),
+                    _ => None,
+                })
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn a_device_holding_a_part_s_last_copy_does_not_push_the_count_past_the_bound() {
+    // Nine cards of 16 GiB, `m1` to `m3` CUDA, `m4` to `m9` ROCm. `h`, with no end: `a`, 8 GiB,
+    // pinned to CUDA, a copy on each of `m1` to `m3`; and six parts of 8 GiB, each pinned to one
+    // ROCm card, its only copy there. `w` needs two cards at once, `p` on `m1`, `q` on any. The
+    // devices counted are `m1` to `m3`, 7 sets, and the pairs with `m1` are listed, `w` on them.
+    // Counting the six last copies would be 2^9 − 1 sets, past the bound: each card alone, and
+    // `w`, which needs two, would get none.
+    let mut pool = Pool::new(
+        (1..=9).map(|k| member(&format!("m{k}"), Owner)).collect(),
+        (1..=9)
+            .map(|k| {
+                let b = if k <= 3 { Backend::Cuda } else { Backend::Rocm };
+                offer(
+                    device(&format!("m{k}"), 0),
+                    b,
+                    16,
+                    &[("r", 0.01), ("u", 0.01)],
+                )
+            })
+            .collect(),
+    );
+    let mut parts = vec![pinned(
+        part("a", "r", Mark::Replicable, 8),
+        Pin::Backend(Backend::Cuda),
+    )];
+    let mut edges = vec![edge("items", Some("a"))];
+    for k in 4..=9 {
+        let name = format!("b{k}");
+        parts.push(pinned(
+            part(&name, "r", Mark::Replicable, 8),
+            Pin::Member(format!("m{k}")),
+        ));
+        edges.push(edge("items", Some(&name)));
+    }
+    let h = job("h", 1, vec![input("items", Outside)], parts, edges);
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    assert_eq!(
+        pool.arrangement("h").unwrap().places[0],
+        Place::Copies(vec![device("m1", 0), device("m2", 0), device("m3", 0)])
+    );
+    let r = pool
+        .apply(submit_items(needs_two(None), 1000), 1.0)
+        .unwrap()
+        .clone();
+    // One card alone frees too little for `w` (those candidates are listed, removed for memory):
+    // the two pairs with `m1` are the squeezes that place it.
+    assert_eq!(
+        takings(&r),
+        [
+            vec![device("m1", 0), device("m2", 0)],
+            vec![device("m1", 0), device("m3", 0)]
+        ],
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn only_the_devices_a_waiting_job_may_use_are_counted_and_two_may_be_taken_at_once() {
+    // `h`, with no end, has a copy of 8 GiB on each of nine cards of 16 GiB. `w` needs `m1` and
+    // `m2` at once: two devices counted, 3 sets, and the pair listed, `w` on it. Counting all
+    // nine would be past the bound: each card alone, and `w` would get none.
+    let mut pool = cards(9, 16);
+    let h = job(
+        "h",
+        1,
+        vec![input("items", Outside)],
+        vec![part("r", "r", Mark::Replicable, 8)],
+        vec![edge("items", Some("r"))],
+    );
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    let r = pool
+        .apply(submit_items(needs_two(Some("m2")), 1000), 1.0)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        takings(&r),
+        [vec![device("m1", 0), device("m2", 0)]],
+        "{r:#?}"
+    );
 }
