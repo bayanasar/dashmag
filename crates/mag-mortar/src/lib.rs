@@ -74,16 +74,17 @@
 //!    running job (every candidate of it alone, the running jobs where they are, is removed) may
 //!    have a running job with no end the pool knows squeezed for it (loop 11, [`Move::Squeeze`]):
 //!    its copies of its parts whose copies share the items ([`Graph::shares`]) taken off a set of
-//!    the devices that job's placements use, each part keeping one copy at least, its other parts
-//!    where they are. A
-//!    part in copies that do not share, which runs on its first copy alone, is never taken from;
+//!    devices where the waiting job's parts do not fit beside what is held now, each part keeping
+//!    one copy at least, its other parts where they are. A part in copies that do not share,
+//!    which runs on its first copy alone, is never taken from;
 //!    since loop 9 none is placed so, and a ledger an earlier loop wrote is followed, its jobs
 //!    placed again. A job with an end, or on trial, is never squeezed.
-//!    The sets are taken from the starved jobs' own placements (loop 12): for each candidate of
-//!    such a job alone, the devices it places the job on where what it puts there does not fit
-//!    beside what is held there now; and, since a candidate alone places a copy only where memory
-//!    is free, for each of its parts in copies, one device a copy of it may take, every
-//!    choice of one device a part, past [`EXHAUSTIVE`] choices each device alone. Of each set, a
+//!    A squeeze buys memory, so a set is where a starved job's parts do not fit beside what is
+//!    held now (loop 12), for each of its placements: its groups as one of its candidates alone
+//!    puts them, each placement once, and each of its parts in copies on one device a copy of it
+//!    may take, every choice of one device a part (a candidate alone places a copy only where
+//!    memory is free, so it never names a holder's device), past [`EXHAUSTIVE`] choices each
+//!    device alone. Of each set, a
 //!    holder gives up the devices that hold its copies of a part that shares and no such part's
 //!    last copy; each such set of devices once is a way of the running job, listed with its other
 //!    ways. So a holder has at most one way a set, and none where the starved job's placements
@@ -1814,8 +1815,8 @@ impl Pool {
                 .collect()
         });
         // The waiting jobs that have no placement touching no running job, and the sets of devices
-        // their placements use: a running job with no end may give up its copies there (loop 11),
-        // a set at a time (loop 12).
+        // where their parts do not fit beside what is held now: a running job with no end may give
+        // up its copies there (loop 11), a set at a time (loop 12).
         let (starved, wanted): (Vec<usize>, Vec<BTreeSet<DeviceId>>) = if greedy {
             (Vec::new(), Vec::new())
         } else {
@@ -2210,10 +2211,10 @@ impl Pool {
     /// Whether waiting job `i` may go somewhere, a device for each of its groups, but has no
     /// placement that touches no running job: every candidate of it alone, the running jobs where
     /// they are, is removed or leaves it waiting. If so, the sets of devices a squeeze may free
-    /// for it (loop 12), each once: of each of those candidates, the devices it places the job on
-    /// where that does not fit beside what is held there now, its parts in copies set aside, and,
-    /// for each of those, one device a copy of it may take, every choice of one device a part;
-    /// past [`EXHAUSTIVE`] choices, each such device alone.
+    /// for it (loop 12), each once: for each of its placements, the devices where its parts do not
+    /// fit beside what is held now. A placement is its groups as one of those candidates puts
+    /// them, and each of its parts in copies on one device a copy of it may take, every choice of
+    /// one device a part; past [`EXHAUSTIVE`] choices, each such device alone.
     fn starved(&self, i: usize, lists: &[Vec<Vec<usize>>]) -> Option<Vec<BTreeSet<DeviceId>>> {
         if placements(&lists[i]) == 0.0 {
             return None;
@@ -2340,7 +2341,7 @@ impl Pool {
     }
 
     /// The places running job `i` with no end may take by giving up copies (loop 11) for a set of
-    /// devices in `wanted`, the sets a starved job's placements use ([`Pool::starved`], loop 12):
+    /// devices in `wanted`, where a starved job's parts do not fit ([`Pool::starved`], loop 12):
     /// for each, the devices in it that hold a copy of one of its parts whose copies share the
     /// items ([`Graph::shares`]) and no such part's last copy, its copies of those parts there
     /// taken off, each part keeping one copy at least, its other parts where they are; each such

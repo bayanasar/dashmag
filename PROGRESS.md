@@ -1110,27 +1110,26 @@ On `main`, and re-runnable by anyone who checks it out.
   loop's ledger is followed, its jobs placed again). The count of sets is replaced in loop 12,
   below.
 - A squeeze's sets of devices are the starved job's own placements (2026-12-15, `mag-mortar` loop
-  12; the designer's answers on the issue on squeezes, (p1) and "(a), and build loop 12"). For each
-  starved job and each of its candidates alone, a set: the devices it places the job's groups on
-  where what it puts there does not fit beside what is held there now (a squeeze changes only
-  memory); and, for each of its parts in copies, wherever the candidate put it, one device a copy of
-  it may take, every choice of one device a part, past 500 choices each device alone. Its candidates
-  alone place a copy only where memory is free, so they never name a holder's device for its copies,
-  and the rule as first ruled listed no squeeze for such a job (8 tests moved on a patch; with
-  copies' devices, none). The refinements, devices that need freeing and a device for each part in
-  copies wherever a candidate put it, were found by the reviewing model on the step: without them a
-  job whose part fits beside the holder's copy, with two parts in copies pinned apart, or with a
-  group placed and a part in copies on free memory where another part needs the device, got no
-  squeeze. Of each set, a holder gives up the devices holding its copies of a sharing part and no
-  such part's last; each such set of devices once is a way. Loop 11's count of `2^w − 1` sets and
-  its fallback go: a holder has at most one way a set, and where the starved job's placements pass
-  the bound the run is greedy and nothing is squeezed, as before. So a job that needs two of a
-  holder's devices at once is served as one that needs one, where it does not fit, and a job whose
-  parts in copies pass the bound in choices is served only where one device freed is all it still
-  lacks; one set serves one job, so two starved jobs that want different devices of one holder are
-  served one a run; and a part in copies is given one device, whatever its priority: one copy places
-  it, a squeeze takes for nothing more, and more devices come to it only as a spread onto a device
-  freed.
+  12; the designer's answers on the issue on squeezes, (p1) and "(a), and build loop 12"). A squeeze
+  buys memory, so a set is where a starved job's parts do not fit beside what is held now, for each
+  of its placements: its groups as one of its candidates alone puts them, each placement once, and
+  each of its parts in copies on one device a copy of it may take, every choice of one device a
+  part, past 500 choices each device alone. Its candidates alone place a copy only where memory is
+  free, so they never name a holder's device for its copies, and the rule as first ruled listed no
+  squeeze for such a job (8 tests moved on a patch; with copies' devices, none). The refinements,
+  devices that need freeing and a device for each part in copies wherever a candidate put it, were
+  found by the reviewing model on the step: without them a job whose part fits beside the holder's
+  copy, with two parts in copies pinned apart, or with a group placed and a part in copies on free
+  memory where another part needs the device, got no squeeze. Of each set, a holder gives up the
+  devices holding its copies of a sharing part and no such part's last; each such set of devices
+  once is a way. Loop 11's count of `2^w − 1` sets and its fallback go: a holder has at most one way
+  a set, and where the starved job's placements pass the bound the run is greedy and nothing is
+  squeezed, as before. So a job that needs two of a holder's devices at once is served as one that
+  needs one, where it does not fit, and a job whose parts in copies pass the bound in choices is
+  served only where one device freed is all it still lacks; one set serves one job, so two starved
+  jobs that want different devices of one holder are served one a run; and a part in copies is given
+  one device, whatever its priority: one copy places it, a squeeze takes for nothing more, and more
+  devices come to it only as a spread onto a device freed.
   Breaking: the loop's number is 12, and the kept ledger is written again for it (`written_by`
   alone changes). Under loop 11 a starved job in copies could be given several of a holder's
   devices at once, where the score preferred it; under loop 12 it gets one. Worked on a pool of
