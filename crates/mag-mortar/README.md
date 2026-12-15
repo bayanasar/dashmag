@@ -30,9 +30,10 @@ at 125 MB a second, proposed, where it said none; an estimate either way, with a
 since a member's rate is one figure for every link it fetches on. The rate each member was priced
 at is in the record (`Moved::fetch_rates`). The seconds stopped are also the steps already run on
 the items without a result since the job last moved, as the ledger's steps give their seconds; they
-run again; and the steps in flight, which run again too:
-for each member that runs parts of the job, half a step of the costliest of them there, with a band
-of the same half. The job's rate there counts the edges between its parts that the move changes,
+run again; and the steps in flight, which run again too: for each member that runs parts of the
+job, half a step of the costliest of them there, and for each copy of a part whose copies share the
+items, which runs on its own, half a step on its device, with a band of the same half. The job's
+rate there counts the edges between its parts that the move changes,
 each timed on the side where it crosses from one member to another: its bytes at the slowest rate of
 the members that take its tensors, as a fetch's, and 1 ms (proposed, standing in for a link's
 measured latency, which no member states), an estimate. The rate is the model's rate now times the

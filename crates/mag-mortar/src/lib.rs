@@ -132,12 +132,13 @@
 //!    [`FETCH_BYTES_PER_SECOND`] where it states none (`Moved::fetch_rates`); for
 //!    the steps already run on its items without a result, which run again: the seconds the
 //!    ledger's steps say they took; and for the steps in flight, which run again too: for each
-//!    member that runs parts of the job, half a step of the costliest of them there, with a band
-//!    of the same half. The rate under the candidate counts the edges between the job's parts
-//!    that change: each edge is timed on the side where it crosses, its bytes at the slowest
-//!    rate of the members that take them, as a fetch's, and [`CROSSING_SECONDS`], estimates
-//!    both, and the rate is the
-//!    model's rate now times the seconds an item now, with the edges that would stop crossing,
+//!    member that runs parts of the job, half a step of the costliest of them there, and for each
+//!    copy of a part whose copies share the items, which runs on its own, half a step on its
+//!    device, with a band of the same half. The rate under the candidate counts the edges
+//!    between the job's parts that change: each edge is timed on the side where it crosses, its
+//!    bytes at the slowest rate of the members that take them, as a fetch's, and
+//!    [`CROSSING_SECONDS`], estimates both, and the rate is the model's rate now times the
+//!    seconds an item now, with the edges that would stop crossing,
 //!    over the model's seconds under the candidate, with the edges that would begin to:
 //!    `rate_now × (1 / rate_now + stops) / (1 / modelled + begins)`. With no edge changed it is
 //!    the model's; the rate now stays the model's, so no rate outside such a comparison changes.
@@ -147,10 +148,10 @@
 //!    ([`mag_by::Moved`]). A job with no end saves no seconds: a move of it, a squeeze or a
 //!    spread, is scored at its rate under the candidate times `1 − stop / AGING_SECONDS`, its
 //!    stop charged as a share of the aging time, which only orders candidates; its record's
-//!    `items_left` is 0, and it runs on no trial. The stop is the same for every move since J6,
-//!    and two of its departures from what a move loses are not charged: a step in flight is lost
-//!    on each device of a member, not once a member; and a result made and not yet sent, and each
-//!    copy's unit made again, are lost too.
+//!    `items_left` is 0, and it runs on no trial. The stop is the same for every move since J6;
+//!    what it does not charge is a result made and not yet sent, and each copy's unit made again,
+//!    which are lost too (small beside a step for the recipe's units, about 0.1 s for 64 MiB of
+//!    weights).
 //!
 //!    Where the two figures' bands overlap, the prediction cannot say that the move pays, and
 //!    the move is tried: the move itself, on trial, one arrangement a job as ever. Its trial may

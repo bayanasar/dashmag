@@ -1035,6 +1035,23 @@ On `main`, and re-runnable by anyone who checks it out.
   length, a pull waiting for nothing, a give-back's deadline counted from the take-back, no
   deadline once a member's channel ends, no answer to the door on the notice (20 of 20 runs
   failed), and no wait for the door's answers to be written (17 of 50).
+- A move charges each copy's step in flight on its device (2026-12-15; the reviewer's issue on the
+  step in flight charged once a member, found while the squeeze was planned). A move replaces every
+  runner of the job: a member's one runner for its parts, which steps one part at a time, and each
+  copy of a part whose copies share the items, with a runner of its own (`mag-mar`'s
+  `Runners::update`). Each loses its step in flight, so a move is charged half a step of the
+  costliest part a member's runner runs, as before, and now half a step of each such copy on its
+  device, where it was half a step once a member; a part in copies that do not share runs on its
+  first copy alone and is charged there. The two other losses stay uncharged and recorded (Not
+  sealed, the charge of a squeeze).
+  Breaking: `Moved::in_flight_seconds` grows for a job with two or more copies on one member, or
+  copies beside its other parts. In `spreads.rs`, the test of one way a device: `wide`'s nine
+  copies on one device lose 0.045 s, not 0.005, and the winner changes from `wide` onto both freed
+  devices (1.3332) to each job taking one (1.3320). No other test, and neither kept ledger, moves.
+  Tests: `moves.rs`, two copies on one member at 2 s a step charged 2.0 s, not 1.0: a spread that
+  paid outright at the old charge (a gain of 3 s against 1.0, bands 0.85 and 1.0) overlaps at the
+  new, is too dear to try with nothing measured, and is not made. Both tests fail under the old
+  charge.
 - A running job with no end the pool knows gives up copies for a waiting job with nowhere else to
   go, and spreads back onto a device no one may use (2026-12-15, `mag-mortar` loop 11; the
   designer's planning on the issue on squeezes, "Build loop 11"). A waiting job is starved where
@@ -2358,9 +2375,10 @@ On `main`, and re-runnable by anyone who checks it out.
   11 a spread can, onto a device no job holds and no waiting job may use. Listing such ways for it
   is a choice not yet revisited (the reviewer's note on the squeeze's PR).
 - A squeeze's and a spread's charge is `weigh`'s as it is (loop 11; the designer's planning on the
-  issue on squeezes), with two departures from what a move of copies loses: a step in flight is
-  charged once a member, where each copy's device loses one; and a result made and not yet sent,
-  and each copy's unit made again where it is started, are lost and not charged.
+  issue on squeezes), with two departures from what a move of copies loses: a step in flight was
+  charged once a member, where each copy's device loses one (charged on each since 2026-12-15,
+  the issue on the step in flight charged once a member, below); and a result made and not yet
+  sent, and each copy's unit made again where it is started, are lost and not charged.
   Making a unit again, its weights already in the store (2026-12-15, `mag-mar`'s
   `examples/unit_time.rs`, the median of 20, on the CPU and on an idle RTX 5070 Ti): the list-of-
   machines recipe's units, `split`, `sum` and `relu` under 1 µs, `linear` of 64 by 64 0.009 ms on
