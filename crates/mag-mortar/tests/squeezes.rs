@@ -434,3 +434,113 @@ fn two_holders_may_be_squeezed_in_one_candidate() {
                 == 1
     }));
 }
+
+/// `blocker`, with no end, squeezed off b for `low`, which has an end: a tick a second after
+/// `low` arrives, as in the first test.
+fn squeezed_for_a_job_with_an_end() -> Pool {
+    let mut pool = three_cards();
+    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+        .unwrap();
+    pool.apply(submit_items(wants_everything("low", 1), 1000), 1.0)
+        .unwrap();
+    let r = pool.apply(Change::Tick, 2.0).unwrap().clone();
+    let c = &r.candidates[r.chosen.expect("a squeeze is chosen")];
+    assert!(matches!(c.moves[1], Move::Squeeze { .. }), "{c:#?}");
+    assert_eq!(
+        pool.arrangement("blocker").unwrap().places,
+        copies(&[("c", 0)])
+    );
+    pool
+}
+
+#[test]
+fn a_job_with_no_end_squeezed_for_one_with_an_end_spreads_back_when_it_ends() {
+    // The squeeze's price, b and c each losing half a step: 0.0225 s. When `low` ends, b is
+    // freed, no job holds it and none waits: `blocker` spreads back, priced as any move: half a
+    // step lost on c, where it runs, 0.015 s, nothing fetched. It scores its rate of 100 a
+    // second, its best alone, times 1 − 0.015 / 60, against 1 / 3 for staying on c.
+    let mut pool = squeezed_for_a_job_with_an_end();
+    let r = pool.end("low", 10.0).unwrap().clone();
+    let c = &r.candidates[r.chosen.expect("a spread is chosen")];
+    assert_eq!(c.moves, [Move::Spread]);
+    let m = &c.moved[0];
+    assert_eq!(m.job, "blocker");
+    assert_eq!(m.items_left, 0);
+    assert_eq!(m.fetch_seconds, 0.0);
+    // A part in copies has no edge to or from another part (loop 9): a copy begins no crossing.
+    assert_eq!(m.crossing_begins_seconds, 0.0);
+    assert!((m.stop_seconds - 0.015).abs() < 1e-15);
+    assert_eq!(m.trial_seconds, None);
+    assert!((c.score.unwrap() - (1.0 - 0.015 / AGING_SECONDS)).abs() < 1e-12);
+    assert_eq!(
+        pool.arrangement("blocker").unwrap().places,
+        copies(&[("b", 0), ("c", 0)])
+    );
+}
+
+#[test]
+fn a_device_freed_goes_to_a_waiting_job_that_may_use_it_and_nothing_is_squeezed_after() {
+    // `third` waits for the same devices when `low` ends: b goes to it, not back to `blocker`,
+    // and the next tick squeezes nothing.
+    let mut pool = squeezed_for_a_job_with_an_end();
+    pool.apply(submit_items(wants_everything("third", 1), 1000), 3.0)
+        .unwrap();
+    assert_eq!(pool.arrangement("third").unwrap().places, [Place::Waiting]);
+    let r = pool.end("low", 10.0).unwrap().clone();
+    assert!(
+        r.candidates
+            .iter()
+            .all(|c| !c.moves.contains(&Move::Spread)),
+        "{r:#?}"
+    );
+    assert_eq!(
+        pool.arrangement("third").unwrap().places,
+        copies(&[("b", 0)])
+    );
+    assert_eq!(
+        pool.arrangement("blocker").unwrap().places,
+        copies(&[("c", 0)])
+    );
+    let r = pool.apply(Change::Tick, 11.0).unwrap();
+    assert!(squeezes(r).is_empty());
+    assert_eq!(r.chosen, None);
+}
+
+#[test]
+fn a_spread_copy_slower_than_its_stated_cost_is_not_moved_back() {
+    // `blocker` spreads back onto b, then b's steps of `r` take 0.15 s, 10 times its stated
+    // 0.015. The pool records the measure; nothing moves the copy back, since a job with no end
+    // runs on no trial and no change weighs a running job's move off a device. By the rate model
+    // at the measured cost the job runs at 1 / 0.15 + 1 / 0.030 = 40 items a second, above the
+    // 33.3 it had on c alone: a copy slower than predicted adds less, never takes away.
+    let mut pool = squeezed_for_a_job_with_an_end();
+    pool.end("low", 10.0).unwrap();
+    let spread = pool.arrangement("blocker").unwrap().clone();
+    assert_eq!(spread.places, copies(&[("b", 0), ("c", 0)]));
+    let arrangement = pool.arranged("blocker").unwrap();
+    for item in 0..20 {
+        pool.apply(
+            Change::Step {
+                job: "blocker".into(),
+                part: "r".into(),
+                item,
+                device: device("b", 0),
+                arrangement,
+                seconds: 0.15,
+            },
+            11.0,
+        )
+        .unwrap();
+    }
+    let on_b = (pool.measured().into_iter())
+        .find(|m| m.device == device("b", 0))
+        .unwrap();
+    // The mean of 20 steps of 0.15 s, summed: within a rounding of 0.15.
+    assert_eq!(on_b.count, 20);
+    assert!((on_b.mean_seconds - 0.15).abs() < 1e-15, "{on_b:?}");
+    for k in 1..=100 {
+        let r = pool.apply(Change::Tick, 11.0 + 10.0 * k as f64).unwrap();
+        assert_eq!(r.chosen, None);
+    }
+    assert_eq!(pool.arrangement("blocker"), Some(&spread));
+}

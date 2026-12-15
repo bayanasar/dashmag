@@ -27,12 +27,13 @@
 //!    replicable job may take the devices no one else contends for rather than share a busy one or
 //!    wait, and spread back onto one once it is freed (below). Those that would leave a part no
 //!    copy, or repeat another's arrangement, are not listed. A job with no end the pool knows
-//!    leaves no device out, since nothing would bring one back to it. When the candidates number at
-//!    most [`EXHAUSTIVE`] every one is listed, each job's ways to leave devices out counted at most
+//!    leaves no device out, as before loop 11; since it may now spread back onto a device freed
+//!    (below), that is a choice not yet revisited, not a need. When the candidates number at most
+//!    [`EXHAUSTIVE`] every one is listed, each job's ways to leave devices out counted at most
 //!    (`1 + c + [c >= 2]` for `c` devices it may contend for: those another job holds, or every
 //!    device when another job is placed with it), its placements the product over its groups of
-//!    the devices each may go on; where those ways pass the bound and one way a job
-//!    does not, each job has one way, copies on every device, as before the ways; past that,
+//!    the devices each may go on; where those ways pass the bound and one way a job does not, each
+//!    job has one way, copies on every device, as before the ways; past that,
 //!    counted without being built, the jobs are placed one at a time, highest priority first, each
 //!    group of a job on the device that adds least to the busiest device's time, copies on every
 //!    device, and the record says so.
@@ -57,7 +58,17 @@
 //!    one, and the one onto all of them. Its ways count with any join's toward [`EXHAUSTIVE`];
 //!    past it no spread is weighed on that run, and the devices freed stay to be weighed on the
 //!    next run under it. A device freed that a job on trial may take a copy on stays to be
-//!    weighed once the trial is over.
+//!    weighed once the trial is over. Since loop 11 a running job with no end the pool knows
+//!    spreads too, but only onto a device no job holds and no waiting job may use (a group of it
+//!    allowed there, as `kept_off` answers, memory alone included, or a copy of one of its parts):
+//!    a device freed goes to a waiting job first, so that a spread does not take it only for a
+//!    squeeze to take it back. It is scored as a move of a job with no end (3, below), and runs
+//!    on no trial: a part in copies has no edge to or from another part (loop 9), so its copy
+//!    begins no crossing, and on a device no job held before the run it only adds to the job's
+//!    rate, since no copy the job had moves: less than predicted where its cost is higher than
+//!    stated, never below the rate before. Two jobs with no end may spread onto one such device
+//!    in a candidate; each then runs its steps in turn there, as the rate model has it, and each
+//!    still gains.
 //!
 //!    On every run, a waiting job that may go somewhere but has no placement that touches no
 //!    running job (every candidate of it alone, the running jobs where they are, is removed) may
@@ -69,13 +80,13 @@
 //!    before the waiting jobs are placed, so that they may take the devices it frees, and a
 //!    candidate is listed only where a squeezed-for job is placed on every device it takes. A
 //!    device that holds a part's last copy is never taken. For a holder with copies on `c` devices,
-//!    of which the waiting jobs may use `w` that hold no part's last copy, that is at most `2^w −
-//!    1` sets, less the one taking all `c` where `w = c`; past [`EXHAUSTIVE`] such sets none of its
-//!    squeezes is weighed. On J14's pool, a holder on the 24 and 32 GiB cards and a job that may
-//!    use both: 2 sets, each alone. A squeeze is priced and scored as a move of a job with no end
-//!    (3, below), with no bar, no floor and no trial: nothing undoes it, since the squeezed job
-//!    still runs and gets a device back only when one is freed. Each running job takes one of its
-//!    ways in a candidate, so two holders may be squeezed in one.
+//!    of which the waiting jobs may use `w` that hold no part's last copy, that is at most
+//!    `2^w − 1` sets, less the one taking all `c` where `w = c`; past [`EXHAUSTIVE`] such sets none
+//!    of its squeezes is weighed. On J14's pool, a holder on the 24 and 32 GiB cards and a job
+//!    that may use both: 2 sets, each alone. A squeeze is priced and scored as a move of a job
+//!    with no end (3, below), with no bar, no floor and no trial: nothing undoes it, since the
+//!    squeezed job still runs and gets a device back only when one is freed. Each running job
+//!    takes one of its ways in a candidate, so two holders may be squeezed in one.
 //! 2. **Remove** a candidate that breaks a constraint, with a typed reason: first any part's
 //!    eligibility over every part (no such device, the guard, the job's stamp, a pin, its
 //!    tolerance class, its edges' dtypes, a unit its member does not carry), which also keeps a
@@ -2254,13 +2265,32 @@ impl Pool {
         ways
     }
 
-    /// Whether running job `j`, its trial aside, would weigh a spread onto device `d`: it has an
-    /// end the pool knows, items left, a rate, and a replicable part that may take a copy there.
+    /// Whether running job `j`, its trial aside, would weigh a spread onto device `d`: it has
+    /// items left, or no end the pool knows (loop 11) and `d` is free for it
+    /// ([`Pool::free_for_no_end`]); a rate; and a replicable part that may take a copy there.
     fn may_spread(&self, j: &Live, d: &DeviceId) -> bool {
         !j.waiting()
-            && j.items_left().is_some_and(|left| left > 0)
+            && match j.items_left() {
+                Some(left) => left > 0,
+                None => self.free_for_no_end(d),
+            }
             && self.rates(&self.jobs)[j.graph.job.name.as_str()].0 > 0.0
             && (0..j.graph.parts.len()).any(|p| self.may_copy(j, p, d))
+    }
+
+    /// Whether a job with no end may spread onto device `d`: no job holds a part on it, and no
+    /// waiting job may use it ([`Pool::may_use`]: a group of it allowed there, as
+    /// [`Pool::kept_off`] answers, memory alone included; or a copy of one of its parts). A device
+    /// freed goes to a waiting job first, so that a spread does not take it only for a squeeze to
+    /// take it back on the next run.
+    fn free_for_no_end(&self, d: &DeviceId) -> bool {
+        !self.holdings().get(d).is_some_and(|h| !h.is_empty())
+            && !(0..self.jobs.len()).any(|w| {
+                self.jobs[w].waiting()
+                    && self
+                        .may_use(w, &self.group_devices(&self.jobs[w]))
+                        .contains(d)
+            })
     }
 
     /// Whether part `p` of `j`, placed as copies, may take a copy on `d`: it has none there and
