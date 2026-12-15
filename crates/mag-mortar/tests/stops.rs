@@ -467,3 +467,76 @@ fn a_move_removed_as_too_dear_to_try_does_not_keep_a_stop_from_a_starved_job() {
     assert_eq!(stopped(&r, r.chosen.unwrap()), ["h"], "{r:#?}");
     assert!(runs(&pool, "w") && runs(&pool, "f") && !runs(&pool, "h"));
 }
+
+#[test]
+fn a_stop_is_kept_only_for_a_job_that_clears_the_bar_and_is_placed_on_the_holder_s_device() {
+    // `w1`, of `h`'s priority, wants b's card; `w2`, of twice it, is pinned to c's, which `x`
+    // holds at a priority no one clears. Each is starved, and `w2` clears the bar against `h`, but
+    // a stop of `h` would place only `w1`, which does not.
+    let mut pool = three_cards();
+    pool.submit(
+        only_one_card_holds("h", 1, Mark::Atomic),
+        Stamp::default(),
+        0.0,
+    )
+    .unwrap();
+    let mut x = only_one_card_holds("x", 10, Mark::Atomic);
+    x.parts[0].memory_bytes = 20 << 30;
+    x.parts[0].pin = Some(mag_by::Pin::Member("c".into()));
+    pool.submit(x, Stamp::default(), 0.0).unwrap();
+    let mut w2 = only_one_card_holds("w2", 2, Mark::Atomic);
+    w2.parts[0].memory_bytes = 20 << 30;
+    w2.parts[0].pin = Some(mag_by::Pin::Member("c".into()));
+    pool.submit(w2, Stamp::default(), 1.0).unwrap();
+    let r = pool
+        .submit(
+            only_one_card_holds("w1", 1, Mark::Atomic),
+            Stamp::default(),
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert!(stops_listed(&r).is_empty(), "{r:#?}");
+    assert!(runs(&pool, "h") && runs(&pool, "x"));
+    assert!(!runs(&pool, "w1") && !runs(&pool, "w2"));
+}
+
+#[test]
+fn a_job_a_stop_placed_that_waits_again_loses_its_floor() {
+    // `w` stops `h` and is placed with a floor to 61 s; b's card leaves at 5 s and joins again at
+    // 6 s, and `w` is placed again, by no stop. `x`, of twice its priority, stops it at once.
+    let mut pool = three_cards();
+    pool.submit(
+        only_one_card_holds("h", 1, Mark::Atomic),
+        Stamp::default(),
+        0.0,
+    )
+    .unwrap();
+    pool.submit(
+        only_one_card_holds("w", 2, Mark::Atomic),
+        Stamp::default(),
+        1.0,
+    )
+    .unwrap();
+    assert!(runs(&pool, "w"));
+    let b = device("b", 0);
+    pool.leave(&b, 5.0).unwrap();
+    assert!(!runs(&pool, "w") && !runs(&pool, "h"));
+    pool.join(
+        None,
+        offer(b, Backend::Rocm, 32, &[("u", 0.020), ("r", 0.015)]),
+        6.0,
+    )
+    .unwrap();
+    assert!(runs(&pool, "w"));
+    let r = pool
+        .submit(
+            only_one_card_holds("x", 4, Mark::Atomic),
+            Stamp::default(),
+            10.0,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(stopped(&r, r.chosen.unwrap()), ["w"], "{r:#?}");
+    assert!(runs(&pool, "x") && !runs(&pool, "w"));
+}

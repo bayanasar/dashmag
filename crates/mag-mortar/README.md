@@ -105,6 +105,20 @@ its stop as a share of the 60 s of aging, with no trial and nothing to undo it; 
 the same priority takes the devices once its aging pays the stop, and the squeezed job gets a device
 back only when one is freed.
 
+Where no squeeze, and no other candidate without a stop, places such a waiting job, a running job
+with no end the pool knows may be stopped for it whole (`Move::Stop`, ledger version 4): every part
+of it waits, its wait counted from 0, and it is not placed in that run. A stop needs the waiting
+job's aged priority to be at least twice the holder's (`STOP_BAR`), and a candidate that places the
+waiting job whole on a device the holder held; the score then chooses among the candidates, the
+stopped job's whole share leaving it. A job placed on a device a stop freed is not stopped itself
+for its floor: the longer of 60 s and 20 times what the stop cost (`STOP_FLOOR_TIMES`), the stopped
+job's steps in flight at their stated cost, since its weights stay in its members' stores and the
+pool keeps no steps without a result for a job with no end. A job a squeeze placed has no floor. So
+two jobs of equal priority on one card take turns of 60 s, of priorities 2 and 1 run 180 s to 60,
+and a job of priority p behind one of priority q with no end is placed within `60 × max(0, 2q / p −
+1)` s, plus what is left of the holder's floor, a run of the coordinator's timer and the step in
+flight.
+
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps
 what it was told, with each record, as a ledger: the coordinator is to append each entry, and a pool

@@ -1165,6 +1165,70 @@ On `main`, and re-runnable by anyone who checks it out.
   Two are equivalent: a part left no copy, as in loop 11 (the run drops a candidate that would
   stop a moved job); and a candidate alone that leaves a group waiting used for sets, which only
   adds sets that place no starved job, dropped before the record (`squeezes_used`).
+- A running job with no end is stopped whole for a starved job that nothing else places (2026-12-15,
+  `mag-mortar` loop 13; the designer's planning and answers on the issue on preemption, "Build loop
+  13"; the order beside, squeeze, stop, and that two jobs with no end may take turns, are the
+  owner's). Who is stopped: a running job with no end the pool knows, not on trial, the holders a
+  squeeze may take from. For whom: a starved job (loop 11) that no candidate without a stop places,
+  listed and not removed: the candidates with a stop are weighed after the rest, so a squeeze, or a
+  placement beside what runs, comes first. Only where the starved job's aged priority is at least
+  `STOP_BAR` (2) times the holder's, and only in a candidate that places it whole with a part on a
+  device the holder held. What it does: every part of the holder waits, its wait counted from 0, and
+  it is not placed in that run; recorded as `Move::Stop`, ledger version 4, refused under a
+  version-3 header with a line of its own. The score is as for any candidate, with no charge: the
+  stopped job's whole share leaves it, so the bar decides whether, and the score which. A job of
+  priority 3 stops two of priority 1 in one candidate; one of priority 2, which clears the bar
+  against each, waits until its aging outweighs both. A stopped job's `Moved` has rate 0 and a gain
+  of 0 by rule: the gain would be no number, and a record holding it was not equal to itself on
+  replay (found on the patch that counted the tests).
+  The floor: a job placed on a device a stop freed is not stopped itself until the longer of
+  `AGING_SECONDS` and `STOP_FLOOR_TIMES` (20) times the summed `stop_seconds` of the jobs that stop
+  stopped has passed; a stop is then at most a twentieth of a turn. Its end is taken from the chosen
+  candidate, which is the entry's record, and kept on the job, since the pools that weigh a give-up
+  or a plan hold no ledger; a replay compares each record and reaches the same. A job that waits
+  again loses it, and a job a squeeze placed, or placed any other way, has none. The cost is what
+  the stop loses, read from the code on both sides: a member's store keeps a blob until told it is
+  above the member's trust, and `Pool::holds` keeps a member's weights from every part it has run a
+  step of, so nothing is fetched to place a stopped job again where it ran; the pool keeps no steps
+  without a result for a job with no end, whose items it does not know; so `stop_seconds` is its
+  steps in flight, half a step at the stated cost on each member, and the floor is `AGING_SECONDS`
+  unless that passes 3 s. Each copy's unit made again is not priced: under 0.02 ms for the recipe's
+  units, 102 ms on the CPU and 125 ms on CUDA for a `linear` of 64 MiB, as measured for loop 11.
+  What it yields, on J14's pool with a part of 25 GiB that only b's card holds, its copy its last, a
+  tick each second: two jobs of equal priority take turns of 60 s (61, 121, 181, ...); of priorities
+  2 and 1, the higher runs 180 s to the lower's 60, the higher stopping the lower on arrival; a job
+  of priority 1 behind one of 3 or 4 is placed at 300 s or 420 s, `60 × max(0, 2q / p − 1)`. On
+  J14's pool as it is, a stop is never listed: an atomic part of 17 GiB fits on two cards, and
+  copies are squeezed.
+  Breaking: the loop's number is 13, and the kept ledger is written again for it (`written_by` alone
+  changes); a version-4 ledger may now hold `Move::Stop`, which loop 12 does not read. No assertion
+  moved: on a patch, of 587 tests only the generated schema's failed. A stop is now chosen in two
+  tests before it: `give_up.rs`' replay test, where a job of priority 3 stops one of 1 at 40 s, and
+  `squeezes.rs`' single copy, stopped at 3600 s, which now asserts it. The candidates with a stop
+  come last in a record.
+  The reviewing model's findings on the step: whether a starved job was served was decided before
+  the moves were weighed, so a candidate later removed as a trial too dear still kept a stop from it
+  (a test, which fails without the fix); and a stop was kept for a job one of whose parts was on the
+  holder's device, not for the job placed whole (no test: a candidate places a waiting job's groups
+  whole or leaves it waiting, so no case reaches it).
+  Tests: `tests/stops.rs`, 13: the turns of equal priorities and of 2 and 1, either way round and
+  for an atomic part and copies; J14's bound for 1 to 4 and for the higher waiting; a job with an
+  end never stopped, at a million seconds; a squeeze chosen where it places the job, and no stop
+  listed; a job needing two cards, each another's last copy, stopping both in one candidate; one
+  card enough, each holder's stop listed alone and one chosen; a job a squeeze placed stoppable at
+  once; a floor of 20 times a stop of 10 s, held at 220 s where the bar is cleared and at 239.5 s,
+  and the record and the floor the same after a replay; a stopped job's wait from 0; a move too dear
+  to try keeping no stop from a starved job; a stop not kept where the job it places does not clear
+  the bar; and a job a stop placed losing its floor when it waits again. `mag-by` writes a stop and
+  refuses it under version 3. The squeeze test of a single copy asserts the stop.
+  Of 21 mutants planted by hand, 2 found code that did nothing: a stopped job's wait set to 0 and
+  its floor cleared where it is stopped, which a running job's wait of 0 and the clearing of any job
+  that waits again already do; both lines went. Of the 19 on the code as it stands, 15 are caught,
+  two by tests written for them (a stop kept for a starved job that does not clear the bar, placed
+  where another that does is not; and a floor kept by a job that waits again and is placed by no
+  stop). Four are equivalent: the bar and the wanted devices when a stop is listed, which only list
+  ways that the check of each candidate drops; a holder on trial (a job with no end runs on no
+  trial); and a job placed in part (no candidate places one).
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2362,19 +2426,35 @@ On `main`, and re-runnable by anyone who checks it out.
   Where the holder was handed its items, the pool has an estimate of that run, its items left over
   its rate, not a bound in seconds: a holder that slows runs longer.
   Where it was not, the pool has none.
-  Unbounded: a job waiting on devices held by a job with no end the pool knows, with no other device
-  it may go on (a pin, a stamp, the guard, memory), has no bound: it waits until that job ends or
-  fails, which may be never. Since loop 11 that holds only where the holder cannot give the device
-  up: a part placed on it alone, or a part's last copy there; where it holds copies it can spare, a
-  squeeze places the waiting job once its aged priority pays the charge (Sealed, loops 11 and 12).
-  Where the waiting job's placements pass the bound, the run is greedy and nothing is squeezed; and
-  a waiting job with several parts in copies whose choices of one device a part pass the bound
-  has each device alone: it is placed only where one device freed is all it still lacks (Sealed,
+  Unbounded, before loop 13: a job waiting on devices held by a job with no end the pool knows, with
+  no other device it may go on (a pin, a stamp, the guard, memory), waited until that job ended or
+  failed, which may be never. Loop 11's squeeze placed it where the holder had copies to spare, and
+  loop 13's stop places it otherwise once its aged priority is twice the holder's: a job of priority
+  p behind one of priority q is placed within `60 × max(0, 2q / p − 1)` s, plus what is left of the
+  holder's floor, plus a run of the coordinator's timer, plus the step in flight (Sealed, loops 11
+  to 13). It still has no bound where the holder's devices cannot place it at all, and where its
+  placements pass the bound, the run greedy and nothing squeezed or stopped; and a waiting job with
+  several parts in copies whose choices of one device a part pass the bound has each device alone
+  for a squeeze, so it is squeezed for only where one device freed is all it still lacks (Sealed,
   loop 12).
-  Aging does not preempt; preempting a running job, priced as a move at a step boundary with its
-  record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
-  the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
-  and on its failure.
+  A waiting job that clears the bar but is not starved has no bound either: a candidate places it
+  beside what runs, the score prefers to leave it waiting, and the stop, by its rule, does not serve
+  it. On the patch that counted the tests for loop 13 that held in 6 of the 7 tests then thought to
+  be moved only by a stop, and in 12 of the 27 where a waiting job clears the bar against a holder
+  with no end: `give_up.rs`'
+  `the_device_whose_jobs_lose_least_is_given_up_their_jobs_placed_again_where_they_fit` is one. A
+  job that could run and is kept waiting by the score is a different question from one that cannot
+  (the designer, on the issue on preemption).
+  Aging alone takes no device from a running job: `mag-mortar`'s `tests/journeys.rs`, `j14_*`, hold
+  a holder with an end (the threshold either side, a waiter starting in the run on the holder's end
+  a million seconds in, and on its failure); `tests/squeezes.rs`' twins and `tests/stops.rs` hold
+  one with no end.
+  The bar's factor, and that a job of twice the priority with nowhere else to go stops a running
+  service on arrival, the service with no floor unless a stop placed it, are the designer's
+  proposal, not the owner's words; the designer put them to the owner on 2026-12-15. A floor for
+  every holder, or another factor, is a constant and a condition.
+  The fetch of a stopped job placed again on members it never ran on is not priced, as for any
+  waiting job placed (2026-12-15, loop 13).
   What runs the loop between changes (2026-12-12, the designer's answers on the issues on copies
   that do not share and on the timer): a step or a result does not; a report, a join, a
   submission, a leave or an end does. With no job waiting, nothing else does. With a job waiting

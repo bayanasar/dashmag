@@ -99,6 +99,27 @@
 //!    floor and no trial: nothing undoes it, since the squeezed job still runs and gets a device
 //!    back only when one is freed. Each running job takes one of its ways in a candidate, so two
 //!    holders may be squeezed in one.
+//!    Since loop 13, a starved job that no candidate without a stop places, listed and not removed
+//!    (those with a stop are weighed after the rest), may have a running job with no end the pool
+//!    knows, not on trial, stopped for it whole ([`Move::Stop`]): every part of it waits, its wait
+//!    counted from 0, and it is not placed in that run. A stop is listed only where the starved
+//!    job's aged priority is at least [`STOP_BAR`] times the holder's, and kept only in a candidate
+//!    that places that job whole with a part on a device the holder held. The stopped job's figures
+//!    are a move's to nowhere, rate 0 and gain 0 by rule, and the candidate is scored as any other:
+//!    the stopped job's whole share leaves the score, so the bar decides whether, and the score
+//!    which. A job of priority 3 stops two of priority 1 in one candidate; one of priority 2, which
+//!    clears the bar against each, does not until its aging outweighs both. A job placed on a
+//!    device a stop freed has a floor: it is not stopped until the longer of [`AGING_SECONDS`] and
+//!    [`STOP_FLOOR_TIMES`] times the summed `stop_seconds` of the jobs that stop stopped has passed
+//!    since, an end taken from the chosen candidate, which is the entry's record, so a replay
+//!    reaches the same. A job a squeeze placed, or any other, has none, and a job that waits again
+//!    loses its own. A stopped job loses its steps in flight alone, priced at half a step at the
+//!    stated cost on each member: the pool keeps no steps without a result for a job with no end,
+//!    whose items it does not know, and its weights stay in its members' stores, which drop a blob
+//!    only when told it is above their trust. So the floor is `AGING_SECONDS` unless that half step
+//!    passes 3 s. Each copy's unit made again is not priced: under 0.02 ms for the recipe's units,
+//!    102 ms on the CPU and 125 ms on CUDA for a `linear` of 64 MiB. Two jobs of equal priority
+//!    that want one card take turns of 60 s; of priorities 2 and 1, 180 s to 60.
 //! 2. **Remove** a candidate that breaks a constraint, with a typed reason: first any part's
 //!    eligibility over every part (no such device, the guard, the job's stamp, a pin, its
 //!    tolerance class, its edges' dtypes, a unit its member does not carry), which also keeps a
@@ -118,17 +139,24 @@
 //!    (60 + v)` (J14): a job passes one of twice its priority that has just arrived once it has
 //!    waited 60 s. Aging only orders the jobs that wait when devices come free: nothing takes a
 //!    device from a running job with an end for one that waits; one with no end may give up copies
-//!    (the squeeze, 1, above), weighed by the same score. Nor does a lower job's lead grow as both
-//!    wait: the higher's grows q / p times as fast. J14's bound is this: of the jobs waiting for
-//!    the same devices, the first in that order at the run of the loop that takes the end of the
-//!    job holding them, its done, its end or its failure, is placed in that run, so its wait is at
-//!    most that job's remaining run; the next then waits on the job placed. The order is taken at
-//!    that run, so a job that arrives before it may come first: no job waiting is promised its
-//!    place in advance. Where the holder was handed its items, the pool has an estimate of that
-//!    run, its items left over its rate, not a bound in seconds; where it was not, it has none. A
-//!    job waiting on devices a job with no end the pool knows holds, with no other device it may go
-//!    on (a pin, a stamp, the guard, memory), has no bound unless a squeeze places it: it waits
-//!    until that job ends or fails, which may be never, since aging does not stop a running job.
+//!    (the squeeze, 1, above), or be stopped (the stop, 1, above), weighed by the same score. Nor
+//!    does a lower job's lead grow as both wait: the higher's grows q / p times as fast. J14's
+//!    bound is this: of the jobs waiting for the same devices, the first in that order at the run
+//!    of the loop that takes the end of the job holding them, its done, its end or its failure, is
+//!    placed in that run, so its wait is at most that job's remaining run; the next then waits on
+//!    the job placed. The order is taken at that run, so a job that arrives before it may come
+//!    first: no job waiting is promised its place in advance. Where the holder was handed its
+//!    items, the pool has an estimate of that run, its items left over its rate, not a bound in
+//!    seconds; where it was not, it has none.
+//!    A job waiting on devices a job with no end the pool knows holds, with no other device it may
+//!    go on (a pin, a stamp, the guard, memory), is placed by a squeeze where the holder can give
+//!    copies up, and otherwise by a stop: a job of priority p behind one of priority q is placed
+//!    within `60 × max(0, 2q / p − 1)` s, plus what is left of the holder's floor, plus one run of
+//!    the coordinator's timer, plus the step in flight. It has no bound where the holder's devices
+//!    cannot place it at all, or where its placements pass [`EXHAUSTIVE`], where the run is greedy
+//!    and nothing is squeezed or stopped. A waiting job that clears the bar but is not starved, a
+//!    candidate placing it beside what runs scoring below leaving it waiting, is served by no stop,
+//!    and has no bound either.
 //!
 //!    A running job a candidate moves is scored at its rate over what it has left: `items_left
 //!    / (stop + items_left / rate)`, its rate under the candidate. A move is a new arrangement,
@@ -2077,11 +2105,8 @@ impl Pool {
             }
             for (k, &j) in migrated[c].iter().enumerate() {
                 let placed = candidates[c].arrangements[touched.len() + k].clone();
-                // A job stopped waits again, its wait counted from 0, with no floor.
-                if candidates[c].moves[touched.len() + k] == Move::Stop {
-                    self.jobs[j].floor_end = None;
-                    self.jobs[j].waited = 0.0;
-                }
+                // A job stopped waits, its wait counted from 0, as a running job's is; it loses
+                // its floor as any job that waits again does.
                 let back = std::mem::replace(&mut self.jobs[j].arrangement, placed).places;
                 if let Some(seconds) = candidates[c].moved[k].trial_seconds {
                     let moved = self.jobs[j]
