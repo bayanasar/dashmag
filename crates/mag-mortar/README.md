@@ -92,9 +92,11 @@ go: every placement of it alone removed or leaving it waiting (`Move::Squeeze`, 
 with the copies taken). The loop lists, for each such holder not on trial, each set of the devices
 the waiting jobs may use that hold one of its copies and no part's last copy, its copies there taken
 off, each part keeping one at least; a squeeze is listed only where a waiting job is placed on every
-device it takes, and none for a holder past 500 such sets, counted as `2^w − 1` for `w` devices
-before those that would leave a part no copy are dropped: from 9 such devices, none. A job whose
-end the pool knows is never squeezed. A squeeze, and a spread of a job with no end, is scored as
+device it takes. Past 500 such sets, counted as `2^w − 1` for `w` devices before those that would
+leave a part no copy are dropped, so from 9 such devices, each device is a set alone: a waiting job
+that fits on one is served, one that needs two at once waits. Only a part whose copies share the
+items gives copies up, or spreads for a job with no end. A job whose end the pool knows is never
+squeezed. A squeeze, and a spread of a job with no end, is scored as
 any move of one: its rate under the candidate, less its stop as a share of the 60 s of aging, with
 no trial and nothing to undo it; so a waiting job of the same priority takes the devices once its
 aging pays the stop, and the squeezed job gets a device back only when one is freed.

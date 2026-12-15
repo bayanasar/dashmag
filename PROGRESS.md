@@ -1042,8 +1042,12 @@ On `main`, and re-runnable by anyone who checks it out.
   not on trial, the loop lists squeezes: each nonempty set of the devices a starved job may use
   (its groups' devices, or one a copy of its parts may take) that hold a copy of the holder's and
   no part's last copy, its copies there taken off, each part keeping one; counted as `2^w − 1`
-  sets for `w` such devices before those that would leave a part no copy are dropped, none past
-  500, and 2 on J14's pool. A squeeze is listed only where a
+  sets for `w` such devices before those that would leave a part no copy are dropped, and past
+  500 each device alone (the reviewer's ruling on the PR, as a spread past the bound has one way
+  a device), and 2 on J14's pool. Only a part whose copies share the items gives copies up or
+  spreads for a job with no end (the designer's answer on the issue): a part in copies that do
+  not share runs on its first copy alone, and since loop 9 none is placed so; a ledger an earlier
+  loop wrote is followed, its jobs placed again. A squeeze is listed only where a
   starved job is placed on every device it takes; it is recorded as `Move::Squeeze` with the
   copies it takes (`taken`, part and device), ledger version 4, refused under version 3. It is
   scored as any move of a job with no end: its rate under the candidate times `1 − stop / 60`,
@@ -1063,23 +1067,28 @@ On `main`, and re-runnable by anyone who checks it out.
   `journeys.rs`'s J14 tests are handed items, so that they are not squeezed for the jobs those
   tests keep waiting; the squeeze of a J14 holder with no end is tested in `j14_twin_*`.
   Tests: `mag-by` writes a squeeze with its copies, the schema taking it, an unknown field refused,
-  and refuses it under version 3. `mag-mortar`'s `tests/squeezes.rs`, 16: a squeeze chosen once
+  and refuses it under version 3. `mag-mortar`'s `tests/squeezes.rs`, 19: a squeeze chosen once
   the waiting job's aged priority pays its charge, its scores worked by hand (0.999875 and
   0.99975 against 1.0), and nothing changed over 1000 ticks after; none where the waiting job fits
   beside the holder, none of a job with an end at any wait, none leaving a part no copy, and only
   the devices the waiting job is placed on; J14's twins, the higher priority squeezing first and an
-  aged priority before a newer higher one; the bound counting neither a device holding a part's
-  last copy nor one no waiting job may use (nine cards each), and counting a holder's sets before
-  those that leave a part no copy are dropped (nine cards, 188 of 511 sets keeping a copy, none
-  listed); two holders squeezed in one
-  candidate; a squeezed job spreading back when the job it gave way to ends, with both prices; a
-  device freed going to a waiting job, and no squeeze after; a copy ten times slower than stated
+  aged priority before a newer higher one; the count leaving out a device holding a part's last
+  copy and one no waiting job may use, each with a job that needs one card and one that needs two
+  at once (nine cards each, the second pair listed only so); past the bound each device alone
+  (nine cards, 511 sets counted, 9 listed, the waiting job placed at once on a CUDA card, which
+  slows the holder's slowest part not at all); two holders squeezed in one candidate; a part with
+  edges an old ledger placed as copies placed again on one card when the ledger is followed, and
+  not squeezed; a squeezed job spreading back when the job it gave way to ends, with both prices;
+  a device freed going to a waiting job, and no squeeze after; a copy ten times slower than stated
   not moved back; and no spread of a job with no end onto a device another job still holds.
-  Of 17 mutants planted by hand, 15 were caught, three by tests written for them (the device
-  another job holds, the devices no waiting job may use, and the bound four times higher, found
-  live in review). Two are equivalent: a holder on trial squeezed (a job with no end never runs
-  on trial, its trials set only for a job with an end); and a part left no copy (the run drops a
-  candidate that would stop a moved job).
+  Of 20 mutants planted by hand, 16 were caught, five by tests written for them (the device
+  another job holds, the devices no waiting job may use and a device's last copy, each with a job
+  needing two cards once the fallback came, and the bound four times higher, found live in
+  review). Two are equivalent: a holder on trial squeezed (a job with no end never runs on trial,
+  its trials set only for a job with an end); and a part left no copy (the run drops a candidate
+  that would stop a moved job). Two cannot act: a part whose copies do not share squeezed, or
+  spread for a job with no end, since no pool holds one (loop 9 places none so, and an earlier
+  loop's ledger is followed, its jobs placed again).
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2282,9 +2291,9 @@ On `main`, and re-runnable by anyone who checks it out.
   fails, which may be never. Since loop 11 that holds only where the holder cannot give the device
   up: a part placed on it alone, a part's last copy there, or the holder on trial; where it holds
   copies it can spare, a squeeze places the waiting job once its aged priority pays the charge
-  (Sealed, loop 11), as long as at most 8 of the devices the waiting jobs may use hold its copies
-  and no part's last: from 9 such devices its sets are counted as 2^9 − 1 = 511, past the bound,
-  and none is listed, however few would keep each part a copy.
+  (Sealed, loop 11). From 9 devices the waiting jobs may use that hold the holder's copies and no
+  part's last, its sets are counted past the bound (2^9 − 1 = 511) and each device is a set
+  alone: a waiting job that needs two of them at once still has no bound.
   Aging does not preempt; preempting a running job, priced as a move at a step boundary with its
   record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
   the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
@@ -2344,6 +2353,10 @@ On `main`, and re-runnable by anyone who checks it out.
   M-1's wait, where `infer` waited ten seconds beside `atomic` with the workstation free, goes: for
   a job handed its items the workstation alone is chosen (loop 6), and for one with no end copies on
   both are placed at once at 1.151.
+- A job with no end the pool knows leaves no device out (loop 6's ways for copies are listed only
+  for a job with an end): when it arrived nothing could bring a device back to it, and since loop
+  11 a spread can, onto a device no job holds and no waiting job may use. Listing such ways for it
+  is a choice not yet revisited (the reviewer's note on the squeeze's PR).
 - A squeeze's and a spread's charge is `weigh`'s as it is (loop 11; the designer's planning on the
   issue on squeezes), with two departures from what a move of copies loses: a step in flight is
   charged once a member, where each copy's device loses one; and a result made and not yet sent,
