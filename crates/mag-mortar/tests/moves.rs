@@ -1057,3 +1057,44 @@ fn a_copy_too_large_for_the_device_that_joins_is_kept_off_it() {
         }]
     );
 }
+
+#[test]
+fn each_copy_s_step_in_flight_is_charged_on_its_device() {
+    // `map`'s replicable part has copies on `a`'s two devices, 2 s a step each: 1 item a second,
+    // 10 items left. `b` joins at 7/3 s a step: a copy there runs the 10 in 7 s, 3 s gained, its
+    // band 5% of 10 s and 7 s, 0.85 s. A move replaces both copies' runners, so each loses half a
+    // step in flight: 2.0 s, its band as much. Charged once a member, 1.0 s, the move paid
+    // outright (3 − 1 = 2 above 0.85 + 1) and was made; at 2.0 s the bands overlap (3 − 2 = 1),
+    // nothing measured gives a trial no time, two stops are dearer, and `map` stays.
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("u", 2.0)]),
+            offer(device("a", 1), Backend::Cuda, 16, &[("u", 2.0)]),
+        ],
+    );
+    let mut copies = map(None);
+    copies.parts[0].mark = Mark::Replicable;
+    run.submit(copies, Some(10));
+    let both = vec![Place::Copies(vec![device("a", 0), device("a", 1)])];
+    assert_eq!(run.places("map"), both);
+    let r = run.join("b", &[("u", 7.0 / 3.0)]);
+    let spread = moving(&r, "map");
+    assert_eq!(spread.len(), 1, "{r:#?}");
+    let (c, m) = spread[0];
+    assert!(close(m.in_flight_seconds, 2.0), "{m:?}");
+    assert!(
+        close(m.stop_seconds, 2.0) && close(m.stop_band_seconds, 2.0),
+        "{m:?}"
+    );
+    assert!(close(m.gain_seconds, 3.0), "{m:?}");
+    assert!(close(m.gain_band_seconds, 0.85), "{m:?}");
+    assert!(m.overlaps());
+    assert_eq!(
+        r.candidates[c].removed,
+        Some(mag_by::Removal::Trial { job: "map".into() })
+    );
+    assert_eq!(r.chosen, None);
+    assert_eq!(run.places("map"), both);
+}

@@ -2604,21 +2604,35 @@ impl Pool {
         })
     }
 
-    /// The seconds of the steps a move loses in flight: for each member that runs parts of job
-    /// `j` now, half a step of the costliest of them there, at the cost the rate model takes,
-    /// `cost` giving it for a part and device from the cost stated or estimated.
+    /// The seconds of the steps a move loses in flight, at the cost the rate model takes, `cost`
+    /// giving it for a part and device from the cost stated or estimated. A member runs a job's
+    /// parts with one runner, which steps one part at a time, and each copy of a part whose copies
+    /// share the items ([`Graph::shares`]) with a runner of its own; a move replaces them all, so
+    /// each loses its step in flight: half a step of the costliest part a member's runner runs,
+    /// and half a step of each such copy on its device.
     fn in_flight_by(&self, j: &Live, cost: &CostBy<'_>) -> f64 {
         let mut costliest: BTreeMap<&str, f64> = BTreeMap::new();
+        let mut copies = 0.0;
         for (p, place) in j.arrangement.places.iter().enumerate() {
-            for d in devices_of(place) {
+            let shares = j.graph.shares(p, place);
+            // A part in copies that do not share runs on its first copy alone.
+            let on = match place {
+                Place::Copies(on) if !shares => on.first().into_iter().collect(),
+                _ => devices_of(place),
+            };
+            for d in on {
                 let Some(o) = self.offer(d) else { continue };
                 let stated = self.cost(o, &j.graph.parts[p].unit);
                 let seconds = cost(p, d, stated).seconds_per_step;
-                let most = costliest.entry(d.member.as_str()).or_insert(0.0);
-                *most = most.max(seconds);
+                if shares {
+                    copies += seconds / 2.0;
+                } else {
+                    let most = costliest.entry(d.member.as_str()).or_insert(0.0);
+                    *most = most.max(seconds);
+                }
             }
         }
-        costliest.values().map(|s| s / 2.0).sum()
+        costliest.values().map(|s| s / 2.0).sum::<f64>() + copies
     }
 
     /// The bytes of the weights a job's parts, placed at `places`, hold that a member they would

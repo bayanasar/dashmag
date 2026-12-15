@@ -761,11 +761,14 @@ fn a_job_whose_sets_pass_the_bound_has_one_way_a_device_and_stops_no_other() {
     // `wide`, of nine, kept to `a`, `c` and `d`, on `d`. `pair` done frees `a` and `c`. `wide`'s
     // sets would be 2 × (2⁹ − 1) + 1 = 1023, past the bound, so it has one way a device, all nine
     // parts there, and the one onto both: 3, as `infer` has. (3 + 1) × (3 + 1) = 16 candidates,
-    // every one listed: `wide`'s one way a device stops none of `infer`'s. `wide` onto both wins:
-    // its nine parts on three devices, 0.09 s a step on each, run 33.3 a second, its best,
-    // 1000 / (0.005 + 1000 / 33.3) / 33.3 = 0.9998, and `infer` on `b` as it is, 100 / 300 =
-    // 0.3333: 1.3332, against 0.6667 staying, and 1.3318 for `infer` onto both instead. Nothing
-    // is left to weigh after.
+    // every one listed: `wide`'s one way a device stops none of `infer`'s. Each copy of `wide`
+    // loses its step in flight, nine on `d`: 9 × 0.005 = 0.045 s, where `infer` loses 0.005.
+    // So each job taking one device wins: `wide` onto `c`, its nine parts on two devices, 0.09 s
+    // a step on each, run 22.2 a second, 1000 / (0.045 + 1000 / 22.2) / 33.3 = 0.6660, and
+    // `infer` onto `a`, 200 a second against its best 300, 1000 / (0.005 + 1000 / 200) / 300 =
+    // 0.6660: 1.3320, against 0.6667 staying, 1.3318 for `wide` onto both (0.9985 and `infer`'s
+    // 0.3333) and 1.3318 for `infer` onto both. Before each copy was charged its step, `wide` onto
+    // both won at 1.3332. Nothing is left to weigh after.
     let costs = [("u", 0.01)];
     let mut pool = Pool::new(
         ["a", "b", "c", "d"]
@@ -805,12 +808,14 @@ fn a_job_whose_sets_pass_the_bound_has_one_way_a_device_and_stops_no_other() {
         .unwrap()
         .clone();
     assert_eq!(r.candidates.len(), 16, "{r:#?}");
-    assert!((chosen(&r).score.unwrap() - 1.3332).abs() < 1e-4, "{r:#?}");
-    assert_eq!(places(&pool, "infer"), [copies(&["b"])]);
+    assert!((chosen(&r).score.unwrap() - 1.3320).abs() < 1e-4, "{r:#?}");
+    let moved = (chosen(&r).moved.iter()).find(|m| m.job == "wide").unwrap();
+    assert!((moved.in_flight_seconds - 0.045).abs() < 1e-12);
+    assert_eq!(places(&pool, "infer"), [copies(&["a", "b"])]);
     assert!(
         places(&pool, "wide")
             .iter()
-            .all(|p| *p == copies(&["a", "c", "d"]))
+            .all(|p| *p == copies(&["c", "d"]))
     );
     assert!(r.candidates.iter().any(|c| {
         c.arrangements
