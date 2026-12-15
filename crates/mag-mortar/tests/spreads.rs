@@ -514,7 +514,8 @@ fn two_behind_a_blocker(n: u32) -> Record {
         vec![part("b", "u", Mark::Replicable, 16)],
         vec![edge("i", Some("b"))],
     );
-    pool.submit(blocker, Stamp::default(), 0.0).unwrap();
+    // The blocker has an end, so that it is not squeezed for the jobs that wait behind it.
+    pool.apply(submit_items(blocker, 1000), 0.0).unwrap();
     for name in ["x", "y"] {
         let g = job(
             name,
@@ -625,7 +626,8 @@ fn copies_may_leave_out_a_device_a_job_placed_after_them_wants() {
         vec![part("b", "u", Mark::Replicable, 16)],
         vec![edge("i", Some("b"))],
     );
-    pool.submit(blocker, Stamp::default(), 0.0).unwrap();
+    // The blocker has an end, so that it is not squeezed for the jobs that wait behind it.
+    pool.apply(submit_items(blocker, 1000), 0.0).unwrap();
     pool.apply(submit_items(replicable("fan", 1), 1000), 0.0)
         .unwrap();
     let pin = job(

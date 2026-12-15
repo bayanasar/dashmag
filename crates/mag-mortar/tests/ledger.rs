@@ -5,7 +5,8 @@ mod common;
 
 use common::*;
 use mag_by::{
-    Backend, Change, Description, Entry, Event, Graph, Ledger, LedgerError, Mark, Place, Record,
+    Backend, Change, Description, Entry, Event, Graph, Ledger, LedgerError, Mark, Move, Place,
+    Record,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
@@ -100,7 +101,13 @@ fn scripted() -> (Pool, Vec<State>) {
         }
         r
     };
-    take(&mut pool, submit(wants_everything("blocker", 1)), 0.0).unwrap();
+    // The blocker has an end, so that it is not squeezed for the jobs that wait behind it.
+    take(
+        &mut pool,
+        submit_items(wants_everything("blocker", 1), 1000),
+        0.0,
+    )
+    .unwrap();
     take(&mut pool, submit(wants_everything("old", 1)), 0.0).unwrap();
     // `frames` fills a's card of 16 GiB, the only one with room for it.
     take(&mut pool, submit(local("frames", 16)), 1.0).unwrap();
@@ -155,9 +162,10 @@ fn scripted() -> (Pool, Vec<State>) {
     )
     .unwrap();
     assert_eq!(r.lowered, ["c"]);
-    // a's card leaves: `frames` reads data kept at owner, b's card has no 16 GiB free, and c and
-    // d are trusted only at outside, so it waits.
-    take(
+    // a's card leaves: `frames` reads data kept at owner, and c and d are trusted only at
+    // outside. b's card has no 16 GiB free while `old`, a job with no end, keeps a copy there: it
+    // gives that copy up (a squeeze), keeping its copy on c, and `frames` takes b.
+    let r = take(
         &mut pool,
         Change::Leave {
             device: device("a", 0),
@@ -165,9 +173,20 @@ fn scripted() -> (Pool, Vec<State>) {
         330.0,
     )
     .unwrap();
-    assert_eq!(pool.arrangement("frames").unwrap().places, [Place::Waiting]);
+    let chosen = &r.candidates[r.chosen.unwrap()];
+    assert!(chosen.moves.contains(&Move::Squeeze {
+        taken: vec![("r".into(), device("b", 0))]
+    }));
+    assert_eq!(
+        pool.arrangement("frames").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    assert_eq!(
+        pool.arrangement("old").unwrap().places,
+        [Place::Copies(vec![device("c", 0)])]
+    );
     take(&mut pool, end("small"), 340.0).unwrap();
-    // a comes back with another card, and `frames` is placed on it.
+    // a comes back with another card; `frames`, with no end, is not moved onto it.
     take(
         &mut pool,
         Change::Join {
@@ -179,7 +198,7 @@ fn scripted() -> (Pool, Vec<State>) {
     .unwrap();
     assert_eq!(
         pool.arrangement("frames").unwrap().places,
-        [Place::On(device("a", 1))]
+        [Place::On(device("b", 0))]
     );
     for (i, gib) in [3, 5, 7, 9, 11, 13].into_iter().enumerate() {
         let at = 410.0 + 10.0 * i as f64;
@@ -466,7 +485,8 @@ fn an_end_of_a_job_the_pool_did_not_hold_logged_before_it_was_refused_replays() 
 #[test]
 fn a_time_earlier_than_the_pool_s_is_taken_and_moves_nothing_back() {
     let mut pool = three_cards();
-    pool.apply(submit(wants_everything("blocker", 1)), 0.0)
+    // The blocker has an end, so that it is not squeezed for the job that waits.
+    pool.apply(submit_items(wants_everything("blocker", 1), 1000), 0.0)
         .unwrap();
     pool.apply(submit(wants_everything("waits", 1)), 100.0)
         .unwrap();
@@ -494,13 +514,12 @@ fn a_jobs_arrangement_is_the_entry_that_last_placed_it_and_replays_the_same() {
             .map(|n| Pool::replay(&prefix(ledger, n)).unwrap().arranged(job))
             .collect()
     };
-    // `frames`: placed by its submission, entry 2; waiting once a's card leaves, entry 8; placed
-    // on a's second card, entry 10; ended, entry 20. The changes between them moved other jobs,
-    // or none, and not it.
+    // `frames`: placed by its submission, entry 2; placed on b's card once a's card leaves, `old`
+    // squeezed off it, entry 8; ended, entry 20. The changes between them moved other jobs, or
+    // none, and not it.
     let mut frames = vec![None; 3];
     frames.extend([Some(2); 6]);
-    frames.extend([Some(8); 2]);
-    frames.extend([Some(10); 10]);
+    frames.extend([Some(8); 12]);
     frames.extend([None; 2]);
     assert_eq!(arranged("frames"), frames);
     // `new`: waiting from its submission, entry 4, then placed on d's card as it joins, entry 6.

@@ -511,7 +511,8 @@ pub struct Candidate {
 pub struct Moved {
     pub job: String,
     /// Its items without a result: of the items its submission handed in, those some part with
-    /// an edge out of the job has no result for.
+    /// an edge out of the job has no result for. 0 for a job with no end, which a squeeze moves
+    /// (version 4).
     pub items_left: u64,
     /// Its rate where it runs now, in items a second.
     pub rate_now: f64,

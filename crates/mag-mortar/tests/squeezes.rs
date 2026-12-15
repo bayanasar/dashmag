@@ -1,0 +1,299 @@
+//! Loop 11: a running job with no end gives up copies of a replicable part on the devices a
+//! waiting job needs, where that job has no placement that touches no running job. Each test
+//! names the rule it checks; the J14 twins are `journeys.rs`' J14 tests with a holder that has no
+//! end.
+
+mod common;
+
+use common::*;
+use mag_by::{Backend, Change, Mark, Move, Place, Record};
+use mag_mortar::{AGING_SECONDS, Pool};
+
+/// A fast CUDA card of 16 GiB, a ROCm card of 32 and an Apple GPU of 24, all on members of the
+/// house: `journeys.rs`' pool.
+fn three_cards() -> Pool {
+    Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(
+                device("a", 0),
+                Backend::Cuda,
+                16,
+                &[("u", 0.010), ("r", 0.010)],
+            ),
+            offer(
+                device("b", 0),
+                Backend::Rocm,
+                32,
+                &[("u", 0.020), ("r", 0.015)],
+            ),
+            offer(
+                device("c", 0),
+                Backend::Mlx,
+                24,
+                &[("u", 0.030), ("r", 0.030)],
+            ),
+        ],
+    )
+}
+
+/// One replicable part of 17 GiB, `r`: too large for a's card, so its copies go on b and c.
+fn wants_everything(name: &str, priority: u32) -> mag_by::Graph {
+    job(
+        name,
+        priority,
+        vec![input("items", Outside)],
+        vec![part("r", "r", Mark::Replicable, 17)],
+        vec![edge("items", Some("r"))],
+    )
+}
+
+fn copies(on: &[(&str, u32)]) -> Vec<Place> {
+    vec![Place::Copies(
+        on.iter().map(|&(m, i)| device(m, i)).collect(),
+    )]
+}
+
+fn squeezes(r: &Record) -> Vec<usize> {
+    (0..r.candidates.len())
+        .filter(|&c| (r.candidates[c].moves.iter()).any(|m| matches!(m, Move::Squeeze { .. })))
+        .collect()
+}
+
+/// `blocker`, with no end, on b and c; `low` arrives at 1 s and wants the same devices.
+fn behind_a_holder_with_no_end() -> (Pool, Record) {
+    let mut pool = three_cards();
+    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+        .unwrap();
+    assert_eq!(
+        pool.arrangement("blocker").unwrap().places,
+        copies(&[("b", 0), ("c", 0)])
+    );
+    let r = pool
+        .submit(wants_everything("low", 1), Stamp::default(), 1.0)
+        .unwrap()
+        .clone();
+    (pool, r)
+}
+
+#[test]
+fn a_squeeze_is_taken_once_the_waiting_job_s_aged_priority_pays_its_charge() {
+    // The charge, by hand. Taking copies off restarts every runner of the job, so a step is lost
+    // in flight on each member it runs on now: half a step of `r` on b (0.015 s) and on c
+    // (0.030 s), 0.0225 s. Nothing is fetched and no step had run, so that is its stop.
+    let stop = 0.015 / 2.0 + 0.030 / 2.0;
+    // `blocker` alone runs at 1 / 0.015 + 1 / 0.030 = 100 items a second, its best alone. Taking
+    // b leaves it c's 33.3, charged its stop as a share of the aging time, and gives `low` b's
+    // 66.7; taking c, the other way round.
+    let charged = 1.0 - stop / AGING_SECONDS;
+    let take_b = |p: f64| (100.0 / 3.0) / 100.0 * charged + p * (200.0 / 3.0) / 100.0;
+    let take_c = |p: f64| (200.0 / 3.0) / 100.0 * charged + p * (100.0 / 3.0) / 100.0;
+
+    // At its arrival `low` has waited nothing: both squeezes are listed, and neither beats
+    // leaving things as they are, `blocker` at its best: 1.
+    let (mut pool, r) = behind_a_holder_with_no_end();
+    let listed = squeezes(&r);
+    assert_eq!(listed.len(), 2, "{r:#?}");
+    let scores: Vec<f64> = listed
+        .iter()
+        .map(|&c| r.candidates[c].score.unwrap())
+        .collect();
+    assert!((scores[0] - take_b(1.0)).abs() < 1e-12, "{scores:?}");
+    assert!((scores[1] - take_c(1.0)).abs() < 1e-12, "{scores:?}");
+    assert!(take_b(1.0) < 1.0 && take_c(1.0) < 1.0);
+    assert_eq!(r.chosen.map(|c| r.candidates[c].moves[0].clone()), None);
+
+    // A second on, `low` weighs 1 + 1 / 60: taking b now beats leaving things and taking c.
+    let r = pool.apply(Change::Tick, 2.0).unwrap().clone();
+    let p = 1.0 + 1.0 / AGING_SECONDS;
+    let c = &r.candidates[r.chosen.expect("a squeeze is chosen")];
+    assert_eq!(
+        c.moves,
+        [
+            Move::Fit,
+            Move::Squeeze {
+                taken: vec![("r".into(), device("b", 0))]
+            }
+        ]
+    );
+    assert!((c.score.unwrap() - take_b(p)).abs() < 1e-12);
+    assert!(take_b(p) > take_c(p) && take_b(p) > 1.0);
+    // Its record: the stop is the steps in flight, and nothing else.
+    let m = &c.moved[0];
+    assert_eq!(m.job, "blocker");
+    assert_eq!(m.fetch_seconds, 0.0);
+    assert_eq!(m.rerun_seconds, 0.0);
+    assert!((m.in_flight_seconds - stop).abs() < 1e-15);
+    assert!((m.stop_seconds - stop).abs() < 1e-15);
+    assert_eq!(m.trial_seconds, None);
+    // Nothing stops: `blocker` keeps running on c, and `low` runs on b.
+    assert_eq!(
+        pool.arrangement("blocker").unwrap().places,
+        copies(&[("c", 0)])
+    );
+    assert_eq!(pool.arrangement("low").unwrap().places, copies(&[("b", 0)]));
+}
+
+#[test]
+fn after_a_squeeze_for_a_job_with_no_end_nothing_changes_over_many_ticks() {
+    let (mut pool, _) = behind_a_holder_with_no_end();
+    pool.apply(Change::Tick, 2.0).unwrap();
+    let blocker = pool.arrangement("blocker").unwrap().clone();
+    let low = pool.arrangement("low").unwrap().clone();
+    assert_eq!(blocker.places, copies(&[("c", 0)]));
+    // Both run, neither waits, and nothing takes back what the squeeze took.
+    for k in 1..=1000 {
+        let r = pool.apply(Change::Tick, 2.0 + 10.0 * k as f64).unwrap();
+        assert_eq!(r.chosen, None);
+        assert!(squeezes(r).is_empty());
+    }
+    assert_eq!(pool.arrangement("blocker"), Some(&blocker));
+    assert_eq!(pool.arrangement("low"), Some(&low));
+}
+
+#[test]
+fn no_squeeze_is_listed_where_the_waiting_job_fits_beside_the_holder() {
+    // `blocker` leaves 15 GiB free on b and 7 on c: an atomic job of 4 GiB fits beside it on
+    // either, and on a's card, so it never needs a squeeze, however long it would wait.
+    let mut pool = three_cards();
+    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+        .unwrap();
+    let small = job(
+        "small",
+        1,
+        vec![],
+        vec![part("p", "u", Mark::Atomic, 4)],
+        vec![],
+    );
+    let r = pool.submit(small, Stamp::default(), 1.0).unwrap().clone();
+    assert!(squeezes(&r).is_empty(), "{r:#?}");
+    assert!(!matches!(
+        pool.arrangement("small").unwrap().places[0],
+        Place::Waiting
+    ));
+}
+
+#[test]
+fn no_job_with_an_end_is_squeezed_at_any_wait() {
+    // `blocker` has an end: `low` waits for it, however long, and no candidate squeezes it.
+    let mut pool = three_cards();
+    pool.apply(submit_items(wants_everything("blocker", 1), 1000), 0.0)
+        .unwrap();
+    let r = pool
+        .submit(wants_everything("low", 1), Stamp::default(), 1.0)
+        .unwrap();
+    assert!(squeezes(r).is_empty());
+    for at in [2.0, 60.0, 3600.0, 1e6] {
+        let r = pool.apply(Change::Tick, at).unwrap();
+        assert!(squeezes(r).is_empty(), "{r:#?}");
+        assert_eq!(r.chosen, None);
+    }
+    assert_eq!(pool.arrangement("low").unwrap().places, [Place::Waiting]);
+}
+
+#[test]
+fn a_squeeze_never_leaves_a_part_without_a_copy() {
+    // `blocker` has copies on b and c, and `low` may use both: taking both would leave `r` none,
+    // so the sets are b alone and c alone.
+    let (_, r) = behind_a_holder_with_no_end();
+    for c in squeezes(&r) {
+        let held = &r.candidates[c].arrangements[1];
+        assert_eq!(held.job, "blocker");
+        assert!(matches!(&held.places[0], Place::Copies(on) if on.len() == 1));
+    }
+    // A holder with a single copy has nothing to give up: `blocker` on b's card alone, the
+    // other two too small for it, is never squeezed.
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("r", 0.010)]),
+            offer(device("b", 0), Backend::Rocm, 32, &[("r", 0.015)]),
+        ],
+    );
+    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+        .unwrap();
+    assert_eq!(
+        pool.arrangement("blocker").unwrap().places,
+        copies(&[("b", 0)])
+    );
+    pool.submit(wants_everything("low", 1), Stamp::default(), 1.0)
+        .unwrap();
+    for at in [2.0, 3600.0] {
+        let r = pool.apply(Change::Tick, at).unwrap();
+        assert!(squeezes(r).is_empty(), "{r:#?}");
+    }
+}
+
+#[test]
+fn a_squeeze_takes_only_the_devices_the_waiting_job_is_placed_on() {
+    // Three cards of 32 GiB, `blocker` with a copy on each. An atomic job of 20 GiB goes on one
+    // device: of the 6 sets that keep a copy, only the 3 single devices are listed, each with the
+    // job on the device taken.
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        ["a", "b", "c"]
+            .into_iter()
+            .map(|m| offer(device(m, 0), Backend::Cuda, 32, &[("r", 0.01), ("u", 0.01)]))
+            .collect(),
+    );
+    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+        .unwrap();
+    let wide = job(
+        "wide",
+        1,
+        vec![],
+        vec![part("p", "u", Mark::Atomic, 20)],
+        vec![],
+    );
+    let r = pool.submit(wide, Stamp::default(), 1.0).unwrap();
+    let listed = squeezes(r);
+    assert_eq!(listed.len(), 3, "{r:#?}");
+    for c in listed {
+        let c = &r.candidates[c];
+        let Move::Squeeze { taken } = &c.moves[1] else {
+            panic!("{c:#?}")
+        };
+        assert_eq!(taken.len(), 1);
+        assert_eq!(c.arrangements[0].places, [Place::On(taken[0].1.clone())]);
+    }
+}
+
+/// J14's first test, `blocker` with no end: at `high`'s arrival both wait, and the higher
+/// priority squeezes `blocker` first.
+#[test]
+fn j14_twin_of_two_jobs_the_higher_priority_squeezes_first() {
+    let (mut pool, _) = behind_a_holder_with_no_end();
+    let r = pool
+        .submit(wants_everything("high", 2), Stamp::default(), 2.0)
+        .unwrap()
+        .clone();
+    let c = &r.candidates[r.chosen.expect("a squeeze is chosen")];
+    assert!(matches!(c.moves[2], Move::Squeeze { .. }), "{c:#?}");
+    assert_eq!(
+        pool.arrangement("high").unwrap().places,
+        copies(&[("b", 0)])
+    );
+    assert_eq!(pool.arrangement("low").unwrap().places, [Place::Waiting]);
+    assert_eq!(
+        pool.arrangement("blocker").unwrap().places,
+        copies(&[("c", 0)])
+    );
+}
+
+/// J14's third test, `blocker` with no end: the order is taken at the first run where a squeeze
+/// pays, which is `new`'s arrival; `old`, of priority 1 that has waited 300 s, weighs 6 against
+/// `new`'s 2, and goes first. (J14's second test asks the same order at a later time, which this
+/// pool never reaches with both waiting.)
+#[test]
+fn j14_twin_a_waiting_job_s_aged_priority_squeezes_before_a_newer_higher_one() {
+    let mut pool = three_cards();
+    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+        .unwrap();
+    pool.submit(wants_everything("old", 1), Stamp::default(), 0.0)
+        .unwrap();
+    assert_eq!(pool.arrangement("old").unwrap().places, [Place::Waiting]);
+    pool.submit(wants_everything("new", 2), Stamp::default(), 300.0)
+        .unwrap();
+    assert_eq!(pool.arrangement("old").unwrap().places, copies(&[("b", 0)]));
+    assert_eq!(pool.arrangement("new").unwrap().places, [Place::Waiting]);
+}

@@ -1554,7 +1554,7 @@
           "type": "number"
         },
         "items_left": {
-          "description": "Its items without a result: of the items its submission handed in, those some part with\nan edge out of the job has no result for.",
+          "description": "Its items without a result: of the items its submission handed in, those some part with\nan edge out of the job has no result for. 0 for a job with no end, which a squeeze moves\n(version 4).",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"

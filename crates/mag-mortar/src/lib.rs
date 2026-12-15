@@ -58,6 +58,22 @@
 //!    past it no spread is weighed on that run, and the devices freed stay to be weighed on the
 //!    next run under it. A device freed that a job on trial may take a copy on stays to be
 //!    weighed once the trial is over.
+//!
+//!    On every run, a waiting job that may go somewhere but has no placement that touches no
+//!    running job (every candidate of it alone, the running jobs where they are, is removed) may
+//!    have a running job with no end the pool knows squeezed for it (loop 11, [`Move::Squeeze`]):
+//!    its copies of its replicable parts taken off a nonempty set of the devices that job may use
+//!    (its groups' devices, and those a copy of its parts may take), each part keeping one copy
+//!    at least, its other parts where they are. A job with an end, or on trial, is never
+//!    squeezed. Each such set is a way of the running job, listed with its other ways; a squeeze
+//!    is made before the waiting jobs are placed, so that they may take the devices it frees, and
+//!    a candidate is listed only where a squeezed-for job is placed on every device it takes. For
+//!    a holder with copies on `c` devices of which the waiting jobs may use `w`, that is at most
+//!    `2^w − 1` sets, less the one taking all `c` where `w = c`; past [`EXHAUSTIVE`] none is
+//!    weighed. A squeeze is priced and scored as a move of a job with no end (3, below), with
+//!    no bar, no floor and no trial: nothing undoes it, since the squeezed job still runs and
+//!    gets a device back only when one is freed. Each running job takes one of its ways in a
+//!    candidate, so two holders may be squeezed in one.
 //! 2. **Remove** a candidate that breaks a constraint, with a typed reason: first any part's
 //!    eligibility over every part (no such device, the guard, the job's stamp, a pin, its
 //!    tolerance class, its edges' dtypes, a unit its member does not carry), which also keeps a
@@ -76,17 +92,18 @@
 //!    q that have waited w and v seconds, the first goes first exactly when `p × (60 + w) > q ×
 //!    (60 + v)` (J14): a job passes one of twice its priority that has just arrived once it has
 //!    waited 60 s. Aging only orders the jobs that wait when devices come free: nothing takes a
-//!    device from a running job for one that waits. Nor does a lower job's lead grow as both
+//!    device from a running job with an end for one that waits; one with no end may give up copies
+//!    (the squeeze, 1, above), weighed by the same score. Nor does a lower job's lead grow as both
 //!    wait: the higher's grows q / p times as fast. J14's bound is this: of the jobs waiting for
 //!    the same devices, the first in that order at the run of the loop that takes the end of the
-//!    job holding them, its done, its end or its failure, is placed in that run, so its wait is
-//!    at most that job's remaining run; the next then waits on the job placed. The order is
-//!    taken at that run, so a job that arrives before it may come first: no job waiting is
-//!    promised its place in advance. Where the holder was handed its items, the pool has an
-//!    estimate of that run, its items left over its rate, not a bound in seconds; where it was
-//!    not, it has none. A job waiting on devices a job with no end the pool knows holds, with no
-//!    other device it may go on (a pin, a stamp, the guard, memory), has no bound: it waits
-//!    until that job ends or fails, which may be never, since aging does not preempt.
+//!    job holding them, its done, its end or its failure, is placed in that run, so its wait is at
+//!    most that job's remaining run; the next then waits on the job placed. The order is taken at
+//!    that run, so a job that arrives before it may come first: no job waiting is promised its
+//!    place in advance. Where the holder was handed its items, the pool has an estimate of that
+//!    run, its items left over its rate, not a bound in seconds; where it was not, it has none. A
+//!    job waiting on devices a job with no end the pool knows holds, with no other device it may go
+//!    on (a pin, a stamp, the guard, memory), has no bound unless a squeeze places it: it waits
+//!    until that job ends or fails, which may be never, since aging does not stop a running job.
 //!
 //!    A running job a candidate moves is scored at its rate over what it has left: `items_left
 //!    / (stop + items_left / rate)`, its rate under the candidate. A move is a new arrangement,
@@ -107,7 +124,13 @@
 //!    So the move is charged once, the score stays a rate that sums with the other jobs', and
 //!    for the job alone the move wins only where the seconds it saves on its items left are
 //!    more than the seconds it stops. The record gives both figures, each with its band
-//!    ([`mag_by::Moved`]).
+//!    ([`mag_by::Moved`]). A job with no end saves no seconds: a move of it, a squeeze, is
+//!    scored at its rate under the candidate times `1 − stop / AGING_SECONDS`, its stop charged
+//!    as a share of the aging time, which only orders candidates; its record's `items_left` is
+//!    0, and it runs on no trial. The stop is the same for every move since J6, and two of its
+//!    departures from what a move loses are not charged: a step in flight is lost on each device
+//!    of a member, not once a member; and a result made and not yet sent, and each copy's unit
+//!    made again, are lost too.
 //!
 //!    Where the two figures' bands overlap, the prediction cannot say that the move pays, and
 //!    the move is tried: the move itself, on trial, one arrangement a job as ever. Its trial may
@@ -238,8 +261,10 @@ use mag_by::{
 /// alone, records why the rest were kept off before listing (`Record::kept_off`, written for a job
 /// only where it differs), finds a job's best alone exhaustively wherever those placements are
 /// within the bound, which changes its scores where it was greedy before, and weighs a running
-/// job's move onto a device that joins only for the groups and copies that may go there.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.10");
+/// job's move onto a device that joins only for the groups and copies that may go there; loop 11
+/// squeezes a running job with no end, taking its copies off the devices a waiting job with no
+/// other placement is placed on.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.11");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -1761,13 +1786,26 @@ impl Pool {
                 .map(|i| self.spreads(i, &freed))
                 .collect()
         });
+        // The waiting jobs that have no placement touching no running job, and the devices they
+        // may go on: a running job with no end may give up its copies there (loop 11).
+        let starved: Vec<usize> = if greedy {
+            Vec::new()
+        } else {
+            (touched.iter().copied())
+                .filter(|&i| self.starved(i, &lists))
+                .collect()
+        };
+        let wanted: BTreeSet<DeviceId> = (starved.iter())
+            .flat_map(|&i| self.may_use(i, &lists[i]))
+            .collect();
         let mut shifts: Vec<(usize, Vec<Vec<Place>>)> = if greedy {
             Vec::new()
         } else {
             (0..self.jobs.len())
                 .map(|i| {
                     let mut ways = joined.as_ref().map_or(Vec::new(), |d| self.shifts(i, d));
-                    for way in spreads.iter().flat_map(|s| s[i].iter()) {
+                    let squeezes = self.squeezes(i, &wanted);
+                    for way in spreads.iter().flat_map(|s| s[i].iter()).chain(&squeezes) {
                         if !ways.contains(way) {
                             ways.push(way.clone());
                         }
@@ -1791,6 +1829,10 @@ impl Pool {
         } else {
             self.every_candidate(&touched, &lists, &shifts, leave)
         };
+        // A squeeze is listed only where a starved job is placed on every device it takes.
+        let built: Vec<Built> = (built.into_iter())
+            .filter(|b| squeezes_used(b, &starved))
+            .collect();
         // What was kept off before listing: each job touched, and each running job a join weighs
         // moving onto the device that joined; written for a job only where it differs.
         let mut kept_now: BTreeMap<String, Vec<Removal>> = BTreeMap::new();
@@ -1841,7 +1883,7 @@ impl Pool {
                 moves.push(m.clone());
                 let (mut figures, band) = self.moved(i, &b.jobs, &rates_now);
                 // Where its bands overlap the move is tried, for a share of its remaining time.
-                if figures.overlaps() {
+                if figures.overlaps() && self.jobs[i].items_left().is_some() {
                     let measured = measured_now.get(&i).map_or(0.0, |&(rate, _)| rate);
                     figures.trial_seconds = Some(if measured > 0.0 {
                         TRIAL_SHARE * figures.items_left as f64 / measured
@@ -2128,6 +2170,81 @@ impl Pool {
             }
         }
         why
+    }
+
+    /// Whether waiting job `i` may go somewhere, a device for each of its groups, but has no
+    /// placement that touches no running job: every candidate of it alone, the running jobs where
+    /// they are, is removed or leaves it waiting.
+    fn starved(&self, i: usize, lists: &[Vec<Vec<usize>>]) -> bool {
+        placements(&lists[i]) > 0.0
+            && !(self.every_candidate(&[i], lists, &[], true).iter()).any(|b| {
+                !b.jobs[i].waiting() && b.no_copy.is_none() && self.removal(&b.jobs).is_none()
+            })
+    }
+
+    /// The devices waiting job `i` may use, in the pool's order: those its groups may go on
+    /// (`list`, from [`Pool::group_devices`]), and those a copy of one of its parts in copies may
+    /// take, as copies are placed, when the device holds nothing else.
+    fn may_use(&self, i: usize, list: &[Vec<usize>]) -> Vec<DeviceId> {
+        let j = &self.jobs[i];
+        (self.offers.iter().enumerate())
+            .filter(|(d, o)| {
+                list.iter().any(|g| g.contains(d))
+                    || (0..j.graph.parts.len()).any(|p| {
+                        copied(&j.graph, p)
+                            && self.eligibility(j, p, &o.device).is_none()
+                            && j.graph.parts[p].memory_bytes <= o.memory_bytes
+                    })
+            })
+            .map(|(_, o)| o.device.clone())
+            .collect()
+    }
+
+    /// The places running job `i` with no end may take by giving up copies on devices `wanted`
+    /// (loop 11): for each nonempty set of the devices in `wanted` that hold a copy of one of its
+    /// replicable parts, its copies there taken off, each part keeping one copy at least, its
+    /// other parts where they are. None for a job with an end or on trial, nor past
+    /// [`EXHAUSTIVE`] sets.
+    fn squeezes(&self, i: usize, wanted: &BTreeSet<DeviceId>) -> Vec<Vec<Place>> {
+        let j = &self.jobs[i];
+        if j.waiting() || j.items_left().is_some() || j.trial.is_some() {
+            return Vec::new();
+        }
+        let held: Vec<&DeviceId> = (self.offers.iter())
+            .map(|o| &o.device)
+            .filter(|d| wanted.contains(*d))
+            .filter(|d| {
+                (j.arrangement.places.iter())
+                    .any(|p| matches!(p, Place::Copies(on) if on.contains(*d)))
+            })
+            .collect();
+        let n = held.len();
+        if n == 0 || n >= usize::BITS as usize || (1usize << n) > EXHAUSTIVE {
+            return Vec::new();
+        }
+        let mut ways = Vec::new();
+        for set in 1..(1usize << n) {
+            let taken: Vec<&DeviceId> = (0..n)
+                .filter(|k| set & (1 << k) != 0)
+                .map(|k| held[k])
+                .collect();
+            let places: Vec<Place> = (j.arrangement.places.iter())
+                .map(|p| match p {
+                    Place::Copies(on) => {
+                        Place::Copies(on.iter().filter(|d| !taken.contains(d)).cloned().collect())
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            if places
+                .iter()
+                .any(|p| matches!(p, Place::Copies(on) if on.is_empty()))
+            {
+                continue;
+            }
+            ways.push(places);
+        }
+        ways
     }
 
     /// Whether running job `j`, its trial aside, would weigh a spread onto device `d`: it has an
@@ -2525,6 +2642,13 @@ impl Pool {
             }
             ways = next;
         }
+        // How each running job's way changes it, and whether that is a squeeze: a squeeze is
+        // made before the waiting jobs are placed, so that they may take the devices it frees;
+        // every other way after them, as before squeezes.
+        let hows: Vec<Vec<Move>> = (shifts.iter())
+            .map(|(i, options)| (options.iter()).map(|o| how(&self.jobs[*i], o)).collect())
+            .collect();
+        let squeezing = |s: usize, c: usize| matches!(hows[s][c], Move::Squeeze { .. });
         let mut out = Vec::new();
         for combo in &combos {
             // The devices each job's groups go on in this combination.
@@ -2537,69 +2661,93 @@ impl Pool {
                         .collect()
                 })
                 .collect();
-            let mut partial = vec![Built {
-                jobs: self.jobs.clone(),
-                moves: Vec::new(),
-                left_out: Vec::new(),
-                no_copy: None,
-                migrated: Vec::new(),
-            }];
-            for (k, &i) in touched.iter().enumerate() {
-                let later: Vec<DeviceId> = wants[k + 1..].iter().flatten().cloned().collect();
-                let mut next = Vec::new();
-                for mut built in partial {
-                    let Some(devices) = &combo[k] else {
-                        built.moves.push(Move::Wait);
-                        next.push(built);
-                        continue;
+            // The waiting jobs placed after each set of squeezes, built once a set.
+            let mut placed: Vec<(Vec<Option<usize>>, Vec<Built>)> = Vec::new();
+            for way in &ways {
+                let squeezes: Vec<Option<usize>> = (way.iter().enumerate())
+                    .map(|(s, c)| c.filter(|&c| squeezing(s, c)))
+                    .collect();
+                if !placed.iter().any(|(key, _)| key == &squeezes) {
+                    let mut start = Built {
+                        jobs: self.jobs.clone(),
+                        moves: Vec::new(),
+                        left_out: Vec::new(),
+                        no_copy: None,
+                        migrated: Vec::new(),
                     };
-                    built.moves.push(Move::Fit);
-                    // Copies on every device that holds the part, and, where another job holds
-                    // or wants a device, copies that leave it out: each alone, and all at once.
-                    let mut seen: Vec<Vec<Place>> = Vec::new();
-                    let contended = if leave {
-                        self.contended(&built, i, &later)
-                    } else {
-                        Vec::new()
-                    };
-                    for out in leave_outs(&contended) {
-                        let mut b = built.clone();
-                        self.place(&mut b, i, devices, &out);
-                        let places = &b.jobs[i].arrangement.places;
-                        let empties = !out.is_empty() && places.contains(&Place::Waiting);
-                        if empties || seen.contains(places) {
+                    for (s, c) in squeezes.iter().enumerate() {
+                        let Some(c) = c else { continue };
+                        let i = shifts[s].0;
+                        start.jobs[i].arrangement.places = shifts[s].1[*c].clone();
+                        start.migrated.push((i, hows[s][*c].clone()));
+                    }
+                    let partial = self.place_waiting(start, touched, combo, &wants, leave);
+                    placed.push((squeezes.clone(), partial));
+                }
+                let partial = &placed.iter().find(|(key, _)| key == &squeezes).unwrap().1;
+                for base in partial {
+                    let mut built = base.clone();
+                    for (s, choice) in way.iter().enumerate() {
+                        let Some(c) = choice else { continue };
+                        if squeezing(s, *c) {
                             continue;
                         }
-                        seen.push(places.clone());
-                        next.push(b);
+                        let i = shifts[s].0;
+                        built.jobs[i].arrangement.places = shifts[s].1[*c].clone();
+                        built.migrated.push((i, hows[s][*c].clone()));
                     }
-                }
-                partial = next;
-            }
-            for way in &ways {
-                for base in &partial {
-                    let mut built = base.clone();
-                    for ((i, options), choice) in shifts.iter().zip(way) {
-                        let Some(c) = choice else { continue };
-                        let places = options[*c].clone();
-                        // Only copies added is a spread; a group moved is a migration.
-                        let regrouped =
-                            built.jobs[*i].arrangement.places.iter().zip(&places).any(
-                                |(was, will)| was != will && !matches!(will, Place::Copies(_)),
-                            );
-                        built.jobs[*i].arrangement.places = places;
-                        let how = if regrouped {
-                            Move::Migrate
-                        } else {
-                            Move::Spread
-                        };
-                        built.migrated.push((*i, how));
-                    }
+                    // In the order of the running jobs, squeezed or moved.
+                    built.migrated.sort_by_key(|(i, _)| *i);
                     out.push(built);
                 }
             }
         }
         out
+    }
+
+    /// The waiting jobs `touched` placed from `start`, each as `combo` says: waiting, or its
+    /// groups on the devices it names, its copies on every device that holds the part and, where
+    /// another job holds or wants a device, copies that leave it out: each alone, and all at once.
+    fn place_waiting(
+        &self,
+        start: Built,
+        touched: &[usize],
+        combo: &[Option<Vec<usize>>],
+        wants: &[Vec<DeviceId>],
+        leave: bool,
+    ) -> Vec<Built> {
+        let mut partial = vec![start];
+        for (k, &i) in touched.iter().enumerate() {
+            let later: Vec<DeviceId> = wants[k + 1..].iter().flatten().cloned().collect();
+            let mut next = Vec::new();
+            for mut built in partial {
+                let Some(devices) = &combo[k] else {
+                    built.moves.push(Move::Wait);
+                    next.push(built);
+                    continue;
+                };
+                built.moves.push(Move::Fit);
+                let mut seen: Vec<Vec<Place>> = Vec::new();
+                let contended = if leave {
+                    self.contended(&built, i, &later)
+                } else {
+                    Vec::new()
+                };
+                for out in leave_outs(&contended) {
+                    let mut b = built.clone();
+                    self.place(&mut b, i, devices, &out);
+                    let places = &b.jobs[i].arrangement.places;
+                    let empties = !out.is_empty() && places.contains(&Place::Waiting);
+                    if empties || seen.contains(places) {
+                        continue;
+                    }
+                    seen.push(places.clone());
+                    next.push(b);
+                }
+            }
+            partial = next;
+        }
+        partial
     }
 
     /// At most how many ways job `i`'s copies have to leave devices out, as [`leave_outs`] gives
@@ -3060,8 +3208,15 @@ impl Pool {
             let name = j.graph.job.name.as_str();
             let (mut rate, b) = rates[name];
             if let Some(m) = moved.iter().find(|m| m.job == name) {
-                let left = m.items_left as f64;
-                rate = left / (m.stop_seconds + left / m.rate);
+                rate = if j.items_left().is_none() {
+                    // With no end there are no seconds saved: its rate under the candidate,
+                    // charged its stop as a share of the aging time. The charge only orders
+                    // candidates.
+                    m.rate * (1.0 - m.stop_seconds / AGING_SECONDS)
+                } else {
+                    let left = m.items_left as f64;
+                    left / (m.stop_seconds + left / m.rate)
+                };
             }
             if j.best_alone > 0.0 {
                 score += self.priority(j) * rate / j.best_alone;
@@ -3222,6 +3377,46 @@ fn kind_order(k: &DeviceKind) -> KindKey {
 }
 
 /// The devices a place uses.
+/// How moving running job `j` to `places` changes it: only copies taken off is a squeeze, with
+/// the copies it takes; only copies added, a spread; a group moved, a migration.
+fn how(j: &Live, places: &[Place]) -> Move {
+    let was = &j.arrangement.places;
+    let taken: Option<Vec<(String, DeviceId)>> = (was.iter().zip(places))
+        .enumerate()
+        .map(|(p, (was, will))| match (was, will) {
+            (Place::Copies(a), Place::Copies(b)) if b.iter().all(|d| a.contains(d)) => Some(
+                (a.iter().filter(|d| !b.contains(d)))
+                    .map(|d| (j.graph.parts[p].name.clone(), d.clone()))
+                    .collect::<Vec<_>>(),
+            ),
+            _ if was == will => Some(Vec::new()),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|v| v.into_iter().flatten().collect());
+    let regrouped = (was.iter().zip(places))
+        .any(|(was, will)| was != will && !matches!(will, Place::Copies(_)));
+    match taken {
+        Some(taken) => Move::Squeeze { taken },
+        None if regrouped => Move::Migrate,
+        None => Move::Spread,
+    }
+}
+
+/// Whether each device a squeeze in `built` takes has a part of one of the `starved` jobs placed
+/// on it: a squeeze that leaves the job it is for waiting, or takes a device that job does not
+/// use, is not listed.
+fn squeezes_used(built: &Built, starved: &[usize]) -> bool {
+    built.migrated.iter().all(|(_, m)| match m {
+        Move::Squeeze { taken } => taken.iter().all(|(_, d)| {
+            starved.iter().any(|&k| {
+                (built.jobs[k].arrangement.places.iter()).any(|p| devices_of(p).contains(&d))
+            })
+        }),
+        _ => true,
+    })
+}
+
 fn devices_of(place: &Place) -> Vec<&DeviceId> {
     match place {
         Place::Waiting => Vec::new(),

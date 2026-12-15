@@ -228,7 +228,8 @@ fn wants_everything(name: &str, priority: u32) -> mag_by::Graph {
 #[test]
 fn j14_of_two_jobs_that_each_want_every_device_the_higher_priority_runs_first() {
     let mut pool = three_cards();
-    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+    // The blocker has an end: J14's bound is for a holder with one (`j14_twin_*` for none).
+    pool.apply(submit_items(wants_everything("blocker", 1), 1000), 0.0)
         .unwrap();
     pool.submit(wants_everything("low", 1), Stamp::default(), 1.0)
         .unwrap();
@@ -264,7 +265,8 @@ fn j14_of_two_jobs_that_each_want_every_device_the_higher_priority_runs_first() 
 #[test]
 fn j14_a_waiting_job_s_priority_grows_until_it_passes_a_newer_higher_one() {
     let mut pool = three_cards();
-    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+    // The blocker has an end: J14's bound is for a holder with one (`j14_twin_*` for none).
+    pool.apply(submit_items(wants_everything("blocker", 1), 1000), 0.0)
         .unwrap();
     pool.submit(wants_everything("old", 1), Stamp::default(), 0.0)
         .unwrap();
@@ -287,7 +289,8 @@ fn j14_a_waiting_job_s_priority_grows_until_it_passes_a_newer_higher_one() {
 /// when `1 × (60 + free) > 2 × (60 + free − 300)`: while `free` is below 540 s.
 fn which_goes_first(free: f64) -> &'static str {
     let mut pool = three_cards();
-    pool.submit(wants_everything("blocker", 1), Stamp::default(), 0.0)
+    // The blocker has an end: J14's bound is for a holder with one (`j14_twin_*` for none).
+    pool.apply(submit_items(wants_everything("blocker", 1), 1000), 0.0)
         .unwrap();
     pool.submit(wants_everything("low", 1), Stamp::default(), 0.0)
         .unwrap();
@@ -319,11 +322,12 @@ fn j14_a_lower_job_goes_first_exactly_while_its_aged_priority_is_the_greater() {
 
 #[test]
 fn j14_aging_takes_no_device_from_a_running_job() {
-    // `high` runs on every device. However long `low` waits, aging only orders the jobs that
-    // wait: nothing preempts a running job, so `low`'s wait is bounded by `high`'s run, not by
-    // aging. Once `high` ends, `low` starts in the same run of the loop.
+    // `high`, a job with an end, runs on every device. However long `low` waits, aging only
+    // orders the jobs that wait: nothing preempts a running job with an end, so `low`'s wait is
+    // bounded by `high`'s run, not by aging. Once `high` ends, `low` starts in the same run of
+    // the loop. A holder with no end gives up copies instead (`j14_twin_*`).
     let mut pool = three_cards();
-    pool.submit(wants_everything("high", 2), Stamp::default(), 0.0)
+    pool.apply(submit_items(wants_everything("high", 2), 1000), 0.0)
         .unwrap();
     pool.submit(wants_everything("low", 1), Stamp::default(), 1.0)
         .unwrap();
