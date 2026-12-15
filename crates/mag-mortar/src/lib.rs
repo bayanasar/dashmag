@@ -2610,7 +2610,9 @@ impl Pool {
     /// parts with one runner, which steps one part at a time, and each copy of a part whose copies
     /// share the items ([`Graph::shares`]) with a runner of its own; a move replaces them all, so
     /// each loses its step in flight: half a step of the costliest part a member's runner runs,
-    /// and half a step of each such copy on its device.
+    /// and half a step of each such copy on its device. Copies on one device step in turn, so at
+    /// most one is running and the rest have at most begun: half a step each is an upper estimate
+    /// of what runs again, careful for a price that restrains.
     fn in_flight_by(&self, j: &Live, cost: &CostBy<'_>) -> f64 {
         let mut costliest: BTreeMap<&str, f64> = BTreeMap::new();
         let mut copies = 0.0;
