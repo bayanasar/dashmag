@@ -91,8 +91,10 @@ to the job's rate there.
 A running job with no end the pool knows gives up copies for a waiting job that has nowhere else to
 go: every placement of it alone removed or leaving it waiting (`Move::Squeeze`, ledger version 4,
 with the copies taken). The loop takes the sets of devices from such a waiting job's own
-placements: the devices each of its placements alone uses, and each device a copy of its parts may
-take, alone, since one copy places a part in copies. For each holder not on trial and each set, its
+placements: of each of its placements alone, the devices where what it puts there does not fit
+beside what is held there now; a part in copies it leaves waiting given one device a copy of it may
+take, every choice of one device a part, and past 500 choices each device alone. For each holder
+not on trial and each set, its
 copies on the devices of the set that hold no part's last copy are taken off, each part keeping one
 at least; a squeeze is listed only where a waiting job is placed on every device it takes. So a job
 that needs two of a holder's devices at once is served as one that needs one, a part in copies is

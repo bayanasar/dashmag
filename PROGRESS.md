@@ -1111,18 +1111,23 @@ On `main`, and re-runnable by anyone who checks it out.
   below.
 - A squeeze's sets of devices are the starved job's own placements (2026-12-15, `mag-mortar` loop
   12; the designer's answers on the issue on squeezes, (p1) and "(a), and build loop 12"). For each
-  starved job, the sets are the devices each of its candidates alone places it on, and each device
-  a copy of its parts may take, alone: its candidates alone place a copy only where memory is free,
-  so they never name a holder's device for its copies, and the rule as first ruled listed no
-  squeeze for such a job (8 tests moved on a patch; with copies' devices alone, none). Of each set,
-  a holder gives up the devices holding its copies of a sharing part and no such part's last; each
-  such set of devices once is a way. `2^w − 1` and the fallback past 500 go: a holder has at most
-  one way a placement, and where the starved job's placements pass the bound the run is greedy
-  and nothing is squeezed, as before. So a job that needs two of a holder's devices at once is
-  served as one that needs one; one set serves one job, so two starved jobs that want different
-  devices of one holder are served one a run; and a part in copies is given one device, whatever
-  its priority: one copy places it, a squeeze takes for nothing more, and more devices come to it
-  only as a spread onto a device freed.
+  starved job and each of its candidates alone, a set: the devices it places the job on where what
+  it puts there does not fit beside what is held there now (a squeeze changes only memory); and, for
+  each part in copies the candidate leaves waiting, one device a copy of it may take, every choice
+  of one device a part, past 500 choices each device alone. Its candidates alone place a copy only
+  where memory is free, so they never name a holder's device for its copies, and the rule as first
+  ruled listed no squeeze for such a job (8 tests moved on a patch; with copies' devices, none). The
+  two refinements, devices that need freeing and a device for each part in copies, were found by the
+  reviewing model on the step: without them a job whose part fits beside the holder's copy, or with
+  two parts in copies pinned apart, got no squeeze. Of each set, a holder gives up the devices
+  holding its copies of a sharing part and no such part's last; each such set of devices once is a
+  way. Loop 11's count of `2^w − 1` sets and its fallback go: a holder has at most one way a set,
+  and where the starved job's placements pass the bound the run is greedy and nothing is squeezed,
+  as before. So a job that needs two of a holder's devices at once is served as one that needs one,
+  where it does not fit, and a job whose parts in copies pass the bound in choices still waits; one
+  set serves one job, so two starved jobs that want different devices of one holder are served one a
+  run; and a part in copies is given one device, whatever its priority: one copy places it, a
+  squeeze takes for nothing more, and more devices come to it only as a spread onto a device freed.
   Breaking: the loop's number is 12, and the kept ledger is written again for it (`written_by`
   alone changes). Under loop 11 a starved job in copies could be given several of a holder's
   devices at once, where the score preferred it; under loop 12 it gets one. Worked on a pool of
@@ -1135,17 +1140,24 @@ On `main`, and re-runnable by anyone who checks it out.
   up only `m1`, listed once, not as each of the six) and 5 to 3 (the two cards alone, no
   placement of the job pinned to both). The tests of the count are renamed for what they now
   hold; the nine-card test's 9 sets are each card a copy may take.
-  Tests: `tests/squeezes.rs`, 24: the 19 before, five renamed and their comments rewritten; and
+  Tests: `tests/squeezes.rs`, 28: the 19 before, five renamed and their comments rewritten; and
   a job that needs two of nine cards placed on two, the 8 pairs with its pinned card listed
   (loop 11 had each card alone, and it waited); two starved jobs behind one holder, pinned to
   different cards, served one a run, at 200 s and 201 s; a job in copies given one card of four at
   priorities 4 and 100, its score worked by hand, and nothing more over the runs after (under
   loop 11 those three fail); a starved job served in the run where another, behind a device
-  holding a last copy, cannot be; and a set with such a device still freeing its others.
-  Of 11 mutants planted by hand, 10 were caught, two by the last two tests, written for them (a
-  run taking the first starved job's sets only, and a set keeping a last copy's device, which
-  drops the whole set). One is equivalent, as in loop 11: a part left no copy (the run drops a
-  candidate that would stop a moved job).
+  holding a last copy, cannot be; a set with such a device still freeing its others; the two
+  cases the reviewing model found, a device where the job fits beside the holder not taken and two
+  parts in copies pinned apart given a device each; and four parts in copies on nine cards, past
+  the bound, each card alone and the job waiting; and two holders squeezed in one candidate, the
+  one whose set holds its part's last copy giving up the rest.
+  Of 14 mutants planted by hand, 12 were caught, five by tests written for them (a run taking the
+  first starved job's sets only; a set keeping a last copy's device, which drops the whole set,
+  once by the test of one holder and, after devices that need no freeing left the sets, by the
+  test of two; every device of a placement taken; and never each device alone past the bound).
+  Two are equivalent: a part left no copy, as in loop 11 (the run drops a candidate that would
+  stop a moved job); and a candidate alone that leaves a group waiting used for sets, which only
+  adds sets that place no starved job, dropped before the record (`squeezes_used`).
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2348,7 +2360,9 @@ On `main`, and re-runnable by anyone who checks it out.
   fails, which may be never. Since loop 11 that holds only where the holder cannot give the device
   up: a part placed on it alone, or a part's last copy there; where it holds copies it can spare, a
   squeeze places the waiting job once its aged priority pays the charge (Sealed, loops 11 and 12).
-  Where the waiting job's placements pass the bound, the run is greedy and nothing is squeezed.
+  Where the waiting job's placements pass the bound, the run is greedy and nothing is squeezed; and
+  a waiting job with several parts in copies whose choices of one device a part pass the bound
+  has each device alone, which places at most one of them (Sealed, loop 12).
   Aging does not preempt; preempting a running job, priced as a move at a step boundary with its
   record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
   the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
