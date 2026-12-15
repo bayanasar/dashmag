@@ -1042,8 +1042,10 @@ On `main`, and re-runnable by anyone who checks it out.
   `Runners::update`). Each loses its step in flight, so a move is charged half a step of the
   costliest part a member's runner runs, as before, and now half a step of each such copy on its
   device, where it was half a step once a member; a part in copies that do not share runs on its
-  first copy alone and is charged there. The two other losses stay uncharged and recorded (Not
-  sealed, the charge of a squeeze).
+  first copy alone and is charged there. Copies on one device step in turn, so at most one is
+  running and the rest have at most begun: half a step each is an upper estimate of what runs
+  again, careful for a price that restrains (the reviewer's note on the PR). The two other losses
+  stay uncharged and recorded (Not sealed, the charge of a squeeze).
   Breaking: `Moved::in_flight_seconds` grows for a job with two or more copies on one member, or
   copies beside its other parts. In `spreads.rs`, the test of one way a device: `wide`'s nine
   copies on one device lose 0.045 s, not 0.005, and the winner changes from `wide` onto both freed
@@ -1105,7 +1107,45 @@ On `main`, and re-runnable by anyone who checks it out.
   its trials set only for a job with an end); and a part left no copy (the run drops a candidate
   that would stop a moved job). Two cannot act: a part whose copies do not share squeezed, or
   spread for a job with no end, since no pool holds one (loop 9 places none so, and an earlier
-  loop's ledger is followed, its jobs placed again).
+  loop's ledger is followed, its jobs placed again). The count of sets is replaced in loop 12,
+  below.
+- A squeeze's sets of devices are the starved job's own placements (2026-12-15, `mag-mortar` loop
+  12; the designer's answers on the issue on squeezes, (p1) and "(a), and build loop 12"). For each
+  starved job, the sets are the devices each of its candidates alone places it on, and each device
+  a copy of its parts may take, alone: its candidates alone place a copy only where memory is free,
+  so they never name a holder's device for its copies, and the rule as first ruled listed no
+  squeeze for such a job (8 tests moved on a patch; with copies' devices alone, none). Of each set,
+  a holder gives up the devices holding its copies of a sharing part and no such part's last; each
+  such set of devices once is a way. `2^w − 1` and the fallback past 500 go: a holder has at most
+  one way a placement, and where the starved job's placements pass the bound the run is greedy
+  and nothing is squeezed, as before. So a job that needs two of a holder's devices at once is
+  served as one that needs one; one set serves one job, so two starved jobs that want different
+  devices of one holder are served one a run; and a part in copies is given one device, whatever
+  its priority: one copy places it, a squeeze takes for nothing more, and more devices come to it
+  only as a spread onto a device freed.
+  Breaking: the loop's number is 12, and the kept ledger is written again for it (`written_by`
+  alone changes). Under loop 11 a starved job in copies could be given several of a holder's
+  devices at once, where the score preferred it; under loop 12 it gets one. Worked on a pool of
+  four cards of 16 GiB, a holder of priority 1 with a copy of 8 GiB on each, and a job of priority
+  4 needing a whole card for each copy: loop 11 listed 14 squeezes and chose three cards (3.24992;
+  one card 1.74975, two 2.49983), loop 12 lists 4 and gives it one (1.74975, that is 0.75 × (1 −
+  0.02 / 60) + 4 × 0.25). In the tests nothing chosen changes: of `mag-mortar`'s 3925 records, 2
+  list fewer candidates, none more, and none chooses otherwise. The two are in the tests of a job
+  that needs two cards: 23 to 21 (the sets of `m1` with each ROCm card, where the holder may give
+  up only `m1`, listed once, not as each of the six) and 5 to 3 (the two cards alone, no
+  placement of the job pinned to both). The tests of the count are renamed for what they now
+  hold; the nine-card test's 9 sets are each card a copy may take.
+  Tests: `tests/squeezes.rs`, 24: the 19 before, five renamed and their comments rewritten; and
+  a job that needs two of nine cards placed on two, the 8 pairs with its pinned card listed
+  (loop 11 had each card alone, and it waited); two starved jobs behind one holder, pinned to
+  different cards, served one a run, at 200 s and 201 s; a job in copies given one card of four at
+  priorities 4 and 100, its score worked by hand, and nothing more over the runs after (under
+  loop 11 those three fail); a starved job served in the run where another, behind a device
+  holding a last copy, cannot be; and a set with such a device still freeing its others.
+  Of 11 mutants planted by hand, 10 were caught, two by the last two tests, written for them (a
+  run taking the first starved job's sets only, and a set keeping a last copy's device, which
+  drops the whole set). One is equivalent, as in loop 11: a part left no copy (the run drops a
+  candidate that would stop a moved job).
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is
@@ -2306,11 +2346,9 @@ On `main`, and re-runnable by anyone who checks it out.
   Unbounded: a job waiting on devices held by a job with no end the pool knows, with no other device
   it may go on (a pin, a stamp, the guard, memory), has no bound: it waits until that job ends or
   fails, which may be never. Since loop 11 that holds only where the holder cannot give the device
-  up: a part placed on it alone, a part's last copy there, or the holder on trial; where it holds
-  copies it can spare, a squeeze places the waiting job once its aged priority pays the charge
-  (Sealed, loop 11). From 9 devices the waiting jobs may use that hold the holder's copies and no
-  part's last, its sets are counted past the bound (2^9 − 1 = 511) and each device is a set
-  alone: a waiting job that needs two of them at once still has no bound.
+  up: a part placed on it alone, or a part's last copy there; where it holds copies it can spare, a
+  squeeze places the waiting job once its aged priority pays the charge (Sealed, loops 11 and 12).
+  Where the waiting job's placements pass the bound, the run is greedy and nothing is squeezed.
   Aging does not preempt; preempting a running job, priced as a move at a step boundary with its
   record in ledger version 4, is planned with M-6 — `mag-mortar`'s `tests/journeys.rs`, `j14_*`:
   the threshold either side, a waiter starting in the run on the holder's end a million seconds in,
@@ -2370,6 +2408,9 @@ On `main`, and re-runnable by anyone who checks it out.
   M-1's wait, where `infer` waited ten seconds beside `atomic` with the workstation free, goes: for
   a job handed its items the workstation alone is chosen (loop 6), and for one with no end copies on
   both are placed at once at 1.151.
+- Running jobs are not rebalanced by priority (loop 12, the designer's answer on the issue on
+  squeezes): a job placed by a squeeze keeps the one device it was given, whatever its priority,
+  until a device is freed that it may spread onto; a holder of lower priority keeps the rest.
 - A job with no end the pool knows leaves no device out (loop 6's ways for copies are listed only
   for a job with an end): when it arrived nothing could bring a device back to it, and since loop
   11 a spread can, onto a device no job holds and no waiting job may use. Listing such ways for it
@@ -2377,7 +2418,8 @@ On `main`, and re-runnable by anyone who checks it out.
 - A squeeze's and a spread's charge is `weigh`'s as it is (loop 11; the designer's planning on the
   issue on squeezes), with two departures from what a move of copies loses: a step in flight was
   charged once a member, where each copy's device loses one (charged on each since 2026-12-15,
-  the issue on the step in flight charged once a member, below); and a result made and not yet
+  the issue on the step in flight charged once a member, under Sealed above); and a result made and
+  not yet
   sent, and each copy's unit made again where it is started, are lost and not charged.
   Making a unit again, its weights already in the store (2026-12-15, `mag-mar`'s
   `examples/unit_time.rs`, the median of 20, on the CPU and on an idle RTX 5070 Ti): the list-of-
