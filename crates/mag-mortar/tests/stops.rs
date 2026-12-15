@@ -388,3 +388,82 @@ fn a_job_stopped_waits_with_its_wait_counted_from_0() {
     assert_eq!(h.arrangement.places, [Place::Waiting]);
     assert_eq!(h.waited_seconds, 0.0);
 }
+
+#[test]
+fn a_move_removed_as_too_dear_to_try_does_not_keep_a_stop_from_a_starved_job() {
+    // `h`, with no end, on b's card; `f`, with an end, on c's. `w` fits on neither beside them.
+    // When a card of 20 GiB joins, moving `f` there would free c's for `w`; but the prediction
+    // cannot say the move pays, and with 10 items left a trial's share of them is less than twice
+    // the step the move loses, so the candidate is removed as too dear. `w` has then no
+    // placement but by a stop, and has waited long enough to clear the bar against `h`.
+    let mut pool = Pool::new(
+        vec![member("b", Owner), member("c", Owner), member("d", Owner)],
+        vec![
+            offer(
+                device("b", 0),
+                Backend::Cuda,
+                32,
+                &[("r", 0.01), ("u", 0.01)],
+            ),
+            offer(
+                device("c", 0),
+                Backend::Cuda,
+                32,
+                &[("r", 0.01), ("u", 0.01)],
+            ),
+        ],
+    );
+    pool.submit(
+        only_one_card_holds("h", 1, Mark::Atomic),
+        Stamp::default(),
+        0.0,
+    )
+    .unwrap();
+    let f = job(
+        "f",
+        1,
+        vec![input("items", Outside)],
+        vec![part("p", "u", Mark::Atomic, 18)],
+        vec![edge("items", Some("p"))],
+    );
+    pool.apply(submit_items(f, 10), 0.0).unwrap();
+    assert!(runs(&pool, "h") && runs(&pool, "f"));
+    pool.submit(
+        only_one_card_holds("w", 1, Mark::Atomic),
+        Stamp::default(),
+        1.0,
+    )
+    .unwrap();
+    assert!(!runs(&pool, "w"));
+    let r = pool
+        .join(
+            Some(member("d", Owner)),
+            offer(
+                device("d", 0),
+                Backend::Cuda,
+                20,
+                &[("r", 0.01), ("u", 0.01)],
+            ),
+            70.0,
+        )
+        .unwrap()
+        .clone();
+    // The one candidate that places `w` with no stop moves `f` to d's card, and is too dear.
+    let placing: Vec<&mag_by::Candidate> = (r.candidates.iter())
+        .filter(|c| {
+            !c.moves.contains(&Move::Stop)
+                && c.arrangements[0].places == [Place::On(device("c", 0))]
+                && c.removed
+                    != Some(mag_by::Removal::Memory {
+                        device: device("c", 0),
+                    })
+        })
+        .collect();
+    assert_eq!(placing.len(), 1, "{r:#?}");
+    assert_eq!(
+        placing[0].removed,
+        Some(mag_by::Removal::Trial { job: "f".into() })
+    );
+    assert_eq!(stopped(&r, r.chosen.unwrap()), ["h"], "{r:#?}");
+    assert!(runs(&pool, "w") && runs(&pool, "f") && !runs(&pool, "h"));
+}

@@ -1893,26 +1893,9 @@ impl Pool {
         let built: Vec<Built> = (built.into_iter())
             .filter(|b| squeezes_used(b, &starved))
             .collect();
-        // A stop is listed only for a starved job no candidate without a stop places, kept and
-        // not removed (loop 13): a squeeze, or a placement beside what runs, comes first.
-        let stops = |b: &Built| b.migrated.iter().any(|(_, m)| *m == Move::Stop);
-        let unserved: Vec<usize> = if built.iter().any(stops) {
-            (starved.iter().copied())
-                .filter(|&k| {
-                    !built.iter().any(|b| {
-                        !stops(b)
-                            && !b.jobs[k].waiting()
-                            && b.no_copy.is_none()
-                            && self.removal(&b.jobs).is_none()
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let built: Vec<Built> = (built.into_iter())
-            .filter(|b| self.stops_used(b, &unserved))
-            .collect();
+        // The candidates with a stop are weighed after the rest (loop 13).
+        let (with_stop, built): (Vec<Built>, Vec<Built>) =
+            (built.into_iter()).partition(|b| b.migrated.iter().any(|(_, m)| *m == Move::Stop));
         // What was kept off before listing: each job touched, and each running job a join weighs
         // moving onto the device that joined; written for a job only where it differs.
         let mut kept_now: BTreeMap<String, Vec<Removal>> = BTreeMap::new();
@@ -1945,11 +1928,9 @@ impl Pool {
             .iter()
             .map(|&(i, _)| (i, self.rate_before(i)))
             .collect();
-        let mut candidates = Vec::new();
-        let mut migrated: Vec<Vec<usize>> = Vec::new();
-        let mut predicted: Vec<Vec<(f64, f64)>> = Vec::new();
-        let mut best: Option<(usize, f64)> = None;
-        for b in built {
+        // A candidate as the record lists it, the jobs it moves and their rates as predicted; or
+        // none, where it would stop a job and that is no stop.
+        let weigh = |b: Built| -> Option<Listed> {
             let mut arrangements: Vec<Arrangement> = touched
                 .iter()
                 .map(|&i| b.jobs[i].arrangement.clone())
@@ -1984,7 +1965,7 @@ impl Pool {
             if (moved.iter().zip(&b.migrated))
                 .any(|(m, (_, how))| m.rate <= 0.0 && *how != Move::Stop)
             {
-                continue;
+                return None;
             }
             // Where the prediction cannot say that a move pays and a trial is too dear, the job
             // stays.
@@ -2004,14 +1985,7 @@ impl Pool {
                     (Some(s), Some(band))
                 }
             };
-            if let Some(s) = score
-                && best.is_none_or(|(_, top)| s > top)
-            {
-                best = Some((candidates.len(), s));
-            }
-            migrated.push(b.migrated.iter().map(|&(i, _)| i).collect());
-            predicted.push(rates);
-            candidates.push(Candidate {
+            let candidate = Candidate {
                 arrangements,
                 moves,
                 removed,
@@ -2019,7 +1993,52 @@ impl Pool {
                 score,
                 band,
                 moved,
-            });
+            };
+            Some((
+                candidate,
+                b.migrated.iter().map(|&(i, _)| i).collect(),
+                rates,
+            ))
+        };
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut migrated: Vec<Vec<usize>> = Vec::new();
+        let mut predicted: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut best: Option<(usize, f64)> = None;
+        let mut take = |weighed: Option<Listed>, candidates: &mut Vec<Candidate>| {
+            let Some((candidate, moves, rates)) = weighed else {
+                return;
+            };
+            if let Some(s) = candidate.score
+                && best.is_none_or(|(_, top)| s > top)
+            {
+                best = Some((candidates.len(), s));
+            }
+            migrated.push(moves);
+            predicted.push(rates);
+            candidates.push(candidate);
+        };
+        for b in built {
+            take(weigh(b), &mut candidates);
+        }
+        // A stop is listed only for a starved job no candidate without a stop places, listed and
+        // not removed: a squeeze, or a placement beside what runs, comes first.
+        if !with_stop.is_empty() {
+            let unserved: Vec<usize> = (starved.iter().copied())
+                .filter(|&k| {
+                    let at = touched.iter().position(|&t| t == k);
+                    !candidates.iter().any(|c| {
+                        c.removed.is_none()
+                            && at.is_some_and(|at| {
+                                !c.arrangements[at].places.contains(&Place::Waiting)
+                            })
+                    })
+                })
+                .collect();
+            for b in with_stop {
+                if self.stops_used(&b, &unserved) {
+                    take(weigh(b), &mut candidates);
+                }
+            }
         }
         // Leaving things as they are scores what the waiting jobs already have: nothing.
         let (current, _) = self.score(&self.jobs);
@@ -2442,7 +2461,7 @@ impl Pool {
     }
 
     /// Whether each job `built` stops has one of `starved`, whose aged priority is at least
-    /// [`STOP_BAR`] times its own, placed on a device it held.
+    /// [`STOP_BAR`] times its own, placed whole with a part on a device it held.
     fn stops_used(&self, built: &Built, starved: &[usize]) -> bool {
         built.migrated.iter().all(|(i, m)| {
             *m != Move::Stop || {
@@ -2451,6 +2470,7 @@ impl Pool {
                     h.arrangement.places.iter().flat_map(devices_of).collect();
                 starved.iter().any(|&k| {
                     self.priority(&self.jobs[k]) >= STOP_BAR * self.priority(h)
+                        && !built.jobs[k].waiting()
                         && (built.jobs[k].arrangement.places.iter())
                             .flat_map(devices_of)
                             .any(|d| held.contains(&d))
@@ -3716,6 +3736,10 @@ fn how(j: &Live, places: &[Place]) -> Move {
         None => Move::Spread,
     }
 }
+
+/// A candidate as the record lists it, with the jobs it moves and their rates and bands as
+/// predicted.
+type Listed = (Candidate, Vec<usize>, Vec<(f64, f64)>);
 
 /// When the floor of a job placed by `chosen`, a candidate with a stop chosen at `at`, ends: `at`
 /// plus the longer of [`AGING_SECONDS`] and [`STOP_FLOOR_TIMES`] the summed `stop_seconds` of the
