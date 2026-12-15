@@ -1,7 +1,8 @@
 //! Loop 11: a running job with no end gives up copies of a replicable part on the devices a
-//! waiting job needs, where that job has no placement that touches no running job. Each test
-//! names the rule it checks; the J14 twins are `journeys.rs`' J14 tests with a holder that has no
-//! end.
+//! waiting job needs, where that job has no placement that touches no running job; loop 12: the
+//! sets of devices it gives up are those the waiting job's placements use, a part in copies given
+//! one device. Each test names the rule it checks; the J14 twins are `journeys.rs`' J14 tests with
+//! a holder that has no end.
 
 mod common;
 
@@ -317,12 +318,11 @@ fn cards(n: u32, gib: u64) -> Pool {
 }
 
 #[test]
-fn a_device_holding_a_part_s_last_copy_is_not_counted_toward_the_bound() {
+fn a_device_holding_a_part_s_last_copy_is_never_taken() {
     // `holder` has `a` on all 9 cards, and `b1` to `b8` each with its one copy pinned to cards 1
     // to 8. `big` fits a card only once 32 GiB are free there, which only taking `a` off card 9
-    // gives. Cards 1 to 8 hold a part's last copy, so one set is counted: card 9. (Counted over
-    // every card that holds a copy, the 2^9 sets would pass `EXHAUSTIVE`, each card alone, and
-    // card 9 still the one listed: the test with a job that needs two cards tells the two apart.)
+    // gives. Its placements are each card alone; cards 1 to 8 hold a part's last copy, so only
+    // card 9 is a set the holder may give up, and the one squeeze listed.
     let mut pool = cards(9, 32);
     let mut parts = vec![part("a", "r", Mark::Replicable, 10)];
     let mut edges = vec![edge("items", Some("a"))];
@@ -601,11 +601,9 @@ fn a_job_with_no_end_does_not_spread_onto_a_device_another_job_still_holds() {
 }
 
 #[test]
-fn a_holder_s_devices_no_waiting_job_may_use_are_not_counted_toward_the_bound() {
+fn a_holder_s_devices_no_waiting_job_is_placed_on_are_not_taken() {
     // `h`, with no end, has a copy of 8 GiB on each of nine cards of 16 GiB. `w`, 16 GiB pinned
-    // to `m9`, may use only `m9`: one device counted, 1 set, listed. (Counting all nine would be
-    // past the bound, each card alone, and `m9` still the one listed: the test with a job that
-    // needs two cards tells the two apart.)
+    // to `m9`, is placed only on `m9`: 1 set, listed.
     let mut pool = cards(9, 16);
     let h = job(
         "h",
@@ -638,14 +636,13 @@ fn a_holder_s_devices_no_waiting_job_may_use_are_not_counted_toward_the_bound() 
 }
 
 #[test]
-fn past_the_bound_each_device_a_waiting_job_may_use_is_a_set_alone() {
+fn a_waiting_job_in_copies_has_a_set_for_each_device_its_copies_may_take() {
     // Nine cards of 16 GiB: three CUDA, two each of ROCm, Flex and MLX. `h`, with no end, has
     // four replicable parts of 4 GiB, each pinned to a backend, so a copy of one on each card.
-    // `w`, with no end, needs a whole card for a copy and may use all nine. The sets are counted
-    // as 2^9 − 1 = 511 (the loop compares 2^9 with the bound), past it, so each card is a set
-    // alone (the designer's ruling on the PR): 9 squeezes listed, each keeping each part a copy,
-    // and `w` placed by one. Before, none was listed, though 188
-    // of the 511 sets kept each part a copy, and `w` waited until a card was freed.
+    // `w`, with no end, needs a whole card for a copy and may use all nine. Its sets are each card
+    // alone (loop 12): 9 squeezes listed, each keeping each part a copy, and `w` placed by one.
+    // In loop 11 its sets were counted as 2^9 − 1 = 511, past the bound, so each card alone too;
+    // in loop 10 none was listed, though 188 of the 511 kept each part a copy.
     let names: Vec<(String, Backend)> = [
         (Backend::Cuda, 3),
         (Backend::Rocm, 2),
@@ -811,13 +808,14 @@ fn takings(r: &Record) -> Vec<Vec<DeviceId>> {
 }
 
 #[test]
-fn a_device_holding_a_part_s_last_copy_does_not_push_the_count_past_the_bound() {
+fn a_job_that_needs_two_cards_is_not_given_one_holding_a_part_s_last_copy() {
     // Nine cards of 16 GiB, `m1` to `m3` CUDA, `m4` to `m9` ROCm. `h`, with no end: `a`, 8 GiB,
     // pinned to CUDA, a copy on each of `m1` to `m3`; and six parts of 8 GiB, each pinned to one
-    // ROCm card, its only copy there. `w` needs two cards at once, `p` on `m1`, `q` on any. The
-    // devices counted are `m1` to `m3`, 7 sets, and the pairs with `m1` are listed, `w` on them.
-    // Counting the six last copies would be 2^9 − 1 sets, past the bound: each card alone, and
-    // `w`, which needs two, would get none.
+    // ROCm card, its only copy there. `w` needs two cards at once, `p` on `m1`, `q` on any: its
+    // placements are `m1` with each other card, 8 sets. Of `m1` with a ROCm card, `h` may give up
+    // only `m1`, which frees too little (listed, removed for memory); the pairs with `m2` and
+    // `m3` place `w`. In loop 11 the six last copies were left out of the count, and counting
+    // them would have passed the bound, each card alone, and `w` would have got none.
     let mut pool = Pool::new(
         (1..=9).map(|k| member(&format!("m{k}"), Owner)).collect(),
         (1..=9)
@@ -868,10 +866,10 @@ fn a_device_holding_a_part_s_last_copy_does_not_push_the_count_past_the_bound() 
 }
 
 #[test]
-fn only_the_devices_a_waiting_job_may_use_are_counted_and_two_may_be_taken_at_once() {
+fn a_job_pinned_to_two_cards_takes_both_at_once() {
     // `h`, with no end, has a copy of 8 GiB on each of nine cards of 16 GiB. `w` needs `m1` and
-    // `m2` at once: two devices counted, 3 sets, and the pair listed, `w` on it. Counting all
-    // nine would be past the bound: each card alone, and `w` would get none.
+    // `m2` at once: one placement, 1 set, the pair, and `w` on it. Loop 11 counted the two
+    // devices `w` may use, 3 sets, and listed the two alone, removed for memory.
     let mut pool = cards(9, 16);
     let h = job(
         "h",
@@ -889,5 +887,260 @@ fn only_the_devices_a_waiting_job_may_use_are_counted_and_two_may_be_taken_at_on
         takings(&r),
         [vec![device("m1", 0), device("m2", 0)]],
         "{r:#?}"
+    );
+}
+
+#[test]
+fn a_job_that_needs_two_of_nine_cards_is_placed_on_two() {
+    // `h`, with no end, has a copy of 8 GiB on each of nine cards of 16 GiB. `w` needs `m1` and
+    // any other card at once: 8 placements, each a pair with `m1`, 8 sets, each placing `w`. In
+    // loop 11 the nine cards `w` may use passed the bound, each was a set alone, and `w` waited.
+    let mut pool = cards(9, 16);
+    let h = job(
+        "h",
+        1,
+        vec![input("items", Outside)],
+        vec![part("r", "r", Mark::Replicable, 8)],
+        vec![edge("items", Some("r"))],
+    );
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    let r = pool
+        .apply(submit_items(needs_two(None), 1000), 1.0)
+        .unwrap()
+        .clone();
+    let pairs: Vec<Vec<DeviceId>> = (2..=9)
+        .map(|k| vec![device("m1", 0), device(&format!("m{k}"), 0)])
+        .collect();
+    assert_eq!(takings(&r), pairs, "{r:#?}");
+    assert!(r.chosen.is_some_and(|c| squeezes(&r).contains(&c)));
+    let w = pool.arrangement("w").unwrap().places.clone();
+    assert_eq!(w[0], Place::On(device("m1", 0)));
+    assert!(matches!(&w[1], Place::On(d) if d.member != "m1"), "{w:?}");
+}
+
+/// `h`, with no end and priority 10, with a copy of 8 GiB on each of three cards of 16 GiB; and
+/// `w1` and `w2`, of priority 1, each needing a whole card, pinned to `m1` and to `m2`, arriving
+/// at 1 s and 2 s.
+fn two_starved_behind_one_holder() -> Pool {
+    let mut pool = cards(3, 16);
+    let h = job(
+        "h",
+        10,
+        vec![input("items", Outside)],
+        vec![part("r", "r", Mark::Replicable, 8)],
+        vec![edge("items", Some("r"))],
+    );
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    for (k, (name, m)) in [("w1", "m1"), ("w2", "m2")].into_iter().enumerate() {
+        let w = job(
+            name,
+            1,
+            vec![input("items", Outside)],
+            vec![pinned(
+                part("p", "u", Mark::Atomic, 16),
+                Pin::Member(m.into()),
+            )],
+            vec![edge("items", Some("p"))],
+        );
+        pool.submit(w, Stamp::default(), 1.0 + k as f64).unwrap();
+    }
+    pool
+}
+
+#[test]
+fn two_starved_jobs_that_want_different_devices_of_one_holder_are_served_one_a_run() {
+    // Taking a card costs `h` a third of its rate, 10 / 3 of score, so neither waiting job pays
+    // it before its aged priority passes 10 / 3: after about 140 s. At 200 s both pay, and both
+    // are starved, but each set of `h`'s is one job's placement, so one candidate serves one of
+    // them: `w1` first, aged a second more. The next run serves `w2`.
+    let mut pool = two_starved_behind_one_holder();
+    for t in [3.0, 100.0] {
+        let r = pool.apply(Change::Tick, t).unwrap().clone();
+        assert_eq!(r.chosen.map(|c| r.candidates[c].moves.clone()), None);
+    }
+    let r = pool.apply(Change::Tick, 200.0).unwrap().clone();
+    for c in squeezes(&r) {
+        let n = (r.candidates[c].moves.iter())
+            .find_map(|m| match m {
+                Move::Squeeze { taken } => Some(taken.len()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(n, 1, "a set is one job's placement");
+    }
+    assert_eq!(
+        pool.arrangement("w1").unwrap().places,
+        [Place::On(device("m1", 0))]
+    );
+    assert_eq!(pool.arrangement("w2").unwrap().places, [Place::Waiting]);
+    pool.apply(Change::Tick, 201.0).unwrap();
+    assert_eq!(
+        pool.arrangement("w2").unwrap().places,
+        [Place::On(device("m2", 0))]
+    );
+    assert_eq!(pool.arrangement("h").unwrap().places, copies(&[("m3", 0)]));
+}
+
+/// The devices `job` holds in `pool`.
+fn devices_held(pool: &Pool, job: &str) -> Vec<DeviceId> {
+    (pool.arrangement(job).unwrap().places.iter())
+        .flat_map(|p| match p {
+            Place::On(d) => vec![d.clone()],
+            Place::Copies(on) => on.clone(),
+            Place::Waiting => Vec::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_waiting_job_in_copies_is_given_one_device_at_any_priority() {
+    // `h`, with no end and priority 1, has a copy of 8 GiB on each of four cards of 16 GiB; `w`,
+    // with no end, needs a whole card for each copy and may take any. Each card alone is a set:
+    // `w` is given one at arrival, as with priority 4, `h` keeping three copies: 3/4 of its rate,
+    // its stop charged, and `w` a quarter of its best at its priority, 0.75 + 4 × 0.25 = 1.75
+    // less the charge. In loop 11, at priority 4, the set of three cards scored 0.25 + 4 × 0.75 =
+    // 3.25 less the charge and was chosen.
+    for priority in [4, 100] {
+        let mut pool = cards(4, 16);
+        let h = job(
+            "h",
+            1,
+            vec![input("items", Outside)],
+            vec![part("r", "r", Mark::Replicable, 8)],
+            vec![edge("items", Some("r"))],
+        );
+        pool.submit(h, Stamp::default(), 0.0).unwrap();
+        let w = job(
+            "w",
+            priority,
+            vec![input("items", Outside)],
+            vec![part("c", "r", Mark::Replicable, 16)],
+            vec![edge("items", Some("c"))],
+        );
+        let r = pool.submit(w, Stamp::default(), 1.0).unwrap().clone();
+        assert_eq!(squeezes(&r).len(), 4, "each card alone");
+        let c = &r.candidates[r.chosen.expect("a squeeze is chosen")];
+        if priority == 4 {
+            let stop = 4.0 * 0.01 / 2.0;
+            let want = 0.75 * (1.0 - stop / AGING_SECONDS) + 4.0 * 0.25;
+            assert!((c.score.unwrap() - want).abs() < 1e-12, "{:?}", c.score);
+        }
+        assert_eq!(devices_held(&pool, "w").len(), 1, "priority {priority}");
+        assert_eq!(devices_held(&pool, "h").len(), 3);
+        // Later runs give `w` nothing more: it is placed, so nothing is squeezed for it.
+        for t in [100.0, 1000.0] {
+            pool.apply(Change::Tick, t).unwrap();
+        }
+        assert_eq!(devices_held(&pool, "w").len(), 1);
+    }
+}
+
+#[test]
+fn a_starved_job_behind_one_the_holder_cannot_serve_is_served_in_the_same_run() {
+    // Three cards of 16 GiB. `h`, with no end: `a`, 8 GiB, pinned to `m1`, its only copy there;
+    // and `b`, 8 GiB, a copy on each card. `w1`, 16 GiB pinned to `m1`, arrives first: `m1` holds
+    // `a`'s last copy, so no squeeze frees it, and it waits. `w2`, 16 GiB pinned to `m2`, arrives
+    // next: both are starved in that run, and `w2`'s set, `m2`, is listed beside `w1`'s and
+    // chosen. `h` runs at its slowest part's rate, `a`'s on one card, so `b` on two loses it only
+    // the stop.
+    let mut pool = cards(3, 16);
+    let h = job(
+        "h",
+        1,
+        vec![input("items", Outside)],
+        vec![
+            pinned(
+                part("a", "r", Mark::Replicable, 8),
+                Pin::Member("m1".into()),
+            ),
+            part("b", "r", Mark::Replicable, 8),
+        ],
+        vec![edge("items", Some("a")), edge("items", Some("b"))],
+    );
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    assert_eq!(
+        pool.arrangement("h").unwrap().places,
+        [
+            Place::Copies(vec![device("m1", 0)]),
+            Place::Copies(vec![device("m1", 0), device("m2", 0), device("m3", 0)])
+        ]
+    );
+    for (k, (name, m)) in [("w1", "m1"), ("w2", "m2")].into_iter().enumerate() {
+        let w = job(
+            name,
+            1,
+            vec![input("items", Outside)],
+            vec![pinned(
+                part("p", "u", Mark::Atomic, 16),
+                Pin::Member(m.into()),
+            )],
+            vec![edge("items", Some("p"))],
+        );
+        pool.submit(w, Stamp::default(), 1.0 + k as f64).unwrap();
+    }
+    assert_eq!(pool.arrangement("w1").unwrap().places, [Place::Waiting]);
+    assert_eq!(
+        pool.arrangement("w2").unwrap().places,
+        [Place::On(device("m2", 0))]
+    );
+}
+
+#[test]
+fn a_set_with_a_device_holding_a_last_copy_still_frees_its_other_devices() {
+    // Nine cards of 16 GiB, as in the test of a job that needs two cards: `h` has `a` on `m1` to
+    // `m3` and the last copy of a part on each of `m4` to `m9`. `w`, of priority 4, needs `m1` for
+    // `p`, 16 GiB, and `m4` for `q`, 8 GiB, which fits beside the last copy there. Its one
+    // placement is the set `m1` and `m4`; `h` gives up `m1` alone, and `w` is placed (`q` shares
+    // `m4`'s time with the copy there, so both run at half: 0.5 less the charge, and 4 × 0.5).
+    // Were `m4` taken with it, the part there would be left no copy and the set dropped, and `w`
+    // would wait.
+    let mut pool = Pool::new(
+        (1..=9).map(|k| member(&format!("m{k}"), Owner)).collect(),
+        (1..=9)
+            .map(|k| {
+                let b = if k <= 3 { Backend::Cuda } else { Backend::Rocm };
+                offer(
+                    device(&format!("m{k}"), 0),
+                    b,
+                    16,
+                    &[("r", 0.01), ("u", 0.01)],
+                )
+            })
+            .collect(),
+    );
+    let mut parts = vec![pinned(
+        part("a", "r", Mark::Replicable, 8),
+        Pin::Backend(Backend::Cuda),
+    )];
+    let mut edges = vec![edge("items", Some("a"))];
+    for k in 4..=9 {
+        let name = format!("b{k}");
+        parts.push(pinned(
+            part(&name, "r", Mark::Replicable, 8),
+            Pin::Member(format!("m{k}")),
+        ));
+        edges.push(edge("items", Some(&name)));
+    }
+    let h = job("h", 1, vec![input("items", Outside)], parts, edges);
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    let w = job(
+        "w",
+        4,
+        vec![input("items", Owner)],
+        vec![
+            pinned(part("p", "u", Mark::Atomic, 16), Pin::Member("m1".into())),
+            pinned(part("q", "u", Mark::Atomic, 8), Pin::Member("m4".into())),
+        ],
+        vec![
+            edge("items", Some("p")),
+            edge("p", Some("q")),
+            edge("q", None),
+        ],
+    );
+    let r = pool.apply(submit_items(w, 1000), 1.0).unwrap().clone();
+    assert_eq!(takings(&r), [vec![device("m1", 0)]], "{r:#?}");
+    assert_eq!(
+        pool.arrangement("w").unwrap().places,
+        [Place::On(device("m1", 0)), Place::On(device("m4", 0))]
     );
 }

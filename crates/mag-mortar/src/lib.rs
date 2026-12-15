@@ -73,23 +73,25 @@
 //!    On every run, a waiting job that may go somewhere but has no placement that touches no
 //!    running job (every candidate of it alone, the running jobs where they are, is removed) may
 //!    have a running job with no end the pool knows squeezed for it (loop 11, [`Move::Squeeze`]):
-//!    its copies of its parts whose copies share the items ([`Graph::shares`]) taken off a
-//!    nonempty set of the devices that job may use (its groups' devices, and those a copy of its
-//!    parts may take), each part keeping one copy at least, its other parts where they are. A
+//!    its copies of its parts whose copies share the items ([`Graph::shares`]) taken off a set of
+//!    the devices that job's placements use, each part keeping one copy at least, its other parts
+//!    where they are. A
 //!    part in copies that do not share, which runs on its first copy alone, is never taken from;
 //!    since loop 9 none is placed so, and a ledger an earlier loop wrote is followed, its jobs
 //!    placed again. A job with an end, or on trial, is never squeezed.
-//!    Each such set is a way of the running job, listed with its other ways; a squeeze is made
-//!    before the waiting jobs are placed, so that they may take the devices it frees, and a
-//!    candidate is listed only where a squeezed-for job is placed on every device it takes. A
-//!    device that holds a part's last copy is never taken. For a holder with copies on `c` devices,
-//!    of which the waiting jobs may use `w` that hold no part's last copy, that is `2^w − 1` sets
-//!    counted, of which the one taking all `c` where `w = c` is never listed; past [`EXHAUSTIVE`]
-//!    such sets, counted so before those that would leave a part no copy are dropped, from
-//!    `w = 9`, its sets are each of those devices alone, as a spread past the bound has one way
-//!    a device: a waiting job that fits on one such device is served, and one that needs two at
-//!    once still waits (the designer's ruling on the PR). On J14's pool, a holder on the 24 and
-//!    32 GiB cards and a job that may use both: 2 sets, each alone.
+//!    The sets are taken from the starved jobs' own placements (loop 12): for each candidate of
+//!    such a job alone, the devices it places the job on; and, since a candidate alone places a
+//!    copy only where memory is free, each device a copy of its parts may take, alone. Of each
+//!    set, a holder gives up the devices that hold its copies of a part that shares and no such
+//!    part's last copy; each such set of devices once is a way of the running job, listed with
+//!    its other ways. So a holder has at most one way a placement of a starved job, and none
+//!    past [`EXHAUSTIVE`], where the run is greedy and nothing is squeezed. A part in copies is
+//!    given one device: one copy places it, and a squeeze takes for nothing more, whatever the
+//!    waiting job's priority; more devices come to it only as a spread, onto a device freed. A
+//!    squeeze is made before the waiting jobs are placed, so that they may take the devices it
+//!    frees, and a candidate is listed only where a squeezed-for job is placed on every device it
+//!    takes, so one set serves one job: two starved jobs that want different devices of one
+//!    holder are served one a run.
 //!    A squeeze is priced and scored as a move of a job with no end (3, below), with no bar, no
 //!    floor and no trial: nothing undoes it, since the squeezed job still runs and gets a device
 //!    back only when one is freed. Each running job takes one of its ways in a candidate, so two
@@ -284,8 +286,10 @@ use mag_by::{
 /// within the bound, which changes its scores where it was greedy before, and weighs a running
 /// job's move onto a device that joins only for the groups and copies that may go there; loop 11
 /// squeezes a running job with no end, taking its copies off the devices a waiting job with no
-/// other placement is placed on.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.11");
+/// other placement is placed on; loop 12 takes a squeeze's sets of devices from the waiting job's
+/// placements, and gives a part in copies one device, where loop 11 counted every set of the
+/// devices it may use.
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.12");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -1807,18 +1811,26 @@ impl Pool {
                 .map(|i| self.spreads(i, &freed))
                 .collect()
         });
-        // The waiting jobs that have no placement touching no running job, and the devices they
-        // may go on: a running job with no end may give up its copies there (loop 11).
-        let starved: Vec<usize> = if greedy {
-            Vec::new()
+        // The waiting jobs that have no placement touching no running job, and the sets of devices
+        // their placements use: a running job with no end may give up its copies there (loop 11),
+        // a set at a time (loop 12).
+        let (starved, wanted): (Vec<usize>, Vec<BTreeSet<DeviceId>>) = if greedy {
+            (Vec::new(), Vec::new())
         } else {
-            (touched.iter().copied())
-                .filter(|&i| self.starved(i, &lists))
-                .collect()
+            let mut starved = Vec::new();
+            let mut wanted: Vec<BTreeSet<DeviceId>> = Vec::new();
+            for &i in &touched {
+                if let Some(sets) = self.starved(i, &lists) {
+                    starved.push(i);
+                    for set in sets {
+                        if !wanted.contains(&set) {
+                            wanted.push(set);
+                        }
+                    }
+                }
+            }
+            (starved, wanted)
         };
-        let wanted: BTreeSet<DeviceId> = (starved.iter())
-            .flat_map(|&i| self.may_use(i, &lists[i]))
-            .collect();
         let mut shifts: Vec<(usize, Vec<Vec<Place>>)> = if greedy {
             Vec::new()
         } else {
@@ -2195,12 +2207,41 @@ impl Pool {
 
     /// Whether waiting job `i` may go somewhere, a device for each of its groups, but has no
     /// placement that touches no running job: every candidate of it alone, the running jobs where
-    /// they are, is removed or leaves it waiting.
-    fn starved(&self, i: usize, lists: &[Vec<Vec<usize>>]) -> bool {
-        placements(&lists[i]) > 0.0
-            && !(self.every_candidate(&[i], lists, &[], true).iter()).any(|b| {
-                !b.jobs[i].waiting() && b.no_copy.is_none() && self.removal(&b.jobs).is_none()
-            })
+    /// they are, is removed or leaves it waiting. If so, the sets of devices a squeeze may free
+    /// for it (loop 12): the devices each of those candidates places it on, and each device a copy
+    /// of its parts may take, alone; each set once.
+    fn starved(&self, i: usize, lists: &[Vec<Vec<usize>>]) -> Option<Vec<BTreeSet<DeviceId>>> {
+        if placements(&lists[i]) == 0.0 {
+            return None;
+        }
+        let alone = self.every_candidate(&[i], lists, &[], true);
+        if alone
+            .iter()
+            .any(|b| !b.jobs[i].waiting() && b.no_copy.is_none() && self.removal(&b.jobs).is_none())
+        {
+            return None;
+        }
+        let mut sets: Vec<BTreeSet<DeviceId>> = Vec::new();
+        for b in &alone {
+            let set: BTreeSet<DeviceId> = (b.jobs[i].arrangement.places.iter())
+                .flat_map(devices_of)
+                .cloned()
+                .collect();
+            if !set.is_empty() && !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
+        // Its candidates alone place a copy only where memory is free, so a holder's device is
+        // named for its copies here: each device a copy of its parts may take, alone. One copy
+        // places a part in copies; more would add rate, which a squeeze does not take for.
+        let j = &self.jobs[i];
+        for o in self.offers.iter().filter(|o| self.copy_may_take(j, o)) {
+            let set = BTreeSet::from([o.device.clone()]);
+            if !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
+        Some(sets)
     }
 
     /// The devices waiting job `i` may use, in the pool's order: those its groups may go on
@@ -2209,26 +2250,29 @@ impl Pool {
     fn may_use(&self, i: usize, list: &[Vec<usize>]) -> Vec<DeviceId> {
         let j = &self.jobs[i];
         (self.offers.iter().enumerate())
-            .filter(|(d, o)| {
-                list.iter().any(|g| g.contains(d))
-                    || (0..j.graph.parts.len()).any(|p| {
-                        copied(&j.graph, p)
-                            && self.eligibility(j, p, &o.device).is_none()
-                            && j.graph.parts[p].memory_bytes <= o.memory_bytes
-                    })
-            })
+            .filter(|(d, o)| list.iter().any(|g| g.contains(d)) || self.copy_may_take(j, o))
             .map(|(_, o)| o.device.clone())
             .collect()
     }
 
-    /// The places running job `i` with no end may take by giving up copies on devices `wanted`
-    /// (loop 11): for each nonempty set of the devices in `wanted` that hold a copy of one of its
-    /// parts whose copies share the items ([`Graph::shares`]) and no such part's last copy, its
-    /// copies of those parts there taken off, each part keeping one copy at least, its other
-    /// parts where they are; past [`EXHAUSTIVE`] such sets, each of those devices alone. None for
-    /// a job with an end or on trial. A part in copies that do not share is never taken from: it
-    /// runs on its first copy alone.
-    fn squeezes(&self, i: usize, wanted: &BTreeSet<DeviceId>) -> Vec<Vec<Place>> {
+    /// Whether a copy of one of waiting job `j`'s parts in copies may take device `o`, as copies
+    /// are placed, once the device holds nothing else.
+    fn copy_may_take(&self, j: &Live, o: &Offer) -> bool {
+        (0..j.graph.parts.len()).any(|p| {
+            copied(&j.graph, p)
+                && self.eligibility(j, p, &o.device).is_none()
+                && j.graph.parts[p].memory_bytes <= o.memory_bytes
+        })
+    }
+
+    /// The places running job `i` with no end may take by giving up copies (loop 11) for a set of
+    /// devices in `wanted`, the sets a starved job's placements use ([`Pool::starved`], loop 12):
+    /// for each, the devices in it that hold a copy of one of its parts whose copies share the
+    /// items ([`Graph::shares`]) and no such part's last copy, its copies of those parts there
+    /// taken off, each part keeping one copy at least, its other parts where they are; each such
+    /// set of devices once. None for a job with an end or on trial. A part in copies that do not
+    /// share is never taken from: it runs on its first copy alone.
+    fn squeezes(&self, i: usize, wanted: &[BTreeSet<DeviceId>]) -> Vec<Vec<Place>> {
         let j = &self.jobs[i];
         if j.waiting() || j.items_left().is_some() || j.trial.is_some() {
             return Vec::new();
@@ -2242,7 +2286,6 @@ impl Pool {
         // The devices it may give up: those wanted that hold such a copy, and no such part's last.
         let held: Vec<&DeviceId> = (self.offers.iter())
             .map(|o| &o.device)
-            .filter(|d| wanted.contains(*d))
             .filter(|d| (0..places.len()).any(|p| copies_on(p, d)))
             .filter(|d| {
                 !(0..places.len()).any(|p| {
@@ -2250,19 +2293,16 @@ impl Pool {
                 })
             })
             .collect();
-        let n = held.len();
-        // Each set of the devices as the indices into `held` it takes: every nonempty one, or
-        // past the bound, counted as `2^n − 1`, each device alone.
-        let sets: Vec<Vec<usize>> = if n >= usize::BITS as usize || (1usize << n) > EXHAUSTIVE {
-            (0..n).map(|k| vec![k]).collect()
-        } else {
-            (1..(1usize << n))
-                .map(|set| (0..n).filter(|k| set & (1 << k) != 0).collect())
-                .collect()
-        };
+        // Each set: the devices one placement of a starved job uses that it may give up.
+        let mut sets: Vec<Vec<&DeviceId>> = Vec::new();
+        for want in wanted {
+            let set: Vec<&DeviceId> = held.iter().copied().filter(|d| want.contains(*d)).collect();
+            if !set.is_empty() && !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
         let mut ways = Vec::new();
-        for set in sets {
-            let taken: Vec<&DeviceId> = set.iter().map(|&k| held[k]).collect();
+        for taken in sets {
             let places: Vec<Place> = (places.iter().enumerate())
                 .map(|(p, place)| match place {
                     Place::Copies(on) if sharing(p) => {
