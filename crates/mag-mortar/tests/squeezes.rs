@@ -1,8 +1,8 @@
 //! Loop 11: a running job with no end gives up copies of a replicable part on the devices a
 //! waiting job needs, where that job has no placement that touches no running job; loop 12: the
 //! sets of devices it gives up are where a placement of the waiting job does not fit beside what
-//! is held now, a part in copies given one device. Each test names the rule it checks; the J14 twins are `journeys.rs`' J14 tests with
-//! a holder that has no end.
+//! is held now, a part in copies given one device. Each test names the rule it checks; the J14
+//! twins are `journeys.rs`' J14 tests with a holder that has no end.
 
 mod common;
 
