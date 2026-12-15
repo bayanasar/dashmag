@@ -45,7 +45,8 @@ for the job alone it wins only where the seconds it saves on its items left are 
 seconds it stops: a job near its end stays where it is. The record gives both figures with their
 bands (`mag_by::Moved`); a rate on a device the job never ran on is taken from an estimated cost,
 with a wide band. A job submitted with no items has no end the pool knows, as a service has none,
-and is not moved. A member is taken to hold a part's weights once it has run a step of that part,
+and is not moved onto a device that joins; it gives up copies for a waiting job and spreads back
+(below). A member is taken to hold a part's weights once it has run a step of that part,
 and not once it says it dropped them.
 
 Where a move's gain and stop overlap in their bands, the prediction cannot say that it pays, and the
@@ -81,7 +82,21 @@ join, for adding a copy of its replicable parts there (`Move::Spread`): at most 
 device, and one onto all of them for two or more, priced and tried as any move; a job whose sets
 pass the 500 has one way a device, a copy of every part that may take one. A device freed while the
 loop is past the bound stays to be weighed on the next run under it, and one a job on trial may take
-a copy on, until the trial is over.
+a copy on, until the trial is over. A job with no end the pool knows spreads too, but only onto a
+freed device that no job holds and no waiting job may use, so that a device freed goes to a waiting
+job first; it runs on no trial, since a copy has no edge to or from another part and can only add
+to the job's rate there.
+
+A running job with no end the pool knows gives up copies for a waiting job that has nowhere else to
+go: every placement of it alone removed or leaving it waiting (`Move::Squeeze`, ledger version 4,
+with the copies taken). The loop lists, for each such holder not on trial, each set of the devices
+the waiting jobs may use that hold one of its copies and no part's last copy, its copies there taken
+off, each part keeping one at least; a squeeze is listed only where a waiting job is placed on every
+device it takes, and none for a holder past 500 such sets. A job whose end the pool knows is never
+squeezed. A squeeze, and a spread of a job with no end, is scored as any move of one: its rate under
+the candidate, less its stop as a share of the 60 s of aging, with no trial and nothing to undo it;
+so a waiting job of the same priority takes the devices once its aging pays the stop, and the
+squeezed job gets a device back only when one is freed.
 
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps
