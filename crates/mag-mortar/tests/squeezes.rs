@@ -544,3 +544,93 @@ fn a_spread_copy_slower_than_its_stated_cost_is_not_moved_back() {
     }
     assert_eq!(pool.arrangement("blocker"), Some(&spread));
 }
+
+/// Two cards of 16 GiB, `m1` filled by `x` and `y`, 8 GiB each, pinned there and handed their
+/// items; `z`, a replicable job of 8 GiB, on `m2` alone, with an end or not as `items` says.
+/// `y` ends: `m1` has 8 GiB free and `x` still on it. The record of that end.
+fn beside_a_job_that_stays(items: Option<u64>) -> Record {
+    let mut pool = cards(2, 16);
+    for name in ["x", "y"] {
+        let g = job(
+            name,
+            1,
+            vec![input("items", Owner)],
+            vec![pinned(
+                part("p", "u", Mark::Atomic, 8),
+                Pin::Member("m1".into()),
+            )],
+            vec![edge("items", Some("p"))],
+        );
+        pool.apply(submit_items(g, 1000), 0.0).unwrap();
+    }
+    let z = job(
+        "z",
+        1,
+        vec![input("items", Outside)],
+        vec![part("r", "r", Mark::Replicable, 8)],
+        vec![edge("items", Some("r"))],
+    );
+    match items {
+        Some(n) => pool.apply(submit_items(z, n), 1.0).unwrap(),
+        None => pool.submit(z, Stamp::default(), 1.0).unwrap(),
+    };
+    assert_eq!(pool.arrangement("z").unwrap().places, copies(&[("m2", 0)]));
+    let r = pool.end("y", 10.0).unwrap().clone();
+    assert_eq!(
+        pool.arrangement("x").unwrap().places,
+        [Place::On(device("m1", 0))]
+    );
+    r
+}
+
+#[test]
+fn a_job_with_no_end_does_not_spread_onto_a_device_another_job_still_holds() {
+    // With an end, `z`'s spread onto `m1` beside `x` is weighed: the device has room for it.
+    let with_end = beside_a_job_that_stays(Some(1000));
+    assert!(
+        (with_end.candidates.iter()).any(|c| c.moves.contains(&Move::Spread)),
+        "{with_end:#?}"
+    );
+    // With none, `m1` is not free for it while `x` holds it: no spread is listed.
+    let no_end = beside_a_job_that_stays(None);
+    assert!(
+        (no_end.candidates.iter()).all(|c| !c.moves.contains(&Move::Spread)),
+        "{no_end:#?}"
+    );
+}
+
+#[test]
+fn a_holder_s_devices_no_waiting_job_may_use_are_not_counted_toward_the_bound() {
+    // `h`, with no end, has a copy of 8 GiB on each of nine cards of 16 GiB. `w`, 16 GiB pinned
+    // to `m9`, may use only `m9`: one device counted, 1 set, listed. Counting all nine would be
+    // 2^9 = 512 sets, past the bound, and nothing would be listed.
+    let mut pool = cards(9, 16);
+    let h = job(
+        "h",
+        1,
+        vec![input("items", Outside)],
+        vec![part("r", "r", Mark::Replicable, 8)],
+        vec![edge("items", Some("r"))],
+    );
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    let all: Vec<(String, u32)> = (1..=9).map(|k| (format!("m{k}"), 0)).collect();
+    let all: Vec<(&str, u32)> = all.iter().map(|(m, i)| (m.as_str(), *i)).collect();
+    assert_eq!(pool.arrangement("h").unwrap().places, copies(&all));
+    let w = job(
+        "w",
+        1,
+        vec![input("items", Owner)],
+        vec![pinned(
+            part("p", "u", Mark::Atomic, 16),
+            Pin::Member("m9".into()),
+        )],
+        vec![edge("items", Some("p"))],
+    );
+    let r = pool.apply(submit_items(w, 1000), 1.0).unwrap().clone();
+    let listed = squeezes(&r);
+    assert_eq!(listed.len(), 1, "{r:#?}");
+    let c = &r.candidates[listed[0]];
+    assert!(c.moves.contains(&Move::Squeeze {
+        taken: vec![("r".into(), device("m9", 0))]
+    }));
+}

@@ -137,13 +137,13 @@
 //!    So the move is charged once, the score stays a rate that sums with the other jobs', and
 //!    for the job alone the move wins only where the seconds it saves on its items left are
 //!    more than the seconds it stops. The record gives both figures, each with its band
-//!    ([`mag_by::Moved`]). A job with no end saves no seconds: a move of it, a squeeze, is
-//!    scored at its rate under the candidate times `1 − stop / AGING_SECONDS`, its stop charged
-//!    as a share of the aging time, which only orders candidates; its record's `items_left` is
-//!    0, and it runs on no trial. The stop is the same for every move since J6, and two of its
-//!    departures from what a move loses are not charged: a step in flight is lost on each device
-//!    of a member, not once a member; and a result made and not yet sent, and each copy's unit
-//!    made again, are lost too.
+//!    ([`mag_by::Moved`]). A job with no end saves no seconds: a move of it, a squeeze or a
+//!    spread, is scored at its rate under the candidate times `1 − stop / AGING_SECONDS`, its
+//!    stop charged as a share of the aging time, which only orders candidates; its record's
+//!    `items_left` is 0, and it runs on no trial. The stop is the same for every move since J6,
+//!    and two of its departures from what a move loses are not charged: a step in flight is lost
+//!    on each device of a member, not once a member; and a result made and not yet sent, and each
+//!    copy's unit made again, are lost too.
 //!
 //!    Where the two figures' bands overlap, the prediction cannot say that the move pays, and
 //!    the move is tried: the move itself, on trial, one arrangement a job as ever. Its trial may
