@@ -90,21 +90,20 @@ to the job's rate there.
 
 A running job with no end the pool knows gives up copies for a waiting job that has nowhere else to
 go: every placement of it alone removed or leaving it waiting (`Move::Squeeze`, ledger version 4,
-with the copies taken). The loop takes the sets of devices from such a waiting job's own
-placements: of each of its placements alone, the devices where what it puts there does not fit
-beside what is held there now; a part in copies it leaves waiting given one device a copy of it may
-take, every choice of one device a part, and past 500 choices each device alone. For each holder
-not on trial and each set, its
-copies on the devices of the set that hold no part's last copy are taken off, each part keeping one
-at least; a squeeze is listed only where a waiting job is placed on every device it takes. So a job
-that needs two of a holder's devices at once is served as one that needs one, a part in copies is
-given one device whatever its priority, and two waiting jobs that want different devices of one
-holder are served one a run. Only a part whose copies share the
-items gives copies up, or spreads for a job with no end. A job whose end the pool knows is never
-squeezed. A squeeze, and a spread of a job with no end, is scored as
-any move of one: its rate under the candidate, less its stop as a share of the 60 s of aging, with
-no trial and nothing to undo it; so a waiting job of the same priority takes the devices once its
-aging pays the stop, and the squeezed job gets a device back only when one is freed.
+with the copies taken). The loop takes the sets of devices from such a waiting job's own placements:
+of each of its placements alone, the devices where what it puts there does not fit beside what is
+held there now; each of its parts in copies given one device a copy of it may take, every choice of
+one device a part, and past 500 choices each device alone. For each holder not on trial and each
+set, its copies on the devices of the set that hold no part's last copy are taken off, each part
+keeping one at least; a squeeze is listed only where a waiting job is placed on every device it
+takes. So a job that needs two of a holder's devices at once is served as one that needs one, a part
+in copies is given one device whatever its priority, and two waiting jobs that want different
+devices of one holder are served one a run. Only a part whose copies share the items gives copies
+up, or spreads for a job with no end. A job whose end the pool knows is never squeezed. A squeeze,
+and a spread of a job with no end, is scored as any move of one: its rate under the candidate, less
+its stop as a share of the 60 s of aging, with no trial and nothing to undo it; so a waiting job of
+the same priority takes the devices once its aging pays the stop, and the squeezed job gets a device
+back only when one is freed.
 
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps

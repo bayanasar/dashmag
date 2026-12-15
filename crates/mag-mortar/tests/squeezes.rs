@@ -1407,3 +1407,76 @@ fn of_a_part_s_choices_the_one_its_holder_can_free_is_taken() {
         ]
     );
 }
+
+#[test]
+fn a_part_in_copies_a_candidate_put_on_free_memory_may_go_elsewhere_for_a_squeeze() {
+    // CUDA cards `m1` of 24 GiB, `m2` and `m3` of 16; a ROCm card `m4` of 16. `h`, with no end,
+    // has `r` and `s`, 8 GiB each, pinned to CUDA, a copy of each on every CUDA card: 8 GiB free
+    // on `m1`. `w`, of priority 4: `z`, 1 GiB, atomic, pinned to ROCm; `x`, 24 GiB, pinned to
+    // `m1`; `y`, 8 GiB, pinned to CUDA, `x` and `y` replicable. Its candidates alone put `z` on
+    // `m4` and `y` on `m1`'s free 8 GiB, and leave `x` waiting: kept there, `y` and `x` would not
+    // fit on `m1` together, whatever is freed. Every part in copies is given a choice of device,
+    // so `y` on `m2` (or `m3`) with `x` on `m1` is a set, and `w` is placed (the reviewing model's
+    // finding on the step).
+    let cuda = |m: &str, gib| offer(device(m, 0), Backend::Cuda, gib, &[("r", 0.01)]);
+    let mut pool = Pool::new(
+        (1..=4).map(|k| member(&format!("m{k}"), Owner)).collect(),
+        vec![
+            cuda("m1", 24),
+            cuda("m2", 16),
+            cuda("m3", 16),
+            offer(device("m4", 0), Backend::Rocm, 16, &[("r", 0.01)]),
+        ],
+    );
+    let h = job(
+        "h",
+        1,
+        vec![input("items", Outside)],
+        ["r", "s"]
+            .iter()
+            .map(|n| {
+                pinned(
+                    part(n, "r", Mark::Replicable, 8),
+                    Pin::Backend(Backend::Cuda),
+                )
+            })
+            .collect(),
+        vec![edge("items", Some("r")), edge("items", Some("s"))],
+    );
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    let on_cuda = vec![device("m1", 0), device("m2", 0), device("m3", 0)];
+    assert_eq!(
+        pool.arrangement("h").unwrap().places,
+        [Place::Copies(on_cuda.clone()), Place::Copies(on_cuda)]
+    );
+    let w = job(
+        "w",
+        4,
+        vec![input("items", Outside)],
+        vec![
+            pinned(part("z", "r", Mark::Atomic, 1), Pin::Backend(Backend::Rocm)),
+            pinned(
+                part("x", "r", Mark::Replicable, 24),
+                Pin::Member("m1".into()),
+            ),
+            pinned(
+                part("y", "r", Mark::Replicable, 8),
+                Pin::Backend(Backend::Cuda),
+            ),
+        ],
+        vec![
+            edge("items", Some("z")),
+            edge("items", Some("x")),
+            edge("items", Some("y")),
+        ],
+    );
+    let r = pool.submit(w, Stamp::default(), 1.0).unwrap().clone();
+    assert!(!takings(&r).is_empty(), "{r:#?}");
+    let placed = pool.arrangement("w").unwrap().places.clone();
+    assert_eq!(placed[0], Place::On(device("m4", 0)));
+    assert_eq!(placed[1], Place::Copies(vec![device("m1", 0)]));
+    assert!(
+        matches!(&placed[2], Place::Copies(on) if on.len() == 1 && on[0] != device("m1", 0)),
+        "{placed:?}"
+    );
+}

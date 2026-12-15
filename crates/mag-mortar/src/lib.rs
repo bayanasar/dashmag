@@ -82,7 +82,7 @@
 //!    The sets are taken from the starved jobs' own placements (loop 12): for each candidate of
 //!    such a job alone, the devices it places the job on where what it puts there does not fit
 //!    beside what is held there now; and, since a candidate alone places a copy only where memory
-//!    is free, for each part in copies it leaves waiting, one device a copy of it may take, every
+//!    is free, for each of its parts in copies, one device a copy of it may take, every
 //!    choice of one device a part, past [`EXHAUSTIVE`] choices each device alone. Of each set, a
 //!    holder gives up the devices that hold its copies of a part that shares and no such part's
 //!    last copy; each such set of devices once is a way of the running job, listed with its other
@@ -2211,9 +2211,9 @@ impl Pool {
     /// placement that touches no running job: every candidate of it alone, the running jobs where
     /// they are, is removed or leaves it waiting. If so, the sets of devices a squeeze may free
     /// for it (loop 12), each once: of each of those candidates, the devices it places the job on
-    /// where that does not fit beside what is held there now, and, for each part in copies it
-    /// leaves waiting, one device a copy of it may take, every choice of one device a part; past
-    /// [`EXHAUSTIVE`] choices, each such device alone.
+    /// where that does not fit beside what is held there now, its parts in copies set aside, and,
+    /// for each of those, one device a copy of it may take, every choice of one device a part;
+    /// past [`EXHAUSTIVE`] choices, each such device alone.
     fn starved(&self, i: usize, lists: &[Vec<Vec<usize>>]) -> Option<Vec<BTreeSet<DeviceId>>> {
         if placements(&lists[i]) == 0.0 {
             return None;
@@ -2244,7 +2244,7 @@ impl Pool {
             let set: BTreeSet<DeviceId> = (need.into_iter())
                 .filter(|(d, bytes)| {
                     let memory = self.offer(d).map_or(0, |o| o.memory_bytes);
-                    memory_used(&self.jobs, d).saturating_add(*bytes) > memory
+                    *bytes > memory.saturating_sub(memory_used(&self.jobs, d))
                 })
                 .map(|(d, _)| d.clone())
                 .collect();
@@ -2252,40 +2252,45 @@ impl Pool {
                 sets.push(set);
             }
         };
+        // Its candidates alone place a copy only where memory is free, so a holder's device is
+        // named for its copies here: for each of its parts in copies, wherever a candidate put
+        // it, one device a copy of it may take. One copy places such a part; more would add rate,
+        // which a squeeze does not take for. Every choice of one device a part, within the bound;
+        // past it, each device alone.
+        let copies: Vec<(usize, Vec<&DeviceId>)> = (0..j.graph.parts.len())
+            .filter(|&p| copied_part(p))
+            .map(|p| (p, copy_devices(p)))
+            .collect();
+        // A part no copy of which may go anywhere leaves the job waiting whatever is freed.
+        if copies.iter().any(|(_, ds)| ds.is_empty()) {
+            return Some(sets);
+        }
+        let count = (copies.iter()).fold(1usize, |n, (_, ds)| n.saturating_mul(ds.len()));
+        // A choice that puts more on a device than it holds empty is dropped as it is made.
+        let fits =
+            |d: &DeviceId, bytes: u64| self.offer(d).is_some_and(|o| bytes <= o.memory_bytes);
+        let mut seen: Vec<BTreeMap<&DeviceId, u64>> = Vec::new();
         for b in &alone {
             let places = &b.jobs[i].arrangement.places;
             // A candidate that leaves a group waiting places nothing a squeeze could serve.
             if (0..places.len()).any(|p| !copied_part(p) && places[p] == Place::Waiting) {
                 continue;
             }
+            // Its groups where the candidate puts them, each placement once.
             let mut placed: BTreeMap<&DeviceId, u64> = BTreeMap::new();
-            for (p, place) in places.iter().enumerate() {
+            for (p, place) in places.iter().enumerate().filter(|(p, _)| !copied_part(*p)) {
                 for d in devices_of(place) {
                     let bytes = placed.entry(d).or_default();
                     *bytes = bytes.saturating_add(j.graph.parts[p].memory_bytes);
                 }
             }
-            // Its candidates alone place a copy only where memory is free, so a holder's device
-            // is named for its copies here: for each part in copies it leaves waiting, one device
-            // a copy of it may take. One copy places such a part; more would add rate, which a
-            // squeeze does not take for. Every choice of one device a part, within the bound;
-            // past it, each device alone.
-            let waiting: Vec<(usize, Vec<&DeviceId>)> = (0..places.len())
-                .filter(|&p| copied_part(p) && places[p] == Place::Waiting)
-                .map(|p| (p, copy_devices(p)))
-                .collect();
-            // A part no copy of which may go anywhere leaves the job waiting whatever is freed.
-            if waiting.iter().any(|(_, ds)| ds.is_empty()) {
+            if seen.contains(&placed) {
                 continue;
             }
-            let count = (waiting.iter()).fold(1usize, |n, (_, ds)| n.saturating_mul(ds.len()));
+            seen.push(placed.clone());
             if count <= EXHAUSTIVE {
-                // A choice that puts more on a device than it holds empty is dropped as it is made.
-                let fits = |d: &DeviceId, bytes: u64| {
-                    self.offer(d).is_some_and(|o| bytes <= o.memory_bytes)
-                };
                 let mut choices: Vec<BTreeMap<&DeviceId, u64>> = vec![placed];
-                for (p, ds) in &waiting {
+                for (p, ds) in &copies {
                     let bytes = j.graph.parts[*p].memory_bytes;
                     choices = (choices.iter())
                         .flat_map(|need| {
@@ -2300,7 +2305,7 @@ impl Pool {
                 }
                 choices.into_iter().for_each(&mut push);
             } else {
-                for (p, ds) in &waiting {
+                for (p, ds) in &copies {
                     for d in ds {
                         let mut need = placed.clone();
                         let on = need.entry(*d).or_default();
