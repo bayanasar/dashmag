@@ -83,8 +83,9 @@
 //!    of which the waiting jobs may use `w` that hold no part's last copy, that is `2^w − 1` sets
 //!    counted, of which the one taking all `c` where `w = c` is never listed; past [`EXHAUSTIVE`]
 //!    such sets none of its squeezes is weighed, the sets counted so before those that would leave
-//!    a part no copy are dropped: from `w = 9` none is weighed, however few keep each part a copy. On J14's
-//!    pool, a holder on the 24 and 32 GiB cards and a job that may use both: 2 sets, each alone.
+//!    a part no copy are dropped: from `w = 9` none is weighed, however few keep each part a
+//!    copy. On J14's pool, a holder on the 24 and 32 GiB cards and a job that may use both: 2
+//!    sets, each alone.
 //!    A squeeze is priced and scored as a move of a job with no end (3, below), with no bar, no
 //!    floor and no trial: nothing undoes it, since the squeezed job still runs and gets a device
 //!    back only when one is freed. Each running job takes one of its ways in a candidate, so two
