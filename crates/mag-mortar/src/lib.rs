@@ -80,10 +80,10 @@
 //!    before the waiting jobs are placed, so that they may take the devices it frees, and a
 //!    candidate is listed only where a squeezed-for job is placed on every device it takes. A
 //!    device that holds a part's last copy is never taken. For a holder with copies on `c` devices,
-//!    of which the waiting jobs may use `w` that hold no part's last copy, that is at most
-//!    `2^w − 1` sets, less the one taking all `c` where `w = c`; past [`EXHAUSTIVE`] such sets none
-//!    of its squeezes is weighed, the sets counted so before those that would leave a part no copy
-//!    are dropped: from `w = 9` none is weighed, however few keep each part a copy. On J14's
+//!    of which the waiting jobs may use `w` that hold no part's last copy, that is `2^w − 1` sets
+//!    counted, of which the one taking all `c` where `w = c` is never listed; past [`EXHAUSTIVE`]
+//!    such sets none of its squeezes is weighed, the sets counted so before those that would leave
+//!    a part no copy are dropped: from `w = 9` none is weighed, however few keep each part a copy. On J14's
 //!    pool, a holder on the 24 and 32 GiB cards and a job that may use both: 2 sets, each alone.
 //!    A squeeze is priced and scored as a move of a job with no end (3, below), with no bar, no
 //!    floor and no trial: nothing undoes it, since the squeezed job still runs and gets a device
