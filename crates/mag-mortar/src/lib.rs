@@ -528,10 +528,11 @@ struct Live {
     trace: BTreeMap<(usize, DeviceId), Tally>,
     /// The trial of the move that placed it, while it lasts.
     trial: Option<OnTrial>,
-    /// When the floor of a stop that placed it ends, until it waits again: from the record of the
-    /// entry that placed it, its time and the figures of the jobs its choice stopped
-    /// ([`floor_ends`]). Kept from the changes alone, so [`Pool::replay`], which compares each
-    /// record with the one logged, reaches the same.
+    /// When the floor of a stop that placed it ends: set each time it is placed from waiting,
+    /// from the record of that entry, its time and the figures of the jobs its choice stopped
+    /// ([`floor_ends`]), and none where no stop freed a device it is placed on. Kept from the
+    /// changes alone, so [`Pool::replay`], which compares each record with the one logged, reaches
+    /// the same.
     floor_end: Option<f64>,
 }
 
@@ -1430,10 +1431,6 @@ impl Pool {
                 .map(|(_, places)| places);
             if was != Some(&job.arrangement.places) {
                 job.arranged = entry;
-                // A job that waits again has no floor: a stop that places it again gives it one.
-                if job.waiting() {
-                    job.floor_end = None;
-                }
                 // Its runners begin again: the steps they ran are what was lost, and their trace
                 // begins again. A trial ends with any move but its own.
                 job.steps.clear();
@@ -2084,7 +2081,8 @@ impl Pool {
                 self.jobs[j].arrangement = placed;
             }
             // Each job placed on a device a stopped job held is placed by the stop, and has its
-            // floor from this entry.
+            // floor from this entry; any other placed from waiting has none, though a run before
+            // this one, which a leave or an unsound report unplaced it in, had not cleared it.
             let freed: Vec<DeviceId> = (migrated[c].iter().enumerate())
                 .filter(|&(k, _)| candidates[c].moves[touched.len() + k] == Move::Stop)
                 .flat_map(|(_, &j)| self.jobs[j].arrangement.places.iter().flat_map(devices_of))
@@ -2093,20 +2091,15 @@ impl Pool {
             let floor_end = floor_ends(self.now, &candidates[c]);
             for &j in &placed_now {
                 let job = &mut self.jobs[j];
-                if job
-                    .arrangement
-                    .places
-                    .iter()
+                let by_stop = (job.arrangement.places.iter())
                     .flat_map(devices_of)
-                    .any(|d| freed.contains(d))
-                {
-                    job.floor_end = Some(floor_end);
-                }
+                    .any(|d| freed.contains(d));
+                job.floor_end = by_stop.then_some(floor_end);
             }
             for (k, &j) in migrated[c].iter().enumerate() {
                 let placed = candidates[c].arrangements[touched.len() + k].clone();
-                // A job stopped waits, its wait counted from 0, as a running job's is; it loses
-                // its floor as any job that waits again does.
+                // A job stopped waits, its wait counted from 0, as a running job's is; it has a
+                // floor again only where a stop places it again.
                 let back = std::mem::replace(&mut self.jobs[j].arrangement, placed).places;
                 if let Some(seconds) = candidates[c].moved[k].trial_seconds {
                     let moved = self.jobs[j]

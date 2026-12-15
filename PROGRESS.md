@@ -1210,8 +1210,9 @@ On `main`, and re-runnable by anyone who checks it out.
   the moves were weighed, so a candidate later removed as a trial too dear still kept a stop from it
   (a test, which fails without the fix); and a stop was kept for a job one of whose parts was on the
   holder's device, not for the job placed whole (no test: a candidate places a waiting job's groups
-  whole or leaves it waiting, so no case reaches it).
-  Tests: `tests/stops.rs`, 13: the turns of equal priorities and of 2 and 1, either way round and
+  whole or leaves it waiting, so no case reaches it); and, on the docs, the floor kept as below (a
+  test).
+  Tests: `tests/stops.rs`, 14: the turns of equal priorities and of 2 and 1, either way round and
   for an atomic part and copies; J14's bound for 1 to 4 and for the higher waiting; a job with an
   end never stopped, at a million seconds; a squeeze chosen where it places the job, and no stop
   listed; a job needing two cards, each another's last copy, stopping both in one candidate; one
@@ -1219,16 +1220,21 @@ On `main`, and re-runnable by anyone who checks it out.
   once; a floor of 20 times a stop of 10 s, held at 220 s where the bar is cleared and at 239.5 s,
   and the record and the floor the same after a replay; a stopped job's wait from 0; a move too dear
   to try keeping no stop from a starved job; a stop not kept where the job it places does not clear
-  the bar; and a job a stop placed losing its floor when it waits again. `mag-by` writes a stop and
-  refuses it under version 3. The squeeze test of a single copy asserts the stop.
+  the bar; and a job a stop placed losing its floor when it waits again, and when a leave unplaces
+  it and the same run places it on another card. `mag-by` writes a stop and refuses it under version
+  3. The squeeze test of a single copy asserts the stop.
   Of 21 mutants planted by hand, 2 found code that did nothing: a stopped job's wait set to 0 and
   its floor cleared where it is stopped, which a running job's wait of 0 and the clearing of any job
-  that waits again already do; both lines went. Of the 19 on the code as it stands, 15 are caught,
-  two by tests written for them (a stop kept for a starved job that does not clear the bar, placed
-  where another that does is not; and a floor kept by a job that waits again and is placed by no
-  stop). Four are equivalent: the bar and the wanted devices when a stop is listed, which only list
-  ways that the check of each candidate drops; a holder on trial (a job with no end runs on no
-  trial); and a job placed in part (no candidate places one).
+  that waits again did already; both lines went. Of the 19 on the code then, 15 were caught, two by
+  tests written for them (a stop kept for a starved job that does not clear the bar, placed where
+  another that does is not; and a floor kept by a job that waits again and is placed by no stop).
+  Four are equivalent: the bar and the wanted devices when a stop is listed, which only list ways
+  that the check of each candidate drops; a holder on trial (a job with no end runs on no trial);
+  and a job placed in part (no candidate places one). The reviewing model then found a job a stop
+  placed, unplaced by a leave and placed again on another device in the same run, keeping its floor:
+  a job's floor is now set afresh wherever it is placed from waiting, none where no stop freed its
+  device, and the clearing of a job that waits again went as needless; its mutants, the floor kept
+  where a job is placed by no stop, none given and one given to every job placed, are caught.
 - Copies of a part that reads a job's inputs and makes its results share its items (step 2 of M-1's
   rest; mag.md 8.8, rule 3, as ruled on Q1 of the issue on M-1's remaining items): each copy's
   runner pulls a batch from the coordinator on its member's control channel (`Control::Pull`) and is

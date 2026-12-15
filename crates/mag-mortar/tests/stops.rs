@@ -540,3 +540,49 @@ fn a_job_a_stop_placed_that_waits_again_loses_its_floor() {
     assert_eq!(stopped(&r, r.chosen.unwrap()), ["w"], "{r:#?}");
     assert!(runs(&pool, "x") && !runs(&pool, "w"));
 }
+
+#[test]
+fn a_job_a_stop_placed_and_placed_again_in_the_run_that_unplaced_it_loses_its_floor() {
+    // `w` stops `h` and is placed on b's card with a floor to 61 s. A free card of 32 GiB joins;
+    // b's leaves at 5 s and `w` is placed on the new one in that run, by no stop: it has no floor
+    // there, and `x`, of twice its priority, stops it at once.
+    let mut pool = three_cards();
+    pool.submit(
+        only_one_card_holds("h", 1, Mark::Atomic),
+        Stamp::default(),
+        0.0,
+    )
+    .unwrap();
+    pool.submit(
+        only_one_card_holds("w", 2, Mark::Atomic),
+        Stamp::default(),
+        1.0,
+    )
+    .unwrap();
+    pool.end("h", 3.0).unwrap();
+    pool.join(
+        Some(member("d", Owner)),
+        offer(device("d", 0), Backend::Cuda, 32, &[("r", 0.015)]),
+        4.0,
+    )
+    .unwrap();
+    assert_eq!(
+        pool.arrangement("w").unwrap().places,
+        [Place::On(device("b", 0))]
+    );
+    pool.leave(&device("b", 0), 5.0).unwrap();
+    assert_eq!(
+        pool.arrangement("w").unwrap().places,
+        [Place::On(device("d", 0))]
+    );
+    let r = pool
+        .submit(
+            only_one_card_holds("x", 4, Mark::Atomic),
+            Stamp::default(),
+            10.0,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(stopped(&r, r.chosen.unwrap()), ["w"], "{r:#?}");
+    assert!(runs(&pool, "x") && !runs(&pool, "w"));
+}
