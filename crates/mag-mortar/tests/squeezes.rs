@@ -1341,3 +1341,69 @@ fn a_holder_gives_up_the_rest_of_a_set_where_another_frees_its_last_copy_s_devic
     );
     assert_eq!(pool.arrangement("g").unwrap().places, copies(&[("m3", 0)]));
 }
+
+#[test]
+fn of_a_part_s_choices_the_one_its_holder_can_free_is_taken() {
+    // Three cards of 16 GiB, `m1` and `m2` CUDA, `m3` ROCm. `h`, with no end: `a`, 8 GiB, pinned
+    // to `m1`, its only copy there; `c`, 8 GiB, a copy on each card. `w`, with no end and priority
+    // 4, has `x`, 16 GiB, pinned to CUDA, and `y`, 16 GiB, pinned to `m3`, both replicable. Its
+    // choices are `m1` or `m2` for `x`, with `m3` for `y`. With `m1`, `h` may give up `m3` alone
+    // (`m1` holds `a`'s last copy), and `x` does not fit; with `m2`, it gives up both, keeping
+    // `c` on `m1`, and `w` is placed (the reviewing model's case on the step).
+    let mut pool = Pool::new(
+        (1..=3).map(|k| member(&format!("m{k}"), Owner)).collect(),
+        (1..=3)
+            .map(|k| {
+                let b = if k <= 2 { Backend::Cuda } else { Backend::Rocm };
+                offer(device(&format!("m{k}"), 0), b, 16, &[("r", 0.01)])
+            })
+            .collect(),
+    );
+    let h = job(
+        "h",
+        1,
+        vec![input("items", Outside)],
+        vec![
+            pinned(
+                part("a", "r", Mark::Replicable, 8),
+                Pin::Member("m1".into()),
+            ),
+            part("c", "r", Mark::Replicable, 8),
+        ],
+        vec![edge("items", Some("a")), edge("items", Some("c"))],
+    );
+    pool.submit(h, Stamp::default(), 0.0).unwrap();
+    assert_eq!(
+        pool.arrangement("h").unwrap().places[1],
+        Place::Copies(vec![device("m1", 0), device("m2", 0), device("m3", 0)])
+    );
+    let w = job(
+        "w",
+        4,
+        vec![input("items", Outside)],
+        vec![
+            pinned(
+                part("x", "r", Mark::Replicable, 16),
+                Pin::Backend(Backend::Cuda),
+            ),
+            pinned(
+                part("y", "r", Mark::Replicable, 16),
+                Pin::Member("m3".into()),
+            ),
+        ],
+        vec![edge("items", Some("x")), edge("items", Some("y"))],
+    );
+    let r = pool.submit(w, Stamp::default(), 1.0).unwrap().clone();
+    assert_eq!(
+        takings(&r),
+        [vec![device("m2", 0), device("m3", 0)]],
+        "{r:#?}"
+    );
+    assert_eq!(
+        pool.arrangement("w").unwrap().places,
+        [
+            Place::Copies(vec![device("m2", 0)]),
+            Place::Copies(vec![device("m3", 0)])
+        ]
+    );
+}

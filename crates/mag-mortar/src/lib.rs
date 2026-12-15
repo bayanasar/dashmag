@@ -2261,7 +2261,8 @@ impl Pool {
             let mut placed: BTreeMap<&DeviceId, u64> = BTreeMap::new();
             for (p, place) in places.iter().enumerate() {
                 for d in devices_of(place) {
-                    *placed.entry(d).or_default() += j.graph.parts[p].memory_bytes;
+                    let bytes = placed.entry(d).or_default();
+                    *bytes = bytes.saturating_add(j.graph.parts[p].memory_bytes);
                 }
             }
             // Its candidates alone place a copy only where memory is free, so a holder's device
@@ -2273,17 +2274,26 @@ impl Pool {
                 .filter(|&p| copied_part(p) && places[p] == Place::Waiting)
                 .map(|p| (p, copy_devices(p)))
                 .collect();
+            // A part no copy of which may go anywhere leaves the job waiting whatever is freed.
+            if waiting.iter().any(|(_, ds)| ds.is_empty()) {
+                continue;
+            }
             let count = (waiting.iter()).fold(1usize, |n, (_, ds)| n.saturating_mul(ds.len()));
             if count <= EXHAUSTIVE {
+                // A choice that puts more on a device than it holds empty is dropped as it is made.
+                let fits = |d: &DeviceId, bytes: u64| {
+                    self.offer(d).is_some_and(|o| bytes <= o.memory_bytes)
+                };
                 let mut choices: Vec<BTreeMap<&DeviceId, u64>> = vec![placed];
                 for (p, ds) in &waiting {
                     let bytes = j.graph.parts[*p].memory_bytes;
                     choices = (choices.iter())
                         .flat_map(|need| {
-                            ds.iter().map(move |d| {
+                            ds.iter().filter_map(move |d| {
                                 let mut need = need.clone();
-                                *need.entry(*d).or_default() += bytes;
-                                need
+                                let on = need.entry(*d).or_default();
+                                *on = on.saturating_add(bytes);
+                                fits(d, *on).then_some(need)
                             })
                         })
                         .collect();
@@ -2293,7 +2303,8 @@ impl Pool {
                 for (p, ds) in &waiting {
                     for d in ds {
                         let mut need = placed.clone();
-                        *need.entry(*d).or_default() += j.graph.parts[*p].memory_bytes;
+                        let on = need.entry(*d).or_default();
+                        *on = on.saturating_add(j.graph.parts[*p].memory_bytes);
                         push(need);
                     }
                 }

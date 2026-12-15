@@ -1140,7 +1140,7 @@ On `main`, and re-runnable by anyone who checks it out.
   up only `m1`, listed once, not as each of the six) and 5 to 3 (the two cards alone, no
   placement of the job pinned to both). The tests of the count are renamed for what they now
   hold; the nine-card test's 9 sets are each card a copy may take.
-  Tests: `tests/squeezes.rs`, 28: the 19 before, five renamed and their comments rewritten; and
+  Tests: `tests/squeezes.rs`, 29: the 19 before, five renamed and their comments rewritten; and
   a job that needs two of nine cards placed on two, the 8 pairs with its pinned card listed
   (loop 11 had each card alone, and it waited); two starved jobs behind one holder, pinned to
   different cards, served one a run, at 200 s and 201 s; a job in copies given one card of four at
@@ -1150,7 +1150,11 @@ On `main`, and re-runnable by anyone who checks it out.
   cases the reviewing model found, a device where the job fits beside the holder not taken and two
   parts in copies pinned apart given a device each; and four parts in copies on nine cards, past
   the bound, each card alone and the job waiting; and two holders squeezed in one candidate, the
-  one whose set holds its part's last copy giving up the rest.
+  one whose set holds its part's last copy giving up the rest; and of a part's two choices, the one
+  whose device its holder can free taken. A candidate with a part in copies that may go nowhere
+  gives no set, and a choice that would put more on a device than it holds empty is dropped as it
+  is made, so the choices are never all built before being found empty or overflowing (the
+  reviewing model's findings on the step; no test, as they only bound the work).
   Of 14 mutants planted by hand, 12 were caught, five by tests written for them (a run taking the
   first starved job's sets only; a set keeping a last copy's device, which drops the whole set,
   once by the test of one holder and, after devices that need no freeing left the sets, by the
