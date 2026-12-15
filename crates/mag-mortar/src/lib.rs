@@ -63,17 +63,19 @@
 //!    running job (every candidate of it alone, the running jobs where they are, is removed) may
 //!    have a running job with no end the pool knows squeezed for it (loop 11, [`Move::Squeeze`]):
 //!    its copies of its replicable parts taken off a nonempty set of the devices that job may use
-//!    (its groups' devices, and those a copy of its parts may take), each part keeping one copy
-//!    at least, its other parts where they are. A job with an end, or on trial, is never
-//!    squeezed. Each such set is a way of the running job, listed with its other ways; a squeeze
-//!    is made before the waiting jobs are placed, so that they may take the devices it frees, and
-//!    a candidate is listed only where a squeezed-for job is placed on every device it takes. For
-//!    a holder with copies on `c` devices of which the waiting jobs may use `w`, that is at most
-//!    `2^w − 1` sets, less the one taking all `c` where `w = c`; past [`EXHAUSTIVE`] none is
-//!    weighed. A squeeze is priced and scored as a move of a job with no end (3, below), with
-//!    no bar, no floor and no trial: nothing undoes it, since the squeezed job still runs and
-//!    gets a device back only when one is freed. Each running job takes one of its ways in a
-//!    candidate, so two holders may be squeezed in one.
+//!    (its groups' devices, and those a copy of its parts may take), each part keeping one copy at
+//!    least, its other parts where they are. A job with an end, or on trial, is never squeezed.
+//!    Each such set is a way of the running job, listed with its other ways; a squeeze is made
+//!    before the waiting jobs are placed, so that they may take the devices it frees, and a
+//!    candidate is listed only where a squeezed-for job is placed on every device it takes. A
+//!    device that holds a part's last copy is never taken. For a holder with copies on `c` devices,
+//!    of which the waiting jobs may use `w` that hold no part's last copy, that is at most `2^w −
+//!    1` sets, less the one taking all `c` where `w = c`; past [`EXHAUSTIVE`] such sets none of its
+//!    squeezes is weighed. On J14's pool, a holder on the 24 and 32 GiB cards and a job that may
+//!    use both: 2 sets, each alone. A squeeze is priced and scored as a move of a job with no end
+//!    (3, below), with no bar, no floor and no trial: nothing undoes it, since the squeezed job
+//!    still runs and gets a device back only when one is freed. Each running job takes one of its
+//!    ways in a candidate, so two holders may be squeezed in one.
 //! 2. **Remove** a candidate that breaks a constraint, with a typed reason: first any part's
 //!    eligibility over every part (no such device, the guard, the job's stamp, a pin, its
 //!    tolerance class, its edges' dtypes, a unit its member does not carry), which also keeps a
@@ -2202,20 +2204,25 @@ impl Pool {
 
     /// The places running job `i` with no end may take by giving up copies on devices `wanted`
     /// (loop 11): for each nonempty set of the devices in `wanted` that hold a copy of one of its
-    /// replicable parts, its copies there taken off, each part keeping one copy at least, its
-    /// other parts where they are. None for a job with an end or on trial, nor past
-    /// [`EXHAUSTIVE`] sets.
+    /// replicable parts and no part's last copy, its copies there taken off, each part keeping
+    /// one copy at least, its other parts where they are. None for a job with an end or on
+    /// trial, nor past [`EXHAUSTIVE`] sets of those devices.
     fn squeezes(&self, i: usize, wanted: &BTreeSet<DeviceId>) -> Vec<Vec<Place>> {
         let j = &self.jobs[i];
         if j.waiting() || j.items_left().is_some() || j.trial.is_some() {
             return Vec::new();
         }
+        // The devices it may give up: those wanted that hold a copy, and hold no part's last.
         let held: Vec<&DeviceId> = (self.offers.iter())
             .map(|o| &o.device)
             .filter(|d| wanted.contains(*d))
             .filter(|d| {
                 (j.arrangement.places.iter())
                     .any(|p| matches!(p, Place::Copies(on) if on.contains(*d)))
+            })
+            .filter(|d| {
+                !(j.arrangement.places.iter())
+                    .any(|p| matches!(p, Place::Copies(on) if on.len() == 1 && on.contains(*d)))
             })
             .collect();
         let n = held.len();

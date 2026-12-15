@@ -6,7 +6,7 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Change, Mark, Move, Place, Record};
+use mag_by::{Backend, Change, Mark, Move, Pin, Place, Record};
 use mag_mortar::{AGING_SECONDS, Pool};
 
 /// A fast CUDA card of 16 GiB, a ROCm card of 32 and an Apple GPU of 24, all on members of the
@@ -296,4 +296,141 @@ fn j14_twin_a_waiting_job_s_aged_priority_squeezes_before_a_newer_higher_one() {
         .unwrap();
     assert_eq!(pool.arrangement("old").unwrap().places, copies(&[("b", 0)]));
     assert_eq!(pool.arrangement("new").unwrap().places, [Place::Waiting]);
+}
+
+/// A pool of `n` cards of `gib` GiB, one a member, `m1` to `mn`.
+fn cards(n: u32, gib: u64) -> Pool {
+    let names: Vec<String> = (1..=n).map(|k| format!("m{k}")).collect();
+    Pool::new(
+        names.iter().map(|m| member(m, Owner)).collect(),
+        (names.iter())
+            .map(|m| {
+                offer(
+                    device(m, 0),
+                    Backend::Cuda,
+                    gib,
+                    &[("r", 0.01), ("u", 0.01)],
+                )
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn a_device_holding_a_part_s_last_copy_is_not_counted_toward_the_bound() {
+    // `holder` has `a` on all 9 cards, and `b1` to `b8` each with its one copy pinned to cards 1
+    // to 8. `big` fits a card only once 32 GiB are free there, which only taking `a` off card 9
+    // gives. Counted over every card that holds a copy, the 2^9 sets would pass `EXHAUSTIVE` and
+    // none would be weighed; cards 1 to 8 hold a part's last copy, so one set is counted: card 9.
+    let mut pool = cards(9, 32);
+    let mut parts = vec![part("a", "r", Mark::Replicable, 10)];
+    let mut edges = vec![edge("items", Some("a"))];
+    for k in 1..=8 {
+        parts.push(pinned(
+            part(&format!("b{k}"), "r", Mark::Replicable, 10),
+            Pin::Member(format!("m{k}")),
+        ));
+        edges.push(edge("items", Some(&format!("b{k}"))));
+    }
+    let holder = job("holder", 1, vec![input("items", Outside)], parts, edges);
+    pool.submit(holder, Stamp::default(), 0.0).unwrap();
+    let held = pool.arrangement("holder").unwrap().places.clone();
+    assert!(
+        matches!(&held[0], Place::Copies(on) if on.len() == 9),
+        "{held:?}"
+    );
+    for (k, place) in held[1..].iter().enumerate() {
+        assert_eq!(
+            place,
+            &Place::Copies(vec![device(&format!("m{}", k + 1), 0)])
+        );
+    }
+    let big = job(
+        "big",
+        5,
+        vec![],
+        vec![part("p", "u", Mark::Atomic, 25)],
+        vec![],
+    );
+    let r = pool.submit(big, Stamp::default(), 1.0).unwrap().clone();
+    let listed = squeezes(&r);
+    assert_eq!(listed.len(), 1, "{r:#?}");
+    let c = &r.candidates[listed[0]];
+    assert_eq!(
+        c.moves[1],
+        Move::Squeeze {
+            taken: vec![("a".into(), device("m9", 0))]
+        }
+    );
+    assert_eq!(r.chosen, Some(listed[0]));
+    assert_eq!(
+        pool.arrangement("big").unwrap().places,
+        [Place::On(device("m9", 0))]
+    );
+}
+
+#[test]
+fn two_holders_may_be_squeezed_in_one_candidate() {
+    // `h1` and `h2`, 8 GiB each, are stamped to `m1`'s card of 16 GiB and a card of their own,
+    // `m2`'s and `m3`'s: they share `m1`, which they fill. `pinned`, of 16 GiB, may go only on
+    // `m1`: one squeeze frees 8 GiB, too little; both together free the card, and both are made
+    // before it is placed.
+    let mut pool = cards(3, 16);
+    for (h, own) in [("h1", "m2"), ("h2", "m3")] {
+        let g = job(
+            h,
+            1,
+            vec![input("items", Outside)],
+            vec![part("r", "r", Mark::Replicable, 8)],
+            vec![edge("items", Some("r"))],
+        );
+        let stamp = Stamp {
+            devices: Some(vec![device("m1", 0), device(own, 0)]),
+            ..Stamp::default()
+        };
+        pool.submit(g, stamp, 0.0).unwrap();
+        assert_eq!(
+            pool.arrangement(h).unwrap().places,
+            copies(&[("m1", 0), (own, 0)])
+        );
+    }
+    let p = job(
+        "pinned",
+        5,
+        vec![],
+        vec![pinned(
+            part("p", "u", Mark::Atomic, 16),
+            Pin::Member("m1".into()),
+        )],
+        vec![],
+    );
+    let r = pool.submit(p, Stamp::default(), 1.0).unwrap().clone();
+    let c = &r.candidates[r.chosen.expect("both are squeezed")];
+    let taken = vec![("r".to_string(), device("m1", 0))];
+    assert_eq!(
+        c.moves,
+        [
+            Move::Fit,
+            Move::Squeeze {
+                taken: taken.clone()
+            },
+            Move::Squeeze { taken }
+        ]
+    );
+    assert_eq!(
+        pool.arrangement("pinned").unwrap().places,
+        [Place::On(device("m1", 0))]
+    );
+    for (h, own) in [("h1", "m2"), ("h2", "m3")] {
+        assert_eq!(pool.arrangement(h).unwrap().places, copies(&[(own, 0)]));
+    }
+    // One squeeze alone was listed and removed: 8 GiB do not hold `pinned`.
+    assert!(r.candidates.iter().any(|c| {
+        c.removed.is_some()
+            && c.moves
+                .iter()
+                .filter(|m| matches!(m, Move::Squeeze { .. }))
+                .count()
+                == 1
+    }));
 }
