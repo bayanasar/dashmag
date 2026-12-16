@@ -558,7 +558,10 @@ machine, with the coordinator's start file, asks the pool there:
     directory knows them, and tells the members whose parts read them where they are. A
     submission that hands in nothing is placed as before, and runs nothing: its parts hold their
     devices with no item to read, until it is ended. It is kept so that placement can be tried
-    without data; `status` names each such job.
+    without data; `status` names each such job. Handed no items, it has no end the pool knows, as
+    a service has none, so it is the one job at the door that a squeeze or a stop acts on: the
+    Slurm recipe's second scenario (`examples/slurm/contend.sh`) has one stopped for a job of
+    twice its priority. A service that runs, and what stopping one loses, are not built.
   - **`end`** ends a job by its name: `Change::End`, written and synced before it is answered,
     with the loop's record. A job the pool does not hold is refused, rather than written as the
     end of nothing.
@@ -920,3 +923,7 @@ sending (2026-11-25, three runs).
 - Batches sized on the three machines: 2 s and 8 steps are constants, which M-1's throughput
   run is to check.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.
+- A job with no end that runs: a service, whose requests come in while it runs. At the door a job
+  has no end only when it is handed no data, and then it runs nothing; so a squeeze or a stop
+  moves or stops a job that holds devices idle, and what a stopped service loses (its steps in
+  flight, its runners started again) is priced in `mag-mortar` and run by nothing.

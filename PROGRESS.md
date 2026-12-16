@@ -3268,6 +3268,20 @@ On `main`, and re-runnable by anyone who checks it out.
   Two things of Slurm's it is built around: a preempted job's steps are sent SIGTERM at once and its
   batch script only after the GraceTime and the controller's next check (25 to 31 s in the batch
   script), and QOS preemption needs the accounting daemon, so it preempts by partition tiers.
+  `contend.sh`, 2026-12-16 (the designer's plan on the issue on deployment recipes, for
+  Bayanasar's decision of that day that contention is shown under Slurm before M-S is accepted):
+  two members whose devices, as the description declares them (24 MiB against parts of 16 MiB;
+  nothing allocates near either), hold one part each, so a job of two parts wants both. Of three
+  jobs, `tally-b` (priority 1) and `tally-c` (2), submitted while `tally-a` ran, were each
+  answered that it waits; `tally-a`'s done placed `tally-c`, the later, by J14's order (2 x (60 +
+  19.0) against 1 x (60 + 19.9)), and `tally-b` waited on until `tally-c`'s done; no record held a
+  squeeze or a stop. Then `holder`, submitted with no items, so with no end the pool knows, held
+  both devices running nothing, and `tally-d` (priority 2) stopped it on arrival (`Move::Stop`,
+  its record's choice), `holder` placed again at `tally-d`'s done. 4000 results bit for bit, each
+  in the ledger once. `run.sh` run again the same day, every check held.
+  A job with no end at the door is one handed no data, which runs nothing: so the squeeze and the
+  stop act in a running pool only on a job holding devices idle, and what a stopped service loses
+  is priced in `mag-mortar` and run by nothing (a service that runs is M-6's).
   Not built: the members' names from the allocation (a person writes them, as on a list of
   machines), costs measured, GPUs under Slurm (GRES), Kubernetes.
 - That a member which refuses a channel or a tensor goes on reading and dropping what the sender

@@ -26,6 +26,8 @@ Slurm (GRES) are next, and not claimed.
 - [`pool.py`](pool.py): the pool's description, the graphs, the items, the start files and the
   checks.
 - [`run.sh`](run.sh): all of it, from building the image to the checks.
+- [`contend.sh`](contend.sh): the second scenario, jobs that contend for the same devices
+  ([below](#the-second-scenario-jobs-that-contend)), on the same image and cluster.
 
 ## Running it
 
@@ -74,6 +76,63 @@ minutes, two of them waiting for the preempted lease to start again.
    BeginTime Slurm gives a job it queues again has passed, the lease starts again. It issues its
    member a new certificate and joins again.
 
+## The second scenario: jobs that contend
+
+    examples/slurm/contend.sh
+
+In `run.sh` the second job goes on an idle member, so nothing waits. Here jobs want the same
+devices. The pool has two members, `member-1` and `member-2`, on the nodes Slurm gives their array
+of two leases; the third node stays idle, since the pool names no third member. Each offers one
+Flex device, which the description says has 24 MiB, and each part says it needs 16 MiB. **The
+contention is over what the description declares**: nothing allocates near either figure, an
+item being 64 KiB. So a device holds one part, a job of two parts wants both devices, and no two
+jobs run at once, beside each other or sharing a device.
+
+1. **Three jobs of 1000 items.** `tally-a`, priority 1, is submitted and placed on both devices.
+   While it runs, `tally-b`, priority 1, then `tally-c`, priority 2, are submitted; the door
+   answers each that it waits (exit 3). Aging takes no device from a running job with an end.
+2. **When `tally-a` is done**, the run of the loop that takes its `Done` places `tally-c`, which
+   came later, and `tally-b` waits on; at `tally-c`'s `Done`, `tally-b` is placed. This is J14's
+   order: of two jobs waiting for the same devices, the one of priority p that has waited w goes
+   first when `p × (60 + w)` is the greater. With `tally-b` submitted `d` seconds before
+   `tally-c`, and `v` the wait of `tally-c` when `tally-a` is done, `tally-c` goes first exactly
+   when `2 × (60 + v) > 60 + v + d`, that is when `d < 60 + v`. Submissions less than 60 s apart
+   are enough for it, whenever `tally-a` ends; they are not the condition.
+3. **A job with no end, stopped.** `holder`, priority 1, is submitted with no items: the door
+   places it, it holds both devices and runs nothing, and the pool knows no end for it. Then
+   `tally-d`, priority 2, with 1000 items. No placement without a stop has room for it, and no
+   squeeze frees a device (its parts are atomic and `holder` has no copies to give up), so its
+   aged priority, 2, is at least `STOP_BAR` (2) times `holder`'s, and the run of its arrival
+   stops `holder` whole and places `tally-d`. When `tally-d` is done, `holder` is placed again in
+   that run, and the script ends it at the door.
+
+The checks, in `pool.py contended`: each job's results bit for bit, and each in the ledger once;
+`tally-b` and `tally-c` answered that they wait, so the script fails if `tally-a` has already
+ended; the order the jobs are done in, and that the `Done` of `tally-a` placed `tally-c` and left
+`tally-b` waiting, and that of `tally-c` placed `tally-b`; no step of one job between another's
+first step and its `Done`; the inequality above, from the times in the ledger; no squeeze or stop
+in any record before `holder`'s submission; `holder` running no step; `tally-d`'s arrival choosing
+a candidate with a stop, `holder` waiting and `tally-d` placed; and `tally-d`'s `Done` placing
+`holder` again.
+
+On 2026-12-16, on one x86-64 machine under Docker 26.1.5, Slurm 24.11.5, each member's node held
+to a tenth of a CPU, every check held:
+
+- `tally-a` was placed with `split` on member-1 and `sum` on member-2; `tally-b` and `tally-c`
+  were answered that they wait, with 123 of `tally-a`'s 1000 results in.
+- Times from `tally-a`'s submission: `tally-b` was submitted at 2.2 s and `tally-c` at 3.1 s;
+  `tally-a` was done at 22.1 s, `tally-c` at 43.1 s and `tally-b` at 66.6 s. At `tally-a`'s
+  `Done`, `2 × (60 + 19.0) = 157.9` against `1 × (60 + 19.9) = 79.9`.
+- `tally-d` was submitted 0.9 s after `holder`, and the record of its arrival chose `fit` for
+  `tally-d` and `stop` for `holder`. It was done 23.5 s after `holder`'s submission, `holder`
+  placed again in that run, and ended at 24.1 s.
+- 4000 results, each the sum worked out here bit for bit and each in the ledger once.
+
+What it does not show: a job with no end at the door runs nothing (a submission that hands in no
+data, as [`mag-mar`'s README](../../crates/mag-mar/README.md) says under the door), so a stopped
+service losing its steps in flight, and its runners started again, are not shown; nor a squeeze,
+which needs a part in copies whose copies share the items.
+
 ## Two things Slurm does that the recipe is built around
 
 - **SIGTERM reaches a step at once, but the batch script late.** On preemption, Slurm sends the
@@ -101,6 +160,12 @@ a tenth of a CPU (so that a part is still running when its lease is preempted):
 - **The lease came back.** Queued again, it started again 147 s after its program exited, and
   joined again with a new certificate.
 
+Run again on 2026-12-16, after `pool.py` gained the second scenario, every check held:
+`tally-a` was placed with `split` on member-3 and `sum` on member-2, `tally-b` both on member-1;
+member-2's lease was preempted with 339 of `tally-a`'s results in, its program told 0.9 s after
+the urgent job was submitted and exiting 0 0.06 s after its notice; 6000 results, each once; the
+lease started again 124 s after its program exited and joined again.
+
 ## What it does not do
 
 - **The members' names are written by a person**, in the pool's description, as on a list of
@@ -119,4 +184,4 @@ a tenth of a CPU (so that a part is still running when its lease is preempted):
   line (a member told it joined or what is placed on it, a result counted, a submission answered)
   waits for that line's sync: on shared storage a slow sync holds every word that waits on it.
   Keep the coordinator's state directory on its node's local disk.
-- **It does not run in CI.** It is run by hand, and the figures above are from one run.
+- **It does not run in CI.** It is run by hand, and the figures above are from one run each.
