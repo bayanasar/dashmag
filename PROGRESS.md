@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-11
+updated: 2026-12-16
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -1168,7 +1168,8 @@ On `main`, and re-runnable by anyone who checks it out.
 - A running job with no end is stopped whole for a starved job that nothing else places (2026-12-15,
   `mag-mortar` loop 13; the designer's planning and answers on the issue on preemption, "Build loop
   13"; the order beside, squeeze, stop, and that two jobs with no end may take turns, are the
-  owner's). Who is stopped: a running job with no end the pool knows, not on trial, the holders a
+  owner's, and since 2026-12-16 the stop on arrival with no floor for a job no stop placed is too:
+  Decisions). Who is stopped: a running job with no end the pool knows, not on trial, the holders a
   squeeze may take from. For whom: a starved job (loop 11) that no candidate without a stop places,
   listed and not removed: the candidates with a stop are weighed after the rest, so a squeeze, or a
   placement beside what runs, comes first. Only where the starved job's aged priority is at least
@@ -2455,10 +2456,12 @@ On `main`, and re-runnable by anyone who checks it out.
   a holder with an end (the threshold either side, a waiter starting in the run on the holder's end
   a million seconds in, and on its failure); `tests/squeezes.rs`' twins and `tests/stops.rs` hold
   one with no end.
-  The bar's factor, and that a job of twice the priority with nowhere else to go stops a running
-  service on arrival, the service with no floor unless a stop placed it, are the designer's
-  proposal, not the owner's words; the designer put them to the owner on 2026-12-15. A floor for
-  every holder, or another factor, is a constant and a condition.
+  That a job of twice the priority with nowhere else to go stops a running service on arrival, the
+  service with no floor unless a stop placed it, is the owner's decision of 2026-12-16 (Decisions):
+  of the three choices the designer put to him, to keep it, a floor for every holder or another
+  factor, he chose the first, 「1 立即吧」. The bar's factor of 2 (`STOP_BAR`) and the floor's
+  factor of 20 (`STOP_FLOOR_TIMES`) were not ruled on apart: they stay the designer's proposal,
+  which he left in place.
   The fetch of a stopped job placed again on members it never ran on is not priced, as for any
   waiting job placed (2026-12-15, loop 13).
   What runs the loop between changes (2026-12-12, the designer's answers on the issues on copies
@@ -3907,6 +3910,12 @@ On `main`, and re-runnable by anyone who checks it out.
   With it ledger version 3 and wire version 2 close as they are (the entry of 2026-12-03 on
   ledger version 3): a record added after it is ledger version 4, a word added on a link wire
   version 3, each with its behaviour.
+- 2026-12-16 A starved job stops a running job with no end on arrival, and a job placed by no stop
+  has no floor before it may be stopped — Bayanasar's choice, 「1 立即吧」, of the three the
+  designer put to him on `mag-mortar`'s loop 13: keep what it built, give every holder a floor, or
+  another factor. So nothing in the code changed. The bar's factor (`STOP_BAR`, 2) and the floor
+  of a job a stop placed (`STOP_FLOOR_TIMES`, 20) were not ruled on apart: they stand as built,
+  the designer's proposal.
 ## Open
 - The chunked gated delta rule's time with f32 inputs against bf16, at 16384 tokens on an idle RTX
   5070 Ti (2026-11-23 the card was in use by another process when it was taken, so nothing is
