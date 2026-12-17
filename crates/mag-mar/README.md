@@ -1020,7 +1020,11 @@ sending (2026-11-25, three runs).
   chain is divided over three devices is squeezed off the one the score frees for a job of twice
   its priority, onto its other two (`mag-mortar`'s loop 15), the other way it had in the record;
   it answers on two while the job runs, and spreads back over three when the job ends, each item
-  answered once. On the machines, with three devices, not yet run.
+  answered once. Its coordinator killed with the squeeze's entry handed to the ledger and not
+  synced, it starts again with the service over three devices and the job never taken; killed
+  with it synced and told, it starts again with the service on two beside the job, where the
+  ledger has them, and spreads it back when the job ends. Each item asked is answered once
+  either way. On the machines, with three devices, not yet run.
 - A runner of a service waiting for items asked looks for them every 50 ms (`work::LOOK`): the
   most an ask waits beyond its steps. An item asked with nothing running took 9 ms more at the
   median than one asked during a batch, which this may account for; not measured on its own.

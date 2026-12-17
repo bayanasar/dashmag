@@ -9222,13 +9222,32 @@ fn a_service_stopped_for_a_job_answers_each_item_asked_once_when_placed_again() 
     assert!((1..=2).contains(&steps), "{steps}");
 }
 
-/// J3 on the pool test: a service whose chain, `s0` and `s1` of `split` and `sum`, is divided over
-/// the workstation's device and the server's two, one part on each; a job of twice its priority
-/// arrives needing a whole device. The loop squeezes the chain off one device, onto the other two,
-/// with each other way it had in the record; the service answers on two meanwhile; when the job
-/// ends, it spreads back over three. Each item asked, before, during and after, is answered once.
-#[test]
-fn a_divided_service_is_squeezed_for_a_job_answers_on_two_and_spreads_back() {
+/// A pool whose service's chain is divided over three devices ([`squeezable`]), and a job that
+/// squeezes it.
+struct Squeezable {
+    pool: Pool,
+    described: Description,
+    start: PathBuf,
+    at: String,
+    coordinating: Program,
+    server: Program,
+    /// The coordinator's steps wait while this file is there.
+    hold: PathBuf,
+    /// Its ledger's syncs, held while this is on, if it was made to hold them.
+    sync: Hold,
+    answers: PathBuf,
+    /// `urgent`'s graph: one part of 8 GiB, of priority 2, which no device holds beside a part of
+    /// the chain.
+    urgent: PathBuf,
+    /// The chain over three devices, one part on each.
+    spread: [Place; 3],
+    asked: u64,
+}
+
+/// The service `serve`, whose chain, `s0` and `s1` of `split` and `sum`, is divided over the
+/// workstation's device and the server's two, one part on each, the coordinator answering at
+/// `listen`; its ledger's syncs held by `sync` if `syncs` is true.
+fn squeezable(name: &str, listen: &str, syncs: bool) -> Squeezable {
     let costs = |member: &str, index: u32, gib: u64, split: f64, sum: f64| Offer {
         device: DeviceId {
             member: member.into(),
@@ -9255,49 +9274,72 @@ fn a_divided_service_is_squeezed_for_a_job_answers_on_two_and_spreads_back() {
         costs("server", 0, 8, 0.02, 0.01),
         costs("server", 1, 12, 0.04, 0.01),
     ];
-    let pool = Pool::new("squeezed");
-    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, described.clone());
+    let pool = Pool::new(name);
+    let start = pool.start_in("workstation", Some(listen), None, described.clone());
     with_state(&pool, &start);
-    // The coordinator's steps wait while a file is there: the job's, on its device, so that it
-    // runs long enough to be seen.
     let hold = pool.dir.join("hold-step");
+    let sync = Hold(pool.dir.join("hold-sync"));
     let mut command = Program::command(Some(&start));
     command.env(mag_mar::member::HOLD_STEP, &hold);
-    let (mut coordinating, at) = coordinator_from(command);
-    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), described);
+    if syncs {
+        command.env(mag_mar::coordinator::HOLD_SYNC, &sync.0);
+    }
+    let (coordinating, at) = coordinator_from(command);
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), described.clone());
     with_state(&pool, &server_start);
     let mut server = Program::start(Some(&server_start));
     server.says("joined the pool");
-    let part = |name: &str, unit: &str| {
+    let part = |name: &str, unit: &str, gib: u64| {
         serde_json::json!({
             "name": name,
             "unit": { "name": unit, "version": 1 },
             "mark": "atomic",
             "step": "item",
-            "memory_bytes": 5u64 << 30,
+            "memory_bytes": gib << 30,
             "weights": [],
             "tolerance": "exact"
         })
     };
-    let graph = serde_json::json!({
-        "format": "mag-graph",
-        "version": 2,
-        "job": { "name": "serve", "priority": 1 },
-        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
-        "parts": [part("s0", "split"), part("s1", "split"), part("sum", "sum")],
-        "chains": [{ "name": "layers", "parts": ["s0", "s1", "sum"] }],
-        "edges": [
-            { "from": "numbers", "to": "s0", "dtype": "f32", "bytes": 4096 },
-            { "from": "s0", "to": "s1", "dtype": "f32", "bytes": 4096 },
-            { "from": "s1", "to": "sum", "dtype": "f32", "bytes": 4096 },
-            { "from": "sum", "dtype": "f32", "bytes": 4 }
-        ]
-    });
-    let path_of = pool.dir.join("serve.json");
-    let text = serde_json::to_string_pretty(&graph).unwrap();
-    mag_by::Graph::from_json(&text).unwrap();
-    std::fs::write(&path_of, text).unwrap();
-    let taken = door(&start, &["submit", path(&path_of), "--service"]);
+    let write = |file: &str, graph: serde_json::Value| {
+        let path = pool.dir.join(file);
+        let text = serde_json::to_string_pretty(&graph).unwrap();
+        mag_by::Graph::from_json(&text).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let serve = write(
+        "serve.json",
+        serde_json::json!({
+            "format": "mag-graph",
+            "version": 2,
+            "job": { "name": "serve", "priority": 1 },
+            "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+            "parts": [part("s0", "split", 5), part("s1", "split", 5), part("sum", "sum", 5)],
+            "chains": [{ "name": "layers", "parts": ["s0", "s1", "sum"] }],
+            "edges": [
+                { "from": "numbers", "to": "s0", "dtype": "f32", "bytes": 4096 },
+                { "from": "s0", "to": "s1", "dtype": "f32", "bytes": 4096 },
+                { "from": "s1", "to": "sum", "dtype": "f32", "bytes": 4096 },
+                { "from": "sum", "dtype": "f32", "bytes": 4 }
+            ]
+        }),
+    );
+    let urgent = write(
+        "urgent.json",
+        serde_json::json!({
+            "format": "mag-graph",
+            "version": 2,
+            "job": { "name": "urgent", "priority": 2 },
+            "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+            "parts": [part("sum", "sum", 8)],
+            "chains": [],
+            "edges": [
+                { "from": "numbers", "to": "sum", "dtype": "f32", "bytes": 4096 },
+                { "from": "sum", "dtype": "f32", "bytes": 4 }
+            ]
+        }),
+    );
+    let taken = door(&start, &["submit", path(&serve), "--service"]);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
     let on = |member: &str, index: u32| {
         Place::On(DeviceId {
@@ -9308,53 +9350,112 @@ fn a_divided_service_is_squeezed_for_a_job_answers_on_two_and_spreads_back() {
     let spread = [on("workstation", 0), on("server", 0), on("server", 1)];
     assert_eq!(status_at(&start).jobs[0].arrangement.places, spread);
     let answers = pool.dir.join("answers");
-    let mut asked = 0u64;
-    let ask = |start: &Path, asked: &mut u64| {
-        let key = format!("k{asked}");
-        let item = valued_item(&pool, &key, (*asked + 1) as f32);
-        assert_eq!(ask_one(start, "serve", &key, &item), (*asked, false));
-        *asked += 1;
-    };
-    for _ in 0..3 {
-        ask(&start, &mut asked);
+    Squeezable {
+        pool,
+        described,
+        start,
+        at,
+        coordinating,
+        server,
+        hold,
+        sync,
+        answers,
+        urgent,
+        spread,
+        asked: 0,
     }
-    for item in 0..asked {
-        let sum = answered_sum(&start, "serve", item, &answers.join(format!("k{item}")));
-        assert_eq!(sum, (item + 1) as f32 * 1024.0);
+}
+
+impl Squeezable {
+    /// Asks `n` items more, each of the value one past its number.
+    fn ask(&mut self, n: u64) {
+        for _ in 0..n {
+            let key = format!("k{}", self.asked);
+            let item = valued_item(&self.pool, &key, (self.asked + 1) as f32);
+            assert_eq!(
+                ask_one(&self.start, "serve", &key, &item),
+                (self.asked, false)
+            );
+            self.asked += 1;
+        }
     }
-    std::fs::write(&hold, b"").unwrap();
-    // The job: one part of 8 GiB, which no device holds beside a part of the chain.
-    let urgent = pool.dir.join("urgent.json");
-    let text = serde_json::to_string_pretty(&serde_json::json!({
-        "format": "mag-graph",
-        "version": 2,
-        "job": { "name": "urgent", "priority": 2 },
-        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
-        "parts": [{
-            "name": "sum",
-            "unit": { "name": "sum", "version": 1 },
-            "mark": "atomic",
-            "step": "item",
-            "memory_bytes": 8u64 << 30,
-            "weights": [],
-            "tolerance": "exact"
-        }],
-        "chains": [],
-        "edges": [
-            { "from": "numbers", "to": "sum", "dtype": "f32", "bytes": 4096 },
-            { "from": "sum", "dtype": "f32", "bytes": 4 }
-        ]
-    }))
-    .unwrap();
-    std::fs::write(&urgent, text).unwrap();
-    let taken = submit_with(&start, &urgent, &numbered_items(&pool, 3));
+
+    /// Each of `items` answered, its sum right.
+    fn answered(&self, items: std::ops::Range<u64>) {
+        for item in items {
+            let at = self.answers.join(format!("k{item}"));
+            assert_eq!(
+                answered_sum(&self.start, "serve", item, &at),
+                (item + 1) as f32 * 1024.0
+            );
+        }
+    }
+
+    /// The items with a result of `serve` in the ledger, in its order: each once.
+    fn results(&self) -> Vec<u64> {
+        (read_ledger(&self.pool).0.entries.iter())
+            .filter_map(|e| match &e.change {
+                Change::Result { job, item, .. } if job == "serve" => Some(*item),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The devices `job` is placed on now.
+    fn devices(&self, job: &str) -> std::collections::BTreeSet<DeviceId> {
+        (status_at(&self.start).jobs.iter())
+            .filter(|j| j.arrangement.job == job)
+            .flat_map(|j| j.arrangement.places.clone())
+            .filter_map(|p| match p {
+                Place::On(d) => Some(d),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits until the service is over three devices again.
+    fn spread_back(&self) {
+        let limit = Instant::now() + Duration::from_secs(10);
+        while status_at(&self.start).jobs[0].arrangement.places != self.spread {
+            assert!(Instant::now() < limit, "{:?}", status_at(&self.start));
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The coordinator killed, and started again at the same address, its steps held as before.
+    fn restart(&mut self) {
+        kill(&mut self.coordinating);
+        self.server.says("the control channel ended");
+        let start = self
+            .pool
+            .start_in("workstation", Some(&self.at), None, self.described.clone());
+        with_state(&self.pool, &start);
+        let mut command = Program::command(Some(&start));
+        command.env(mag_mar::member::HOLD_STEP, &self.hold);
+        let (coordinating, at) = coordinator_from(command);
+        assert_eq!(at, self.at);
+        self.coordinating = coordinating;
+        self.start = start;
+    }
+}
+
+/// J3 on the pool test: the service of [`squeezable`]; a job of twice its priority arrives
+/// needing a whole device, its steps held on the coordinator's device so that it runs long enough
+/// to be seen. The loop squeezes the chain off one device, onto the other two, with each other
+/// way it had in the record; the service answers on two meanwhile; when the job ends, it spreads
+/// back over three. Each item asked, before, during and after, is answered once.
+#[test]
+fn a_divided_service_is_squeezed_for_a_job_answers_on_two_and_spreads_back() {
+    let mut s = squeezable("squeezed", "127.0.0.1:0", false);
+    s.ask(3);
+    s.answered(0..3);
+    std::fs::write(&s.hold, b"").unwrap();
+    let taken = submit_with(&s.start, &s.urgent, &numbered_items(&s.pool, 3));
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    for _ in 0..3 {
-        ask(&start, &mut asked);
-    }
+    s.ask(3);
     // The squeeze, and each other way the loop had: off the workstation's device or the server's
     // first; not its second, as the other two do not hold the chain.
-    let (ledger, _) = read_ledger(&pool);
+    let (ledger, _) = read_ledger(&s.pool);
     let record = &(ledger.entries.iter())
         .find(|e| matches!(&e.change, Change::Submit { graph, .. } if graph.job.name == "urgent"))
         .unwrap()
@@ -9372,49 +9473,80 @@ fn a_divided_service_is_squeezed_for_a_job_answers_on_two_and_spreads_back() {
         (chosen.moves.iter()).any(|m| matches!(m, mag_by::Move::Squeeze { .. })),
         "{chosen:?}"
     );
-    let held = status_at(&start);
-    let devices = |job: &str| -> std::collections::BTreeSet<DeviceId> {
-        (held.jobs.iter())
-            .filter(|j| j.arrangement.job == job)
-            .flat_map(|j| j.arrangement.places.clone())
-            .filter_map(|p| match p {
-                Place::On(d) => Some(d),
-                _ => None,
-            })
-            .collect()
-    };
-    assert_eq!(devices("serve").len(), 2, "{held:?}");
-    assert_eq!(devices("urgent").len(), 1, "{held:?}");
-    assert!(devices("serve").is_disjoint(&devices("urgent")), "{held:?}");
+    assert_eq!(s.devices("serve").len(), 2);
+    assert_eq!(s.devices("urgent").len(), 1);
+    assert!(s.devices("serve").is_disjoint(&s.devices("urgent")));
     // It answers on two while the job runs, the items asked as it arrived and since.
-    for item in 3..asked {
-        let sum = answered_sum(&start, "serve", item, &answers.join(format!("k{item}")));
-        assert_eq!(sum, (item + 1) as f32 * 1024.0);
-    }
+    s.answered(3..6);
     // The job's steps let go: it ends, and the service spreads back over three.
-    std::fs::remove_file(&hold).unwrap();
-    coordinating.says("`urgent` is done, its 3 results in");
-    let k = asked;
-    let limit = Instant::now() + Duration::from_secs(10);
-    while status_at(&start).jobs[0].arrangement.places != spread {
-        assert!(Instant::now() < limit, "{:?}", status_at(&start));
-        thread::sleep(Duration::from_millis(20));
-    }
-    for _ in 0..3 {
-        ask(&start, &mut asked);
-    }
-    for item in k..asked {
-        let sum = answered_sum(&start, "serve", item, &answers.join(format!("k{item}")));
-        assert_eq!(sum, (item + 1) as f32 * 1024.0);
-    }
-    // Each answered once.
-    let (ledger, _) = read_ledger(&pool);
-    let results: Vec<u64> = (ledger.entries.iter())
-        .filter_map(|e| match &e.change {
-            Change::Result { job, item, .. } if job == "serve" => Some(*item),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(results, (0..asked).collect::<Vec<_>>());
-    assert!(!coordinating.said("already"), "{:#?}", coordinating.said);
+    std::fs::remove_file(&s.hold).unwrap();
+    s.coordinating.says("`urgent` is done, its 3 results in");
+    s.spread_back();
+    s.ask(3);
+    s.answered(6..9);
+    assert_eq!(s.results(), (0..9).collect::<Vec<_>>());
+    assert!(
+        !s.coordinating.said("already"),
+        "{:#?}",
+        s.coordinating.said
+    );
+}
+
+/// Restart during a squeeze (8.8): the coordinator of [`squeezable`] killed with the job's entry,
+/// which squeezes the service, handed to its ledger and not synced; and again with it synced and
+/// the members told. Started again on its ledger, it has the service where the ledger has it:
+/// over three devices, the job never taken, where the entry was not synced; squeezed onto two
+/// beside the job where it was, and spread back once the job ends. Every part is on one device,
+/// and each item asked is answered once.
+#[test]
+fn a_coordinator_killed_during_a_squeeze_has_each_part_on_one_device_and_answers_each_once() {
+    // Killed with the squeeze's entry not synced.
+    let mut s = squeezable("squeeze-unsynced", &steady_address(), true);
+    s.ask(3);
+    s.answered(0..3);
+    s.sync.on();
+    let submitting = {
+        let (start, urgent, items) = (
+            s.start.clone(),
+            s.urgent.clone(),
+            numbered_items(&s.pool, 3),
+        );
+        thread::spawn(move || submit_with(&start, &urgent, &items))
+    };
+    thread::sleep(HELD);
+    s.restart();
+    s.sync.off();
+    assert_ne!(submitting.join().unwrap().code, Some(0));
+    s.server.says_times("joined the pool", 2);
+    assert!(
+        !(read_ledger(&s.pool).0.entries.iter()).any(
+            |e| matches!(&e.change, Change::Submit { graph, .. } if graph.job.name == "urgent")
+        )
+    );
+    assert_eq!(status_at(&s.start).jobs[0].arrangement.places, s.spread);
+    s.ask(3);
+    s.answered(3..6);
+    assert_eq!(s.results(), (0..6).collect::<Vec<_>>());
+
+    // Killed with the squeeze synced and told, the job's steps held.
+    let mut s = squeezable("squeeze-synced", &steady_address(), false);
+    s.ask(3);
+    s.answered(0..3);
+    std::fs::write(&s.hold, b"").unwrap();
+    let taken = submit_with(&s.start, &s.urgent, &numbered_items(&s.pool, 3));
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    s.ask(3);
+    s.restart();
+    s.server.says_times("joined the pool", 2);
+    // Where the ledger has it: the chain on two devices, the job on the third.
+    assert_eq!(s.devices("serve").len(), 2);
+    assert_eq!(s.devices("urgent").len(), 1);
+    assert!(s.devices("serve").is_disjoint(&s.devices("urgent")));
+    s.answered(3..6);
+    std::fs::remove_file(&s.hold).unwrap();
+    s.coordinating.says("`urgent` is done, its 3 results in");
+    s.spread_back();
+    s.ask(3);
+    s.answered(6..9);
+    assert_eq!(s.results(), (0..9).collect::<Vec<_>>());
 }
