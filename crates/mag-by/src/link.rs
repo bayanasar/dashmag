@@ -376,6 +376,14 @@ pub struct Work {
         serde(default, skip_serializing_if = "crate::is_false")
     )]
     pub service: bool,
+    /// Of `pending`, the items a service was asked interactively ([`Control::Asked`]), in order:
+    /// the runner that reads the job's inputs takes each ahead of the rest at its next item.
+    /// Written only when there are some (version 3).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub interactive: Vec<u64>,
 }
 
 /// A job's [`Work`] as a [`Control::Placed`] says it. `items` is said only when the word before it
@@ -407,6 +415,12 @@ pub struct WorkTold {
         serde(default, skip_serializing_if = "crate::is_false")
     )]
     pub service: bool,
+    /// [`Work::interactive`] as runs, each `[first, end)`.
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub interactive: Vec<[u64; 2]>,
 }
 
 /// Every item of the input `input` of `job`'s work, held by `holder` for `reader`: a [`Holding`]

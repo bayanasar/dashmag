@@ -214,6 +214,12 @@ type Key = (String, String, u64);
 /// the item it is on, and one already held, is one sent again after a count was lost. It is
 /// counted at once, or, one held for a later item, as the one held is, and dropped
 /// ([`Mailbox::put`]).
+///
+/// A service's mailbox is by arrival (`arrival`): its runner takes items in no order known
+/// ahead, interactive ones first on the member that reads the job's inputs, and those after it in
+/// the order their values came ([`Mailbox::next_come`]). An item it has passed is one it has
+/// finished, and `reached` is the item it is on, `u64::MAX` before its first; what is held for
+/// any other item is kept, uncounted, until its runner is on it.
 pub(crate) struct Mailbox {
     held: Mutex<Held>,
     ready: Condvar,
@@ -225,6 +231,8 @@ pub(crate) struct Mailbox {
     closed: AtomicBool,
     /// The counters waiting on `reached` or `closed`, woken when either changes.
     waiting: Mutex<Vec<Weak<dyn Waiter>>>,
+    /// Its runner takes items in no order known ahead: a service's.
+    arrival: bool,
 }
 
 /// What a mailbox holds, under its lock.
@@ -234,6 +242,13 @@ struct Held {
     values: BTreeMap<Key, HostTensor>,
     /// What the runner has taken at the item it is on: by the part each comes from and enters.
     taken_here: BTreeSet<(String, String)>,
+    /// By arrival: the items its runner has finished.
+    finished: BTreeSet<u64>,
+    /// By arrival: when the first value held for each item came, by a count of the items that
+    /// came before it.
+    came: BTreeMap<u64, u64>,
+    /// By arrival: how many items have come.
+    count: u64,
 }
 
 /// How a tensor put in a mailbox is counted on the channel it came on (`mag_by::Taken`).
@@ -251,6 +266,11 @@ impl Count {
     pub(crate) fn due(&self) -> bool {
         match self {
             Count::Now => true,
+            Count::Ahead(mailbox, item) if mailbox.arrival => {
+                mailbox.closed.load(Ordering::SeqCst)
+                    || mailbox.reached.load(Ordering::SeqCst) == *item
+                    || mailbox.lock().finished.contains(item)
+            }
             Count::Ahead(mailbox, item) => {
                 mailbox.closed.load(Ordering::SeqCst)
                     || mailbox.reached.load(Ordering::SeqCst) >= *item
@@ -299,14 +319,16 @@ pub(crate) trait Waiter: Send + Sync {
 }
 
 impl Mailbox {
-    /// A mailbox whose runner, when it has one, is to begin at `reached`.
-    pub(crate) fn new(reached: u64) -> Mailbox {
+    /// A mailbox whose runner, when it has one, is to begin at `reached`; by arrival, a
+    /// service's, whose runner is on no item until it takes its first.
+    pub(crate) fn new(reached: u64, arrival: bool) -> Mailbox {
         Mailbox {
             held: Mutex::default(),
             ready: Condvar::new(),
-            reached: AtomicU64::new(reached),
+            reached: AtomicU64::new(if arrival { u64::MAX } else { reached }),
             closed: AtomicBool::new(false),
             waiting: Mutex::default(),
+            arrival,
         }
     }
 
@@ -323,14 +345,24 @@ impl Mailbox {
         let mut held = self.lock();
         let reached = self.reached.load(Ordering::SeqCst);
         let taken = item == reached && held.taken_here.contains(&(from.clone(), to.clone()));
+        let passed = if self.arrival {
+            held.finished.contains(&item)
+        } else {
+            item < reached
+        };
         let key = (from, to, item);
-        if item > reached && held.values.contains_key(&key) {
+        if !passed && item != reached && held.values.contains_key(&key) {
             return Count::Ahead(self.clone(), item);
         }
-        if item < reached || taken || held.values.contains_key(&key) {
+        if passed || taken || held.values.contains_key(&key) {
             return Count::Now;
         }
         held.values.insert(key, value);
+        if self.arrival && !held.came.contains_key(&item) {
+            let count = held.count;
+            held.came.insert(item, count);
+            held.count += 1;
+        }
         self.ready.notify_all();
         if item == reached {
             Count::Now
@@ -362,16 +394,66 @@ impl Mailbox {
     /// The runner is on `item`, before it takes anything for it; `u64::MAX` once it has run all
     /// its items. What was not taken of earlier items is dropped, as no runner takes it, and every
     /// tensor kept uncounted for an item up to it is counted.
+    ///
+    /// By arrival, the item it was on is finished, and what was not taken of it is dropped.
     pub(crate) fn reach(&self, item: u64) {
         {
             let mut held = self.lock();
-            if self.reached.load(Ordering::SeqCst) != item {
+            let was = self.reached.load(Ordering::SeqCst);
+            if was != item {
+                if self.arrival && was != u64::MAX {
+                    held.finished.insert(was);
+                }
                 self.reached.store(item, Ordering::SeqCst);
                 held.taken_here.clear();
             }
-            held.values.retain(|key, _| key.2 >= item);
+            if self.arrival {
+                let Held {
+                    values,
+                    finished,
+                    came,
+                    ..
+                } = &mut *held;
+                values.retain(|key, _| !finished.contains(&key.2));
+                came.retain(|i, _| !finished.contains(i));
+            } else {
+                held.values.retain(|key, _| key.2 >= item);
+            }
         }
         self.wake_waiting();
+    }
+
+    /// By arrival, the item to run next: of those not finished, and not the one its runner is
+    /// on, the one whose first value came first among those holding a value for every one of
+    /// `needs`, the parts each comes from and enters; waited for until `stop`.
+    pub(crate) fn next_come(&self, needs: &[(String, String)], stop: &AtomicBool) -> Option<u64> {
+        let mut held = self.lock();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let reached = self.reached.load(Ordering::SeqCst);
+            let ready = held
+                .came
+                .iter()
+                .filter(|(item, _)| **item != reached)
+                .filter(|(item, _)| {
+                    needs.iter().all(|(from, to)| {
+                        held.values
+                            .contains_key(&(from.clone(), to.clone(), **item))
+                    })
+                })
+                .min_by_key(|(_, came)| **came)
+                .map(|(item, _)| *item);
+            if let Some(item) = ready {
+                return Some(item);
+            }
+            held = self
+                .ready
+                .wait_timeout(held, LOOK)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
     }
 
     /// Its arrangement is no longer this member's: whatever it kept uncounted is counted.
@@ -415,13 +497,13 @@ pub(crate) type Mailboxes = Arc<Mutex<BTreeMap<(String, u64, u64), Arc<Mailbox>>
 fn mailbox_for(
     mailboxes: &Mailboxes,
     (job, submission, arrangement): (&str, u64, u64),
-    first: u64,
+    (first, arrival): (u64, bool),
 ) -> Arc<Mailbox> {
     mailboxes
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entry((job.into(), submission, arrangement))
-        .or_insert_with(|| Arc::new(Mailbox::new(first)))
+        .or_insert_with(|| Arc::new(Mailbox::new(first, arrival)))
         .clone()
 }
 
@@ -458,7 +540,8 @@ pub(crate) fn post(mailboxes: &Mailboxes, placed: &Mutex<Placed>, arrived: Arriv
                 {
                     return Count::Now;
                 }
-                let mailbox = Arc::new(Mailbox::new(first_pending));
+                let arrival = placed.work(&key.0).is_some_and(|w| w.service);
+                let mailbox = Arc::new(Mailbox::new(first_pending, arrival));
                 mailboxes.insert(key, mailbox.clone());
                 mailbox
             }
@@ -748,7 +831,7 @@ impl Runners {
             let mailbox = mailbox_for(
                 &self.context.mailboxes,
                 (&job, work.submission, work.arrangement),
-                first,
+                (first, work.service),
             );
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let p = places.clone();
@@ -938,29 +1021,55 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
     // ends, it first gives them a while to be taken ([`Outboxes`]).
     let mut outboxes = Outboxes::default();
     let mut settling = Settling::default();
-    // A service's runner, through its pending items, waits for those asked after it began: each
-    // item from the count its work held on, as what is placed here holds them ([`item_of`]).
-    let mut pending: VecDeque<u64> = work.pending.iter().copied().collect();
+    // What its parts take from parts on other members: by the part each comes from and enters.
+    let needs: Vec<(String, String)> = graph
+        .edges
+        .iter()
+        .filter(|e| graph.parts.iter().any(|q| q.name == e.from))
+        .filter(|e| !mine.iter().any(|&q| graph.parts[q].name == e.from))
+        .filter_map(|e| e.to.clone().map(|to| (e.from.clone(), to)))
+        .filter(|(_, to)| mine.iter().any(|&q| graph.parts[q].name == *to))
+        .collect();
+    let mut pending: BTreeSet<u64> = work.pending.iter().copied().collect();
     let mut held = work.items.first().map_or(0, |i| i.items.len() as u64);
     loop {
-        let item = match pending.pop_front() {
-            Some(item) => item,
-            None if work.service => {
-                let Some(now) = wait_for(stop, || {
-                    let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
-                    let w = placed
-                        .work(job)
-                        .filter(|w| w.submission == work.submission)?;
-                    let now = w.items.first().map_or(0, |i| i.items.len() as u64);
-                    (now > held).then_some(now)
-                }) else {
-                    return;
-                };
-                pending.extend(held..now);
-                held = now;
-                continue;
+        let item = if !work.service {
+            match pending.pop_first() {
+                Some(item) => item,
+                None => break,
             }
-            None => break,
+        } else if !needs.is_empty() {
+            // A service's runner that takes from other members runs each item as what it takes
+            // for it comes: in the order the first part's member ran them ([`Mailbox::next_come`]).
+            match mailbox.next_come(&needs, stop) {
+                Some(item) => item,
+                None => return,
+            }
+        } else {
+            // One that reads only the job's inputs runs, at each item, an item asked
+            // interactively ahead of the rest, and waits for those asked after it began: each
+            // item from the count its work held on, as what is placed here holds them
+            // ([`item_of`]).
+            let Some(item) = wait_for(stop, || {
+                let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+                let w = placed
+                    .work(job)
+                    .filter(|w| w.submission == work.submission)?;
+                let now = w.items.first().map_or(0, |i| i.items.len() as u64);
+                if now > held {
+                    pending.extend(held..now);
+                    held = now;
+                }
+                w.interactive
+                    .iter()
+                    .find(|i| pending.contains(i))
+                    .or_else(|| pending.first())
+                    .copied()
+            }) else {
+                return;
+            };
+            pending.remove(&item);
+            item
         };
         // Stopped, it reaches no further: the item reached is the next runner's.
         if stop.load(Ordering::Relaxed) {
@@ -1088,7 +1197,8 @@ fn spawn_feeding<T: Send + 'static>(
 /// Runs the copy on `device` of the part of index `p` in `work`'s graph, one whose copies share
 /// the job's items ([`mag_by::Graph::shares`]), until `stop`. It pulls a batch of items from the
 /// coordinator once its unit is made ([`Control::Pull`]), runs each batch it is given
-/// ([`Control::Given`], through `inbox`) in increasing order, each item's inputs read from this
+/// ([`Control::Given`], through `inbox`) in the order given, a service's interactive items
+/// first ([`crate::queue::Queue::add`]), each item's inputs read from this
 /// member's store and each result sent to the coordinator, the next items' read ([`READ_AHEAD`])
 /// and the last one's sent on threads of their own while its unit steps, and pulls the next
 /// batch as soon as it begins one: it holds two, so that the next is given, and its items
@@ -2068,6 +2178,7 @@ mod tests {
                 items: vec![],
                 pending: vec![0],
                 service: false,
+                interactive: vec![],
             }],
             ..Placed::default()
         })
@@ -2104,7 +2215,8 @@ mod tests {
         let _ = post(&mailboxes, &placed_at(1, 3), arrived((1, 3), 1));
         let _ = post(&mailboxes, &placed_at(1, 3), arrived((1, 1), 2));
         let _ = post(&mailboxes, &placed_at(4, 5), arrived((4, 5), 3));
-        let mailbox = |under: (u64, u64)| mailbox_for(&mailboxes, ("tally", under.0, under.1), 0);
+        let mailbox =
+            |under: (u64, u64)| mailbox_for(&mailboxes, ("tally", under.0, under.1), (0, false));
         let (first, second, third) = (mailbox((1, 1)), mailbox((1, 3)), mailbox((4, 5)));
         let stopped = AtomicBool::new(true);
         let go = AtomicBool::new(false);
@@ -2311,7 +2423,7 @@ mod tests {
     #[test]
     fn a_tensor_is_counted_at_once_up_to_the_item_its_runner_is_on_and_later_once_it_reaches_it() {
         // No runner yet: the item it is on is the first pending, 2.
-        let mailbox = Arc::new(Mailbox::new(2));
+        let mailbox = Arc::new(Mailbox::new(2, false));
         // Item 2's and item 3's are kept for the runner; item 1's, an item it will not run, is
         // counted at once and dropped. Counted at once but item 3's.
         let (at, later, before) = (put(&mailbox, 2), put(&mailbox, 3), put(&mailbox, 1));
@@ -2332,7 +2444,7 @@ mod tests {
 
     #[test]
     fn a_tensor_sent_again_within_one_arrangement_is_counted_and_not_kept() {
-        let mailbox = Arc::new(Mailbox::new(0));
+        let mailbox = Arc::new(Mailbox::new(0, false));
         // Item 0's held at the item the runner is on, and sent again before it is taken: counted
         // at once, and the one held is the one taken. Then item 1's and item 2's held ahead.
         assert_eq!(ahead(&put(&mailbox, 0)), None);
@@ -2365,8 +2477,44 @@ mod tests {
     }
 
     #[test]
+    fn a_services_mailbox_runs_items_as_they_come_and_counts_each_once_its_runner_is_on_it() {
+        let mailbox = Arc::new(Mailbox::new(0, true));
+        let needs = [("a".to_string(), "b".to_string())];
+        let go = AtomicBool::new(false);
+        // On no item yet: each held, uncounted.
+        let (five, three) = (put(&mailbox, 5), put(&mailbox, 3));
+        assert_eq!((ahead(&five), ahead(&three)), (Some(5), Some(3)));
+        // Item 5's came first, and is run first; item 3's falls due only once its runner is on it.
+        assert_eq!(mailbox.next_come(&needs, &go), Some(5));
+        mailbox.reach(5);
+        assert!(five.due() && !three.due());
+        assert_eq!(take(&mailbox, 5).unwrap().bytes, 5f32.to_le_bytes());
+        // The item it is on is not the next.
+        assert_eq!(mailbox.next_come(&needs, &go), Some(3));
+        mailbox.reach(3);
+        assert!(three.due());
+        // Item 5 is finished: one sent for it again is counted at once and dropped, and item 3's
+        // sent again is counted as the one taken.
+        assert_eq!(ahead(&put(&mailbox, 5)), None);
+        assert_eq!(take(&mailbox, 3).unwrap().bytes, 3f32.to_le_bytes());
+        assert_eq!(ahead(&put(&mailbox, 3)), None);
+        assert!(mailbox.holds().is_empty());
+        // An item lower than those run is not passed: it is held until its runner is on it.
+        let one = put(&mailbox, 1);
+        assert_eq!(ahead(&one), Some(1));
+        // An item waits for all its part takes: of two edges, one in is not enough.
+        let both = [
+            ("a".to_string(), "b".to_string()),
+            ("c".to_string(), "b".to_string()),
+        ];
+        let stop = AtomicBool::new(true);
+        assert_eq!(mailbox.next_come(&both, &stop), None);
+        assert_eq!(mailbox.next_come(&needs, &go), Some(1));
+    }
+
+    #[test]
     fn a_mailbox_closed_counts_what_it_kept_ahead() {
-        let mailbox = Arc::new(Mailbox::new(0));
+        let mailbox = Arc::new(Mailbox::new(0, false));
         let later = put(&mailbox, 4);
         assert!(!later.due());
         mailbox.close();

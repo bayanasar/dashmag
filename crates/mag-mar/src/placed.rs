@@ -208,6 +208,7 @@ impl Placed {
                     items: (!told_before(w)).then(|| w.items.clone()),
                     pending: runs(&w.pending),
                     service: w.service,
+                    interactive: runs(&w.interactive),
                 })
                 .collect(),
         }
@@ -262,6 +263,23 @@ impl Placed {
                     }
                     pending.extend(first..end);
                 }
+                // Interactive items are among the pending, in order.
+                let interactive: Vec<u64> = w
+                    .interactive
+                    .iter()
+                    .flat_map(|&[first, end]| first..end)
+                    .collect();
+                if interactive.windows(2).any(|p| p[0] >= p[1])
+                    || interactive
+                        .iter()
+                        .any(|i| pending.binary_search(i).is_err())
+                {
+                    return Err(format!(
+                        "the work of `{name}` has interactive items {:?} that are not among its \
+                         pending ones in order",
+                        w.interactive
+                    ));
+                }
                 Ok(Work {
                     submission: w.submission,
                     arrangement: w.arrangement,
@@ -269,6 +287,7 @@ impl Placed {
                     items,
                     pending,
                     service: w.service,
+                    interactive,
                 })
             })
             .collect::<Result<Vec<Work>, String>>()?;
@@ -308,8 +327,8 @@ impl Placed {
 
     /// Items asked of the service `job` ([`Control::Asked`]), of its submission `submission`,
     /// numbered from `first`: added to its work's items, each input's to its own, and to its
-    /// pending items; and held where its other items of the same input are, for the same
-    /// readers. Refused, with why, if its work here is of another submission, or `first` is not
+    /// pending items, and its interactive ones if `interactive`; and held where its other items
+    /// of the same input are, for the same readers. Refused, with why, if its work here is of another submission, or `first` is not
     /// the count of the items it holds: a word was missed, and the next [`Control::Placed`] with
     /// its items mends it.
     pub(crate) fn asked(
@@ -317,7 +336,7 @@ impl Placed {
         job: &str,
         submission: u64,
         first: u64,
-        items: &[mag_by::InputItems],
+        (items, interactive): (&[mag_by::InputItems], bool),
     ) -> Result<(), String> {
         let Some(work) = self
             .work
@@ -368,6 +387,9 @@ impl Placed {
             }
         }
         work.pending.extend(first..first + count);
+        if interactive {
+            work.interactive.extend(first..first + count);
+        }
         self.blobs.extend(added);
         self.blobs.sort();
         self.blobs.dedup();
@@ -1835,6 +1857,7 @@ mod tests {
             }],
             pending: vec![0, 1, 2],
             service: false,
+            interactive: vec![],
         }
     }
 
@@ -1877,19 +1900,34 @@ mod tests {
                 items: hashes.iter().map(|h| h.to_string()).collect(),
             }]
         };
-        placed.asked("tally", 0, 3, &asked(&["d", "e"])).unwrap();
+        placed
+            .asked("tally", 0, 3, (&asked(&["d", "e"]), true))
+            .unwrap();
         let w = placed.work("tally").unwrap();
         assert_eq!(w.items[0].items, ["a", "b", "c", "d", "e"]);
         assert_eq!(w.pending, [3, 4]);
+        assert_eq!(w.interactive, [3, 4]);
         // Held for the laptop, as the input's items before them are.
         for hash in ["d", "e"] {
             assert!(placed.blobs.contains(&holding(hash, "laptop")), "{hash}");
         }
         // Numbered from what it does not hold, or of another submission: refused, nothing added.
         let before = placed.clone();
-        assert!(placed.asked("tally", 0, 6, &asked(&["f"])).is_err());
-        assert!(placed.asked("tally", 1, 5, &asked(&["f"])).is_err());
-        assert!(placed.asked("other", 0, 5, &asked(&["f"])).is_err());
+        assert!(
+            placed
+                .asked("tally", 0, 6, (&asked(&["f"]), false))
+                .is_err()
+        );
+        assert!(
+            placed
+                .asked("tally", 1, 5, (&asked(&["f"]), false))
+                .is_err()
+        );
+        assert!(
+            placed
+                .asked("other", 0, 5, (&asked(&["f"]), false))
+                .is_err()
+        );
         assert_eq!(placed, before);
     }
 
@@ -2468,7 +2506,7 @@ mod tests {
         });
         let next = || counts.recv_timeout(Duration::from_secs(5));
         let none = || counts.recv_timeout(Duration::from_millis(300)).is_err();
-        let mailbox = Arc::new(Mailbox::new(0));
+        let mailbox = Arc::new(Mailbox::new(0, false));
         counter.push(Count::Now, 0).unwrap();
         assert_eq!(next(), Ok(1));
         // Kept for item 2 while its runner is on item 0: the next, due at once, waits behind it,
@@ -2482,7 +2520,7 @@ mod tests {
         mailbox.reach(2);
         assert_eq!(next(), Ok(3));
         // Kept by a mailbox that is closed: counted.
-        let other = Arc::new(Mailbox::new(0));
+        let other = Arc::new(Mailbox::new(0, false));
         counter.push(Count::Ahead(other.clone(), 5), 0).unwrap();
         assert!(none());
         other.close();
@@ -2502,7 +2540,7 @@ mod tests {
         let sending = Arc::new(Mutex::new(sending));
         let start = || Counter::start(sending.clone(), Duration::from_secs(600));
         // Its runner held at item 0: what is kept for later items is not counted.
-        let held = Arc::new(Mailbox::new(0));
+        let held = Arc::new(Mailbox::new(0, false));
         let counter = start();
         for item in 1..=WINDOW as u64 {
             assert!(counter.admits(4096), "{item}");

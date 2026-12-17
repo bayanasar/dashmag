@@ -503,6 +503,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         }],
         pending: vec![1, 2],
         service: false,
+        interactive: vec![],
     };
     let written = json!({
         "submission": 4,
@@ -526,6 +527,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         items: Some(work.items.clone()),
         pending: vec![[1, 3]],
         service: false,
+        interactive: vec![],
     };
     let written = json!({
         "submission": 4,
@@ -551,6 +553,16 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
     round_trip(
         &WorkTold {
             service: true,
+            ..told.clone()
+        },
+        served.clone(),
+    );
+    // Its items asked interactively, as runs, said only when there are some.
+    served["interactive"] = json!([[2, 3]]);
+    round_trip(
+        &WorkTold {
+            service: true,
+            interactive: vec![[2, 3]],
             ..told.clone()
         },
         served,

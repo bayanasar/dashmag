@@ -1385,6 +1385,18 @@ fn tell(
     }
 }
 
+/// Of `pending`, in order, the items asked interactively of the job whose data is `data`: each
+/// interactive ask's items still pending, found by halving, since `pending` is in order.
+fn interactive_pending(data: &Data, pending: &[u64]) -> Vec<u64> {
+    let mut items = Vec::new();
+    for &(first, n, _) in data.asks.iter().filter(|a| a.2) {
+        let from = pending.partition_point(|&i| i < first);
+        let to = pending.partition_point(|&i| i < first + n);
+        items.extend_from_slice(&pending[from..to]);
+    }
+    items
+}
+
 /// The asks ([`Control::Asked`]) of each service in `now` that `told`, what a channel was last
 /// told, has the work of under the same submission and fewer of its items: each ask of the
 /// job's `data` past those items, in the ledger's order, cut at them. `told` then holds the
@@ -2635,9 +2647,13 @@ impl Keeper {
                     if !graph.shares(p, place) {
                         return None;
                     }
-                    let items = (0..item_count(data))
-                        .filter(|&i| !run.results.contains_key(&(part.name.clone(), i)));
-                    Some((part.name.clone(), Queue::new(copies.clone(), items)))
+                    let items: Vec<u64> = (0..item_count(data))
+                        .filter(|&i| !run.results.contains_key(&(part.name.clone(), i)))
+                        .collect();
+                    // A service's items asked interactively still go first.
+                    let mut queue = Queue::new(copies.clone(), items.iter().copied());
+                    queue.add(interactive_pending(data, &items), true);
+                    Some((part.name.clone(), queue))
                 })
                 .collect();
         }
@@ -2977,7 +2993,7 @@ impl Keeper {
             run.of += run.parts * count;
             run.pending.extend(items.clone());
             for (part, queue) in &mut run.queues {
-                queue.add(items.clone());
+                queue.add(items.clone(), interactive);
                 shared.push(part.clone());
             }
         }
@@ -3069,6 +3085,7 @@ impl Keeper {
                         items: data.inputs.clone(),
                         pending: run.pending.clone(),
                         service: self.pool.is_service(job),
+                        interactive: interactive_pending(data, &run.pending),
                     },
                 ))
             })
@@ -5445,6 +5462,18 @@ mod tests {
         for not in ["", ".", "..", "a/b", "/tmp/x", "a\\b", "c:x", "a\0b"] {
             assert!(!plain_name(not), "{not:?}");
         }
+    }
+
+    #[test]
+    fn the_items_pending_asked_interactively_are_found_in_order() {
+        let data = Data {
+            asks: vec![(0, 10, false), (10, 2, true), (12, 5, false), (17, 3, true)],
+            ..Data::default()
+        };
+        let pending: Vec<u64> = (5..20).filter(|i| *i != 11 && *i != 18).collect();
+        assert_eq!(interactive_pending(&data, &pending), [10, 17, 19]);
+        assert!(interactive_pending(&data, &[0, 1, 12]).is_empty());
+        assert!(interactive_pending(&Data::default(), &pending).is_empty());
     }
 
     #[test]

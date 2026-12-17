@@ -599,9 +599,17 @@ machine, with the coordinator's start file, asks the pool there:
     (`key_reused`). An ask of a job that is not a service is refused (`not_service`). Each member
     holding the job's parts is told the items (`Control::Asked`, wire version 3) before the word
     that gives them pending; a part whose copies share the items gives them to its copies' pulls,
-    one held for want of items answered at once. `--interactive` is written with the ask, and
-    taken ahead of other items by nothing yet. The coordinator reads an ask's files on its own
-    loop, not on the door's thread as a submission's.
+    one held for want of items answered at once. `--interactive` is written with the ask; its
+    items, while pending, are told to members as such (`Work::interactive`), and are taken
+    ahead of the rest: by a member whose parts read only the job's inputs, at its next item; by
+    a copies' queue, in the next batch it gives. A member whose parts take from other members
+    runs a service's items in the order what it takes for them comes, so an item asked
+    interactively waits there only behind what was sent before it: at most an outbox's window
+    (128) on each channel between members, and as many results on the channel to the
+    coordinator. Interactive is absolute over the rest: a flood of interactive asks holds a batch
+    back for as long as it lasts. Who may ask interactively is the job's stamp's to bound, and
+    nothing else bounds it. The coordinator reads an ask's files on its own loop, not on the
+    door's thread as a submission's.
   - **`answer`** writes the results of one item of a job, a service or any other, as `result`
     writes a job's: each `<part>-<item>.safetensors` in DIRECTORY, never over a file there. Until
     every result of the item is in and its line synced, it is refused with how many are
@@ -970,8 +978,13 @@ sending (2026-11-25, three runs).
 - Batches sized on the three machines: 2 s and 8 steps are constants, which M-1's throughput
   run is to check.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.
-- Interactive items taken first: an ask's `--interactive` is in the ledger and on the wire, and
-  its items run in the order asked, as every other's.
+- Interactive items measured: an item asked interactively during a batch of 3000 on the pool
+  test had 135 to 138 of the batch's results written ahead of it, of 2970 left, under the bound
+  of 258; its latency on the machines, with and without a batch, is not measured yet. A copy
+  holding two batches runs both before an item asked interactively since. A part that takes from
+  two members each running in an order of its own could wait on one for an item the other's
+  window holds back: a service's members run in the first member's order, which keeps them
+  together, and two first members could part.
 - A stopped or squeezed service: what it loses (its steps in flight, its runners started again)
   is priced in `mag-mortar` and not yet measured against a service that runs.
 - A runner of a service waiting for items asked looks for them every 50 ms (`work::LOOK`): the

@@ -687,6 +687,7 @@ mod tests {
                 items: vec![],
                 pending: vec![0, 1, 2],
                 service: false,
+                interactive: vec![],
             }],
         }
     }

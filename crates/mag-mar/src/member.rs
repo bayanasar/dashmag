@@ -1045,13 +1045,15 @@ pub fn run(
                 submission,
                 first,
                 items,
-                ..
+                interactive,
             }) => {
                 // Its runners read the work's items from what is placed here, and wait for these.
-                let asked = placed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .asked(&job, submission, first, &items);
+                let asked = placed.lock().unwrap_or_else(|e| e.into_inner()).asked(
+                    &job,
+                    submission,
+                    first,
+                    (&items, interactive),
+                );
                 match asked {
                     Ok(()) => {
                         if let Some(fetcher) = &fetcher {

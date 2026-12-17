@@ -4105,6 +4105,7 @@ fn placed_with_work(
             }]),
             pending,
             service: false,
+            interactive: vec![],
         }],
     }
 }
@@ -8561,4 +8562,139 @@ fn a_service_whose_first_part_is_the_coordinators_own_hands_its_next_part_each_i
         let sum = answered_sum(&start, "near", k, &answers.join(&key));
         assert_eq!(sum, 1024.0 * k as f32, "item {k}");
     }
+}
+
+/// How many results of a divided service's batch may be written after an item asked
+/// interactively was asked and before its own: the item the first member is on, those already
+/// sent on to the next, at most an outbox's window, the item the next is on, and its results on
+/// their way to the coordinator, at most a window more (`outbox::WINDOW`, 128).
+const AHEAD_OF_INTERACTIVE: usize = 2 * 128 + 2;
+
+#[test]
+fn an_item_asked_interactively_passes_the_first_member_ahead_of_a_batch() {
+    // A batch the service works through, two members over, and an item asked interactively
+    // while it does: the first member runs it at its next item, and the next member as it comes,
+    // behind what was already sent to it.
+    let pool = Pool::new("interactive");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    let graph = two_parts_on(&pool, "serve", ["laptop", "server"]);
+    let taken = door(&start, &["submit", path(&graph), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    laptop.says("runs `split` of the job `serve` on 0 items");
+    server.says("runs `sum` of the job `serve` on 0 items");
+
+    // A batch, and an item asked interactively while the service works through it.
+    const BATCH: u64 = 3000;
+    let items: Vec<PathBuf> = (0..BATCH)
+        .map(|k| valued_item(&pool, &format!("b{k}"), (k % 7) as f32))
+        .collect();
+    let mut args = vec!["ask", "serve", "--key", "batch"];
+    for item in &items {
+        args.extend(["--item", "numbers", path(item)]);
+    }
+    let asked = door(&start, &args);
+    assert!(
+        matches!(
+            asked.answer,
+            Some(DoorAnswer::Asked {
+                first: 0,
+                count: BATCH,
+                ..
+            })
+        ),
+        "{:?}: {}",
+        asked.answer,
+        asked.said
+    );
+    // Asked once the batch's results come.
+    let limit = Instant::now() + patiently();
+    while !read_ledger(&pool)
+        .0
+        .entries
+        .iter()
+        .any(|e| matches!(e.change, Change::Result { .. }))
+    {
+        assert!(Instant::now() < limit, "no result of the batch came");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let now = valued_item(&pool, "now", 9.0);
+    let asked = door(
+        &start,
+        &[
+            "ask",
+            "serve",
+            "--key",
+            "now",
+            "--interactive",
+            "--item",
+            "numbers",
+            path(&now),
+        ],
+    );
+    assert!(
+        matches!(
+            asked.answer,
+            Some(DoorAnswer::Asked {
+                first: BATCH,
+                count: 1,
+                ..
+            })
+        ),
+        "{:?}: {}",
+        asked.answer,
+        asked.said
+    );
+    let answers = pool.dir.join("answers");
+    assert_eq!(
+        answered_sum(&start, "serve", BATCH, &answers.join("now")),
+        9216.0
+    );
+    assert_eq!(
+        answered_sum(&start, "serve", BATCH - 1, &answers.join("last")),
+        1024.0 * ((BATCH - 1) % 7) as f32
+    );
+
+    // In the ledger: the batch's results written after the interactive ask, and of them, those
+    // written before its result.
+    let (ledger, _) = read_ledger(&pool);
+    let asked_at = ledger
+        .entries
+        .iter()
+        .position(|e| matches!(&e.change, Change::Ask { key, .. } if key == "now"))
+        .unwrap();
+    let results: Vec<u64> = ledger.entries[asked_at..]
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Result { item, .. } => Some(*item),
+            _ => None,
+        })
+        .collect();
+    let ahead = results.iter().position(|&i| i == BATCH).unwrap();
+    let after = results.len() - ahead - 1;
+    eprintln!(
+        "batch results after the ask: {} ahead of it, {after} after",
+        ahead
+    );
+    assert!(
+        ahead <= AHEAD_OF_INTERACTIVE,
+        "{ahead} of the batch ahead of it"
+    );
+    // The batch had more left than may be ahead of it: run in order, it would have waited for
+    // them all.
+    assert!(
+        ahead + after > AHEAD_OF_INTERACTIVE,
+        "the batch had {} items left when it was asked: too few to tell",
+        ahead + after
+    );
+    coordinating.says("1 items asked of `serve` under `now`");
 }

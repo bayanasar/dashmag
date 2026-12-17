@@ -70,6 +70,8 @@ pub(crate) struct Queue {
     /// The part's copies, as the arrangement places them.
     copies: Vec<DeviceId>,
     free: BTreeSet<u64>,
+    /// Of `free`, the items a service was asked interactively: given ahead of the rest.
+    urgent: BTreeSet<u64>,
     out: BTreeMap<u64, Out>,
     /// The pulls held, by copy, each with the channel it came on.
     held: BTreeMap<DeviceId, On>,
@@ -83,6 +85,7 @@ impl Queue {
         Queue {
             copies,
             free: items.into_iter().collect(),
+            urgent: BTreeSet::new(),
             out: BTreeMap::new(),
             held: BTreeMap::new(),
             gifts: 0,
@@ -172,10 +175,19 @@ impl Queue {
             items.sort_unstable();
             items
         } else {
+            // Interactive items first, each in order, then the rest: so a batch may say its items
+            // out of order, and its copy runs them as said.
             let b = batch(self.free.len(), self.copies.len(), step);
-            let items: Vec<u64> = self.free.iter().take(b).copied().collect();
+            let items: Vec<u64> = self
+                .urgent
+                .iter()
+                .chain(self.free.iter().filter(|i| !self.urgent.contains(i)))
+                .take(b)
+                .copied()
+                .collect();
             for item in &items {
                 self.free.remove(item);
+                self.urgent.remove(item);
             }
             items
         };
@@ -197,14 +209,21 @@ impl Queue {
         Some(items)
     }
 
-    /// Items asked of a service, each new: free from now, for the next pull or one held.
-    pub(crate) fn add(&mut self, items: impl IntoIterator<Item = u64>) {
-        self.free.extend(items);
+    /// Items asked of a service, each new: free from now, for the next pull or one held, and
+    /// given ahead of the rest if `interactive`.
+    pub(crate) fn add(&mut self, items: impl IntoIterator<Item = u64>, interactive: bool) {
+        for item in items {
+            self.free.insert(item);
+            if interactive {
+                self.urgent.insert(item);
+            }
+        }
     }
 
     /// The part's first result of `item` came: it leaves the queue.
     pub(crate) fn result(&mut self, item: u64) {
         self.free.remove(&item);
+        self.urgent.remove(&item);
         self.out.remove(&item);
     }
 
@@ -244,7 +263,7 @@ mod tests {
         // Nothing to give: held, both.
         assert_eq!(pull(&mut queue, &a, &[], None), None);
         assert_eq!(pull(&mut queue, &b, &[], None), None);
-        queue.add([0, 1]);
+        queue.add([0, 1], false);
         let answers = queue.answer_held(|_| None);
         let given: Vec<(String, Vec<u64>)> = answers
             .into_iter()
@@ -252,6 +271,24 @@ mod tests {
             .collect();
         assert_eq!(given, [("a".into(), vec![0]), ("b".into(), vec![1])]);
         assert_eq!(queue.counts(), (0, 2));
+    }
+
+    #[test]
+    fn items_asked_interactively_are_given_ahead_of_the_rest() {
+        let a = device("a");
+        let mut queue = Queue::new(vec![a.clone()], 0..10);
+        queue.add(10..12, true);
+        // 0.5 s a step: batches of 4.
+        assert_eq!(
+            pull(&mut queue, &a, &[], Some(0.5)),
+            Some(vec![10, 11, 0, 1])
+        );
+        // Asked while the copy holds that batch: first in its next.
+        queue.add(12..13, true);
+        assert_eq!(
+            pull(&mut queue, &a, &[10, 11, 0, 1], Some(0.5)),
+            Some(vec![12, 2, 3, 4])
+        );
     }
 
     #[test]
