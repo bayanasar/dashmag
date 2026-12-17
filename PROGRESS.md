@@ -2407,15 +2407,32 @@ On `main`, and re-runnable by anyone who checks it out.
   a Radeon 890M by a cap of 40 MiB an offer, 42.5 and 43.8, the integrated card's three parts the
   chain's rate. Every logit the same bits as the whole model alone. One run of each, on one pair
   of cards, the server's an integrated GPU and not the R9700 (busy with other work that day): a
-  figure of the loop's, not a bound.
+  figure of the loop's, not a bound. Whole, the chain is 5% below the model alone, and what that
+  comes from is not established: the ten parts' steps take 8.3 ms an item against the model's
+  median step of 7.53 ms, and the time between them is 3.5% of a run; ten launches for one, the
+  runner's work around each, and Burn's fusion stopping at each part's edge are each possible,
+  and none is measured (mag.md's accept item asks for the gap's mechanism, so it is owed).
+- J2's gap per device pair: one pair is run, the RTX 5070 Ti with the Radeon 890M, whose logits
+  are bit for bit the whole model's (and the 890M's whole model gives the 5070 Ti's bits on 20
+  items, so the pair does not exercise the cross-backend bound). The pairs with the Mac are owed
+  before M-6 is put to Bayan: "bit for bit on this pair" is not J2 done.
+- Reading `dash_mag::memory()` on CUDA (an RTX 5070 Ti) costs 0.7 µs with nothing queued, 0.3 ms
+  right after queued products (against their 59 ms: it waits for CubeCL's server thread to take
+  the queued launches, not for the device), and waits for kernels being compiled too (335 ms in
+  a first round). ROCm is not measured. So no timed run reads it: a part's memory is measured in
+  a run of its own (`machine-list-infer memory`).
 - A part's step seconds, once a step may leave its work queued on the device for the next part,
   are measured from settled steps: a runner's first item is settled in none (it makes the
   kernels), the next eight are, then one in 32; a settled step began with nothing of the runner's
   queued and waited for what it kept (`mag-mar`'s README). The pool measures a part by them and
-  prices a device's parts of a job at what all their steps take, each at a share in proportion to
-  its settled seconds (the designer's two corrections on the issue on M-6). Whole on an RTX 5070
-  Ti: 115.3 items a second at one in 32, against 117.9 with none settled and 85.8 with all; the
-  trace's prediction 5.5% above what was measured, the rest the time between steps, against 22%
+  prices a device's parts of a job at what their steps take past the runner's settled window (the
+  first item and the next eight), each at a share in proportion to its settled seconds (the
+  designer's two corrections on the issue on M-6). A trial of a job with device values is judged
+  on the same: it ends once each part moved has eight steps past its window, eight items more than
+  before, so that its rate and the rate before the move are measured alike; a job not yet past
+  its window is priced at its stated costs. Whole on an RTX 5070 Ti: 115.3 items a second at one
+  in 32, against 117.9 with none settled and 85.8 with all (one in 16 cost 3.2%); the trace's
+  prediction 6.0% and 5.6% above what was measured, the rest the time between steps, against 22%
   to 27% below unscaled (the recipe's README). Wire version 3 opened with `settled`; ledger
   version 4 took it, a step without it settled. One pair of cards, two runs each.
 - The chain's parts' memory, predicted from shapes, is low on MLX: the blocks' peaks 2.0 to 2.8

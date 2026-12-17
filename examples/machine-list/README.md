@@ -722,9 +722,10 @@ the faster card. `door result deep DIR/results` writes each item's logits, `head
 `machine-list-infer throughput workstation/ledger.jsonl deep` reads the job's rate from the ledger.
 
 **Measured.** 2026-12-17, the workstation an RTX 5070 Ti, the server a Radeon 890M (an integrated
-GPU, gfx1150), over Tailscale, each card idle; the first 2000 of Imagenette's validation images.
-Before, every edge crossed host memory; after, an edge between two parts on one member stays on the
-device (`mag_mar::unit::Value::Device`), and only the edge between members, and the results, cross:
+GPU, gfx1150), on one WireGuard mesh, each card idle; the first 2000 of Imagenette's validation
+images. Before, every edge crossed host memory; after, an edge between two parts on one member stays
+on the device (`mag_mar::unit::Value::Device`), and only the edge between members, and the results,
+cross:
 
 | | items a second, before | after |
 |---|---|---|
@@ -745,16 +746,24 @@ is not a claim that the two backends agree with each other: that the whole model
 server gives the same bits too (20 items checked) is a separate observation, and it means this
 pair of cards does not exercise the cross-backend bound above.
 
+Whole, the chain is 5% below the model alone (116.8 against 122.8 items a second; 117.9 with no
+item settled in the runs below). What that comes from is not established. What is measured: the
+ten parts' steps take 8.3 ms an item against the model's median step of 7.53 ms, so most of it is
+inside the steps, and the time between them is 3.5% of a run (below, what the pool predicts
+from the trace). The steps' share is not split further: ten launches where the model makes one, each with
+the runner's own work around it, and Burn's fusion stopping at each part's edges, are each
+possible and none is measured. PROGRESS lists it as not sealed.
+
 **Kept on the device, queued or waited for.** A part that keeps its output on the device returns
-once its work is queued; the part that next waits for the device pays for it. So one part's
-seconds are not its own, though the sum of the member's are its time an item. The other way is to
-wait for the device at the end of each step that keeps a value there, so that each step's seconds
-are its own; the runner does that in some items only, its settled ones (`mag-mar`'s README, "a
-runner settles some items"), and the pool measures a part by its settled steps and prices the parts
-on a device together at what all their steps take. Measured the same day, the same cards and items,
-each configuration twice in a row; the second and third columns with builds that settle no item
-and every item, for the comparison, and the last two with the runner as it is on this branch, one
-in 16 settled and then one in 32:
+once its work is queued; the part that next waits for the device pays for it. So one part's seconds
+are not its own, though the sum of the member's are its time an item. The other way is to wait for
+the device at the end of each step that keeps a value there, so that each step's seconds are its
+own; the runner does that in some items only, its settled ones (`mag-mar`'s README, "a runner
+settles some items"), and the pool measures a part by its settled steps and prices the parts on a
+device together at what their steps past the runner's settled window take. Measured the same day,
+the same cards and items, each configuration twice in a row; the second and third columns with
+builds that settle no item and every item, for the comparison, and the last two with the runner as
+it is on this branch, one in 16 settled and then one in 32:
 
 | | items a second, none settled | every item | one in 16 | one in 32 |
 |---|---|---|---|---|
@@ -762,15 +771,18 @@ in 16 settled and then one in 32:
 | Divided, as above | 43.3, 43.1 | 42.3, 42.5 | | |
 
 Whole, waiting at every step costs 27%, about 0.33 ms for each of the ten parts an item; one item
-in 16 cost 3.4%, and one in 32 costs 2.2%, which the runner takes. Divided, the server's three parts
+in 16 cost 3.2%, and one in 32 costs 2.2%, which the runner takes. Divided, the server's three parts
 set the rate either way. Every logit in the twelve runs has the whole model's bits.
 
-What the pool predicts from the trace of the whole chain on the workstation, against the 115.3 items
-a second measured, in the two runs at one in 32: from the parts' settled seconds summed, 11.9 and
-11.1 ms an item, 83.8 and 90.0 items a second, 27% and 22% low; scaled to what all the steps take,
-8.2 ms an item, 121.8 and 121.4 items a second, 5.5% and 5.4% high. What is left is the time between
-steps, outside them: the 20000 steps took 16.7 and 16.8 s of the runs' 17.3 and 17.4 s from the
-first step to the last result.
+What the pool predicts from the trace of the whole chain on the workstation, against the 115.5 and
+115.2 items a second measured in the two runs at one in 32: from the parts' settled seconds
+summed, 11.9 and 11.1 ms an item, 83.8 and 90.0 items a second, 27% and 22% low; scaled to what the
+steps past each runner's settled window take, as the pool prices, 8.17 and 8.22 ms an item, 122.4
+and 121.6 items a second, 6.0% and 5.6% high (scaled to every step from the first settled one,
+121.8 and 121.4). What is left is the time between steps, outside them: the 20000 steps took 16.7
+and 16.8 s of the runs' 17.3 and 17.4 s from the first step to the last result. A trial is judged
+on the same figure: it ends once each part moved has eight steps past its window, so that the
+rate on trial and the rate before it are measured alike.
 
 **Each part's memory, predicted and measured.** `machine-list-infer memory resnet18-f37072fd.pth`
 runs each piece alone, in a process of its own that has held nothing on the device before, one
