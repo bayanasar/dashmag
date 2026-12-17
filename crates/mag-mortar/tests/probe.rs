@@ -378,6 +378,25 @@ fn the_job_s_own_change_past_its_seconds_ends_nothing_until_the_part_moved_has_t
 }
 
 #[test]
+fn past_its_seconds_a_part_moved_that_has_told_only_steps_not_settled_ends_nothing() {
+    // The runner's first item on `b`, which makes its kernels, is not settled: it gives the part
+    // a trace, and no measure. Past the seconds it ends nothing, nor does the job's own change
+    // after it; its first settled step does, and is what is measured.
+    let mut run = tried();
+    let r = run.steps_said("b", 10..11, 5.0, false).pop().unwrap();
+    assert!(r.trials.is_empty(), "{r:#?}");
+    run.t += 6.0;
+    let r = run.steps_said("b", 11..12, 5.0, false).pop().unwrap();
+    assert!(r.trials.is_empty(), "{r:#?}");
+    run.results(10..12);
+    assert_eq!(run.places(), [on("b")]);
+    let r = run.steps("b", 12..13, 0.05).pop().unwrap();
+    let t = ended(&r);
+    assert!(close(t.rate_measured, 20.0), "{t:?}");
+    assert!(!t.went_back);
+}
+
+#[test]
 fn staying_is_measured_from_the_steps_already_run_once_past_the_settled_window() {
     // Eight steps of 0.2 s on `a` since its runners began, the runner's settled window, and none
     // after it: its stated 0.1 s stands, and the trial is 5% of the 99.2 s its 992 items take at
