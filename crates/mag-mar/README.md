@@ -986,8 +986,15 @@ sending (2026-11-25, three runs).
   the whole lease.
 - A member cut off from the coordinator writing its parts' state as it stops them: they hold
   none between items yet, so a part placed again runs from its first item without a result.
-  The pause a cut costs, from the member's stop to its parts running again, is not measured on
-  the machines yet.
+  On the machines (ResNet-18 in ten pieces as a service over the CUDA card, the CUDA machine's CPU
+  and the Mac, grace 10 s, so a silence of 5 s), the Mac's member paused with SIGSTOP: for 2 s,
+  nothing was cut and nothing stopped, the longest ask 2.8 s as the client timed it; for 30 s, the
+  coordinator let the Mac go 15.6 s after the pause began (its silence and its grace, 15 s), the
+  service ran on the other two from 15.5 s, and the asks in flight waited up to 15.2 s. Resumed, the
+  Mac's member took the words delivered late as heard now and joined again in 0.9 s, its parts
+  stopped by what it was then told was placed on it, not by its own silence: a word delivered d
+  seconds late moves its stop by d, which a pause longer than half its grace outruns. No step ran
+  twice of 2330, and no result was counted twice.
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.
@@ -1024,7 +1031,15 @@ sending (2026-11-25, three runs).
   synced, it starts again with the service over three devices and the job never taken; killed
   with it synced and told, it starts again with the service on two beside the job, where the
   ledger has them, and spreads it back when the job ends. Each item asked is answered once
-  either way. On the machines, with three devices, not yet run.
+  either way. On the machines (the service above, and a job of one piece stated at 19 MiB, the
+  offers capped so that the chain is over three and fits on two), the loop squeezed the service off
+  the Mac when the job arrived, the one squeeze in the record beside waiting, and spread it back
+  when the job ended, 228 s later. The job's first step came 1.0 s after it arrived, and the longest
+  between two of the service's results was 2.0 s, while the door took in the job's 2000 items; no
+  step ran twice of 11,790, and each of the 2979 items asked was answered once. Asks took a median
+  of 44 ms by the ledger while the service ran on the two local devices, and 423 ms before and 142
+  ms after on all three: the Mac, 111 ms away and fetching at 2.6 MB a second, costs more in latency
+  than it gives, and the score, which weighs rate, spread the service back onto it.
 - A runner of a service waiting for items asked looks for them every 50 ms (`work::LOOK`): the
   most an ask waits beyond its steps. An item asked with nothing running took 9 ms more at the
   median than one asked during a batch, which this may account for; not measured on its own.
