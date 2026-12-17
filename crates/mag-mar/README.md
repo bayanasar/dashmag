@@ -503,7 +503,11 @@ program (`mag_mar::coordinator`):
   last heard the member, so the member has stopped half a grace before its devices are given
   up, less only a step in flight at the stop: a step longer than that, ending after the pool
   placed its part elsewhere, is the one step that runs twice, and its result, made under the
-  arrangement before, is counted nowhere. A member that heard nothing yet stops nothing.
+  arrangement before, is counted nowhere. A member that heard nothing yet stops nothing. A
+  member killed without warning is the same to the pool, its channel ended by its system at
+  once: a grace after, a service's part on it goes to a device left, its items in flight run
+  again there and each answered once; or, where none may take it, the service waits, each
+  device it is kept off and why in the ledger (`Record::kept_off`), until one may.
 - **It serves the door** (below), opened before the ledger is begun, so that a coordinator
   refused its door leaves no ledger behind.
 - **On its own notice**, SIGTERM, it records its own devices' leave the same way, closes its

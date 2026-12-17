@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use mag_by::{
     Announced, Arrangement, Asks, Backend, CONTROL, Change, Control, Description, DeviceId,
     DeviceKind, DoorAnswer, DoorRefusal, Dtype, Event, Fetch, Holding, InputItems, Ledger, Member,
-    Offer, PROBE, Peer, Place, Record, Refused, Start, Taken, Tolerance, Trust,
+    Offer, PROBE, Peer, Place, Record, Refused, Removal, Start, Taken, Tolerance, Trust,
 };
 use mag_mar::issue::Authority;
 use mag_mar::{Channel, ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
@@ -8947,4 +8947,137 @@ fn a_member_cut_off_stops_its_parts_at_half_its_grace_before_the_pool_places_the
     assert_eq!(steps("sum"), 1);
     coordinating.says("`laptop` went without leaving (nothing came from the other end for 2.5 s");
     coordinating.says_times("`laptop` joined with 1 devices", 2);
+}
+
+/// J5: a service's member killed without warning while items asked are in flight on it. Its part,
+/// pinned to no member, goes to the device left a grace after the member went, and each item is
+/// answered once, its steps run again there.
+#[test]
+fn a_service_whose_member_is_killed_runs_on_the_rest_each_request_in_flight_answered_once() {
+    // The server states `sum` at 1 s a step on each of its devices, the workstation at 10 s: the
+    // service goes to the server.
+    let mut described = description();
+    described.offers[0] = offer_of_sum("workstation", 8 << 30, 10.0, false);
+    described.offers[1] = offer_of_sum("server", 16 << 30, 1.0, false);
+    described.offers[2] = Offer {
+        device: DeviceId {
+            member: "server".into(),
+            index: 1,
+        },
+        ..offer_of_sum("server", 24 << 30, 1.0, false)
+    };
+    let pool = Pool::new("killed-runs-on");
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, described.clone());
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", None, Some(&at), described);
+    with_state(&pool, &server_start);
+    let hold = pool.dir.join("hold-step");
+    let mut command = Program::command(Some(&server_start));
+    command.env(mag_mar::member::HOLD_STEP, &hold);
+    let mut server = Program::spawn(command);
+    server.says("joined the pool");
+    let graph = movable_graph(&pool, "serve");
+    let taken = door(&start, &["submit", path(&graph), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    server.says("runs `sum` of the job `serve` on 0 items");
+    // Three items asked while the server holds its steps: in flight on it.
+    std::fs::write(&hold, b"").unwrap();
+    let values = [1.0, 2.0, 3.0];
+    for (i, value) in values.iter().enumerate() {
+        let item = valued_item(&pool, &format!("k{i}"), *value);
+        assert_eq!(
+            ask_one(&start, "serve", &format!("k{i}"), &item),
+            (i as u64, false)
+        );
+    }
+    thread::sleep(Duration::from_millis(500));
+    assert!(results_in(&pool).is_empty());
+    server.child.kill().unwrap();
+    let killed = Instant::now();
+    coordinating.says("`server` went without leaving");
+    coordinating.says("`server` did not join again within its grace");
+    // Each answered once, from the workstation's device.
+    let answers = pool.dir.join("answers");
+    for (i, value) in values.iter().enumerate() {
+        let sum = answered_sum(&start, "serve", i as u64, &answers.join(format!("k{i}")));
+        assert_eq!(sum, value * 1024.0);
+    }
+    let answered = killed.elapsed();
+    // The grace is the least, 5 s, counted from the coordinator's end of the channel, which a
+    // killed program's system closes at once.
+    assert!(answered >= Duration::from_secs(5), "{answered:?}");
+    assert_eq!(results_in(&pool), every_result(&["sum"], 3));
+    assert_eq!(
+        status_at(&start).jobs[0].arrangement.places,
+        [Place::On(DeviceId {
+            member: "workstation".into(),
+            index: 0,
+        })]
+    );
+    assert!(!coordinating.said("already"), "{:#?}", coordinating.said);
+}
+
+/// J5: a service's member killed without warning, its part pinned to it: the service pauses a
+/// grace after, the part kept off every other device for its pin, and each item asked meanwhile
+/// is answered once when the member's program is started again.
+#[test]
+fn a_service_whose_pinned_member_is_killed_pauses_with_its_reason_and_answers_once_back() {
+    let pool = Pool::new("killed-pauses");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let hold = pool.dir.join("hold-step");
+    let laptop_command = || {
+        let mut command = Program::command(Some(&laptop_start));
+        command.env(mag_mar::member::HOLD_STEP, &hold);
+        command
+    };
+    let mut laptop = Program::spawn(laptop_command());
+    laptop.says("joined the pool");
+    let graph = two_parts_on(&pool, "serve", ["laptop", "server"]);
+    let taken = door(&start, &["submit", path(&graph), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    laptop.says("runs `split` of the job `serve` on 0 items");
+    std::fs::write(&hold, b"").unwrap();
+    let item = valued_item(&pool, "k0", 2.0);
+    assert_eq!(ask_one(&start, "serve", "k0", &item), (0, false));
+    thread::sleep(Duration::from_millis(500));
+    laptop.child.kill().unwrap();
+    coordinating.says("`laptop` did not join again within its grace");
+    // Paused: `split` is waiting, kept off every device left for its pin, and the server's part
+    // with it.
+    assert_eq!(
+        status_at(&start).jobs[0].arrangement.places,
+        [Place::Waiting, Place::Waiting]
+    );
+    let (ledger, _) = read_ledger(&pool);
+    let pinned: Vec<_> = ledger
+        .kept_off("serve")
+        .iter()
+        .filter_map(|r| match r {
+            Removal::Pin { part, device } if part == "split" => Some(device.member.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        pinned,
+        ["server", "server", "workstation"],
+        "{:?}",
+        ledger.kept_off("serve")
+    );
+    // Its program started again, and its steps no longer held: answered once.
+    std::fs::remove_file(&hold).unwrap();
+    let mut laptop = Program::spawn(laptop_command());
+    laptop.says("joined the pool");
+    let sum = answered_sum(&start, "serve", 0, &pool.dir.join("answers"));
+    assert_eq!(sum, 2048.0);
+    assert_eq!(results_in(&pool), every_result(&["sum"], 1));
+    assert!(!coordinating.said("already"), "{:#?}", coordinating.said);
 }
