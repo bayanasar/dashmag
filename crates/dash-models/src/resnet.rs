@@ -552,7 +552,10 @@ impl ResNetPiece {
     /// `heads`, as wide as it says. Which piece is told by the names. Refuses a file that holds
     /// tensors of more than one piece or of none, misses one of its piece's, holds one its piece
     /// has no place for, or holds one of another shape: as strict as [`ResNet::from_safetensors`].
-    /// A model with no heads has no file for its heads: one with no tensor is refused.
+    /// A batch norm's counter tells its piece as every other name does: the piece's own counters
+    /// are taken and ignored, as the whole model ignores them, and another piece's makes the file
+    /// two pieces' and is refused. A model with no heads has no file for its heads: one with no
+    /// tensor is refused.
     pub fn from_safetensors(depth: Depth, heads: &[usize], bytes: &[u8]) -> Result<Self> {
         let mut file = Reader::new(bytes)?;
         // Each name, a batch norm's counter among them, tells its piece by its prefix.

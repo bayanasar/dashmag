@@ -347,6 +347,12 @@ fn a_piece_is_read_strictly() {
     let mut counters = file(Piece::Stem);
     counters.insert("bn1.num_batches_tracked".into(), (vec![], vec![0.0]));
     assert_eq!(read(&counters, Depth::R18, &heads).unwrap(), Piece::Stem);
+    // Another piece's counter makes the file two pieces': the counter tells its piece as every
+    // name does.
+    let mut other = file(Piece::Heads);
+    other.insert("bn1.num_batches_tracked".into(), (vec![], vec![0.0]));
+    let e = read(&other, Depth::R18, &heads).unwrap_err().0;
+    assert!(e.contains("not of one piece"), "{e}");
 
     // ResNet-34's third block of the first stage, which ResNet-18 has not; ResNet-18's block read
     // as ResNet-50's, a bottleneck; more heads than the file has.
