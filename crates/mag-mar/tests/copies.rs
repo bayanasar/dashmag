@@ -469,13 +469,20 @@ mod test {
         again.says("serves the door");
         done(&files, &start, "again", n);
         again.says("gives `slow` of `again` on laptop/0");
-        // The same runner pulled again: the copy was not started again.
-        let started = laptop
-            .all_said()
+        // The same runner pulled again, unless the laptop heard nothing for half its grace
+        // first: then it stopped its copy at its step boundary, and began it again once it
+        // joined again.
+        let said = laptop.all_said();
+        let started = said
             .iter()
             .filter(|l| l.contains("runs a copy of `slow` of the job `again`"))
             .count();
-        assert_eq!(started, 1, "{:#?}", laptop.said);
+        let cut = said
+            .iter()
+            .filter(|l| l.contains("has heard nothing from the coordinator"))
+            .count();
+        assert!(cut <= 1, "{said:#?}");
+        assert_eq!(started, 1 + cut, "{said:#?}");
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
         assert!(again.terminate().success(), "{:#?}", again.said);
     }

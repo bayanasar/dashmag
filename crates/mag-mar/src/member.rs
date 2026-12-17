@@ -86,9 +86,9 @@ use std::time::{Duration, Instant};
 
 use mag_by::{Backend, CONTROL, Control, DeviceId, Offer, Start, StartFileError, Tolerance};
 
+use crate::TlsReceiver;
 use crate::unit::Registry;
 use crate::{Channel, Credentials, Link, LinkError, Receiver, Sender, TlsChannel, TlsLink};
-use crate::{TlsReceiver, TlsSender};
 
 /// The environment variable that names a member's start file.
 pub const MAG_START: &str = "MAG_START";
@@ -572,7 +572,14 @@ enum Event {
     Stepped(Control),
     /// A round of its fetches kept blobs: its rate may have moved.
     Fetched,
+    /// It has heard nothing from the coordinator for half its grace: its runners' stops are
+    /// raised ([`crate::alive::Heard`]).
+    Silent,
 }
+
+/// Names a file that, while it is there, holds each step a runner begins before its unit steps:
+/// for the tests, which so make a step longer than a member's grace. Read once.
+pub const HOLD_STEP: &str = "MAG_MAR_HOLD_STEP";
 
 pub(crate) fn say(member: &str, what: impl fmt::Display) {
     eprintln!("mag-mar {member}: {what}");
@@ -677,18 +684,31 @@ fn dial(
     });
 }
 
-/// Hears the coordinator on the control channel's receiving half, on a thread of its own.
-fn hear(mut receiving: TlsReceiver, events: mpsc::Sender<Event>) {
+/// Hears the coordinator on the control channel's receiving half, on a thread of its own, each
+/// word noted in `heard`; ends the channel once it has heard nothing for `heard`'s silence. That
+/// the coordinator is there ([`Control::Alive`]) is noted, and goes no further.
+fn hear(mut receiving: TlsReceiver, events: mpsc::Sender<Event>, heard: Arc<crate::alive::Heard>) {
     thread::spawn(move || {
+        if let Err(e) = receiving.wait_at_most(heard.silence()) {
+            let _ = events.send(Event::Ended(LinkError::Io(e)));
+            return;
+        }
         loop {
             match receiving.recv_word::<Control>() {
                 Ok(word) => {
+                    heard.heard();
+                    if word == Control::Alive {
+                        continue;
+                    }
                     if events.send(Event::Heard(word)).is_err() {
                         return;
                     }
                 }
                 Err(e) => {
-                    let _ = events.send(Event::Ended(e));
+                    let _ = events.send(Event::Ended(crate::alive::heard_nothing(
+                        e,
+                        heard.silence(),
+                    )));
                     return;
                 }
             }
@@ -828,6 +848,18 @@ pub fn run(
     });
     // What other members send this member's parts waits in each job's mailbox until they take it.
     let mailboxes = crate::work::Mailboxes::default();
+    // When it last heard the coordinator: once it has heard nothing for half its grace, a thread
+    // of its own raises its runners' stops, whatever this loop is doing, so that they stop at
+    // their next step boundary before the pool places their parts again.
+    let heard = crate::alive::Heard::new(crate::alive::silence(
+        crate::coordinator::grace(me.give_back_seconds).unwrap_or(crate::coordinator::LEAST_GRACE),
+    ));
+    {
+        let events = events_tx.clone();
+        heard.watch(move || {
+            let _ = events.send(Event::Silent);
+        });
+    }
     let deliver: crate::placed::Deliver = {
         let (mailboxes, placed) = (mailboxes.clone(), placed.clone());
         Arc::new(move |arrived| crate::work::post(&mailboxes, &placed, arrived))
@@ -849,6 +881,7 @@ pub fn run(
                 let _ = events.send(Event::Stepped(word));
             }),
             wants: Some(wants.clone()),
+            heard: Some(heard.clone()),
         })
     });
     if answers_at.is_some() {
@@ -874,7 +907,7 @@ pub fn run(
     // Its first dial times the probe, once a program: no dial after it does.
     redial(Duration::ZERO, Some(fetched.clone()));
 
-    let mut control: Option<TlsSender> = None;
+    let mut control: Option<crate::alive::Speaking> = None;
     // Whether the coordinator said the join on this control channel is in.
     let mut joined = false;
     let mut steps = Steps::default();
@@ -932,13 +965,18 @@ pub fn run(
                             }
                         }
                         Event::Ended(_) => control = None,
-                        Event::Notice | Event::Dialled(_) | Event::Heard(_) | Event::Fetched => {}
+                        Event::Notice
+                        | Event::Dialled(_)
+                        | Event::Heard(_)
+                        | Event::Fetched
+                        | Event::Silent => {}
                     }
                 }
                 break;
             }
             Event::Dialled(channel) => {
-                let (mut sending, receiving) = (*channel).split();
+                let (sending, receiving) = (*channel).split();
+                let mut sending = crate::alive::Speaking::new(sending);
                 // The rate it last said, unless it has moved since by more than `RESTATE_FACTOR`:
                 // so that a member that joins again as the pool holds it writes no join. On the
                 // program's first join, its probe's. It becomes the rate said only once the join
@@ -971,7 +1009,7 @@ pub fn run(
                                 offers.len()
                             ),
                         );
-                        hear(receiving, events_tx.clone());
+                        hear(receiving, events_tx.clone(), heard.clone());
                         control = Some(sending);
                         joined = false;
                     }
@@ -1303,6 +1341,35 @@ pub fn run(
                 &name,
                 format_args!("a word from the coordinator this member does not take: {word:?}"),
             ),
+            // Cut off from the coordinator for half its grace: its runners' stops are raised
+            // already, and each is let go at its step boundary. Its join then says it runs none
+            // of their jobs, and the coordinator begins them again.
+            Event::Silent => {
+                say(
+                    &name,
+                    format_args!(
+                        "has heard nothing from the coordinator for {} s, half its grace: its \
+                         parts stop at their step boundary",
+                        heard.silence().as_secs_f64()
+                    ),
+                );
+                let jobs = runners
+                    .as_mut()
+                    .map(crate::work::Runners::stop_raised)
+                    .unwrap_or_default();
+                if !jobs.is_empty() {
+                    say(
+                        &name,
+                        format_args!(
+                            "stopped its parts of {}",
+                            jobs.iter()
+                                .map(|j| format!("`{j}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
+                }
+            }
             // Closed before `Joined`: the coordinator refused the join for good.
             Event::Ended(LinkError::Closed) if !joined => {
                 steps.ended();
@@ -1442,7 +1509,8 @@ fn leave<S: Sender>(name: &str, mut sending: S, mut next: impl FnMut() -> Event)
             | Event::Heard(_)
             | Event::Notice
             | Event::Stepped(_)
-            | Event::Fetched => {}
+            | Event::Fetched
+            | Event::Silent => {}
         }
     }
 }

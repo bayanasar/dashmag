@@ -588,6 +588,9 @@ pub(crate) struct Context {
     /// What its fetches are told of the items given to its copies, which they fetch: none on the
     /// coordinator, whose copies read the job's items where they are.
     pub wants: Option<Arc<crate::fetch::Wants>>,
+    /// When it last heard the coordinator, which raises each runner's stop once it has heard
+    /// nothing for half its grace ([`crate::alive::Heard`]): none on the coordinator.
+    pub heard: Option<Arc<crate::alive::Heard>>,
 }
 
 /// A runner, until it is dropped: then it stops at its next step boundary.
@@ -837,7 +840,7 @@ impl Runners {
             if self.running.contains_key(&job) {
                 continue;
             }
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = self.stop();
             // It begins at its first pending item: what came for its arrangement before it began
             // waits for it in the mailbox, counted as if it were on that item.
             let first = crate::placed::first(&work);
@@ -863,7 +866,7 @@ impl Runners {
             if self.copies.contains_key(&key) {
                 continue;
             }
-            let stop = Arc::new(AtomicBool::new(false));
+            let stop = self.stop();
             let (told, inbox) = mpsc::channel();
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let (pl, device) = (places.clone(), key.2.clone());
@@ -933,6 +936,51 @@ impl Runners {
 
     /// Stops every runner at its next step boundary, and waits until they have: what a member
     /// does on its notice, before it says it leaves. No runner follows them here.
+    /// A new runner's stop, raised with the rest once this member has heard nothing from the
+    /// coordinator for half its grace ([`crate::alive::Heard`]).
+    fn stop(&self) -> Arc<AtomicBool> {
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(heard) = &self.context.heard {
+            heard.stops(&stop);
+        }
+        stop
+    }
+
+    /// Takes away the runners whose stop is raised, as one cut off raises them, and waits until
+    /// each has reached its step boundary; the jobs they ran. Its join then says it runs none of
+    /// them, and the coordinator begins them again.
+    pub(crate) fn stop_raised(&mut self) -> Vec<String> {
+        let raised = |r: &Running| r.stop.load(Ordering::SeqCst);
+        let mut stopped = Vec::new();
+        let mut jobs = BTreeSet::new();
+        let jobs_running: Vec<String> = self
+            .running
+            .iter()
+            .filter(|(_, r)| raised(r))
+            .map(|(job, _)| job.clone())
+            .collect();
+        for job in jobs_running {
+            if let Some(r) = self.running.remove(&job) {
+                stopped.push(r);
+                jobs.insert(job);
+            }
+        }
+        let copies: Vec<CopyOf> = self
+            .copies
+            .iter()
+            .filter(|(_, c)| raised(&c.running))
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in copies {
+            if let Some(c) = self.copies.remove(&key) {
+                jobs.insert(key.0.clone());
+                stopped.push(c.running);
+            }
+        }
+        stop_together(stopped);
+        jobs.into_iter().collect()
+    }
+
     pub(crate) fn stop_all(&mut self) -> usize {
         let running = std::mem::take(&mut self.running);
         let copies = std::mem::take(&mut self.copies);
@@ -958,6 +1006,18 @@ fn wait_for<T>(stop: &AtomicBool, mut f: impl FnMut() -> Option<T>) -> Option<T>
             return Some(t);
         }
         thread::sleep(LOOK);
+    }
+}
+
+/// Holds while the file [`crate::member::HOLD_STEP`] names is there.
+fn hold_step() {
+    static HOLD: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    if let Some(path) =
+        HOLD.get_or_init(|| std::env::var_os(crate::member::HOLD_STEP).map(Into::into))
+    {
+        while path.exists() {
+            thread::sleep(LOOK);
+        }
     }
 }
 
@@ -1706,6 +1766,7 @@ fn step_part(
         settling.queued = false;
     }
     let clear = !settling.queued;
+    hold_step();
     let began = Instant::now();
     if let Err(why) = hand_in(unit.takes_device(), &mut inputs) {
         failed(why);

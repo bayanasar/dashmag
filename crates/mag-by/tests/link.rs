@@ -776,6 +776,9 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         &Control::Dropped { blobs: vec![] },
         json!({ "dropped": { "blobs": [] } }),
     );
+    // That an end is there, on a quiet channel: a bare word.
+    round_trip(&Control::Alive, json!("alive"));
+    assert!(serde_json::from_value::<Control>(json!({ "alive": {} })).is_err());
     // The rate a joined member's fetches keep blobs at: a float, bytes a second.
     round_trip(
         &Control::FetchRate {

@@ -18,7 +18,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,35 @@ use mag_by::{
 };
 use mag_mar::issue::Authority;
 use mag_mar::{Channel, ChannelEnd, Credentials, Link, LinkError, Receiver, Sender, TlsLink};
+
+/// What a test that speaks for a member hears on a channel from the coordinator, past each
+/// `Control::Alive`, which the coordinator says on a quiet control channel on a thread of its own.
+trait Hears {
+    /// The next word that is not `Alive`.
+    fn word(&mut self) -> Result<Control, LinkError>;
+    /// The next message that is not `Alive`.
+    fn frame(&mut self) -> Result<mag_mar::Incoming, LinkError>;
+}
+
+impl<R: Receiver> Hears for R {
+    fn word(&mut self) -> Result<Control, LinkError> {
+        loop {
+            match self.recv_word::<Control>()? {
+                Control::Alive => {}
+                word => return Ok(word),
+            }
+        }
+    }
+
+    fn frame(&mut self) -> Result<mag_mar::Incoming, LinkError> {
+        loop {
+            let incoming = self.recv()?;
+            if incoming.header != b"\"alive\"" || incoming.body != 0 {
+                return Ok(incoming);
+            }
+        }
+    }
+}
 
 /// The members' time to give their devices back, in seconds.
 const GIVE_BACK: f64 = 2.0;
@@ -496,7 +525,7 @@ fn stand_in(
             job: channel.job().into(),
         });
         loop {
-            let Ok(word) = channel.recv_word::<Control>() else {
+            let Ok(word) = channel.word() else {
                 return;
             };
             let (join, leave) = (matches!(word, Control::Join { .. }), word == Control::Leave);
@@ -972,7 +1001,7 @@ fn a_member_leaving_on_sigterm_is_recorded_before_it_is_told_and_the_ledger_repl
 
 /// Opens a control channel to the coordinator at `at` as `member`, for `job`, and says `word`.
 /// A receive on it gives up after 10 s of silence, so that a test fails rather than hangs.
-fn say_as(pool: &Pool, member: &str, at: &str, job: &str, word: &Control) -> mag_mar::TlsChannel {
+fn say_as(pool: &Pool, member: &str, at: &str, job: &str, word: &Control) -> Speaks {
     let mut channel = open_as(pool, member, at, job);
     channel.send_word(word).unwrap();
     channel
@@ -980,17 +1009,13 @@ fn say_as(pool: &Pool, member: &str, at: &str, job: &str, word: &Control) -> mag
 
 /// Opens a channel to the coordinator at `at` as `member`, for `job`, and says nothing. A receive
 /// on it gives up after 10 s of silence.
-fn open_as(pool: &Pool, member: &str, at: &str, job: &str) -> mag_mar::TlsChannel {
-    TlsLink::new(pool.credentials(member))
-        .unwrap()
-        .with_silence(Some(Duration::from_secs(10)))
-        .open("workstation", at, job)
-        .unwrap()
+fn open_as(pool: &Pool, member: &str, at: &str, job: &str) -> Speaks {
+    open_on(pool.credentials(member), at, job)
 }
 
 /// The same, as a join the coordinator takes: it says `Joined` next, then what is placed on the
 /// member, which is nothing.
-fn join_as(pool: &Pool, member: &str, at: &str, word: &Control) -> mag_mar::TlsChannel {
+fn join_as(pool: &Pool, member: &str, at: &str, word: &Control) -> Speaks {
     let mut channel = say_as(pool, member, at, CONTROL, word);
     told_joined(&mut channel, NOTHING_PLACED);
     channel
@@ -1051,15 +1076,15 @@ fn placed_after(word: Control, before: &mag_mar::placed::Placed) -> mag_mar::pla
 
 /// What a join the coordinator takes hears next: `Joined`, then `placed`, which it is told after
 /// each join even if nothing is placed on it.
-fn told_joined(channel: &mut mag_mar::TlsChannel, placed: Control) {
-    assert_eq!(channel.recv_word::<Control>().unwrap(), Control::Joined);
-    assert_eq!(channel.recv_word::<Control>().unwrap(), placed);
+fn told_joined(channel: &mut (impl Receiver + Sender), placed: Control) {
+    assert_eq!(channel.word().unwrap(), Control::Joined);
+    assert_eq!(channel.word().unwrap(), placed);
 }
 
 /// What the channel hears next: a join refused for now ends it unclosed, so that the member dials
 /// again.
-fn cut_short(channel: &mut mag_mar::TlsChannel) {
-    match channel.recv() {
+fn cut_short(channel: &mut (impl Receiver + Sender)) {
+    match channel.frame() {
         Err(LinkError::Truncated) => {}
         other => panic!("{other:?}"),
     }
@@ -1067,8 +1092,8 @@ fn cut_short(channel: &mut mag_mar::TlsChannel) {
 
 /// What the channel hears next: a join refused for good ends it closed, without `Joined`, so that
 /// the member dials no more.
-fn closed(channel: &mut mag_mar::TlsChannel) {
-    match channel.recv() {
+fn closed(channel: &mut (impl Receiver + Sender)) {
+    match channel.frame() {
         Err(LinkError::Closed) => {}
         other => panic!("{other:?}"),
     }
@@ -1076,7 +1101,7 @@ fn closed(channel: &mut mag_mar::TlsChannel) {
 
 /// What a job's channel hears next: why its other end refused it, or what was sent on it, said
 /// before that end closed it.
-fn refused(channel: &mut mag_mar::TlsChannel) -> Refused {
+fn refused(channel: &mut (impl Receiver + Sender)) -> Refused {
     let refused = channel.recv_word::<Refused>().unwrap();
     closed(channel);
     refused
@@ -1180,7 +1205,7 @@ fn a_join_whose_names_are_not_its_certificates_or_whose_member_is_held_is_refuse
 
     // The server leaves: recorded, then the coordinator closes, which the member reads as closed.
     held.send_word(&Control::Leave).unwrap();
-    match held.recv() {
+    match held.frame() {
         Err(LinkError::Closed) => {}
         other => panic!("{other:?}"),
     }
@@ -2206,7 +2231,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
     };
     // The member is told, once the leave is in the ledger.
     assert_eq!(
-        server.recv_word::<Control>().unwrap(),
+        server.word().unwrap(),
         Control::GiveBack {
             device: device("server", 0),
             deadline_seconds: 2.0
@@ -2264,7 +2289,7 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
         thread::spawn(move || take_back(&start, "{}", "30"))
     };
     assert!(matches!(
-        laptop.recv_word::<Control>().unwrap(),
+        laptop.word().unwrap(),
         Control::GiveBack { device: d, .. } if d == device("laptop", 0)
     ));
     laptop.send_word(&Control::Leave).unwrap();
@@ -2305,10 +2330,7 @@ fn a_member_told_to_give_back_a_device_it_does_not_offer_gives_back_nothing_for_
     let mut program = Program::start(Some(&start));
     let mut channel = link.accept(&["server"]).unwrap();
     refuse_probe(&link, &["server"]);
-    assert!(matches!(
-        channel.recv_word::<Control>().unwrap(),
-        Control::Join { .. }
-    ));
+    assert!(matches!(channel.word().unwrap(), Control::Join { .. }));
     channel.send_word(&Control::Joined).unwrap();
     // The laptop's device, then one of its own.
     for d in [device("laptop", 0), device("server", 1)] {
@@ -2321,7 +2343,7 @@ fn a_member_told_to_give_back_a_device_it_does_not_offer_gives_back_nothing_for_
     }
     // It says it gave back its own, and only that.
     assert_eq!(
-        channel.recv_word::<Control>().unwrap(),
+        channel.word().unwrap(),
         Control::GaveBack {
             device: device("server", 1)
         }
@@ -2332,7 +2354,7 @@ fn a_member_told_to_give_back_a_device_it_does_not_offer_gives_back_nothing_for_
     assert!(!program.said("offers no device now"), "{:#?}", program.said);
     let (status, _) = program.terminate(limit() * 3);
     assert_eq!(status.code(), Some(0), "{:#?}", program.said);
-    assert_eq!(channel.recv_word::<Control>().unwrap(), Control::Leave);
+    assert_eq!(channel.word().unwrap(), Control::Leave);
 }
 
 // A coordinator that stops, and one that takes up its ledger.
@@ -2622,7 +2644,7 @@ fn a_member_whose_channel_is_cut_dials_again_and_joins_again() {
     let address = link.local_addr().unwrap().to_string();
     let start = pool.start("server", None, Some(&address));
     let mut program = Program::start(Some(&start));
-    let join = |channel: &mut mag_mar::TlsChannel| match channel.recv_word::<Control>().unwrap() {
+    let join = |channel: &mut mag_mar::TlsChannel| match channel.word().unwrap() {
         Control::Join { offers, .. } => offers,
         other => panic!("{other:?}"),
     };
@@ -2660,7 +2682,7 @@ fn a_member_whose_channel_is_cut_dials_again_and_joins_again() {
     // The program has exited by the time its leave is read, so the channel is not closed from
     // here: its other end may be gone already.
     let (status, _) = program.terminate(limit() * 3);
-    assert_eq!(channel.recv_word::<Control>().unwrap(), Control::Leave);
+    assert_eq!(channel.word().unwrap(), Control::Leave);
     assert_eq!(status.code(), Some(0), "{:#?}", program.said);
 }
 
@@ -2673,10 +2695,7 @@ fn a_member_whose_join_is_refused_for_good_dials_no_more() {
     let mut program = Program::start(Some(&start));
     let mut channel = link.accept(&["server"]).unwrap();
     refuse_probe(&link, &["server"]);
-    assert!(matches!(
-        channel.recv_word::<Control>().unwrap(),
-        Control::Join { .. }
-    ));
+    assert!(matches!(channel.word().unwrap(), Control::Join { .. }));
     // Closed without `Joined`: the coordinator's refusal.
     channel.close().unwrap();
     program.says("the coordinator refused its join");
@@ -2849,16 +2868,131 @@ fn a_member_that_cannot_reach_the_coordinator_dials_again_less_and_less_often() 
 // What is placed, said to the members, and the channels it lets them open to each other.
 
 /// Opens a channel to the coordinator at `at` on `credentials`, for `job`, and says nothing.
-fn open_on(credentials: Credentials, at: &str, job: &str) -> mag_mar::TlsChannel {
-    TlsLink::new(credentials)
-        .unwrap()
-        .with_silence(Some(Duration::from_secs(10)))
-        .open("workstation", at, job)
-        .unwrap()
+fn open_on(credentials: Credentials, at: &str, job: &str) -> Speaks {
+    Speaks::new(
+        TlsLink::new(credentials)
+            .unwrap()
+            .with_silence(Some(Duration::from_secs(10)))
+            .open("workstation", at, job)
+            .unwrap(),
+    )
+}
+
+/// A channel a test opens to the coordinator, speaking for a member: on a control channel it
+/// says `Control::Alive` on a thread of its own each half second the test says nothing, as a
+/// member does, so that the coordinator does not end it for its silence.
+struct Speaks {
+    sending: Speaking,
+    receiving: mag_mar::TlsReceiver,
+}
+
+/// Its sending half, which the thread says `Alive` on.
+struct Speaking {
+    half: Arc<Mutex<(Option<mag_mar::TlsSender>, Instant)>>,
+    peer: mag_mar::Identity,
+    job: String,
+}
+
+impl Speaks {
+    fn new(channel: mag_mar::TlsChannel) -> Speaks {
+        let (peer, job) = (channel.peer().clone(), channel.job().to_string());
+        let (sending, receiving) = channel.split();
+        let half = Arc::new(Mutex::new((Some(sending), Instant::now())));
+        if job == CONTROL {
+            let weak = Arc::downgrade(&half);
+            thread::spawn(move || {
+                loop {
+                    thread::sleep(Duration::from_millis(100));
+                    let Some(half) = weak.upgrade() else { return };
+                    let mut half = half.lock().unwrap();
+                    if half.1.elapsed() < Duration::from_millis(500) {
+                        continue;
+                    }
+                    let Some(sending) = half.0.as_mut() else {
+                        return;
+                    };
+                    if sending.send_word(&Control::Alive).is_err() {
+                        return;
+                    }
+                    half.1 = Instant::now();
+                }
+            });
+        }
+        Speaks {
+            sending: Speaking { half, peer, job },
+            receiving,
+        }
+    }
+}
+
+impl ChannelEnd for Speaking {
+    fn peer(&self) -> &mag_mar::Identity {
+        &self.peer
+    }
+    fn job(&self) -> &str {
+        &self.job
+    }
+    fn rate(&self) -> mag_mar::Rate {
+        mag_mar::Rate::default()
+    }
+}
+
+impl Sender for Speaking {
+    fn send(&mut self, header: &[u8], body: &[u8]) -> Result<(), LinkError> {
+        let mut half = self.half.lock().unwrap();
+        half.0
+            .as_mut()
+            .ok_or(LinkError::Closed)?
+            .send(header, body)?;
+        half.1 = Instant::now();
+        Ok(())
+    }
+    fn close(self) -> Result<(), LinkError> {
+        let sending = self.half.lock().unwrap().0.take();
+        sending.map_or(Ok(()), Sender::close)
+    }
+}
+
+impl ChannelEnd for Speaks {
+    fn peer(&self) -> &mag_mar::Identity {
+        self.sending.peer()
+    }
+    fn job(&self) -> &str {
+        self.sending.job()
+    }
+    fn rate(&self) -> mag_mar::Rate {
+        self.receiving.rate()
+    }
+}
+
+impl Sender for Speaks {
+    fn send(&mut self, header: &[u8], body: &[u8]) -> Result<(), LinkError> {
+        self.sending.send(header, body)
+    }
+    fn close(self) -> Result<(), LinkError> {
+        self.sending.close()
+    }
+}
+
+impl Receiver for Speaks {
+    fn recv(&mut self) -> Result<mag_mar::Incoming, LinkError> {
+        self.receiving.recv()
+    }
+    fn read_body(&mut self, into: &mut [u8]) -> Result<(), LinkError> {
+        self.receiving.read_body(into)
+    }
+}
+
+impl Channel for Speaks {
+    type SendHalf = Speaking;
+    type ReceiveHalf = mag_mar::TlsReceiver;
+    fn split(self) -> (Speaking, mag_mar::TlsReceiver) {
+        (self.sending, self.receiving)
+    }
 }
 
 /// Opens a control channel on `credentials` and says `word` on it.
-fn say_on(credentials: Credentials, at: &str, word: &Control) -> mag_mar::TlsChannel {
+fn say_on(credentials: Credentials, at: &str, word: &Control) -> Speaks {
     let mut channel = open_on(credentials, at, CONTROL);
     channel.send_word(word).unwrap();
     channel
@@ -2866,7 +3000,7 @@ fn say_on(credentials: Credentials, at: &str, word: &Control) -> mag_mar::TlsCha
 
 /// The same, as a join the coordinator takes while nothing is placed on the member: it says
 /// `Joined` next, then that nothing is placed.
-fn join_on(credentials: Credentials, at: &str, word: &Control) -> mag_mar::TlsChannel {
+fn join_on(credentials: Credentials, at: &str, word: &Control) -> Speaks {
     let mut channel = say_on(credentials, at, word);
     told_joined(&mut channel, NOTHING_PLACED);
     channel
@@ -3026,7 +3160,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
         ],
     };
     assert_eq!(
-        server.recv_word::<Control>().unwrap(),
+        server.word().unwrap(),
         Control::Placed {
             jobs: vec![arrangement.clone()],
             peers: vec![Announced {
@@ -3041,7 +3175,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
         }
     );
     assert_eq!(
-        laptop.recv_word::<Control>().unwrap(),
+        laptop.word().unwrap(),
         Control::Placed {
             jobs: vec![arrangement],
             peers: vec![Announced {
@@ -3060,7 +3194,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
     // Ended: nothing is placed on either, and each is told so.
     assert_eq!(door(&start, &["end", "two"]).code, Some(0));
     for channel in [&mut server, &mut laptop] {
-        assert_eq!(channel.recv_word::<Control>().unwrap(), NOTHING_PLACED);
+        assert_eq!(channel.word().unwrap(), NOTHING_PLACED);
     }
 }
 
@@ -3188,7 +3322,7 @@ fn a_member_whose_part_reads_the_data_is_told_the_coordinator_holds_it() {
         peers,
         blobs,
         work,
-    } = placed_of(laptop.recv_word::<Control>().unwrap());
+    } = placed_of(laptop.word().unwrap());
     assert_eq!(jobs.len(), 1);
     assert_eq!(blobs, expected);
     // Its work: the graph, the two items by hash, and both pending.
@@ -3430,7 +3564,7 @@ fn a_program_whose_probe_failed_joins_stating_no_rate_and_says_the_rate_of_its_f
         .send(&serde_json::to_vec(&word).unwrap(), &blob)
         .unwrap();
     let said = laptop.says("says it fetches at ");
-    match control.recv_word::<Control>().unwrap() {
+    match control.word().unwrap() {
         Control::FetchRate { bytes_per_second } => {
             assert!(bytes_per_second > 0.0, "{bytes_per_second}");
             assert!(
@@ -3454,7 +3588,7 @@ fn a_probe_is_timed_from_its_ask_and_a_dial_again_states_its_rate_and_probes_no_
     let address = link.local_addr().unwrap().to_string();
     let start = pool.start("server", None, Some(&address));
     let mut program = Program::start(Some(&start));
-    let join_rate = |channel: &mut mag_mar::TlsChannel| match channel.recv_word::<Control>() {
+    let join_rate = |channel: &mut mag_mar::TlsChannel| match channel.word() {
         Ok(Control::Join { member, .. }) => member.fetch_bytes_per_second,
         other => panic!("{other:?}"),
     };
@@ -3516,7 +3650,7 @@ fn a_probe_is_timed_from_its_ask_and_a_dial_again_states_its_rate_and_probes_no_
         program.said
     );
     let (status, _) = program.terminate(limit() * 3);
-    assert_eq!(control.recv_word::<Control>().unwrap(), Control::Leave);
+    assert_eq!(control.word().unwrap(), Control::Leave);
     assert_eq!(status.code(), Some(0), "{:#?}", program.said);
 }
 
@@ -3553,7 +3687,7 @@ fn a_probe_its_member_does_not_read_holds_neither_the_door_nor_a_join() {
         coordinating.said
     );
     // Read, it is given, and closed.
-    let incoming = probe.recv().unwrap();
+    let incoming = probe.frame().unwrap();
     assert_eq!(
         serde_json::from_slice::<Fetch>(&incoming.header).unwrap(),
         Fetch::Probed { bytes }
@@ -3562,7 +3696,7 @@ fn a_probe_its_member_does_not_read_holds_neither_the_door_nor_a_join() {
     let mut body = vec![1; bytes as usize];
     probe.read_body(&mut body).unwrap();
     assert!(body.iter().all(|&b| b == 0));
-    assert!(matches!(probe.recv(), Err(LinkError::Closed)));
+    assert!(matches!(probe.frame(), Err(LinkError::Closed)));
     coordinating.says("gives `laptop` a probe of 8000000 bytes");
 }
 
@@ -3591,10 +3725,10 @@ fn a_probe_past_the_most_given_at_once_is_refused_until_one_is_read() {
     coordinating.says("refuses `laptop`'s probe: the coordinator gives at most");
     // One read whole frees its place.
     let first = &mut held[0];
-    let incoming = first.recv().unwrap();
+    let incoming = first.frame().unwrap();
     let mut body = vec![1; incoming.body as usize];
     first.read_body(&mut body).unwrap();
-    assert!(matches!(first.recv(), Err(LinkError::Closed)));
+    assert!(matches!(first.frame(), Err(LinkError::Closed)));
     let limit = Instant::now() + Duration::from_secs(10);
     loop {
         // The ask may meet a channel refused and closed already: tried again, as a refusal is.
@@ -3602,7 +3736,7 @@ fn a_probe_past_the_most_given_at_once_is_refused_until_one_is_read() {
         let _ = again.send_word(&Fetch::Probe { bytes });
         // Refused while the first one's thread has yet to give its place back.
         let answer = again
-            .recv()
+            .frame()
             .map(|i| serde_json::from_slice::<Fetch>(&i.header));
         if let Ok(Ok(Fetch::Probed { bytes: given })) = answer {
             assert_eq!(given, bytes);
@@ -3619,10 +3753,12 @@ fn a_probe_past_the_most_given_at_once_is_refused_until_one_is_read() {
 fn a_probe_of_more_than_the_coordinator_gives_or_another_word_is_refused() {
     let pool = Pool::new("probe-refused");
     let (mut coordinating, at) = coordinator(&pool);
-    let refused = |channel: &mut mag_mar::TlsChannel| match channel.recv_word::<Refused>() {
-        Ok(refused) => refused,
-        other => panic!("{other:?}"),
-    };
+    fn refused(channel: &mut impl Receiver) -> Refused {
+        match channel.recv_word::<Refused>() {
+            Ok(refused) => refused,
+            other => panic!("{other:?}"),
+        }
+    }
     let most = mag_mar::member::PROBE_BYTES;
     for bytes in [most + 1, 0] {
         let mut probe = open_on(pool.credentials("laptop"), &at, PROBE);
@@ -3653,7 +3789,7 @@ fn a_probe_of_more_than_the_coordinator_gives_or_another_word_is_refused() {
             .reason
             .contains("only the coordinator serves a probe")
     );
-    assert!(matches!(probe.recv(), Err(LinkError::Closed)));
+    assert!(matches!(probe.frame(), Err(LinkError::Closed)));
 }
 
 #[test]
@@ -3761,12 +3897,7 @@ fn the_holder_gives_a_blob_only_to_a_reader_named_for_it() {
         ],
     );
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    assert_eq!(
-        placed_of(laptop.recv_word::<Control>().unwrap())
-            .blobs
-            .len(),
-        2
-    );
+    assert_eq!(placed_of(laptop.word().unwrap()).blobs.len(), 2);
     let a_hash = mag_mar::store::hash_of(&[1; 4096]);
 
     // The laptop, named its reader: given it, its bytes in the body.
@@ -3776,7 +3907,7 @@ fn the_holder_gives_a_blob_only_to_a_reader_named_for_it() {
             hash: a_hash.clone(),
         })
         .unwrap();
-    let incoming = channel.recv().unwrap();
+    let incoming = channel.frame().unwrap();
     assert_eq!(
         serde_json::from_slice::<Fetch>(&incoming.header).unwrap(),
         Fetch::Blob {
@@ -3833,10 +3964,7 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
     let mut laptop = Program::start(Some(&laptop_start));
     let mut control = link.accept(&["laptop"]).unwrap();
     refuse_probe(&link, &["laptop"]);
-    assert!(matches!(
-        control.recv_word::<Control>().unwrap(),
-        Control::Join { .. }
-    ));
+    assert!(matches!(control.word().unwrap(), Control::Join { .. }));
     control.send_word(&Control::Joined).unwrap();
     laptop.says("joined the pool");
 
@@ -3893,7 +4021,7 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
     let (hash, mut channel) = asked(&link);
     assert_eq!(hash, mag_mar::store::hash_of(&good));
     give(&mut channel, &hash, &good);
-    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    assert!(matches!(channel.frame(), Err(LinkError::Closed)));
     laptop.says(&format!(
         "fetched {hash}, 9 bytes, for the job `two` from `workstation`"
     ));
@@ -3985,10 +4113,7 @@ fn joined_to_stand_in(
     let mut program = Program::start(Some(&start));
     let mut control = link.accept(&[member]).unwrap();
     refuse_probe(&link, &[member]);
-    assert!(matches!(
-        control.recv_word::<Control>().unwrap(),
-        Control::Join { .. }
-    ));
+    assert!(matches!(control.word().unwrap(), Control::Join { .. }));
     control.send_word(&Control::Joined).unwrap();
     program.says("joined the pool");
     (link, at, control, program, state)
@@ -4013,7 +4138,7 @@ fn asks_on(
             .recv_timeout(Duration::from_secs(20))
             .expect("a channel opened within 20 s")
             .unwrap();
-        let incoming = channel.recv().unwrap();
+        let incoming = channel.frame().unwrap();
         let Ok(Fetch::Ask { hash }) = serde_json::from_slice(&incoming.header) else {
             others.push(channel);
             continue;
@@ -4031,7 +4156,7 @@ fn asks_on(
 
 /// Answers each ask of `hashes` on `channel` with its bytes, in `blobs` by hash.
 fn give_each(
-    channel: &mut mag_mar::TlsChannel,
+    channel: &mut (impl Receiver + Sender),
     hashes: &[String],
     blobs: &std::collections::BTreeMap<String, Vec<u8>>,
 ) {
@@ -4159,7 +4284,7 @@ fn a_member_fetches_its_weights_first_then_its_pending_items_in_order_several_as
     blobs.insert(weight_hash.clone(), weight);
     give_each(&mut channel, &asked, &blobs);
     // Then it closes the channel: the item with its result is not asked for.
-    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    assert!(matches!(channel.frame(), Err(LinkError::Closed)));
     for hash in &order {
         laptop.says(&format!("fetched {hash}"));
         assert!(state.join("blobs").join(&hash[7..]).is_file());
@@ -4189,7 +4314,7 @@ fn a_copy_fetches_only_the_items_it_is_given_in_order_and_pulls_again_as_it_begi
         .unwrap();
     // Its copy pulls, holding nothing; nothing is fetched before it is given anything.
     let pull = |control: &mut mag_mar::TlsChannel| loop {
-        match control.recv_word::<Control>().unwrap() {
+        match control.word().unwrap() {
             Control::Pull { holds, .. } => return holds,
             _ => continue,
         }
@@ -4214,12 +4339,12 @@ fn a_copy_fetches_only_the_items_it_is_given_in_order_and_pulls_again_as_it_begi
     let blobs: std::collections::BTreeMap<String, Vec<u8>> =
         hashes.iter().cloned().zip(items).collect();
     give_each(&mut channel, &asked, &blobs);
-    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    assert!(matches!(channel.frame(), Err(LinkError::Closed)));
     // The next batch on a channel of its own; item 2, given to no copy here, is never asked for.
     let (asked, mut channel) = asks_on(&link, "laptop", 1, &mut others);
     assert_eq!(asked, [hashes[0].clone()]);
     give_each(&mut channel, &asked, &blobs);
-    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    assert!(matches!(channel.frame(), Err(LinkError::Closed)));
     for i in [3, 1, 0] {
         laptop.says(&format!("fetched {}", hashes[i]));
     }
@@ -4253,7 +4378,7 @@ fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
         ))
         .unwrap();
     let pull = |control: &mut mag_mar::TlsChannel| loop {
-        match control.recv_word::<Control>().unwrap() {
+        match control.word().unwrap() {
             Control::Pull { holds, .. } => return holds,
             _ => continue,
         }
@@ -4346,7 +4471,7 @@ fn a_copys_weight_whose_bytes_are_also_an_item_is_fetched_before_any_item_is_giv
     let blobs: std::collections::BTreeMap<String, Vec<u8>> =
         hashes.iter().cloned().zip(items).collect();
     give_each(&mut channel, &asked, &blobs);
-    assert!(matches!(channel.recv(), Err(LinkError::Closed)));
+    assert!(matches!(channel.frame(), Err(LinkError::Closed)));
 }
 
 #[test]
@@ -4398,8 +4523,8 @@ fn a_coordinator_started_again_knows_each_jobs_data_from_its_ledger() {
     again.says("knows the data of 1 jobs from the ledger: `two`");
     again.says("coordinates");
     let mut laptop = say_on(on_laptop, &at, &join);
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
-    let blobs = placed_of(laptop.recv_word::<Control>().unwrap()).blobs;
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    let blobs = placed_of(laptop.word().unwrap()).blobs;
     let mut told: Vec<&str> = blobs.iter().map(|b| b.hash.as_str()).collect();
     told.sort_unstable();
     let mut expected: Vec<&str> = hashes.iter().map(String::as_str).collect();
@@ -4616,7 +4741,7 @@ fn a_member_told_its_jobs_work_again_without_its_items_runs_on_with_those_it_was
         &items,
     );
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let first = control.recv_word::<Control>().unwrap();
+    let first = control.word().unwrap();
     let told = placed_of(first.clone());
     let mut from_laptop = answering.accept(&["laptop"]).unwrap();
     for _ in 0..3 {
@@ -4630,7 +4755,7 @@ fn a_member_told_its_jobs_work_again_without_its_items_runs_on_with_those_it_was
         &items,
     );
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let second = control.recv_word::<Control>().unwrap();
+    let second = control.word().unwrap();
     match &second {
         Control::Placed { work, .. } => {
             let items_of = |job: &str| {
@@ -4949,7 +5074,7 @@ fn members_on_every_interface_are_announced_where_each_was_reached() {
         &at,
         &join_with("laptop", Trust::Site, 4 << 30, None),
     );
-    let peer = |laptop: &mut mag_mar::TlsChannel| match laptop.recv_word::<Control>().unwrap() {
+    let peer = |laptop: &mut Speaks| match laptop.word().unwrap() {
         Control::Placed { peers, .. } => {
             assert_eq!(peers.len(), 1, "{peers:?}");
             peers.into_iter().next().unwrap()
@@ -4967,7 +5092,7 @@ fn members_on_every_interface_are_announced_where_each_was_reached() {
         Some(format!("127.0.0.1:{}", server_bound.port()))
     );
     assert_eq!(door(&start, &["end", "two"]).code, Some(0));
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), NOTHING_PLACED);
+    assert_eq!(laptop.word().unwrap(), NOTHING_PLACED);
 
     // The coordinator, at the address the laptop reached it at.
     let graph = two_parts_on(&pool, "three", ["workstation", "laptop"]);
@@ -4993,7 +5118,7 @@ fn a_member_that_joins_again_is_told_what_is_placed_on_it_even_if_nothing_is() {
     let graph = two_parts(&pool, "two");
     assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
     // What the laptop is told: the job, and the server among its peers or not.
-    let mut told_laptop = |with_server: bool| match laptop.recv_word::<Control>().unwrap() {
+    let mut told_laptop = |with_server: bool| match laptop.word().unwrap() {
         Control::Placed { jobs, peers, .. } => {
             assert_eq!(jobs.len(), 1, "{jobs:?}");
             let named: Vec<&str> = peers.iter().map(|p| p.member.as_str()).collect();
@@ -5010,9 +5135,9 @@ fn a_member_that_joins_again_is_told_what_is_placed_on_it_even_if_nothing_is() {
     coordinating.says("`server` went without leaving");
     told_laptop(false);
     let mut server = say_on(on_server.clone(), &at, &server_join);
-    assert_eq!(server.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(server.word().unwrap(), Control::Joined);
     assert!(matches!(
-        server.recv_word::<Control>().unwrap(),
+        server.word().unwrap(),
         Control::Placed { jobs, .. } if jobs.len() == 1
     ));
     told_laptop(true);
@@ -5023,7 +5148,7 @@ fn a_member_that_joins_again_is_told_what_is_placed_on_it_even_if_nothing_is() {
     coordinating.says_times("`server` went without leaving", 2);
     told_laptop(false);
     assert_eq!(door(&start, &["end", "two"]).code, Some(0));
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), NOTHING_PLACED);
+    assert_eq!(laptop.word().unwrap(), NOTHING_PLACED);
     let _server = join_on(on_server, &at, &server_join);
 }
 
@@ -5433,7 +5558,7 @@ fn a_part_placed_again_runs_only_the_items_without_a_result_and_each_counts_once
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
     assert_eq!(
-        placed_of(control.recv_word::<Control>().unwrap()).work[0].pending,
+        placed_of(control.word().unwrap()).work[0].pending,
         [0, 1, 2]
     );
     // What `split` made of each item, from the laptop: two rows of the item's numbers.
@@ -5568,10 +5693,7 @@ fn a_tensor_its_receiver_refuses_is_held_and_sent_again_and_its_result_counts_on
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    assert_eq!(
-        placed_of(control.recv_word::<Control>().unwrap()).work[0].pending,
-        [0, 1]
-    );
+    assert_eq!(placed_of(control.word().unwrap()).work[0].pending, [0, 1]);
     // Refused at its opening, as a member not yet told the job is placed on it drops it.
     drop(accept_within(&answering, &["laptop"]));
     // Item 0's, read and refused: its channel closed, as the receiver closes it on a refusal.
@@ -5632,7 +5754,7 @@ struct WithStandIn {
     answering: Arc<TlsLink>,
     on_server: Credentials,
     /// The stand-in's control channel, held open: dropped, the server is gone.
-    _control: mag_mar::TlsChannel,
+    _control: Speaks,
     /// The job's submission, as the coordinator told the server.
     submission: u64,
     pool: Pool,
@@ -5661,7 +5783,7 @@ fn with_stand_in(name: &str, n: usize) -> WithStandIn {
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let mut placed = placed_of(control.recv_word::<Control>().unwrap());
+    let mut placed = placed_of(control.word().unwrap());
     let work = placed.work.remove(0);
     assert_eq!(work.pending, (0..n as u64).collect::<Vec<_>>());
     WithStandIn {
@@ -5684,7 +5806,7 @@ fn refuse_on(channel: mag_mar::TlsChannel, refused: &Refused) {
     let (mut sending, mut receiving) = channel.split();
     sending.send_word(refused).unwrap();
     let _ = sending.close();
-    while let Ok(incoming) = receiving.recv() {
+    while let Ok(incoming) = receiving.frame() {
         if receiving
             .read_body(&mut vec![0; incoming.body as usize])
             .is_err()
@@ -5695,7 +5817,7 @@ fn refuse_on(channel: mag_mar::TlsChannel, refused: &Refused) {
 }
 
 /// The tensor of `split` for `sum` at the next item on `channel`, its body read: its step.
-fn next_step(channel: &mut mag_mar::TlsChannel) -> u64 {
+fn next_step(channel: &mut (impl Receiver + Sender)) -> u64 {
     let tensor = channel.recv_tensor().unwrap();
     assert_eq!(
         (tensor.from.as_str(), tensor.to.as_deref()),
@@ -5864,10 +5986,7 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    assert_eq!(
-        placed_of(server.recv_word::<Control>().unwrap()).work[0].pending,
-        [0, 1, 2]
-    );
+    assert_eq!(placed_of(server.word().unwrap()).work[0].pending, [0, 1, 2]);
     let result = |step: u64| mag_by::Tensor {
         from: "sum".into(),
         to: None,
@@ -5877,7 +5996,7 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
         shape: vec![],
         bytes: 4,
     };
-    let send = |channel: &mut mag_mar::TlsChannel, step: u64| {
+    let send = |channel: &mut Speaks, step: u64| {
         channel
             .send_tensor(&result(step), &(step as f32).to_le_bytes())
             .unwrap()
@@ -5906,11 +6025,8 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
     again.says("coordinates");
     let _laptop = say_on(on_laptop, &at, &laptop_join);
     let mut server = say_on(on_server.clone(), &at, &server_join);
-    assert_eq!(server.recv_word::<Control>().unwrap(), Control::Joined);
-    assert_eq!(
-        placed_of(server.recv_word::<Control>().unwrap()).work[0].pending,
-        [1, 2]
-    );
+    assert_eq!(server.word().unwrap(), Control::Joined);
+    assert_eq!(placed_of(server.word().unwrap()).work[0].pending, [1, 2]);
     // Item 0 sent again is not counted again; items 1 and 2 finish the job.
     let mut results = open_on(on_server, &at, "two");
     for step in [0, 1, 2] {
@@ -5943,10 +6059,10 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
 /// Reads `channel` until the coordinator says `steps` of the member's steps are recorded. It may
 /// say fewer first, a sync falling between two steps said; it never says more, nor fewer than it
 /// said before.
-fn recorded_to(channel: &mut mag_mar::TlsChannel, steps: u64) {
+fn recorded_to(channel: &mut (impl Receiver + Sender), steps: u64) {
     let mut told = 0;
     loop {
-        if let Control::Recorded { steps: now } = channel.recv_word::<Control>().unwrap() {
+        if let Control::Recorded { steps: now } = channel.word().unwrap() {
             assert!(
                 told <= now && now <= steps,
                 "told {now} after {told}, waiting for {steps}"
@@ -6348,7 +6464,7 @@ fn a_receiver_counts_a_tensor_for_a_later_item_only_once_its_runner_reaches_it()
     let graph = crossed(&pool, "held", ["laptop", "phone"], [("numbers", 4096); 2]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    let placed = placed_of(laptop.word().unwrap());
     server.says("runs `x`, `y` of the job `held` on 40 items");
 
     // What `a` made for `y` at items 0 to 16, as an outbox sends it: 16 at once, and the 17th once
@@ -6419,7 +6535,7 @@ fn a_receiver_refusing_a_tensor_for_good_says_it_took_those_before_it_counted_or
     let graph = crossed(&pool, "held", ["laptop", "phone"], [("numbers", 4096); 2]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    let placed = placed_of(laptop.word().unwrap());
     server.says("runs `x`, `y` of the job `held` on 4 items");
 
     // What `a` made for `y` at items 0 to 2: item 0's counted, items 1 and 2 held ahead. Then
@@ -6468,7 +6584,7 @@ struct HeldByPhone {
     phone_heard: mpsc::Receiver<serde_json::Value>,
     phone_counted: u64,
     /// The phone's control channel, held open: dropped, the phone is gone, and the job waits.
-    _phone: mag_mar::TlsChannel,
+    _phone: Speaks,
     pool: Pool,
 }
 
@@ -6503,7 +6619,7 @@ fn held_by_phone(name: &str, n: usize, bytes: usize) -> HeldByPhone {
     );
     let taken = submit_inputs(&start, &graph, &[("big", &big), ("small", &small)]);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let placed = placed_of(phone.recv_word::<Control>().unwrap());
+    let placed = placed_of(phone.word().unwrap());
     laptop.says(&format!("runs `a` of the job `held` on {n} items"));
     server.says(&format!("runs `x`, `y` of the job `held` on {n} items"));
     let (from_phone, heard) = dial_announced(on_phone, &placed, "server", "held");
@@ -6609,7 +6725,7 @@ fn a_tensor_sent_again_after_its_channel_was_lost_for_an_input_taken_is_counted_
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    let placed = placed_of(laptop.word().unwrap());
     // Told after the laptop, the server takes no channel for the job until it is.
     server.says("runs `sum` of the job `two` on 2 items");
     // Item 0's, taken by the server's runner, which sends its result; the channel is lost before
@@ -6667,11 +6783,12 @@ fn a_refusal_for_good_of_a_tensor_behind_others_held_ahead_fails_the_part_at_its
 
 /// A relay of the bytes between a member and the coordinator it dials: what the coordinator says
 /// waits in it while it is held, so that the member is told late, as over a slow network. What
-/// the member says goes through.
+/// the member says goes through, unless the relay is cut: then nothing goes either way.
 struct Relay {
     /// Where the member dials.
     at: String,
     held: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
 }
 
 impl Relay {
@@ -6679,22 +6796,34 @@ impl Relay {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap().to_string();
         let held = Arc::new(AtomicBool::new(false));
-        let (coordinator, h) = (coordinator.to_string(), held.clone());
+        let muted = Arc::new(AtomicBool::new(false));
+        let (coordinator, h, m) = (coordinator.to_string(), held.clone(), muted.clone());
         thread::spawn(move || {
             for member in listener.incoming() {
                 let Ok(member) = member else { return };
                 let Ok(to) = TcpStream::connect(&coordinator) else {
                     continue;
                 };
-                relay(member.try_clone().unwrap(), to.try_clone().unwrap(), None);
+                relay(
+                    member.try_clone().unwrap(),
+                    to.try_clone().unwrap(),
+                    Some(m.clone()),
+                );
                 relay(to, member, Some(h.clone()));
             }
         });
-        Relay { at, held }
+        Relay { at, held, muted }
     }
 
     fn hold(&self, held: bool) {
         self.held.store(held, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Nothing goes either way while it is cut, as over a link that stalls; what was said
+    /// meanwhile goes once it is not.
+    fn cut(&self, cut: bool) {
+        self.hold(cut);
+        self.muted.store(cut, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -6730,9 +6859,9 @@ fn refusal_in(words: &mpsc::Receiver<serde_json::Value>) -> Refused {
 }
 
 /// The next word on a member's control channel that places work on it, past any that place none.
-fn work_placed(control: &mut mag_mar::TlsChannel) -> mag_mar::placed::Placed {
+fn work_placed(control: &mut (impl Receiver + Sender)) -> mag_mar::placed::Placed {
     loop {
-        let word = control.recv_word::<Control>().unwrap();
+        let word = control.word().unwrap();
         if matches!(word, Control::Placed { .. }) {
             let placed = placed_of(word);
             if !placed.work.is_empty() {
@@ -6755,17 +6884,14 @@ fn last_entry(pool: &Pool, what: fn(&Change) -> bool) -> u64 {
 #[test]
 fn a_receiver_told_late_refuses_what_is_made_under_a_later_arrangement_until_told_and_loses_none() {
     let pool = Pool::new("told-late");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    // Patient members: a word the relay holds for seconds is late, not a cut, which half a
+    // grace of silence would be.
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, patient());
     with_state(&pool, &start);
     let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
     // The server dials the coordinator through a relay the test holds.
     let relay = Relay::to(&at);
-    let server_start = pool.start_in(
-        "server",
-        Some("127.0.0.1:0"),
-        Some(&relay.at),
-        description(),
-    );
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&relay.at), patient());
     with_state(&pool, &server_start);
     let mut server = Program::start(Some(&server_start));
     server.says("joined the pool");
@@ -6790,7 +6916,7 @@ fn a_receiver_told_late_refuses_what_is_made_under_a_later_arrangement_until_tol
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
     // Each arrangement numbered by the place in the ledger of the entry that made it.
-    let mut before = placed_of(laptop.recv_word::<Control>().unwrap());
+    let mut before = placed_of(laptop.word().unwrap());
     let first = before.work[0].arrangement;
     assert_eq!(
         first,
@@ -6812,7 +6938,7 @@ fn a_receiver_told_late_refuses_what_is_made_under_a_later_arrangement_until_tol
         thread::spawn(move || take_back(&start, kind, "10"))
     };
     let placed = loop {
-        match laptop.recv_word::<Control>().unwrap() {
+        match laptop.word().unwrap() {
             Control::GiveBack { device: d, .. } => {
                 assert_eq!(d, on);
                 laptop.send_word(&Control::GaveBack { device: d }).unwrap();
@@ -6912,7 +7038,7 @@ fn a_receiver_told_another_arrangement_counts_what_it_held_ahead_under_the_one_b
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let mut before = placed_of(laptop.recv_word::<Control>().unwrap());
+    let mut before = placed_of(laptop.word().unwrap());
     let first = before.work[0].arrangement;
     server.says("runs `sum` of the job `two` on 3 items");
 
@@ -6938,7 +7064,7 @@ fn a_receiver_told_another_arrangement_counts_what_it_held_ahead_under_the_one_b
         thread::spawn(move || take_back(&start, kind, "10"))
     };
     loop {
-        match laptop.recv_word::<Control>().unwrap() {
+        match laptop.word().unwrap() {
             Control::GiveBack { device: d, .. } => {
                 assert_eq!(d, on);
                 laptop.send_word(&Control::GaveBack { device: d }).unwrap();
@@ -6977,7 +7103,7 @@ fn a_coordinator_started_again_tells_an_arrangement_by_the_same_number_and_no_ru
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    let placed = placed_of(laptop.word().unwrap());
     server.says("runs `sum` of the job `two` on 3 items");
     // Item 0's, and its result counted and in the ledger.
     let (mut sending, words) = dial_announced(on_laptop.clone(), &placed, "server", "two");
@@ -7000,7 +7126,7 @@ fn a_coordinator_started_again_tells_an_arrangement_by_the_same_number_and_no_ru
     second.says("takes up the ledger");
     let laptop_again = running(laptop_join, &placed.work[0], &["split"]);
     let mut laptop = say_on(on_laptop, &at, &laptop_again);
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
     let told = work_placed(&mut laptop);
     assert_eq!(told.work[0].arrangement, placed.work[0].arrangement);
     assert_eq!(told.work[0].pending, [1, 2]);
@@ -7080,14 +7206,14 @@ fn saying(join: &Control, said: Vec<mag_by::Runs>) -> Control {
 /// The next word on `control` that places `job`'s work on it under an arrangement other than
 /// `not`, read against `before`.
 fn placed_anew(
-    control: &mut mag_mar::TlsChannel,
+    control: &mut (impl Receiver + Sender),
     before: &mag_mar::placed::Placed,
     job: &str,
     not: u64,
 ) -> mag_mar::placed::Placed {
     let mut before = before.clone();
     loop {
-        let word = control.recv_word::<Control>().unwrap();
+        let word = control.word().unwrap();
         if matches!(word, Control::Placed { .. }) {
             before = placed_after(word, &before);
             if before
@@ -7120,7 +7246,7 @@ fn a_member_killed_and_started_again_within_its_grace_begins_its_jobs_runners_ag
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
+    let placed = placed_of(laptop.word().unwrap());
     let first = placed.work[0].arrangement;
     server.says("runs `sum` of the job `two` on 3 items");
     // Items 0 and 1, sent and counted, and their results in the ledger.
@@ -7197,8 +7323,8 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let placed = placed_of(laptop.recv_word::<Control>().unwrap());
-    let server_placed = placed_of(server.recv_word::<Control>().unwrap());
+    let placed = placed_of(laptop.word().unwrap());
+    let server_placed = placed_of(server.word().unwrap());
     let (submission, first) = (placed.work[0].submission, placed.work[0].arrangement);
     let live = runs("two", (submission, first), &["split"]);
     // 1. Its runner live, of the ledger's arrangement: nothing is written.
@@ -7209,7 +7335,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
         &at,
         &saying(&laptop_join, vec![live.clone()]),
     );
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
     assert_eq!(work_placed(&mut laptop).work[0].arrangement, first);
     assert_eq!(differing(&pool), 0);
 
@@ -7223,7 +7349,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
         &at,
         &saying(&laptop_join, vec![earlier.clone()]),
     );
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
     assert_eq!(work_placed(&mut laptop).work[0].arrangement, first);
     let (change, began, _) = last_differs(&pool, "laptop");
     assert_eq!(
@@ -7250,7 +7376,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
         &at,
         &saying(&laptop_join, vec![gone.clone(), live.clone()]),
     );
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
     let told = work_placed(&mut laptop);
     assert_eq!(
         told.jobs.iter().map(|a| a.job.as_str()).collect::<Vec<_>>(),
@@ -7276,7 +7402,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
     drop(laptop);
     coordinating.says_times("`laptop` went without leaving", 4);
     let mut laptop = say_on(on_laptop.clone(), &at, &saying(&laptop_join, vec![]));
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
     let (change, began, entry) = last_differs(&pool, "laptop");
     assert_eq!(
         change,
@@ -7307,7 +7433,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
         runs: vec![runs("two", (submission, entry), &["split"])],
     };
     let mut laptop = say_on(on_laptop, &at, &elsewhere);
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
     let told = work_placed(&mut laptop);
     assert!(told.work[0].arrangement > entry, "{told:?}");
     assert_eq!(
@@ -7361,7 +7487,7 @@ fn a_coordinator_started_again_begins_the_runners_of_a_job_with_a_part_on_its_ow
     // told the new one, under which its runner is replaced.
     let live = runs("two", (submission, arranged), &["split"]);
     let mut laptop = say_on(on_laptop, &at, &saying(&laptop_join, vec![live.clone()]));
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
     assert_eq!(work_placed(&mut laptop).work[0].arrangement, entry);
     let (change, began, _) = last_differs(&pool, "laptop");
     assert_eq!(
@@ -7413,7 +7539,7 @@ fn copies_graph(pool: &Pool, job: &str) -> PathBuf {
 struct WithCopies {
     coordinating: Program,
     /// The server's control channel.
-    control: mag_mar::TlsChannel,
+    control: Speaks,
     on_server: Credentials,
     /// Where the coordinator answers.
     at: String,
@@ -7469,7 +7595,7 @@ fn with_copies_held(
     let graph = copies_graph(&pool, job);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
-    let mut placed = placed_of(control.recv_word::<Control>().unwrap());
+    let mut placed = placed_of(control.word().unwrap());
     assert_eq!(
         placed.jobs[0].places,
         [Place::Copies(
@@ -7538,9 +7664,9 @@ fn pull_under(
 }
 
 /// The next `Given` the coordinator says on `channel`, past any other word: its device and items.
-fn next_given(channel: &mut mag_mar::TlsChannel) -> (DeviceId, Vec<[u64; 2]>) {
+fn next_given(channel: &mut (impl Receiver + Sender)) -> (DeviceId, Vec<[u64; 2]>) {
     loop {
-        if let Control::Given { device, items, .. } = channel.recv_word::<Control>().unwrap() {
+        if let Control::Given { device, items, .. } = channel.word().unwrap() {
             return (device, items);
         }
     }
@@ -7646,7 +7772,7 @@ fn a_pull_with_nothing_to_give_is_held_and_answered_once_its_copy_is_idle() {
         .unwrap();
     coordinating.says("`held` is done, its 2 results in");
     loop {
-        match control.recv_word::<Control>().unwrap() {
+        match control.word().unwrap() {
             Control::Placed { jobs, .. } if jobs.is_empty() => break,
             Control::Given { device, items, .. } => panic!("{device} given {items:?}"),
             _ => {}
@@ -7680,10 +7806,10 @@ fn a_copy_alone_that_lost_its_batch_with_its_channel_is_given_it_again_by_what_i
         &at,
         &running(join_server(1), &work, &["sum"]),
     );
-    assert_eq!(control.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(control.word().unwrap(), Control::Joined);
     coordinating.says("`server` joined again with 1 devices, at trust owner: 1 held already");
     // Told its work again, under the same arrangement.
-    let again = placed_of(control.recv_word::<Control>().unwrap());
+    let again = placed_of(control.word().unwrap());
     assert_eq!(again.work[0].arrangement, work.arrangement);
     // Given the same items again, in order: what it said it holds is what the queue holds.
     for item in 0..4u64 {
@@ -7782,14 +7908,25 @@ const HELD: Duration = Duration::from_millis(600);
 
 /// The words read on `channel`'s receiving half, on a thread of their own, so that a test can
 /// wait for one with a limit; and its sending half.
-fn words_of<W>(channel: mag_mar::TlsChannel) -> (mag_mar::TlsSender, mpsc::Receiver<W>)
+fn words_of<C: Channel, W>(channel: C) -> (C::SendHalf, mpsc::Receiver<W>)
 where
     W: serde::de::DeserializeOwned + Send + 'static,
 {
     let (sending, mut receiving) = channel.split();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        while let Ok(word) = receiving.recv_word::<W>() {
+        // Past each `Alive`, which no test waits for.
+        while let Ok(incoming) = receiving.frame() {
+            let word = if incoming.header.is_empty() {
+                let mut body = vec![0; incoming.body as usize];
+                if receiving.read_body(&mut body).is_err() {
+                    return;
+                }
+                serde_json::from_slice::<W>(&body)
+            } else {
+                serde_json::from_slice::<W>(&incoming.header)
+            };
+            let Ok(word) = word else { return };
             if tx.send(word).is_err() {
                 return;
             }
@@ -7853,7 +7990,7 @@ fn while_a_sync_is_held_a_pull_is_answered_and_a_result_and_a_step_wait_for_it()
         _,
     ) = with_copies_held("held-noted", "noted", 4, 1, true);
     let copy = device("server", 0);
-    let (mut to, words) = words_of::<Control>(control);
+    let (mut to, words) = words_of::<_, Control>(control);
     to.send_word(&pull(&work, copy.clone())).unwrap();
     assert_eq!(
         given_within(&words, limit()),
@@ -7862,7 +7999,7 @@ fn while_a_sync_is_held_a_pull_is_answered_and_a_result_and_a_step_wait_for_it()
     hold.on();
     // Item 0's result and its step, noted: neither counted nor told recorded while their lines
     // are held.
-    let (mut results, taken) = words_of::<Taken>(open_on(on_server, &at, "noted"));
+    let (mut results, taken) = words_of::<_, Taken>(open_on(on_server, &at, "noted"));
     results
         .send_tensor(&sum_of(0, work.arrangement), &0f32.to_le_bytes())
         .unwrap();
@@ -7915,7 +8052,7 @@ fn while_a_sync_is_held_a_pull_waits_for_a_decision_taken_before_it() {
         start,
     ) = with_copies_held("held-taken", "taken", 4, 1, true);
     let copy = device("server", 0);
-    let (mut to, words) = words_of::<Control>(control);
+    let (mut to, words) = words_of::<_, Control>(control);
     to.send_word(&pull(&work, copy.clone())).unwrap();
     assert_eq!(
         given_within(&words, limit()),
@@ -7955,7 +8092,7 @@ fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_place
     command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
     let (_coordinating, at) = coordinator_from(command);
     let control = join_on(pool.credentials("server"), &at, &join_server(1));
-    let (_to, words) = words_of::<Control>(control);
+    let (_to, words) = words_of::<_, Control>(control);
     let items = numbered_items(&pool, 2);
     let graph = copies_graph(&pool, "first");
     let entries = read_ledger(&pool).0.entries.len();
@@ -8038,7 +8175,7 @@ fn while_a_sync_is_held_a_member_s_time_to_give_a_device_back_does_not_run() {
         },
     );
     ledger_of(&pool, 1);
-    let (mut to, words) = words_of::<Control>(server);
+    let (mut to, words) = words_of::<_, Control>(server);
     hold.on();
     // Within 2 s; the device's leave, once taken, held longer than that: the server is not told
     // meanwhile, and its seconds do not run.
@@ -8250,7 +8387,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
             runs: vec![],
         },
     );
-    assert_eq!(laptop.recv_word::<Control>().unwrap(), Control::Joined);
+    assert_eq!(laptop.word().unwrap(), Control::Joined);
     let on_trial = work_placed(&mut laptop);
     let joined = last_entry(&pool, |c| matches!(c, Change::Join { .. }));
     assert_eq!(on_trial.work[0].arrangement, joined);
@@ -8284,7 +8421,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
             .unwrap();
     }
     let gone = loop {
-        match laptop.recv_word::<Control>() {
+        match laptop.word() {
             Ok(word @ Control::Placed { .. }) => break placed_after(word, &on_trial),
             Ok(_) => {}
             Err(e) => panic!(
@@ -8697,4 +8834,117 @@ fn an_item_asked_interactively_passes_the_first_member_ahead_of_a_batch() {
         ahead + after
     );
     coordinating.says("1 items asked of `serve` under `now`");
+}
+
+/// J5: a member cut off from the coordinator, a step of its held past its grace. It stops its
+/// parts at half its grace, at their step boundary, before the coordinator gives its devices up a
+/// grace after its side of the channel ended; what the held step made, under the arrangement
+/// before, is counted nowhere, and the item asked meanwhile is answered once, from the placing
+/// after the member came back.
+#[test]
+fn a_member_cut_off_stops_its_parts_at_half_its_grace_before_the_pool_places_them_again() {
+    let pool = Pool::new("cut-off");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    // The laptop dials through a relay the test cuts, and its steps wait while a file is there.
+    let relay = Relay::to(&at);
+    let laptop_start = pool.start_in(
+        "laptop",
+        Some("127.0.0.1:0"),
+        Some(&relay.at),
+        description(),
+    );
+    with_state(&pool, &laptop_start);
+    let hold = pool.dir.join("hold-step");
+    let mut command = Program::command(Some(&laptop_start));
+    command.env(mag_mar::member::HOLD_STEP, &hold);
+    let mut laptop = Program::spawn(command);
+    laptop.says("joined the pool");
+    let graph = two_parts_on(&pool, "serve", ["laptop", "server"]);
+    let taken = door(&start, &["submit", path(&graph), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    laptop.says("runs `split` of the job `serve` on 0 items");
+    server.says("runs `sum` of the job `serve` on 0 items");
+    let answers = pool.dir.join("answers");
+    let k0 = valued_item(&pool, "k0", 1.0);
+    assert_eq!(ask_one(&start, "serve", "k0", &k0), (0, false));
+    assert_eq!(
+        answered_sum(&start, "serve", 0, &answers.join("k0")),
+        1024.0
+    );
+
+    // Item 1's step on the laptop held, and the laptop cut off as it holds it.
+    std::fs::write(&hold, b"").unwrap();
+    let k1 = valued_item(&pool, "k1", 2.0);
+    assert_eq!(ask_one(&start, "serve", "k1", &k1), (1, false));
+    thread::sleep(Duration::from_millis(500));
+    relay.cut(true);
+    let cut = Instant::now();
+    // The grace here is the least, 5 s: the laptop stops at its half, counted from the last word
+    // it heard, at most `Alive`'s half second before the cut.
+    laptop.says("has heard nothing from the coordinator for 2.5 s, half its grace");
+    let stopped = cut.elapsed();
+    assert!(
+        stopped >= Duration::from_secs(2) && stopped < Duration::from_secs(4),
+        "{stopped:?}"
+    );
+    // The coordinator ends its side half a grace after it last heard the laptop, and gives the
+    // laptop's device up a grace after that.
+    let limit = Instant::now() + Duration::from_secs(20);
+    let left = loop {
+        let (ledger, _) = read_ledger(&pool);
+        if ledger
+            .entries
+            .iter()
+            .any(|e| matches!(&e.change, Change::Leave { device } if device.member == "laptop"))
+        {
+            break cut.elapsed();
+        }
+        assert!(
+            Instant::now() < limit,
+            "the laptop's device was never given up"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        left >= stopped + Duration::from_secs(2),
+        "{stopped:?}, {left:?}"
+    );
+    // The held step ends after the grace, and its runner stops there; then the laptop comes
+    // back.
+    std::fs::remove_file(&hold).unwrap();
+    laptop.says("stopped its parts of `serve`");
+    relay.cut(false);
+    laptop.says_times("joined the pool", 2);
+    // Item 1 answered once, from the placing after.
+    assert_eq!(
+        answered_sum(&start, "serve", 1, &answers.join("k1")),
+        2048.0
+    );
+    let (ledger, _) = read_ledger(&pool);
+    let results = ledger
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.change, Change::Result { item: 1, .. }))
+        .count();
+    assert_eq!(results, 1);
+    // The step held under the arrangement before is said once the laptop is back: item 1's
+    // `split` ran twice, once on each side of the cut, and no more.
+    let steps = |part: &str| {
+        read_ledger(&pool)
+            .0
+            .entries
+            .iter()
+            .filter(|e| matches!(&e.change, Change::Step { part: p, item: 1, .. } if p == part))
+            .count()
+    };
+    assert!(steps("split") <= 2, "{}", steps("split"));
+    assert_eq!(steps("sum"), 1);
+    coordinating.says("`laptop` went without leaving (nothing came from the other end for 2.5 s");
+    coordinating.says_times("`laptop` joined with 1 devices", 2);
 }

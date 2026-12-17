@@ -1024,8 +1024,9 @@ enum Answering {
 /// A member's control channel, as the coordinator holds it.
 struct Attached {
     peer: Identity,
-    /// Its sending half, until it is closed or dropped.
-    sending: Option<TlsSender>,
+    /// Its sending half, until it is closed or dropped: said on by the loop, and by a thread of
+    /// its own when it has said nothing for a while ([`crate::alive::Speaking`]).
+    sending: Option<crate::alive::Speaking>,
     /// The devices it joined with, once it has joined: none for a member with no offers.
     joined: Option<Vec<DeviceId>>,
     /// Where it answers other members: the address its channel came from, with the port its
@@ -1486,6 +1487,7 @@ fn take(
     own: Arc<Mutex<Placed>>,
     store: Option<Arc<Store>>,
     deliver: Deliver,
+    silences: BTreeMap<String, Duration>,
 ) {
     thread::spawn(move || {
         let mut id = 0;
@@ -1495,10 +1497,14 @@ fn take(
                     id += 1;
                     let (sending, receiving) = channel.split();
                     let peer = sending.peer().clone();
+                    let silence = silences
+                        .get(&peer.member)
+                        .copied()
+                        .unwrap_or_else(|| crate::alive::silence(LEAST_GRACE));
                     if events.send(Event::Opened { id, peer, sending }).is_err() {
                         return;
                     }
-                    hear(id, receiving, events.clone());
+                    hear(id, receiving, events.clone(), silence);
                 }
                 Ok(channel) => {
                     crate::placed::answer(&name, &own, store.as_ref(), &deliver, true, channel)
@@ -1513,17 +1519,28 @@ fn take(
     });
 }
 
-/// Hears a member on its control channel's receiving half, on a thread of its own.
-fn hear(id: u64, mut receiving: TlsReceiver, events: mpsc::Sender<Event>) {
+/// Hears a member on its control channel's receiving half, on a thread of its own; ends the
+/// channel once it has heard nothing for `silence`. That the member is there
+/// ([`Control::Alive`]) goes no further.
+fn hear(id: u64, mut receiving: TlsReceiver, events: mpsc::Sender<Event>, silence: Duration) {
     thread::spawn(move || {
+        if let Err(e) = receiving.wait_at_most(silence) {
+            let _ = events.send(Event::Ended {
+                id,
+                error: LinkError::Io(e),
+            });
+            return;
+        }
         loop {
             match receiving.recv_word::<Control>() {
+                Ok(Control::Alive) => {}
                 Ok(word) => {
                     if events.send(Event::Said { id, word }).is_err() {
                         return;
                     }
                 }
                 Err(error) => {
+                    let error = crate::alive::heard_nothing(error, silence);
                     let _ = events.send(Event::Ended { id, error });
                     return;
                 }
@@ -4165,8 +4182,21 @@ pub(crate) fn run(
             }),
             // Its copies read the job's items where they are: nothing is fetched for them.
             wants: None,
+            // It is the coordinator: it is never cut off from it.
+            heard: None,
         })
     });
+    // How long it hears nothing from each member before it ends its channel: half the member's
+    // grace, as its start file holds it, so that the grace counts from a silence too.
+    let silences: BTreeMap<String, Duration> = start
+        .pool
+        .members
+        .iter()
+        .map(|m| {
+            let grace = grace(m.give_back_seconds).unwrap_or(LEAST_GRACE);
+            (m.name.clone(), crate::alive::silence(grace))
+        })
+        .collect();
     take(
         link,
         name.clone(),
@@ -4174,6 +4204,7 @@ pub(crate) fn run(
         own.clone(),
         keeper.store.clone(),
         deliver,
+        silences,
     );
 
     let mut members: BTreeMap<u64, Attached> = BTreeMap::new();
@@ -4338,6 +4369,11 @@ pub(crate) fn run(
         );
         let (finished, moved) = (keeper.finished, keeper.moved);
         match event {
+            // Its hearing thread keeps it: never said here.
+            Event::Said {
+                word: Control::Alive,
+                ..
+            } => {}
             Event::Notice => {
                 say(&name, "has its notice: records its own devices' leave");
                 if let Some(runners) = runners.as_mut() {
@@ -4439,7 +4475,7 @@ pub(crate) fn run(
                         peer,
                         came_from: sending.peer_addr(),
                         reached: sending.local_addr(),
-                        sending: Some(sending),
+                        sending: Some(crate::alive::Speaking::new(sending)),
                         joined: None,
                         address: None,
                         told: None,

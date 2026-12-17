@@ -309,6 +309,13 @@ pub enum Control {
     /// of a running job, as a join does: the rate prices the moves weighed after it. A rate not
     /// above 0, or not finite, it does not take.
     FetchRate { bytes_per_second: f64 },
+    /// Either end's word on a control channel that has said nothing else for a second (version
+    /// 3): that it is there. Each end says it on a thread of its own, which waits on nothing the
+    /// end does, so that a quiet channel is told from a cut one. A member that has heard nothing
+    /// from the coordinator for half its grace stops its parts at their next step boundary and
+    /// dials again; the coordinator ends a channel it has heard nothing on for as long, and its
+    /// grace counts from there (`mag-mar`'s `coordinator::grace`).
+    Alive,
 }
 
 /// What a member runs of one job, as it says at its join ([`Control::Join`]), or as the ledger

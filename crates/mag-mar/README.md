@@ -493,6 +493,17 @@ program (`mag_mar::coordinator`):
   5 s, more than twice a member's longest wait between dials, so that a member waiting that long
   when the coordinator returns still comes back in time. A member the ledger holds when a
   coordinator takes it up is awaited the same way, from the moment it is taken up.
+- **A member cut off stops its parts before the pool places them again.** Each end of a control
+  channel says `Control::Alive` (wire version 3) on a thread of its own each half second it has
+  said nothing else, so that a quiet channel is not a silent one. An end that hears nothing for
+  half the member's grace (`alive::silence`, at least 2.5 s) ends the channel. The member then
+  raises the stop of each of its runners, which each heeds at its next step boundary, says so,
+  and dials again; it joins saying it runs none of those jobs, and the coordinator begins them
+  again. The coordinator's grace counts from its own end of the channel, half a grace after it
+  last heard the member, so the member has stopped half a grace before its devices are given
+  up, less only a step in flight at the stop: a step longer than that, ending after the pool
+  placed its part elsewhere, is the one step that runs twice, and its result, made under the
+  arrangement before, is counted nowhere. A member that heard nothing yet stops nothing.
 - **It serves the door** (below), opened before the ledger is begun, so that a coordinator
   refused its door leaves no ledger behind.
 - **On its own notice**, SIGTERM, it records its own devices' leave the same way, closes its
@@ -726,7 +737,8 @@ machine, with the coordinator's start file, asks the pool there:
   also be given a limit on silence: nothing received for that long ends the channel both ways, a
   send waiting on the same peer with it. It is off unless set, since a job may wait, or take long
   over a step, while its channels are quiet. No bound is set on data left unacknowledged: on
-  Linux that bound also cut a channel whose peer was alive but not reading.
+  Linux that bound also cut a channel whose peer was alive but not reading. A control channel is
+  never quiet that long while both programs run: each end says `Alive` on it (above).
 - **A member's key is its own.** Read from a start file, a key file that its group or others may
   read, write or run is refused, on Unix.
 
@@ -962,9 +974,10 @@ sending (2026-11-25, three runs).
   so a part stopped runs again from the first item without a result.
 - The door's own take-back by name of a single device, which SIGTERM cannot say, since it ends
   the whole lease.
-- A member cut off from the coordinator for its grace stopping its parts at a step
-  and writing their state, so that the pool, placing them again at the grace's end, never has a
-  part live on two devices.
+- A member cut off from the coordinator writing its parts' state as it stops them: they hold
+  none between items yet, so a part placed again runs from its first item without a result.
+  The pause a cut costs, from the member's stop to its parts running again, is not measured on
+  the machines yet.
 - A coordinator of another version holding each job where the members say it runs, with its time
   waited, rather than placing it afresh: the ledger's words do not carry that, and a pool begun
   so could not be replayed from its own ledger.
@@ -978,14 +991,19 @@ sending (2026-11-25, three runs).
 - Batches sized on the three machines: 2 s and 8 steps are constants, which M-1's throughput
   run is to check.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.
-- Interactive items measured: an item asked interactively during a batch of 3000 on the pool
-  test had 135 to 138 of the batch's results written ahead of it, of 2970 left, under the bound
-  of 258; its latency on the machines, with and without a batch, is not measured yet. A copy
-  holding two batches runs both before an item asked interactively since. A part that takes from
+- Interactive items on more than two machines: an item asked interactively during a batch of
+  3000 on the pool test had 135 to 138 of the batch's results written ahead of it, of 2970 left,
+  under the bound of 258. On two machines (ResNet-18 in ten pieces, seven on the CUDA machine,
+  three on an AMD integrated GPU), 100 items asked one at a time took a median of 96 ms by the
+  ledger (p95 113, at most 138) with nothing else running, and 87 ms (p95 107, at most 228) each
+  asked during a batch of 2000; the batch ran at 44.4 items a second with them and 45.0 without,
+  and no step ran twice of 122,100. A copy holding two batches runs both before an item asked
+  interactively since. A part that takes from
   two members each running in an order of its own could wait on one for an item the other's
   window holds back: a service's members run in the first member's order, which keeps them
   together, and two first members could part.
 - A stopped or squeezed service: what it loses (its steps in flight, its runners started again)
   is priced in `mag-mortar` and not yet measured against a service that runs.
 - A runner of a service waiting for items asked looks for them every 50 ms (`work::LOOK`): the
-  most an ask waits beyond its steps, not yet measured.
+  most an ask waits beyond its steps. An item asked with nothing running took 9 ms more at the
+  median than one asked during a batch, which this may account for; not measured on its own.

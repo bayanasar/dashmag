@@ -69,6 +69,7 @@ compile_error!("`mlx` is macOS's backend: build with `flex`, `cuda` or `rocm` he
 ))]
 compile_error!("on macOS `dash-mag` runs on MLX: build with `mlx`");
 
+mod alive;
 pub mod coordinator;
 #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
 mod dash;
