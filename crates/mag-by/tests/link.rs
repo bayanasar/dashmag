@@ -204,7 +204,12 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
     let mut written = serde_json::to_value(&join).unwrap();
     written["join"]["address"] = json!("192.0.2.7:7070");
     assert!(serde_json::from_value::<Control>(written).is_err());
-    round_trip(&Control::Joined, json!("joined"));
+    round_trip(
+        &Control::Joined {
+            give_back_seconds: 2.5,
+        },
+        json!({ "joined": { "give_back_seconds": 2.5 } }),
+    );
     round_trip(&Control::Leave, json!("leave"));
     // The coordinator's word to give a device back, and the member's that it has.
     let device = DeviceId {
@@ -239,6 +244,8 @@ fn a_member_joins_is_told_it_joined_leaves_and_gives_a_device_back_when_the_coor
         json!({ "leave": {} }),
         json!({ "joined": {} }),
         json!({ "joined": { "devices": [] } }),
+        json!("joined"),
+        json!({ "joined": { "give_back_seconds": 2.0, "devices": [] } }),
         json!("stay"),
     ] {
         assert!(

@@ -687,7 +687,11 @@ fn a_service_and_its_asks_are_written_so_and_are_version_4s() {
     let line = 1 + asked.entries.len();
     let err = three(&asked).unwrap_err();
     assert!(
-        matches!(err, LedgerError::Later { line: l, what: "items asked of a service (`ask`)", version: 4 } if l == line),
+        matches!(
+            err,
+            LedgerError::Later { line: l, what: "items asked of a service (`ask`)", version: 4 }
+                if l == line
+        ),
         "{err:?}"
     );
     // The record alone, under another change.

@@ -1249,6 +1249,30 @@ fn a_peer_that_goes_silent_is_given_up_and_a_send_waiting_on_it_ends_too() {
 }
 
 #[test]
+fn a_silence_allowed_on_an_open_channel_ends_it_both_ways_as_one_allowed_from_its_opening() {
+    let pool = Authority::new(1).unwrap();
+    let server = bound(&pool, "server");
+    let laptop = TlsLink::new(credentials(&pool, "laptop")).unwrap();
+    let (on_server, _stopped) = channel(&server, laptop);
+    let (mut sending, mut receiving) = on_server.split();
+    // Opened with none; then 300 ms allowed, with a send waiting on the laptop, which reads
+    // nothing.
+    let (received, sent) = within(Duration::from_secs(20), move || {
+        let sender = thread::spawn(move || sending.send(b"{}", &vec![7; 64 << 20]));
+        thread::sleep(Duration::from_millis(200));
+        receiving
+            .end_after_silence(Duration::from_millis(300))
+            .unwrap();
+        (receiving.recv(), sender.join().unwrap())
+    });
+    assert!(
+        matches!(received, Err(LinkError::Silent { after }) if after == Duration::from_millis(300)),
+        "{received:?}"
+    );
+    assert!(matches!(sent, Err(LinkError::Silent { .. })), "{sent:?}");
+}
+
+#[test]
 fn silence_is_counted_from_the_last_bytes_received_not_from_the_receive() {
     let pool = Authority::new(1).unwrap();
     let server = bound(&pool, "server").with_silence(Some(Duration::from_millis(400)));

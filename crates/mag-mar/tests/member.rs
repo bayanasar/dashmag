@@ -530,7 +530,13 @@ fn stand_in(
             };
             let (join, leave) = (matches!(word, Control::Join { .. }), word == Control::Leave);
             let _ = tx.send(Seen::Word(word));
-            if join && channel.send_word(&Control::Joined).is_err() {
+            if join
+                && channel
+                    .send_word(&Control::Joined {
+                        give_back_seconds: GIVE_BACK,
+                    })
+                    .is_err()
+            {
                 return;
             }
             if leave {
@@ -1077,7 +1083,7 @@ fn placed_after(word: Control, before: &mag_mar::placed::Placed) -> mag_mar::pla
 /// What a join the coordinator takes hears next: `Joined`, then `placed`, which it is told after
 /// each join even if nothing is placed on it.
 fn told_joined(channel: &mut (impl Receiver + Sender), placed: Control) {
-    assert_eq!(channel.word().unwrap(), Control::Joined);
+    assert!(matches!(channel.word().unwrap(), Control::Joined { .. }));
     assert_eq!(channel.word().unwrap(), placed);
 }
 
@@ -2331,7 +2337,11 @@ fn a_member_told_to_give_back_a_device_it_does_not_offer_gives_back_nothing_for_
     let mut channel = link.accept(&["server"]).unwrap();
     refuse_probe(&link, &["server"]);
     assert!(matches!(channel.word().unwrap(), Control::Join { .. }));
-    channel.send_word(&Control::Joined).unwrap();
+    channel
+        .send_word(&Control::Joined {
+            give_back_seconds: GIVE_BACK,
+        })
+        .unwrap();
     // The laptop's device, then one of its own.
     for d in [device("laptop", 0), device("server", 1)] {
         channel
@@ -2664,13 +2674,21 @@ fn a_member_whose_channel_is_cut_dials_again_and_joins_again() {
         cut.elapsed()
     );
     assert_eq!(join(&mut channel), offered);
-    channel.send_word(&Control::Joined).unwrap();
+    channel
+        .send_word(&Control::Joined {
+            give_back_seconds: GIVE_BACK,
+        })
+        .unwrap();
     program.says("joined the pool");
     // Cut after `Joined`: the same.
     drop(channel);
     let mut channel = accepted(&link);
     assert_eq!(join(&mut channel), offered);
-    channel.send_word(&Control::Joined).unwrap();
+    channel
+        .send_word(&Control::Joined {
+            give_back_seconds: GIVE_BACK,
+        })
+        .unwrap();
     program.says_times("joined the pool", 2);
     assert!(
         program.said("it runs on, and dials the coordinator again"),
@@ -3626,7 +3644,11 @@ fn a_probe_is_timed_from_its_ask_and_a_dial_again_states_its_rate_and_probes_no_
         rate <= bytes as f64 / WAIT.as_secs_f64(),
         "{rate}, and the probe waited {WAIT:?}"
     );
-    control.send_word(&Control::Joined).unwrap();
+    control
+        .send_word(&Control::Joined {
+            give_back_seconds: GIVE_BACK,
+        })
+        .unwrap();
     program.says("joined the pool");
 
     // Cut: it dials again, and its next channel is its control channel again, with no probe
@@ -3635,7 +3657,11 @@ fn a_probe_is_timed_from_its_ask_and_a_dial_again_states_its_rate_and_probes_no_
     let mut control = accepted(&link);
     assert_eq!(control.job(), CONTROL);
     assert_eq!(join_rate(&mut control), Some(rate));
-    control.send_word(&Control::Joined).unwrap();
+    control
+        .send_word(&Control::Joined {
+            give_back_seconds: GIVE_BACK,
+        })
+        .unwrap();
     program.says_times("joined the pool", 2);
     // One probe in all, timed: none tried on the dial again, which would have said it failed, no
     // one taking its channel here, before it joined again.
@@ -3965,7 +3991,11 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
     let mut control = link.accept(&["laptop"]).unwrap();
     refuse_probe(&link, &["laptop"]);
     assert!(matches!(control.word().unwrap(), Control::Join { .. }));
-    control.send_word(&Control::Joined).unwrap();
+    control
+        .send_word(&Control::Joined {
+            give_back_seconds: GIVE_BACK,
+        })
+        .unwrap();
     laptop.says("joined the pool");
 
     let holding = |bytes: &[u8], n: u64, reader: &str| Holding {
@@ -4114,7 +4144,11 @@ fn joined_to_stand_in(
     let mut control = link.accept(&[member]).unwrap();
     refuse_probe(&link, &[member]);
     assert!(matches!(control.word().unwrap(), Control::Join { .. }));
-    control.send_word(&Control::Joined).unwrap();
+    control
+        .send_word(&Control::Joined {
+            give_back_seconds: GIVE_BACK,
+        })
+        .unwrap();
     program.says("joined the pool");
     (link, at, control, program, state)
 }
@@ -4523,7 +4557,7 @@ fn a_coordinator_started_again_knows_each_jobs_data_from_its_ledger() {
     again.says("knows the data of 1 jobs from the ledger: `two`");
     again.says("coordinates");
     let mut laptop = say_on(on_laptop, &at, &join);
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     let blobs = placed_of(laptop.word().unwrap()).blobs;
     let mut told: Vec<&str> = blobs.iter().map(|b| b.hash.as_str()).collect();
     told.sort_unstable();
@@ -5135,7 +5169,7 @@ fn a_member_that_joins_again_is_told_what_is_placed_on_it_even_if_nothing_is() {
     coordinating.says("`server` went without leaving");
     told_laptop(false);
     let mut server = say_on(on_server.clone(), &at, &server_join);
-    assert_eq!(server.word().unwrap(), Control::Joined);
+    assert!(matches!(server.word().unwrap(), Control::Joined { .. }));
     assert!(matches!(
         server.word().unwrap(),
         Control::Placed { jobs, .. } if jobs.len() == 1
@@ -6025,7 +6059,7 @@ fn a_coordinator_started_again_counts_the_results_in_its_ledger_and_runs_only_th
     again.says("coordinates");
     let _laptop = say_on(on_laptop, &at, &laptop_join);
     let mut server = say_on(on_server.clone(), &at, &server_join);
-    assert_eq!(server.word().unwrap(), Control::Joined);
+    assert!(matches!(server.word().unwrap(), Control::Joined { .. }));
     assert_eq!(placed_of(server.word().unwrap()).work[0].pending, [1, 2]);
     // Item 0 sent again is not counted again; items 1 and 2 finish the job.
     let mut results = open_on(on_server, &at, "two");
@@ -7126,7 +7160,7 @@ fn a_coordinator_started_again_tells_an_arrangement_by_the_same_number_and_no_ru
     second.says("takes up the ledger");
     let laptop_again = running(laptop_join, &placed.work[0], &["split"]);
     let mut laptop = say_on(on_laptop, &at, &laptop_again);
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     let told = work_placed(&mut laptop);
     assert_eq!(told.work[0].arrangement, placed.work[0].arrangement);
     assert_eq!(told.work[0].pending, [1, 2]);
@@ -7335,7 +7369,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
         &at,
         &saying(&laptop_join, vec![live.clone()]),
     );
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     assert_eq!(work_placed(&mut laptop).work[0].arrangement, first);
     assert_eq!(differing(&pool), 0);
 
@@ -7349,7 +7383,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
         &at,
         &saying(&laptop_join, vec![earlier.clone()]),
     );
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     assert_eq!(work_placed(&mut laptop).work[0].arrangement, first);
     let (change, began, _) = last_differs(&pool, "laptop");
     assert_eq!(
@@ -7376,7 +7410,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
         &at,
         &saying(&laptop_join, vec![gone.clone(), live.clone()]),
     );
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     let told = work_placed(&mut laptop);
     assert_eq!(
         told.jobs.iter().map(|a| a.job.as_str()).collect::<Vec<_>>(),
@@ -7402,7 +7436,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
     drop(laptop);
     coordinating.says_times("`laptop` went without leaving", 4);
     let mut laptop = say_on(on_laptop.clone(), &at, &saying(&laptop_join, vec![]));
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     let (change, began, entry) = last_differs(&pool, "laptop");
     assert_eq!(
         change,
@@ -7433,7 +7467,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
         runs: vec![runs("two", (submission, entry), &["split"])],
     };
     let mut laptop = say_on(on_laptop, &at, &elsewhere);
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     let told = work_placed(&mut laptop);
     assert!(told.work[0].arrangement > entry, "{told:?}");
     assert_eq!(
@@ -7487,7 +7521,7 @@ fn a_coordinator_started_again_begins_the_runners_of_a_job_with_a_part_on_its_ow
     // told the new one, under which its runner is replaced.
     let live = runs("two", (submission, arranged), &["split"]);
     let mut laptop = say_on(on_laptop, &at, &saying(&laptop_join, vec![live.clone()]));
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     assert_eq!(work_placed(&mut laptop).work[0].arrangement, entry);
     let (change, began, _) = last_differs(&pool, "laptop");
     assert_eq!(
@@ -7806,7 +7840,7 @@ fn a_copy_alone_that_lost_its_batch_with_its_channel_is_given_it_again_by_what_i
         &at,
         &running(join_server(1), &work, &["sum"]),
     );
-    assert_eq!(control.word().unwrap(), Control::Joined);
+    assert!(matches!(control.word().unwrap(), Control::Joined { .. }));
     coordinating.says("`server` joined again with 1 devices, at trust owner: 1 held already");
     // Told its work again, under the same arrangement.
     let again = placed_of(control.word().unwrap());
@@ -8387,7 +8421,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
             runs: vec![],
         },
     );
-    assert_eq!(laptop.word().unwrap(), Control::Joined);
+    assert!(matches!(laptop.word().unwrap(), Control::Joined { .. }));
     let on_trial = work_placed(&mut laptop);
     let joined = last_entry(&pool, |c| matches!(c, Change::Join { .. }));
     assert_eq!(on_trial.work[0].arrangement, joined);
@@ -8852,13 +8886,10 @@ fn a_member_cut_off_stops_its_parts_at_half_its_grace_before_the_pool_places_the
     let mut server = Program::start(Some(&server_start));
     server.says("joined the pool");
     // The laptop dials through a relay the test cuts, and its steps wait while a file is there.
+    // Its own start file gives it 60 s to give a device back; the coordinator's, 2 s, which the
+    // pool holds it to and tells it as it joins.
     let relay = Relay::to(&at);
-    let laptop_start = pool.start_in(
-        "laptop",
-        Some("127.0.0.1:0"),
-        Some(&relay.at),
-        description(),
-    );
+    let laptop_start = pool.start_in("laptop", Some("127.0.0.1:0"), Some(&relay.at), patient());
     with_state(&pool, &laptop_start);
     let hold = pool.dir.join("hold-step");
     let mut command = Program::command(Some(&laptop_start));

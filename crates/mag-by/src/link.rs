@@ -142,8 +142,11 @@ pub enum Control {
         runs: Vec<Runs>,
     },
     /// The coordinator's word: the join is in the ledger, or was already, and the member is in
-    /// the pool with the devices it offered.
-    Joined,
+    /// the pool with the devices it offered. `give_back_seconds` is the time the pool holds the
+    /// member to, as its join is recorded: the shorter of the member's own and the coordinator's
+    /// start file's. The member's grace is reckoned from it, and so how long the member hears
+    /// nothing before it stops its parts (version 3).
+    Joined { give_back_seconds: f64 },
     /// The member leaves: its lease is ending, and its devices are given back.
     Leave,
     /// The coordinator's word: give this device back within `deadline_seconds`, as the host

@@ -685,11 +685,15 @@ fn dial(
 }
 
 /// Hears the coordinator on the control channel's receiving half, on a thread of its own, each
-/// word noted in `heard`; ends the channel once it has heard nothing for `heard`'s silence. That
-/// the coordinator is there ([`Control::Alive`]) is noted, and goes no further.
+/// word noted in `heard`; the channel ends once it has received nothing for `heard`'s silence,
+/// which the coordinator's `Joined` sets, and every runner's stop is raised then, before the
+/// loop hears of it. That the coordinator is there ([`Control::Alive`]) is noted, and goes no
+/// further.
 fn hear(mut receiving: TlsReceiver, events: mpsc::Sender<Event>, heard: Arc<crate::alive::Heard>) {
     thread::spawn(move || {
-        if let Err(e) = receiving.wait_at_most(heard.silence()) {
+        heard.open(true);
+        if let Err(e) = receiving.end_after_silence(heard.silence()) {
+            heard.open(false);
             let _ = events.send(Event::Ended(LinkError::Io(e)));
             return;
         }
@@ -700,15 +704,29 @@ fn hear(mut receiving: TlsReceiver, events: mpsc::Sender<Event>, heard: Arc<crat
                     if word == Control::Alive {
                         continue;
                     }
+                    if let Control::Joined { give_back_seconds } = word {
+                        let silence = crate::alive::silence(
+                            crate::coordinator::grace(give_back_seconds)
+                                .unwrap_or(crate::coordinator::LEAST_GRACE),
+                        );
+                        heard.set_silence(silence);
+                        if let Err(e) = receiving.end_after_silence(silence) {
+                            heard.open(false);
+                            let _ = events.send(Event::Ended(LinkError::Io(e)));
+                            return;
+                        }
+                    }
                     if events.send(Event::Heard(word)).is_err() {
+                        heard.open(false);
                         return;
                     }
                 }
                 Err(e) => {
-                    let _ = events.send(Event::Ended(crate::alive::heard_nothing(
-                        e,
-                        heard.silence(),
-                    )));
+                    heard.open(false);
+                    if matches!(e, LinkError::Silent { .. }) && heard.silent() {
+                        let _ = events.send(Event::Silent);
+                    }
+                    let _ = events.send(Event::Ended(e));
                     return;
                 }
             }
@@ -848,9 +866,10 @@ pub fn run(
     });
     // What other members send this member's parts waits in each job's mailbox until they take it.
     let mailboxes = crate::work::Mailboxes::default();
-    // When it last heard the coordinator: once it has heard nothing for half its grace, a thread
-    // of its own raises its runners' stops, whatever this loop is doing, so that they stop at
-    // their next step boundary before the pool places their parts again.
+    // When it last heard the coordinator: once it has heard nothing for half its grace, its
+    // runners' stops are raised, whatever this loop is doing, so that they stop at their next
+    // step boundary before the pool places their parts again. Until the coordinator says the
+    // time it holds this member to, its own.
     let heard = crate::alive::Heard::new(crate::alive::silence(
         crate::coordinator::grace(me.give_back_seconds).unwrap_or(crate::coordinator::LEAST_GRACE),
     ));
@@ -992,9 +1011,13 @@ pub fn run(
                     },
                     offers: offers.clone(),
                     port: answers_at,
+                    // A runner stopped as cut off runs nothing: taken away first.
                     runs: runners
-                        .as_ref()
-                        .map(crate::work::Runners::runs)
+                        .as_mut()
+                        .map(|r| {
+                            r.stop_raised();
+                            r.runs()
+                        })
                         .unwrap_or_default(),
                 };
                 match sending.send_word(&join) {
@@ -1019,7 +1042,7 @@ pub fn run(
                     }
                 }
             }
-            Event::Heard(Control::Joined) => {
+            Event::Heard(Control::Joined { .. }) => {
                 joined = true;
                 say(
                     &name,

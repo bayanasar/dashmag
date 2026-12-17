@@ -752,6 +752,8 @@ impl Runners {
     /// arrangement is no longer this member's is closed, so that what it kept uncounted is
     /// counted, and removed.
     pub(crate) fn update(&mut self, placed: &Placed) {
+        // A runner stopped as cut off is one no longer running: its job's runner starts again.
+        self.stop_raised();
         let name = self.context.name.clone();
         let mut now: BTreeMap<String, (Work, Vec<Place>)> = BTreeMap::new();
         for work in &placed.work {
@@ -934,10 +936,8 @@ impl Runners {
         stopped
     }
 
-    /// Stops every runner at its next step boundary, and waits until they have: what a member
-    /// does on its notice, before it says it leaves. No runner follows them here.
     /// A new runner's stop, raised with the rest once this member has heard nothing from the
-    /// coordinator for half its grace ([`crate::alive::Heard`]).
+    /// coordinator for half its grace, and at once while it has not ([`crate::alive::Heard`]).
     fn stop(&self) -> Arc<AtomicBool> {
         let stop = Arc::new(AtomicBool::new(false));
         if let Some(heard) = &self.context.heard {
@@ -981,6 +981,8 @@ impl Runners {
         jobs.into_iter().collect()
     }
 
+    /// Stops every runner at its next step boundary, and waits until they have: what a member
+    /// does on its notice, before it says it leaves. No runner follows them here.
     pub(crate) fn stop_all(&mut self) -> usize {
         let running = std::mem::take(&mut self.running);
         let copies = std::mem::take(&mut self.copies);

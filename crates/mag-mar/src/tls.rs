@@ -15,7 +15,7 @@ use std::io::{self, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -718,7 +718,7 @@ impl TlsLink {
         let receiving = tcp.try_clone()?;
         let shared = Arc::new(Shared {
             tls: Mutex::new(tls),
-            silence: self.silence,
+            silence: AtomicU64::new(nanos(self.silence)),
             silent: AtomicBool::new(false),
         });
         let end = End {
@@ -1064,7 +1064,9 @@ fn taken(
 /// allows.
 struct Shared {
     tls: Mutex<rustls::Connection>,
-    silence: Option<Duration>,
+    /// The silence allowed, in nanoseconds; 0 for none. Set as the link sets it, or later on the
+    /// open channel ([`TlsReceiver::end_after_silence`]).
+    silence: AtomicU64,
     /// Set when the receiving half found the other end silent, and ended the channel.
     silent: AtomicBool,
 }
@@ -1074,9 +1076,17 @@ impl Shared {
         self.tls.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The silence allowed: nothing received for that long ends the channel both ways.
+    fn silence(&self) -> Option<Duration> {
+        match self.silence.load(Ordering::SeqCst) {
+            0 => None,
+            n => Some(Duration::from_nanos(n)),
+        }
+    }
+
     /// A failure on the open channel, as either half reports it.
     fn failed(&self, e: LinkError) -> LinkError {
-        if let Some(after) = self.silence
+        if let Some(after) = self.silence()
             && self.silent.load(Ordering::SeqCst)
         {
             return LinkError::Silent { after };
@@ -1224,7 +1234,7 @@ struct Inbound {
 impl Inbound {
     /// Whether a failed read is the silence allowed running out.
     fn silence(&self, e: &io::Error, waited: Instant) -> bool {
-        let Some(limit) = self.shared.silence else {
+        let Some(limit) = self.shared.silence() else {
             return false;
         };
         match e.kind() {
@@ -1409,6 +1419,28 @@ impl TlsReceiver {
             self.inbound.tcp.set_read_timeout(Some(limit)),
         )
     }
+
+    /// Allows the channel `silence` from now on, as [`TlsLink::with_silence`] allows it from its
+    /// opening: nothing received for that long ends it both ways, a send waiting on the same peer
+    /// with it, and its halves then fail with [`LinkError::Silent`]. A zero silence is none.
+    pub fn end_after_silence(&self, silence: Duration) -> io::Result<()> {
+        let silence = Some(silence).filter(|s| !s.is_zero());
+        self.inbound
+            .shared
+            .silence
+            .store(nanos(silence), Ordering::SeqCst);
+        set_on(
+            &self.inbound.tcp,
+            self.inbound.tcp.set_read_timeout(silence),
+        )
+    }
+}
+
+/// `silence` in nanoseconds, 0 for none, at most `u64::MAX`.
+fn nanos(silence: Option<Duration>) -> u64 {
+    silence.map_or(0, |s| {
+        u64::try_from(s.as_nanos()).unwrap_or(u64::MAX).max(1)
+    })
 }
 
 /// How much of a body [`TlsReceiver::drop_body`] reads at a time.

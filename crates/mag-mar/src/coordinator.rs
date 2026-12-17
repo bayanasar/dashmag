@@ -1270,7 +1270,7 @@ fn due<T>(held: &mut VecDeque<(usize, T)>, synced: usize) -> Vec<T> {
 fn what_word(word: &Control) -> String {
     match word {
         Control::Placed { .. } => "what is placed on it".into(),
-        Control::Joined => "it joined".into(),
+        Control::Joined { .. } => "it joined".into(),
         Control::Drop { .. } => "the blobs above its trust".into(),
         Control::GiveBack { device, .. } => format!("to give {device} back"),
         Control::Recorded { steps } => format!("that its {steps} steps are recorded"),
@@ -1524,7 +1524,7 @@ fn take(
 /// ([`Control::Alive`]) goes no further.
 fn hear(id: u64, mut receiving: TlsReceiver, events: mpsc::Sender<Event>, silence: Duration) {
     thread::spawn(move || {
-        if let Err(e) = receiving.wait_at_most(silence) {
+        if let Err(e) = receiving.end_after_silence(silence) {
             let _ = events.send(Event::Ended {
                 id,
                 error: LinkError::Io(e),
@@ -1540,7 +1540,6 @@ fn hear(id: u64, mut receiving: TlsReceiver, events: mpsc::Sender<Event>, silenc
                     }
                 }
                 Err(error) => {
-                    let error = crate::alive::heard_nothing(error, silence);
                     let _ = events.send(Event::Ended { id, error });
                     return;
                 }
@@ -4583,7 +4582,15 @@ pub(crate) fn run(
                     m.address = answers_at(m.came_from, port);
                     // Told it is in once its join is synced, and not before.
                     let need = keeper.len();
-                    m.held.push_back((need, Held::Word(Control::Joined, None)));
+                    m.held.push_back((
+                        need,
+                        Held::Word(
+                            Control::Joined {
+                                give_back_seconds: recorded.give_back_seconds,
+                            },
+                            None,
+                        ),
+                    ));
                     // The blobs above its trust, which it may have fetched when that was higher:
                     // after each join, so that one that missed the word is told again.
                     let drops = keeper.drops(&who);
@@ -4826,7 +4833,7 @@ pub(crate) fn run(
                 id,
                 word:
                     word @ (Control::GiveBack { .. }
-                    | Control::Joined
+                    | Control::Joined { .. }
                     | Control::Placed { .. }
                     | Control::Drop { .. }
                     | Control::Recorded { .. }

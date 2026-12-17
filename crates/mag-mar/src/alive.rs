@@ -3,13 +3,15 @@
 //!
 //! Each end says `Alive` on a control channel that has said nothing else for [`ALIVE`], on a
 //! thread of its own ([`Speaking`]): not on the coordinator's loop, nor on a ledger's sync, nor on
-//! a member's loop, so that a long run of any of them is not taken for a cut. Each end that has
-//! heard nothing for half the member's grace takes the channel for cut: the coordinator ends it,
-//! and its grace for the member counts from there; the member stops its parts at their next step
-//! boundary and dials again ([`Heard`]). So the member's stop is due no later than half a grace
-//! after the coordinator's side ended, and the pool places its parts again no earlier than a whole
-//! grace after: a margin of half a grace, less the time a word sent before the coordinator's side
-//! ended took to come.
+//! a member's loop, so that a long run of any of them is not taken for a cut. An end whose channel
+//! has received nothing for its silence ends it both ways, a send waiting on it with it
+//! ([`crate::TlsReceiver::end_after_silence`]). The coordinator's silence for a member is half
+//! the grace its own start file gives it, and its grace counts from there; the member's is half
+//! its grace as the pool records it, never longer, which the coordinator says as the member joins
+//! ([`Control::Joined`]): the member then stops its parts at their next step boundary and dials
+//! again ([`Heard`]). So the member's stop is due a whole grace before the pool places its parts
+//! again, at least, less the time between the two ends' last receipts: the half second between
+//! words, and a word's way.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -29,22 +31,6 @@ pub(crate) const ALIVE: Duration = Duration::from_millis(500);
 /// the member's grace ([`crate::coordinator::grace`]), at least half the least.
 pub(crate) fn silence(grace: Duration) -> Duration {
     grace.max(crate::coordinator::LEAST_GRACE) / 2
-}
-
-/// `error`, as the end that waited `silence` to hear the other on a control channel says it: a
-/// read that waited so long is the other end's silence ([`LinkError::Silent`]).
-pub(crate) fn heard_nothing(error: LinkError, silence: Duration) -> LinkError {
-    match error {
-        LinkError::Io(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            LinkError::Silent { after: silence }
-        }
-        other => other,
-    }
 }
 
 /// A control channel's sending half, said on by its end and, once nothing has been said on it for
@@ -142,76 +128,116 @@ impl Sender for Speaking {
     }
 }
 
-/// When a member last heard the coordinator, and the stop of each of its runners, which it
-/// raises once it has heard nothing for its [`silence`]: on a thread of its own, which waits on
-/// nothing the member's loop does ([`Heard::watch`]).
+/// When a member last heard the coordinator, whether its control channel is open, and the stop
+/// of each of its runners, which it raises when it takes itself for cut off: once its open
+/// channel has received nothing for its [`silence`], which its hearing thread finds as that
+/// channel ends ([`Heard::silent`]); or, with no channel open, once nothing has been heard for as
+/// long, which a thread of its own finds whatever the member's loop is doing ([`Heard::watch`]).
+/// A word that takes long to come on a live channel is not a cut: bytes of it are coming. A
+/// runner started while it is cut off has its stop raised at once.
 pub(crate) struct Heard {
     began: Instant,
-    /// When it last heard a word, in milliseconds from `began`; 0 before it first joined.
+    /// When it last heard a word, in milliseconds from `began`; 0 before it first did.
     at: AtomicU64,
+    /// Whether a control channel is open, its thread hearing on it.
+    open: AtomicBool,
+    /// Whether it took itself for cut off, since it last heard a word.
+    raised: AtomicBool,
     stops: Mutex<Vec<Weak<AtomicBool>>>,
-    silence: Duration,
+    /// Its silence, in milliseconds: from its own start file until the coordinator says the time
+    /// it holds the member to ([`Control::Joined`]).
+    silence: AtomicU64,
 }
 
 impl Heard {
     pub(crate) fn new(silence: Duration) -> Arc<Heard> {
-        Arc::new(Heard {
+        let heard = Arc::new(Heard {
             began: Instant::now(),
             at: AtomicU64::new(0),
+            open: AtomicBool::new(false),
+            raised: AtomicBool::new(false),
             stops: Mutex::default(),
-            silence,
-        })
+            silence: AtomicU64::new(0),
+        });
+        heard.set_silence(silence);
+        heard
     }
 
     pub(crate) fn silence(&self) -> Duration {
-        self.silence
+        Duration::from_millis(self.silence.load(Ordering::SeqCst))
     }
 
-    /// A word came from the coordinator.
+    /// Its silence from now on.
+    pub(crate) fn set_silence(&self, silence: Duration) {
+        let ms = u64::try_from(silence.as_millis()).unwrap_or(u64::MAX);
+        self.silence.store(ms, Ordering::SeqCst);
+    }
+
+    /// A word came from the coordinator: it is not cut off.
     pub(crate) fn heard(&self) {
         let ms = self.began.elapsed().as_millis().max(1);
         self.at
             .store(u64::try_from(ms).unwrap_or(u64::MAX), Ordering::SeqCst);
+        self.raised.store(false, Ordering::SeqCst);
     }
 
-    /// A runner's stop, raised with the rest when the member has heard nothing for its silence.
+    /// A control channel opened, or ended: while one is open, its hearing thread alone judges
+    /// whether the coordinator is silent.
+    pub(crate) fn open(&self, open: bool) {
+        self.open.store(open, Ordering::SeqCst);
+    }
+
+    /// A runner's stop, raised with the rest when the member takes itself for cut off; at once,
+    /// if it is.
     pub(crate) fn stops(&self, stop: &Arc<AtomicBool>) {
         let mut stops = self.stops.lock().unwrap_or_else(|e| e.into_inner());
         stops.retain(|s| s.strong_count() > 0);
         stops.push(Arc::downgrade(stop));
-    }
-
-    /// Whether it has heard nothing for its silence since it last heard a word; never before it
-    /// first did.
-    fn cut(&self) -> bool {
-        match self.at.load(Ordering::SeqCst) {
-            0 => false,
-            at => self.began.elapsed() >= Duration::from_millis(at) + self.silence,
+        if self.raised.load(Ordering::SeqCst) {
+            stop.store(true, Ordering::SeqCst);
         }
     }
 
-    /// Watches on a thread of its own: once the member has heard nothing for its silence, it
-    /// raises every runner's stop, and calls `cut` once, until it hears a word again.
+    /// The open channel received nothing for its silence, and ended: every runner's stop is
+    /// raised. Whether this is the first time since it last heard a word.
+    pub(crate) fn silent(&self) -> bool {
+        self.raise()
+    }
+
+    fn raise(&self) -> bool {
+        let first = !self.raised.swap(true, Ordering::SeqCst);
+        for stop in self.stops.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            if let Some(stop) = stop.upgrade() {
+                stop.store(true, Ordering::SeqCst);
+            }
+        }
+        first
+    }
+
+    /// Whether, with no channel open, it has heard nothing for its silence since it last heard a
+    /// word; never before it first did.
+    fn unheard(&self) -> bool {
+        if self.open.load(Ordering::SeqCst) {
+            return false;
+        }
+        match self.at.load(Ordering::SeqCst) {
+            0 => false,
+            at => self.began.elapsed() >= Duration::from_millis(at) + self.silence(),
+        }
+    }
+
+    /// Watches on a thread of its own: once, with no channel open, the member has heard nothing
+    /// for its silence, it raises every runner's stop, and calls `cut` once, until it hears a word
+    /// again.
     pub(crate) fn watch(self: &Arc<Self>, cut: impl Fn() + Send + 'static) {
         let heard = Arc::downgrade(self);
         thread::spawn(move || {
-            let mut raised = false;
             loop {
                 thread::sleep(crate::work::LOOK);
                 let Some(heard) = heard.upgrade() else {
                     return;
                 };
-                if !heard.cut() {
-                    raised = false;
-                    continue;
-                }
-                for stop in heard.stops.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    if let Some(stop) = stop.upgrade() {
-                        stop.store(true, Ordering::SeqCst);
-                    }
-                }
-                if !raised {
-                    raised = true;
+                if heard.unheard() && heard.raise() {
                     cut();
                 }
             }
@@ -233,24 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_that_waited_out_the_silence_is_the_other_ends_silence() {
-        let after = Duration::from_secs(5);
-        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::TimedOut] {
-            let e = LinkError::Io(std::io::Error::from(kind));
-            assert!(
-                matches!(heard_nothing(e, after), LinkError::Silent { after: a } if a == after)
-            );
-        }
-        let reset = LinkError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset));
-        assert!(matches!(heard_nothing(reset, after), LinkError::Io(_)));
-        assert!(matches!(
-            heard_nothing(LinkError::Closed, after),
-            LinkError::Closed
-        ));
-    }
-
-    #[test]
-    fn a_member_that_hears_nothing_for_its_silence_raises_its_runners_stops_once() {
+    fn a_member_with_no_channel_that_hears_nothing_for_its_silence_raises_its_stops_once() {
         let heard = Heard::new(Duration::from_millis(200));
         let cuts = Arc::new(AtomicUsize::new(0));
         let c = cuts.clone();
@@ -269,7 +278,11 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         assert!(stop.load(Ordering::SeqCst));
         assert_eq!(cuts.load(Ordering::SeqCst), 1);
-        // Heard again: told again at the next silence, and a runner started since is raised too.
+        // A runner started while it is cut off: raised at once.
+        let started = Arc::new(AtomicBool::new(false));
+        heard.stops(&started);
+        assert!(started.load(Ordering::SeqCst));
+        // Heard again: a runner started since is not raised, and is at the next silence.
         heard.heard();
         let later = Arc::new(AtomicBool::new(false));
         heard.stops(&later);
@@ -278,5 +291,38 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         assert!(later.load(Ordering::SeqCst));
         assert_eq!(cuts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn while_a_channel_is_open_only_its_own_silence_raises_the_stops() {
+        let heard = Heard::new(Duration::from_millis(100));
+        let cuts = Arc::new(AtomicUsize::new(0));
+        let c = cuts.clone();
+        heard.watch(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        heard.stops(&stop);
+        heard.heard();
+        heard.open(true);
+        // A word long in coming on a live channel: nothing raised.
+        thread::sleep(Duration::from_millis(400));
+        assert!(!stop.load(Ordering::SeqCst));
+        assert_eq!(cuts.load(Ordering::SeqCst), 0);
+        // Its hearing thread finds it silent: raised, the first time only.
+        heard.open(false);
+        assert!(heard.silent());
+        assert!(stop.load(Ordering::SeqCst));
+        assert!(!heard.silent());
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(cuts.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn the_silence_the_coordinator_says_replaces_the_members_own() {
+        let heard = Heard::new(Duration::from_secs(30));
+        assert_eq!(heard.silence(), Duration::from_secs(30));
+        heard.set_silence(Duration::from_millis(2500));
+        assert_eq!(heard.silence(), Duration::from_millis(2500));
     }
 }

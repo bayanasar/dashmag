@@ -495,15 +495,21 @@ program (`mag_mar::coordinator`):
   coordinator takes it up is awaited the same way, from the moment it is taken up.
 - **A member cut off stops its parts before the pool places them again.** Each end of a control
   channel says `Control::Alive` (wire version 3) on a thread of its own each half second it has
-  said nothing else, so that a quiet channel is not a silent one. An end that hears nothing for
-  half the member's grace (`alive::silence`, at least 2.5 s) ends the channel. The member then
-  raises the stop of each of its runners, which each heeds at its next step boundary, says so,
-  and dials again; it joins saying it runs none of those jobs, and the coordinator begins them
-  again. The coordinator's grace counts from its own end of the channel, half a grace after it
-  last heard the member, so the member has stopped half a grace before its devices are given
-  up, less only a step in flight at the stop: a step longer than that, ending after the pool
-  placed its part elsewhere, is the one step that runs twice, and its result, made under the
-  arrangement before, is counted nowhere. A member that heard nothing yet stops nothing. A
+  said nothing else, so that a quiet channel is not a silent one. An end whose channel has
+  received nothing for half the member's grace (`alive::silence`, at least 2.5 s) ends it both
+  ways, a send waiting on it with it: the coordinator by the grace its start file gives the
+  member, the member by the grace the pool holds it to, never longer, which the coordinator says
+  as it joins (`Control::Joined`'s `give_back_seconds`, wire version 3). A word slow to come on
+  a live channel is no silence: its bytes are coming. The member then raises the stop of each of
+  its runners, which each heeds at its next step boundary, says so, and dials again; it joins
+  saying it runs none of those jobs, and the coordinator begins them again. With no channel
+  open, its last one ended some other way and its dials not answered, it does the same once it
+  has heard nothing for as long; a runner started while it is cut off is stopped at once. The
+  coordinator's grace counts from its own end of the channel, so the member has stopped a whole
+  grace before its devices are given up, less only a step in flight at the stop: a step longer
+  than that, ending after the pool placed its part elsewhere, is the one step that runs twice,
+  and its result, made under the arrangement before, is counted nowhere. A member that heard
+  nothing yet stops nothing. A
   member killed without warning is the same to the pool, its channel ended by its system at
   once: a grace after, a service's part on it goes to a device left, its items in flight run
   again there and each answered once; or, where none may take it, the service waits, each
