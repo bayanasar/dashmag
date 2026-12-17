@@ -70,7 +70,9 @@ pub(crate) struct Queue {
     /// The part's copies, as the arrangement places them.
     copies: Vec<DeviceId>,
     free: BTreeSet<u64>,
-    /// Of `free`, the items a service was asked interactively: given ahead of the rest.
+    /// The items a service was asked interactively whose results are not in, free or out: of
+    /// them, those free are given ahead of the rest. Kept while out, so that one given and
+    /// dropped is free and first again.
     urgent: BTreeSet<u64>,
     out: BTreeMap<u64, Out>,
     /// The pulls held, by copy, each with the channel it came on.
@@ -181,13 +183,13 @@ impl Queue {
             let items: Vec<u64> = self
                 .urgent
                 .iter()
+                .filter(|i| self.free.contains(i))
                 .chain(self.free.iter().filter(|i| !self.urgent.contains(i)))
                 .take(b)
                 .copied()
                 .collect();
             for item in &items {
                 self.free.remove(item);
-                self.urgent.remove(item);
             }
             items
         };
@@ -289,6 +291,21 @@ mod tests {
             pull(&mut queue, &a, &[10, 11, 0, 1], Some(0.5)),
             Some(vec![12, 2, 3, 4])
         );
+        // An interactive item a copy holds, as after the queue is made again, is not given again,
+        // to it or another.
+        let b = device("b");
+        let mut queue = Queue::new(vec![a.clone(), b.clone()], 0..10);
+        queue.add(10..11, true);
+        assert_eq!(pull(&mut queue, &a, &[10], None), Some(vec![0]));
+        assert_eq!(pull(&mut queue, &b, &[], None), Some(vec![1]));
+        // Given and dropped: free again, and first again.
+        let mut queue = Queue::new(vec![a.clone()], 0..10);
+        queue.add(10..11, true);
+        assert_eq!(pull(&mut queue, &a, &[], None), Some(vec![10]));
+        assert_eq!(pull(&mut queue, &a, &[], None), Some(vec![10]));
+        // Its result in: no longer first.
+        queue.result(10);
+        assert_eq!(pull(&mut queue, &a, &[], None), Some(vec![0]));
     }
 
     #[test]

@@ -424,35 +424,48 @@ impl Mailbox {
     }
 
     /// By arrival, the item to run next: of those not finished, and not the one its runner is
-    /// on, the one whose first value came first among those holding a value for every one of
-    /// `needs`, the parts each comes from and enters; waited for until `stop`.
-    pub(crate) fn next_come(&self, needs: &[(String, String)], stop: &AtomicBool) -> Option<u64> {
-        let mut held = self.lock();
+    /// on, holding a value for every one of `needs`, the parts each comes from and enters, one
+    /// `urgent` gives first, and of those the one whose first value came first; waited for until
+    /// `stop`. `urgent` gives, in order, the items asked interactively, read again at each look,
+    /// and never under the mailbox's lock.
+    pub(crate) fn next_come(
+        &self,
+        needs: &[(String, String)],
+        urgent: &dyn Fn() -> Vec<u64>,
+        stop: &AtomicBool,
+    ) -> Option<u64> {
         loop {
             if stop.load(Ordering::Relaxed) {
                 return None;
             }
+            let urgent = urgent();
+            let held = self.lock();
             let reached = self.reached.load(Ordering::SeqCst);
-            let ready = held
-                .came
-                .iter()
-                .filter(|(item, _)| **item != reached)
-                .filter(|(item, _)| {
-                    needs.iter().all(|(from, to)| {
-                        held.values
-                            .contains_key(&(from.clone(), to.clone(), **item))
+            let ready = |item: u64| {
+                item != reached
+                    && needs.iter().all(|(from, to)| {
+                        held.values.contains_key(&(from.clone(), to.clone(), item))
                     })
-                })
-                .min_by_key(|(_, came)| **came)
-                .map(|(item, _)| *item);
-            if let Some(item) = ready {
+            };
+            let first = |items: &mut dyn Iterator<Item = (u64, u64)>| {
+                items
+                    .filter(|&(item, _)| ready(item))
+                    .min_by_key(|&(_, came)| came)
+            };
+            let next = first(
+                &mut urgent
+                    .iter()
+                    .filter_map(|item| held.came.get(item).map(|&came| (*item, came))),
+            )
+            .or_else(|| first(&mut held.came.iter().map(|(&item, &came)| (item, came))));
+            if let Some((item, _)) = next {
                 return Some(item);
             }
-            held = self
-                .ready
-                .wait_timeout(held, LOOK)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            drop(
+                self.ready
+                    .wait_timeout(held, LOOK)
+                    .unwrap_or_else(|e| e.into_inner()),
+            );
         }
     }
 
@@ -1040,8 +1053,17 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             }
         } else if !needs.is_empty() {
             // A service's runner that takes from other members runs each item as what it takes
-            // for it comes: in the order the first part's member ran them ([`Mailbox::next_come`]).
-            match mailbox.next_come(&needs, stop) {
+            // for it comes: in the order the first part's member ran them, but an item asked
+            // interactively first among those come ([`Mailbox::next_come`]).
+            let urgent = || {
+                let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+                placed
+                    .work(job)
+                    .filter(|w| w.submission == work.submission)
+                    .map(|w| w.interactive.clone())
+                    .unwrap_or_default()
+            };
+            match mailbox.next_come(&needs, &urgent, stop) {
                 Some(item) => item,
                 None => return,
             }
@@ -2480,17 +2502,18 @@ mod tests {
     fn a_services_mailbox_runs_items_as_they_come_and_counts_each_once_its_runner_is_on_it() {
         let mailbox = Arc::new(Mailbox::new(0, true));
         let needs = [("a".to_string(), "b".to_string())];
+        let none = Vec::new;
         let go = AtomicBool::new(false);
         // On no item yet: each held, uncounted.
         let (five, three) = (put(&mailbox, 5), put(&mailbox, 3));
         assert_eq!((ahead(&five), ahead(&three)), (Some(5), Some(3)));
         // Item 5's came first, and is run first; item 3's falls due only once its runner is on it.
-        assert_eq!(mailbox.next_come(&needs, &go), Some(5));
+        assert_eq!(mailbox.next_come(&needs, &none, &go), Some(5));
         mailbox.reach(5);
         assert!(five.due() && !three.due());
         assert_eq!(take(&mailbox, 5).unwrap().bytes, 5f32.to_le_bytes());
         // The item it is on is not the next.
-        assert_eq!(mailbox.next_come(&needs, &go), Some(3));
+        assert_eq!(mailbox.next_come(&needs, &none, &go), Some(3));
         mailbox.reach(3);
         assert!(three.due());
         // Item 5 is finished: one sent for it again is counted at once and dropped, and item 3's
@@ -2508,8 +2531,14 @@ mod tests {
             ("c".to_string(), "b".to_string()),
         ];
         let stop = AtomicBool::new(true);
-        assert_eq!(mailbox.next_come(&both, &stop), None);
-        assert_eq!(mailbox.next_come(&needs, &go), Some(1));
+        assert_eq!(mailbox.next_come(&both, &none, &stop), None);
+        assert_eq!(mailbox.next_come(&needs, &none, &go), Some(1));
+        // An item asked interactively is run first among those come, however late it came; one
+        // not come is not waited for.
+        let (_seven, _six) = (put(&mailbox, 7), put(&mailbox, 6));
+        let urgent = || vec![6, 9];
+        assert_eq!(mailbox.next_come(&needs, &urgent, &go), Some(6));
+        assert_eq!(mailbox.next_come(&needs, &none, &go), Some(1));
     }
 
     #[test]

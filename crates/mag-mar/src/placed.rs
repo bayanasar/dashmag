@@ -263,13 +263,21 @@ impl Placed {
                     }
                     pending.extend(first..end);
                 }
-                // Interactive items are among the pending, in order.
-                let interactive: Vec<u64> = w
-                    .interactive
-                    .iter()
-                    .flat_map(|&[first, end]| first..end)
-                    .collect();
-                if interactive.windows(2).any(|p| p[0] >= p[1])
+                // Interactive items are among the pending, in order: each run checked before it
+                // is read out, so that one past the items allocates nothing.
+                let mut interactive: Vec<u64> = Vec::new();
+                let mut wrong = false;
+                for &[first, end] in &w.interactive {
+                    if first > end
+                        || end > count
+                        || interactive.last().is_some_and(|&last| first <= last)
+                    {
+                        wrong = true;
+                        break;
+                    }
+                    interactive.extend(first..end);
+                }
+                if wrong
                     || interactive
                         .iter()
                         .any(|i| pending.binary_search(i).is_err())
@@ -328,9 +336,9 @@ impl Placed {
     /// Items asked of the service `job` ([`Control::Asked`]), of its submission `submission`,
     /// numbered from `first`: added to its work's items, each input's to its own, and to its
     /// pending items, and its interactive ones if `interactive`; and held where its other items
-    /// of the same input are, for the same readers. Refused, with why, if its work here is of another submission, or `first` is not
-    /// the count of the items it holds: a word was missed, and the next [`Control::Placed`] with
-    /// its items mends it.
+    /// of the same input are, for the same readers. Refused, with why, if its work here is of
+    /// another submission, or `first` is not the count of the items it holds: a word was missed,
+    /// and the next [`Control::Placed`] with its items mends it.
     pub(crate) fn asked(
         &mut self,
         job: &str,
@@ -2127,6 +2135,41 @@ mod tests {
             .unwrap_err();
             assert!(why.contains("after one that ends past"), "{why}");
         }
+        // Interactive runs not among the pending, reversed, past the items or out of order:
+        // refused, and none read out first.
+        for runs in [
+            vec![[0, 1]],
+            vec![[2, 1]],
+            vec![[1, u64::MAX]],
+            vec![[2, 3], [1, 2]],
+        ] {
+            let mut wrong = work.clone();
+            wrong[0].pending = vec![[1, 3]];
+            wrong[0].interactive = runs.clone();
+            let why = Placed::from_word(
+                jobs.clone(),
+                peers.clone(),
+                blobs.clone(),
+                items_held.clone(),
+                wrong,
+                &Placed::default(),
+            )
+            .unwrap_err();
+            assert!(why.contains("interactive items"), "{runs:?}: {why}");
+        }
+        let mut right = work.clone();
+        right[0].pending = vec![[1, 3]];
+        right[0].interactive = vec![[2, 3]];
+        let taken = Placed::from_word(
+            jobs.clone(),
+            peers.clone(),
+            blobs.clone(),
+            items_held.clone(),
+            right,
+            &Placed::default(),
+        )
+        .unwrap();
+        assert_eq!(taken.work[0].interactive, [2]);
         work[0].pending = vec![[2, 1]];
         assert!(
             Placed::from_word(
