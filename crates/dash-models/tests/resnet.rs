@@ -213,6 +213,38 @@ fn every_head_reads_the_pooled_feature() {
     assert!(Model::init(&spec, &mut Rng::new(2)).is_ok());
 }
 
+/// The stem, each block in order and the heads, run one after another as the parts of a chain
+/// would run them, give the whole model's logits bit for bit, for every depth: they are the same
+/// operations in the same order.
+#[test]
+fn the_pieces_in_order_are_the_model() {
+    for depth in Depth::ALL {
+        let model = ResNet::init(depth, &[3, 2], &mut Rng::new(5)).unwrap();
+        let x = Rng::new(6)
+            .uniform_tensor(&[2, 3, 70, 45], -2.0, 2.0)
+            .unwrap();
+        let mut y = model.forward_stem(&x).unwrap();
+        assert_eq!(y.shape(), [2, 64, 18, 12], "{depth:?}");
+        for block in model.stages.iter().flatten() {
+            y = block.forward(&y).unwrap();
+        }
+        let pieces = model.forward_heads(&y).unwrap();
+        let whole = model.forward(&x).unwrap();
+        assert_eq!(pieces.len(), whole.len());
+        for (p, w) in pieces.iter().zip(&whole) {
+            assert_eq!(p.shape(), w.shape(), "{depth:?}");
+            let (p, w) = (p.to_f32().unwrap(), w.to_f32().unwrap());
+            let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&p), bits(&w), "{depth:?}");
+        }
+        assert!(
+            model
+                .forward_stem(&Tensor::zeros(&[1, 1, 64, 64], DType::F32).unwrap())
+                .is_err()
+        );
+    }
+}
+
 /// Loading is strict: a missing tensor, one the model has no place for (a downsample where the
 /// block has none) and one of another shape are refused, each named; torch's
 /// `num_batches_tracked` counters are not taken and not refused.

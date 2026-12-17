@@ -339,6 +339,14 @@ impl ResNet {
     }
 
     fn pooled(&self, x: &Tensor, mode: &mut Mode) -> Result<Tensor> {
+        let mut y = self.run_stem(x, mode)?;
+        for block in self.stages.iter().flatten() {
+            y = block.run(&y, mode)?;
+        }
+        global_average_pool(&y)
+    }
+
+    fn run_stem(&self, x: &Tensor, mode: &mut Mode) -> Result<Tensor> {
         if x.rank() != 4 || x.shape()[1] != 3 {
             return Err(Error(format!(
                 "ResNet: the input is [N, 3, H, W], got {:?}",
@@ -346,11 +354,26 @@ impl ResNet {
             )));
         }
         let y = relu(&self.stem.run(x, mode)?)?;
-        let mut y = max_pool2d(&y, 3, 2, 1)?;
-        for block in self.stages.iter().flatten() {
-            y = block.run(&y, mode)?;
-        }
-        global_average_pool(&y)
+        max_pool2d(&y, 3, 2, 1)
+    }
+
+    /// The stem in eval mode: the 7x7 convolution, its batch norm, ReLU and the 3x3 max pooling,
+    /// what the first block takes, `[N, 64, H / 4, W / 4]` (rounded up) of an NCHW f32 input.
+    ///
+    /// With [`Block::forward`] over [`Self::stages`] in order and [`Self::forward_heads`] it is
+    /// [`Self::forward`] in pieces, the same operations in the same order, so the pieces give its
+    /// logits bit for bit: a model run as a chain of parts, one piece each, gives what it gives
+    /// run whole.
+    pub fn forward_stem(&self, x: &Tensor) -> Result<Tensor> {
+        self.run_stem(x, &mut Mode::Eval)
+    }
+
+    /// The heads in eval mode on the last block's output, `[N, C, H, W]`: its global average
+    /// pooling, then one `[N, width]` tensor of logits per head, in the order the heads were
+    /// given. See [`Self::forward_stem`].
+    pub fn forward_heads(&self, y: &Tensor) -> Result<Vec<Tensor>> {
+        let z = global_average_pool(y)?;
+        self.heads.iter().map(|h| h.forward(&z)).collect()
     }
 
     /// The pooled feature, `[N, depth.features()]`, of an NCHW f32 input normalised as the
