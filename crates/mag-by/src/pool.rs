@@ -281,6 +281,14 @@ pub enum Event {
         part: String,
         item: u64,
     },
+    /// Items were asked of a service ([`Change::Ask`]): their numbers are `first` and the
+    /// `count - 1` after it. The loop does not run on it (version 4).
+    Asked {
+        job: String,
+        key: String,
+        first: u64,
+        count: u64,
+    },
     /// A job is done, every result in, and ends: then it is as [`Event::End`] (version 3).
     Done { job: String },
     /// A part of a job failed, and the job ends: then it is as [`Event::End`] (version 3).
@@ -819,6 +827,11 @@ pub struct Description {
 pub enum Change {
     /// A job arrives, with the host's stamp on it, and the data it reads that the submission
     /// handed in, each input's items by hash (version 3; none in versions 1 and 2).
+    ///
+    /// `service`: the job is a service, with no end of its own: items are asked of it while it
+    /// runs ([`Change::Ask`]), after those handed in here, and it runs until it is ended. Written
+    /// only when true (version 4). A job that is not a service and is handed no items has no end
+    /// the pool knows either, and runs nothing; it takes no ask.
     Submit {
         graph: Graph,
         stamp: Stamp,
@@ -827,6 +840,11 @@ pub enum Change {
             serde(default, skip_serializing_if = "Vec::is_empty")
         )]
         items: Vec<InputItems>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_false")
+        )]
+        service: bool,
     },
     /// A job finishes, or is withdrawn.
     End { job: String },
@@ -906,6 +924,22 @@ pub enum Change {
         hash: String,
         dtype: Dtype,
         shape: Vec<u64>,
+    },
+    /// Items asked of the service `job` ([`Change::Submit`]'s `service`), under the key `key` its
+    /// asker chose: each input's items by hash, every input as many, numbered on from the job's
+    /// items before them. A job holds one ask of each key: the door answers an ask of a key the
+    /// job holds with that ask's items, and writes nothing, so a request asked again is the same
+    /// request. `interactive`: the items are a person's, waiting, which the job's first part
+    /// takes ahead of any other at its next step; written only when true (version 4).
+    Ask {
+        job: String,
+        key: String,
+        items: Vec<InputItems>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_false")
+        )]
+        interactive: bool,
     },
     /// A job is done, every result of every item in, and ends by itself: as [`Change::End`],
     /// with its reason (version 3).

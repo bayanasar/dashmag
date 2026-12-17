@@ -150,7 +150,7 @@
       "oneOf": [
         {
           "additionalProperties": false,
-          "description": "A job arrives, with the host's stamp on it, and the data it reads that the submission\nhanded in, each input's items by hash (version 3; none in versions 1 and 2).",
+          "description": "A job arrives, with the host's stamp on it, and the data it reads that the submission\nhanded in, each input's items by hash (version 3; none in versions 1 and 2).\n\n`service`: the job is a service, with no end of its own: items are asked of it while it\nruns ([`Change::Ask`]), after those handed in here, and it runs until it is ended. Written\nonly when true (version 4). A job that is not a service and is handed no items has no end\nthe pool knows either, and runs nothing; it takes no ask.",
           "properties": {
             "submit": {
               "additionalProperties": false,
@@ -163,6 +163,9 @@
                     "$ref": "#/$defs/InputItems"
                   },
                   "type": "array"
+                },
+                "service": {
+                  "type": "boolean"
                 },
                 "stamp": {
                   "$ref": "#/$defs/Stamp"
@@ -437,6 +440,42 @@
           },
           "required": [
             "result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Items asked of the service `job` ([`Change::Submit`]'s `service`), under the key `key` its\nasker chose: each input's items by hash, every input as many, numbered on from the job's\nitems before them. A job holds one ask of each key: the door answers an ask of a key the\njob holds with that ask's items, and writes nothing, so a request asked again is the same\nrequest. `interactive`: the items are a person's, waiting, which the job's first part\ntakes ahead of any other at its next step; written only when true (version 4).",
+          "properties": {
+            "ask": {
+              "additionalProperties": false,
+              "properties": {
+                "interactive": {
+                  "type": "boolean"
+                },
+                "items": {
+                  "items": {
+                    "$ref": "#/$defs/InputItems"
+                  },
+                  "type": "array"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job",
+                "key",
+                "items"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "ask"
           ],
           "type": "object"
         },
@@ -1018,6 +1057,44 @@
           },
           "required": [
             "result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Items were asked of a service ([`Change::Ask`]): their numbers are `first` and the\n`count - 1` after it. The loop does not run on it (version 4).",
+          "properties": {
+            "asked": {
+              "additionalProperties": false,
+              "properties": {
+                "count": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "first": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job",
+                "key",
+                "first",
+                "count"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "asked"
           ],
           "type": "object"
         },

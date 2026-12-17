@@ -902,7 +902,8 @@ fn runs_loop(change: &Change) -> bool {
         | Change::Result { .. }
         | Change::Dropped { .. }
         | Change::Differs { .. }
-        | Change::Ended { .. } => false,
+        | Change::Ended { .. }
+        | Change::Ask { .. } => false,
         Change::Submit { .. }
         | Change::End { .. }
         | Change::Join { .. }
@@ -1272,6 +1273,9 @@ fn what_word(word: &Control) -> String {
         Control::Drop { .. } => "the blobs above its trust".into(),
         Control::GiveBack { device, .. } => format!("to give {device} back"),
         Control::Recorded { steps } => format!("that its {steps} steps are recorded"),
+        Control::Asked { job, first, .. } => {
+            format!("the items asked of `{job}` from {first}: said again with what is placed on it")
+        }
         Control::Given {
             job, part, device, ..
         } => format!(
@@ -1358,10 +1362,18 @@ fn tell(
         if m.told.as_ref() == Some(&placed) {
             continue;
         }
+        // The items asked of a service since the last word on this channel, each ask as a word
+        // of its own, before the word that gives them pending ([`asked_since`]).
+        let mut told = m.told.clone();
+        if let Some(told) = told.as_mut() {
+            for word in asked_since(told, &placed, data) {
+                m.held.push_back((need, Held::Word(word, None)));
+            }
+        }
         // Only what the last word on this channel did not say: a job's items once. Held until
         // the lines it rests on are synced, and the next word made against it: a word that
         // cannot be said makes the next say everything again ([`release`]).
-        let word = placed.word(m.told.as_ref());
+        let word = placed.word(told.as_ref());
         let then = format!(
             "tells `{}` what is placed on it: {} jobs, shared with {}",
             m.peer.member,
@@ -1371,6 +1383,50 @@ fn tell(
         m.held.push_back((need, Held::Word(word, Some(then))));
         m.told = Some(placed);
     }
+}
+
+/// The asks ([`Control::Asked`]) of each service in `now` that `told`, what a channel was last
+/// told, has the work of under the same submission and fewer of its items: each ask of the
+/// job's `data` past those items, in the ledger's order, cut at them. `told` then holds the
+/// items, so that the word after them says them no more.
+fn asked_since(told: &mut Placed, now: &Placed, data: &BTreeMap<String, Data>) -> Vec<Control> {
+    let mut words = Vec::new();
+    for work in now.work.iter().filter(|w| w.service) {
+        let job = &work.graph.job.name;
+        let Some(before) = told
+            .work
+            .iter_mut()
+            .find(|b| b.graph.job.name == *job && b.submission == work.submission)
+        else {
+            continue;
+        };
+        let count = |items: &[InputItems]| items.first().map_or(0, |i| i.items.len() as u64);
+        let had = count(&before.items);
+        if count(&work.items) <= had {
+            continue;
+        }
+        let asks = data.get(job).map(|d| d.asks.as_slice()).unwrap_or_default();
+        for &(first, n, interactive) in asks.iter().filter(|(f, n, _)| f + n > had) {
+            let from = first.max(had);
+            let items = work
+                .items
+                .iter()
+                .map(|i| InputItems {
+                    items: i.items[from as usize..(first + n) as usize].to_vec(),
+                    ..i.clone()
+                })
+                .collect();
+            words.push(Control::Asked {
+                job: job.clone(),
+                submission: work.submission,
+                first: from,
+                items,
+                interactive,
+            });
+        }
+        before.items = work.items.clone();
+    }
+    words
 }
 
 /// Holds each answer to a pull the keeper holds ([`Keeper::answers`]), a [`Control::Given`], for
@@ -1532,8 +1588,11 @@ struct Run {
     arranged: Option<u64>,
     pending: Vec<u64>,
     results: BTreeMap<(String, u64), Kept>,
-    /// How many results it has when done: one for each item and each part with a result.
+    /// How many results it has when done: one for each item and each part with a result. A
+    /// service's grows with each ask, and it is never done.
     of: u64,
+    /// How many of its parts have a result: each item's results.
+    parts: u64,
     /// Each part's steps: how many, and their seconds in all. A step run again counts again.
     steps: BTreeMap<String, (u64, f64)>,
     /// Each step recorded, by its part, item, device, arrangement and the bits of its seconds: one
@@ -1561,6 +1620,9 @@ struct Kept {
     hash: String,
     dtype: Dtype,
     shape: Vec<u64>,
+    /// The ledger's length once its line was taken: written once the ledger is synced that far.
+    /// 0 for a result in a ledger taken up, which is on the disk already.
+    at: usize,
 }
 
 /// The parts of `graph` with an edge to a result: one each, as `work::order` allows.
@@ -1590,6 +1652,30 @@ pub struct Data {
     pub weights: Vec<String>,
     pub reads: Vec<Vec<Blob>>,
     pub graph: Option<Graph>,
+    /// A service's asks, in the ledger's order, each as its first item's number, how many items
+    /// it asked, and whether they are interactive: their items are `inputs`' from `first` on.
+    pub asks: Vec<(u64, u64, bool)>,
+}
+
+impl Data {
+    /// Adds the items of an ask ([`Change::Ask`]) after those it holds, each input's to its own,
+    /// and the blobs they are to the reads of the parts their inputs go into. The first's number
+    /// and how many.
+    pub fn add(&mut self, items: &[InputItems], interactive: bool) -> (u64, u64) {
+        let first = item_count(self);
+        let count = items.first().map_or(0, |i| i.items.len() as u64);
+        for asked in items {
+            match self.inputs.iter_mut().find(|i| i.input == asked.input) {
+                Some(held) => held.items.extend(asked.items.iter().cloned()),
+                None => self.inputs.push(asked.clone()),
+            }
+        }
+        if let Some(graph) = &self.graph {
+            self.reads = reads_of(graph, &self.inputs);
+        }
+        self.asks.push((first, count, interactive));
+        (first, count)
+    }
 }
 
 /// Takes in the data a submission hands in, as the door does before the job reaches the pool:
@@ -1598,13 +1684,14 @@ pub struct Data {
 ///
 /// A result kept above `trust` is refused, whatever is handed in: the coordinator could not hand
 /// it back. A submission that hands in nothing is taken as before, with no data, and is placed and
-/// runs nothing. One that hands in
-/// anything must hand in all: items for every input, as many for each, each of the input's
-/// `bytes`, and every weight the graph names either kept already or handed in; and its graph must
-/// run one item at a time (`work::order`). An input or a weight handed in is refused if
-/// kept above `trust`, before it is read into the store. Files are read into the store only once
-/// every check that needs no reading has passed; a refusal after that leaves what was read there,
-/// kept by hash, which no job names.
+/// runs nothing. One that hands in anything must hand in all: items for every input, as many for
+/// each, each of the input's `bytes`, and every weight the graph names either kept already or
+/// handed in; and its graph must run one item at a time (`work::order`). A service
+/// ([`hand_in_reading`]'s `service`) is kept with its graph even if it hands in nothing, and may
+/// hand in no items: they come with its asks ([`DoorRequest::Ask`]). An input or a weight handed
+/// in is refused if kept above `trust`, before it is read into the store. Files are read into the
+/// store only once every check that needs no reading has passed; a refusal after that leaves what
+/// was read there, kept by hash, which no job names.
 pub fn hand_in(
     graph: &Graph,
     inputs: &[Items],
@@ -1612,7 +1699,7 @@ pub fn hand_in(
     trust: Trust,
     store: Option<&Store>,
 ) -> Result<Data, DoorRefusal> {
-    hand_in_reading(graph, inputs, weights, trust, store).data
+    hand_in_reading(graph, inputs, weights, trust, store, false).data
 }
 
 /// A submission's data as [`hand_in`] takes it, and what it read into the store whatever it
@@ -1631,9 +1718,10 @@ pub fn hand_in_reading(
     weights: &[String],
     trust: Trust,
     store: Option<&Store>,
+    service: bool,
 ) -> Handed {
     let mut read = Vec::new();
-    let data = hand_in_into(graph, inputs, weights, trust, store, &mut read);
+    let data = hand_in_into(graph, inputs, weights, trust, store, service, &mut read);
     // A blob the graph names twice, as an item and a weight or as two weights, is held at the
     // higher of the levels it gives it, refused or not.
     for (hash, level) in &mut read {
@@ -1652,6 +1740,7 @@ fn hand_in_into(
     weights: &[String],
     trust: Trust,
     store: Option<&Store>,
+    service: bool,
     read: &mut Vec<(String, Trust)>,
 ) -> Result<Data, DoorRefusal> {
     let data = |reason: String| DoorRefusal::Data { reason };
@@ -1668,7 +1757,8 @@ fn hand_in_into(
             }
         }
     }
-    if inputs.is_empty() && weights.is_empty() {
+    // A service is kept with its graph whatever it hands in: its items come with its asks.
+    if inputs.is_empty() && weights.is_empty() && !service {
         return Ok(Data::default());
     }
     let store = store.ok_or(DoorRefusal::NoStore)?;
@@ -1694,10 +1784,12 @@ fn hand_in_into(
             return Err(above(format!("the input `{}`", input.name), input.keep));
         }
     }
+    // A service may hand in no items at all; otherwise each input has some.
     for input in &graph.inputs {
-        if !inputs
-            .iter()
-            .any(|i| i.input == input.name && !i.files.is_empty())
+        if !(service && inputs.is_empty())
+            && !inputs
+                .iter()
+                .any(|i| i.input == input.name && !i.files.is_empty())
         {
             return Err(data(format!("the input `{}` has no items", input.name)));
         }
@@ -1730,70 +1822,7 @@ fn hand_in_into(
     }
     let mut kept = Data::default();
     for items in inputs {
-        let input = graph
-            .inputs
-            .iter()
-            .find(|g| g.name == items.input)
-            .expect("checked above");
-        // The dtype the input's edges carry, which each item's tensor is to be.
-        let carried: Vec<Dtype> = graph
-            .edges
-            .iter()
-            .filter(|e| e.from == input.name)
-            .map(|e| e.dtype)
-            .collect();
-        let mut hashes = Vec::new();
-        let mut first: Option<(Dtype, Vec<u64>)> = None;
-        for (n, file) in items.files.iter().enumerate() {
-            let what = format!("{file}, item {n} of the input `{}`", input.name);
-            let bytes = std::fs::read(file).map_err(|e| data(format!("{file}: {e}")))?;
-            let (dtype, shape, tensor) =
-                crate::tensors::one(&bytes).map_err(|why| data(format!("{what}: {why}")))?;
-            if let Some(&wanted) = carried.iter().find(|&&w| !crate::tensors::meets(dtype, w)) {
-                return Err(data(format!(
-                    "{what}: its tensor is {dtype:?}, and the input's edges carry {wanted:?}"
-                )));
-            }
-            if tensor.len() as u64 != input.bytes {
-                return Err(data(format!(
-                    "{what}: its tensor has {} bytes, and the input's items have {}",
-                    tensor.len(),
-                    input.bytes
-                )));
-            }
-            match &first {
-                None => first = Some((dtype, shape)),
-                Some((kept, _)) if *kept != dtype => {
-                    return Err(data(format!(
-                        "{what}: its tensor is {dtype:?}, and item 0's is {kept:?}: an input's \
-                         items are of one dtype"
-                    )));
-                }
-                Some((_, kept)) if *kept != shape => {
-                    return Err(data(format!(
-                        "{what}: its tensor's shape is {shape:?}, and item 0's is {kept:?}: an \
-                         input's items are of one shape"
-                    )));
-                }
-                Some(_) => {}
-            }
-            // Not synced one by one: the sync before the submission's line is written covers
-            // them all, as it does a batch of results, and nothing names them before it.
-            let (_, hash, _) = store
-                .put_unsynced(&mut &tensor[..])
-                .map_err(|e| data(e.to_string()))?;
-            read.push((hash.clone(), input.keep));
-            hashes.push(hash);
-        }
-        let (dtype, shape) = first.expect("an input with no items is refused above");
-        // Recorded as its edges carry it: a tensor of bytes is read in as `u8`.
-        let dtype = carried.first().copied().unwrap_or(dtype);
-        kept.inputs.push(InputItems {
-            input: items.input.clone(),
-            dtype,
-            shape,
-            items: hashes,
-        });
+        kept.inputs.push(read_items(graph, items, store, read)?);
     }
     for (blob, file) in given {
         store
@@ -1823,6 +1852,82 @@ fn hand_in_into(
     kept.reads = reads_of(graph, &kept.inputs);
     kept.graph = Some(graph.clone());
     Ok(kept)
+}
+
+/// Reads the files of one input's items into the store, each checked against the input in
+/// `graph`: its tensor of the dtype the input's edges carry and of the input's bytes, and all of
+/// one dtype and shape. What was read is in `read`, with the input's level, refused or not.
+fn read_items(
+    graph: &Graph,
+    items: &Items,
+    store: &Store,
+    read: &mut Vec<(String, Trust)>,
+) -> Result<InputItems, DoorRefusal> {
+    let data = |reason: String| DoorRefusal::Data { reason };
+    let Some(input) = graph.inputs.iter().find(|g| g.name == items.input) else {
+        return Err(data(format!("the graph has no input `{}`", items.input)));
+    };
+    // The dtype the input's edges carry, which each item's tensor is to be.
+    let carried: Vec<Dtype> = graph
+        .edges
+        .iter()
+        .filter(|e| e.from == input.name)
+        .map(|e| e.dtype)
+        .collect();
+    let mut hashes = Vec::new();
+    let mut first: Option<(Dtype, Vec<u64>)> = None;
+    for (n, file) in items.files.iter().enumerate() {
+        let what = format!("{file}, item {n} of the input `{}`", input.name);
+        let bytes = std::fs::read(file).map_err(|e| data(format!("{file}: {e}")))?;
+        let (dtype, shape, tensor) =
+            crate::tensors::one(&bytes).map_err(|why| data(format!("{what}: {why}")))?;
+        if let Some(&wanted) = carried.iter().find(|&&w| !crate::tensors::meets(dtype, w)) {
+            return Err(data(format!(
+                "{what}: its tensor is {dtype:?}, and the input's edges carry {wanted:?}"
+            )));
+        }
+        if tensor.len() as u64 != input.bytes {
+            return Err(data(format!(
+                "{what}: its tensor has {} bytes, and the input's items have {}",
+                tensor.len(),
+                input.bytes
+            )));
+        }
+        match &first {
+            None => first = Some((dtype, shape)),
+            Some((kept, _)) if *kept != dtype => {
+                return Err(data(format!(
+                    "{what}: its tensor is {dtype:?}, and item 0's is {kept:?}: an input's \
+                     items are of one dtype"
+                )));
+            }
+            Some((_, kept)) if *kept != shape => {
+                return Err(data(format!(
+                    "{what}: its tensor's shape is {shape:?}, and item 0's is {kept:?}: an \
+                     input's items are of one shape"
+                )));
+            }
+            Some(_) => {}
+        }
+        // Not synced one by one: the sync before the submission's line is written covers
+        // them all, as it does a batch of results, and nothing names them before it.
+        let (_, hash, _) = store
+            .put_unsynced(&mut &tensor[..])
+            .map_err(|e| data(e.to_string()))?;
+        read.push((hash.clone(), input.keep));
+        hashes.push(hash);
+    }
+    let Some((dtype, shape)) = first else {
+        return Err(data(format!("the input `{}` has no items", input.name)));
+    };
+    // Recorded as its edges carry it: a tensor of bytes is read in as `u8`.
+    let dtype = carried.first().copied().unwrap_or(dtype);
+    Ok(InputItems {
+        input: items.input.clone(),
+        dtype,
+        shape,
+        items: hashes,
+    })
 }
 
 /// The blobs each part of `graph` reads, by the part's index: its weights, and the items `inputs`
@@ -1865,7 +1970,12 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
     let mut data = BTreeMap::new();
     for entry in &ledger.entries {
         match &entry.change {
-            Change::Submit { graph, items, .. } if !items.is_empty() => {
+            Change::Submit {
+                graph,
+                items,
+                service,
+                ..
+            } if !items.is_empty() || *service => {
                 data.insert(
                     graph.job.name.clone(),
                     Data {
@@ -1873,8 +1983,19 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
                         weights: vec![],
                         reads: reads_of(graph, items),
                         graph: Some(graph.clone()),
+                        asks: vec![],
                     },
                 );
+            }
+            Change::Ask {
+                job,
+                items,
+                interactive,
+                ..
+            } => {
+                if let Some(data) = data.get_mut(job) {
+                    data.add(items, *interactive);
+                }
             }
             Change::End { job } | Change::Done { job } | Change::Failed { job, .. } => {
                 data.remove(job);
@@ -1883,6 +2004,60 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
         }
     }
     data
+}
+
+/// Writes `results`, each a part's for an item and as the coordinator keeps it, as files in
+/// `directory`, made if it is not there: each `<part>-<item>`, its bytes from `store`, never over a
+/// file there already. A part whose name is not one plain file name is not written.
+fn write_files<'a>(
+    store: &Store,
+    directory: &str,
+    results: impl IntoIterator<Item = (&'a String, u64, &'a Kept)>,
+) -> Result<Vec<ResultFile>, DoorRefusal> {
+    let results: Vec<(&String, u64, &Kept)> = results.into_iter().collect();
+    let unwritten = |reason: String| DoorRefusal::Unwritten { reason };
+    // Each file is named by its part: a part whose name is not one plain file name, as one
+    // with a `/` or `..` would not be, is not written, so that nothing is written outside
+    // `directory`.
+    if let Some((part, _, _)) = results.iter().find(|(part, _, _)| !plain_name(part)) {
+        return Err(unwritten(format!(
+            "the part `{part}` names no plain file: its results would be written outside \
+             {directory}"
+        )));
+    }
+    std::fs::create_dir_all(directory).map_err(|e| unwritten(format!("{directory}: {e}")))?;
+    let mut files = Vec::new();
+    for (part, item, kept) in results {
+        let path = Path::new(directory).join(format!("{part}-{item}.safetensors"));
+        store
+            .path(&kept.hash)
+            .ok_or_else(|| format!("{} is not in the store", kept.hash))
+            .and_then(|from| {
+                let tensor =
+                    std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+                // One tensor, named by its part, with the dtype and shape its member said.
+                let bytes = crate::tensors::file(part, kept.dtype, &kept.shape, &tensor)
+                    .map_err(|e| format!("the result of `{part}` for item {item}: {e}"))?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                file.write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            })
+            .map_err(unwritten)?;
+        files.push(ResultFile {
+            part: part.clone(),
+            item,
+            hash: kept.hash.clone(),
+            dtype: kept.dtype,
+            shape: kept.shape.clone(),
+            path: path.display().to_string(),
+        });
+    }
+    Ok(files)
 }
 
 /// Whether `name` is one plain file name, the same on every system: no separator, not `.` or
@@ -1993,6 +2168,14 @@ fn levels_of(ledger: &Ledger) -> BTreeMap<String, Trust> {
                 }
                 graphs.insert(&graph.job.name, graph);
             }
+            Change::Ask { job, items, .. } => {
+                // The graph's weights again with them, at the levels its submission raised them to.
+                if let Some(graph) = graphs.get(job.as_str()) {
+                    for (hash, keep) in levels_given(graph, items) {
+                        raise(&mut levels, hash, keep);
+                    }
+                }
+            }
             Change::Result {
                 job, part, hash, ..
             } => {
@@ -2058,15 +2241,21 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                 // A job of a name done before begins again: the door gives the new one's results.
                 done.remove(&graph.job.name);
                 // How many results it is to have, as a failed one's progress still says.
-                let of = result_parts(graph).len() as u64
-                    * items.first().map_or(0, |i| i.items.len() as u64);
+                let parts = result_parts(graph).len() as u64;
+                let of = parts * items.first().map_or(0, |i| i.items.len() as u64);
                 runs.insert(
                     graph.job.name.clone(),
                     Run {
                         of,
+                        parts,
                         ..Run::default()
                     },
                 );
+            }
+            Change::Ask { job, items, .. } => {
+                if let Some(run) = runs.get_mut(job) {
+                    run.of += run.parts * items.first().map_or(0, |i| i.items.len() as u64);
+                }
             }
             Change::Step {
                 job,
@@ -2107,6 +2296,7 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                             hash: hash.clone(),
                             dtype: *dtype,
                             shape: shape.clone(),
+                            at: 0,
                         },
                     );
                 }
@@ -2422,6 +2612,7 @@ impl Keeper {
             }
             run.arranged = Some(arranged);
             let results = result_parts(graph);
+            run.parts = results.len() as u64;
             run.of = results.len() as u64 * item_count(data);
             run.pending = (0..item_count(data))
                 .filter(|&i| {
@@ -2590,6 +2781,7 @@ impl Keeper {
                 results: run.results.len() as u64,
                 of: run.of,
                 failed: run.failed.clone(),
+                service: self.pool.is_service(job),
             })
             .collect()
     }
@@ -2626,50 +2818,238 @@ impl Keeper {
                 failure: failure.clone(),
             });
         }
-        let unwritten = |reason: String| DoorRefusal::Unwritten { reason };
-        // Each file is named by its part: a part whose name is not one plain file name, as one
-        // with a `/` or `..` would not be, is not written, so that nothing is written outside
-        // `directory`.
-        if let Some((part, _)) = run.results.keys().find(|(part, _)| !plain_name(part)) {
-            return Err(unwritten(format!(
-                "the part `{part}` names no plain file: its results would be written outside \
-                 {directory}"
-            )));
-        }
         let store = self.store.as_ref().ok_or(DoorRefusal::NoStore)?;
-        std::fs::create_dir_all(directory).map_err(|e| unwritten(format!("{directory}: {e}")))?;
-        let mut files = Vec::new();
-        for ((part, item), kept) in &run.results {
-            let path = Path::new(directory).join(format!("{part}-{item}.safetensors"));
-            store
-                .path(&kept.hash)
-                .ok_or_else(|| format!("{} is not in the store", kept.hash))
-                .and_then(|from| {
-                    let tensor =
-                        std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
-                    // One tensor, named by its part, with the dtype and shape its member said.
-                    let bytes = crate::tensors::file(part, kept.dtype, &kept.shape, &tensor)
-                        .map_err(|e| format!("the result of `{part}` for item {item}: {e}"))?;
-                    let mut file = OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&path)
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
-                    file.write_all(&bytes)
-                        .and_then(|()| file.sync_all())
-                        .map_err(|e| format!("{}: {e}", path.display()))
+        write_files(
+            store,
+            directory,
+            run.results
+                .iter()
+                .map(|((part, item), kept)| (part, *item, kept)),
+        )
+    }
+
+    /// Takes the items `inputs` asked of the service `job` under `key` ([`DoorRequest::Ask`]):
+    /// read into the store as a submission's are, checked against the job's graph and the
+    /// items it holds, and written to the ledger ([`Change::Ask`]); then added to the job's
+    /// data, its pending items and the queues of its parts whose copies share them, so that
+    /// its members are told them with what is placed on them ([`tell`]). An ask of a key the job
+    /// holds is answered with that ask, written again, if it asked the same items, and refused
+    /// if not.
+    fn ask(
+        &mut self,
+        job: &str,
+        key: &str,
+        inputs: &[Items],
+        interactive: bool,
+    ) -> Result<Result<DoorAnswer, DoorRefusal>, MemberError> {
+        let data_refusal = |reason: String| DoorRefusal::Data { reason };
+        if !self.pool.is_service(job) {
+            return Ok(Err(if self.pool.arrangement(job).is_some() {
+                DoorRefusal::NotService { job: job.into() }
+            } else {
+                DoorRefusal::NoJob { job: job.into() }
+            }));
+        }
+        let Some(graph) = self.data.get(job).and_then(|d| d.graph.clone()) else {
+            return Ok(Err(DoorRefusal::NoJob { job: job.into() }));
+        };
+        let Some(store) = self.store.clone() else {
+            return Ok(Err(DoorRefusal::NoStore));
+        };
+        // Every input once, each with items: as many of each, the pool checks.
+        for (i, items) in inputs.iter().enumerate() {
+            let Some(input) = graph.inputs.iter().find(|g| g.name == items.input) else {
+                return Ok(Err(data_refusal(format!(
+                    "the graph has no input `{}`",
+                    items.input
+                ))));
+            };
+            if inputs[..i].iter().any(|e| e.input == items.input) {
+                return Ok(Err(data_refusal(format!(
+                    "the input `{}` is given twice",
+                    items.input
+                ))));
+            }
+            if input.keep > self.trust {
+                return Ok(Err(DoorRefusal::AboveCoordinator {
+                    what: format!("the input `{}`", input.name),
+                    keep: input.keep,
+                    coordinator: self.trust,
+                }));
+            }
+        }
+        if let Some(input) = graph
+            .inputs
+            .iter()
+            .find(|g| !inputs.iter().any(|i| i.input == g.name))
+        {
+            return Ok(Err(data_refusal(format!(
+                "the input `{}` has no items",
+                input.name
+            ))));
+        }
+        let mut read = Vec::new();
+        let mut asked = Vec::new();
+        let mut refusal = None;
+        for items in inputs {
+            match read_items(&graph, items, &store, &mut read) {
+                Ok(items) => asked.push(items),
+                Err(why) => {
+                    refusal = Some(why);
+                    break;
+                }
+            }
+        }
+        // What it read is held at its input's level, whatever the answer, as a submission's is.
+        for (hash, keep) in &read {
+            raise(&mut self.levels, hash, *keep);
+        }
+        if let Some(refusal) = refusal {
+            return Ok(Err(refusal));
+        }
+        // Each input's items are of one dtype and shape, the ones asked before among them.
+        let held = &self.data[job].inputs;
+        for items in &asked {
+            if let Some(before) = held
+                .iter()
+                .find(|h| h.input == items.input && !h.items.is_empty())
+                && (before.dtype, &before.shape) != (items.dtype, &items.shape)
+            {
+                return Ok(Err(data_refusal(format!(
+                    "the items asked of the input `{}` are {:?} of the shape {:?}, and those it \
+                     holds {:?} of {:?}",
+                    items.input, items.dtype, items.shape, before.dtype, before.shape
+                ))));
+            }
+        }
+        if let Some((first, before, _)) = self.pool.asked(job, key) {
+            let count = before.first().map_or(0, |i| i.items.len() as u64);
+            let same = graph.inputs.iter().all(|g| {
+                let of = |list: &[InputItems]| {
+                    list.iter()
+                        .find(|i| i.input == g.name)
+                        .map(|i| i.items.clone())
+                };
+                of(before) == of(&asked)
+            });
+            return Ok(if same {
+                Ok(DoorAnswer::Asked {
+                    job: job.into(),
+                    first,
+                    count,
+                    again: true,
                 })
-                .map_err(unwritten)?;
-            files.push(ResultFile {
-                part: part.clone(),
-                item: *item,
-                hash: kept.hash.clone(),
-                dtype: kept.dtype,
-                shape: kept.shape.clone(),
-                path: path.display().to_string(),
+            } else {
+                Err(DoorRefusal::KeyReused {
+                    job: job.into(),
+                    key: key.into(),
+                })
             });
         }
-        Ok(files)
+        let owned = |hash: &str| {
+            self.levels_lost.contains(hash)
+                || (!self.levels.contains_key(hash) && store.path(hash).is_some())
+        };
+        if let Some(refusal) = below_known(&self.levels, &owned, &graph, &asked) {
+            return Ok(Err(refusal));
+        }
+        match self.take(Change::Ask {
+            job: job.into(),
+            key: key.into(),
+            items: asked.clone(),
+            interactive,
+        })? {
+            Ok(_) => {}
+            Err(e) => {
+                return Ok(Err(DoorRefusal::Pool {
+                    reason: e.to_string(),
+                }));
+            }
+        }
+        for (hash, keep) in levels_given(&graph, &asked) {
+            raise(&mut self.levels, hash, keep);
+        }
+        let data = self.data.get_mut(job).expect("found above");
+        let (first, count) = data.add(&asked, interactive);
+        let items = first..first + count;
+        let mut shared = Vec::new();
+        if let Some(run) = self.runs.get_mut(job) {
+            run.of += run.parts * count;
+            run.pending.extend(items.clone());
+            for (part, queue) in &mut run.queues {
+                queue.add(items.clone());
+                shared.push(part.clone());
+            }
+        }
+        // A copy whose pull was held for want of items is given some now.
+        for part in shared {
+            self.answer_held(job, &part, Vec::new());
+        }
+        say(
+            &self.name,
+            format_args!(
+                "takes {count} items asked of `{job}` under `{key}`, from item {first}{}",
+                if interactive { ", interactive" } else { "" }
+            ),
+        );
+        Ok(Ok(DoorAnswer::Asked {
+            job: job.into(),
+            first,
+            count,
+            again: false,
+        }))
+    }
+
+    /// Writes the results of item `item` of `job`, running or done, as files in `directory`,
+    /// made if it is not there, as [`Keeper::write_results`] writes a job's: each
+    /// `<part>-<item>`, never over a file there already. Refused until every result of the item
+    /// is in and its line synced, so that no client is answered with what a crash could lose; of
+    /// a job that failed, an item whose results are not all in is refused as the job is. A job
+    /// the coordinator holds no run of, never submitted or ended, is no job here.
+    fn write_item(
+        &self,
+        job: &str,
+        item: u64,
+        directory: &str,
+    ) -> Result<Vec<ResultFile>, DoorRefusal> {
+        let Some(run) = self.runs.get(job).or_else(|| self.done.get(job)) else {
+            return Err(DoorRefusal::NoJob { job: job.into() });
+        };
+        let items = run.of.checked_div(run.parts).unwrap_or(0);
+        if item >= items {
+            return Err(DoorRefusal::NoItem {
+                job: job.into(),
+                item,
+                items,
+            });
+        }
+        let results: Vec<(&String, &Kept)> = run
+            .results
+            .iter()
+            .filter(|((_, i), kept)| *i == item && kept.at <= self.synced)
+            .map(|((part, _), kept)| (part, kept))
+            .collect();
+        if (results.len() as u64) < run.parts {
+            // Of a job that failed, the rest never come.
+            return Err(match &run.failed {
+                Some(failure) => DoorRefusal::Failed {
+                    job: job.into(),
+                    failure: failure.clone(),
+                },
+                None => DoorRefusal::NotAnswered {
+                    job: job.into(),
+                    item,
+                    results: results.len() as u64,
+                    of: run.parts,
+                },
+            });
+        }
+        let store = self.store.as_ref().ok_or(DoorRefusal::NoStore)?;
+        write_files(
+            store,
+            directory,
+            results.into_iter().map(|(part, kept)| (part, item, kept)),
+        )
     }
 
     /// Each running job's work, as its members are told it.
@@ -2686,6 +3066,7 @@ impl Keeper {
                         graph: data.graph.clone()?,
                         items: data.inputs.clone(),
                         pending: run.pending.clone(),
+                        service: self.pool.is_service(job),
                     },
                 ))
             })
@@ -3086,6 +3467,7 @@ impl Keeper {
         {
             raise(&mut self.levels, &hash, keep);
         }
+        let at = self.len();
         let run = self.runs.get_mut(&job).expect("found above");
         let shared = run.queues.get_mut(&from).map(|queue| queue.result(item));
         run.results.insert(
@@ -3094,6 +3476,7 @@ impl Keeper {
                 hash,
                 dtype: tensor.dtype,
                 shape: tensor.shape,
+                at,
             },
         );
         let wanted = run.of;
@@ -3109,7 +3492,8 @@ impl Keeper {
         if shared.is_some() {
             self.answer_held(&job, &from, Vec::new());
         }
-        if have < wanted {
+        // A service is never done: it runs until it is ended, and more may be asked of it.
+        if have < wanted || self.pool.is_service(&job) {
             return Ok(());
         }
         let run = self.runs.get(&job).expect("found above");
@@ -3162,10 +3546,18 @@ impl Keeper {
                 stamp,
                 inputs,
                 weights,
+                service,
             } => {
                 let job = graph.job.name.clone();
                 let Handed { data, read } = handed.unwrap_or_else(|| {
-                    hand_in_reading(&graph, &inputs, &weights, self.trust, self.store.as_deref())
+                    hand_in_reading(
+                        &graph,
+                        &inputs,
+                        &weights,
+                        self.trust,
+                        self.store.as_deref(),
+                        service,
+                    )
                 });
                 // What it read into the store is held at the level it gave, whatever the answer:
                 // refused, its blobs stay in the store, and no ledger line names them.
@@ -3192,6 +3584,7 @@ impl Keeper {
                     .collect();
                 let items = data.inputs.clone();
                 match self.take(Change::Submit {
+                    service,
                     graph,
                     stamp,
                     items,
@@ -3204,7 +3597,7 @@ impl Keeper {
                         for (hash, keep) in &given {
                             raise(&mut self.levels, hash, *keep);
                         }
-                        if data != Data::default() {
+                        if data != Data::default() || service {
                             say(
                                 &self.name,
                                 format_args!(
@@ -3245,6 +3638,23 @@ impl Keeper {
             },
             DoorRequest::Result { job, directory } => match self.write_results(&job, &directory) {
                 Ok(files) => DoorAnswer::Results { job, files },
+                Err(refusal) => DoorAnswer::Refused { refusal },
+            },
+            DoorRequest::Ask {
+                job,
+                key,
+                inputs,
+                interactive,
+            } => match self.ask(&job, &key, &inputs, interactive)? {
+                Ok(answer) => answer,
+                Err(refusal) => DoorAnswer::Refused { refusal },
+            },
+            DoorRequest::Answer {
+                job,
+                item,
+                directory,
+            } => match self.write_item(&job, item, &directory) {
+                Ok(files) => DoorAnswer::Answered { job, item, files },
                 Err(refusal) => DoorAnswer::Refused { refusal },
             },
             DoorRequest::TakeBack(TakeBack::Need {
@@ -3316,6 +3726,21 @@ fn told(answer: &DoorAnswer) -> String {
             "{device} taken back and written; its member did not say it gave it back before the \
              deadline, and it is the host's now"
         ),
+        DoorAnswer::Asked {
+            job,
+            first,
+            count,
+            again: false,
+        } => format!("{count} items asked of `{job}` from {first}, written"),
+        DoorAnswer::Asked { job, first, .. } => {
+            format!("an ask of `{job}` from {first} asked again: nothing written")
+        }
+        DoorAnswer::Answered { job, item, files } => {
+            format!(
+                "the {} results of item {item} of `{job}` written",
+                files.len()
+            )
+        }
         DoorAnswer::Refused { refusal } => format!("refused: {refusal}"),
     }
 }
@@ -3339,6 +3764,7 @@ fn describe(change: &Change) -> String {
             job, part, item, ..
         } => format!("the result of `{part}` for item {item} of `{job}`"),
         Change::Done { job } => format!("`{job}` done"),
+        Change::Ask { job, key, .. } => format!("the ask `{key}` of `{job}`"),
         Change::Failed { job, failure } => format!("`{job}` failed: {failure}"),
         Change::Dropped { member, blobs, .. } => {
             format!("`{member}`'s {} blobs above its trust", blobs.len())
@@ -3645,6 +4071,7 @@ pub(crate) fn run(
                         graph,
                         inputs,
                         weights,
+                        service,
                         ..
                     } => Some(Box::new(hand_in_reading(
                         graph,
@@ -3652,6 +4079,7 @@ pub(crate) fn run(
                         weights,
                         trust,
                         store.as_deref(),
+                        *service,
                     ))),
                     _ => None,
                 };
@@ -4347,7 +4775,8 @@ pub(crate) fn run(
                     | Control::Placed { .. }
                     | Control::Drop { .. }
                     | Control::Recorded { .. }
-                    | Control::Given { .. }),
+                    | Control::Given { .. }
+                    | Control::Asked { .. }),
             } => {
                 let who = members.get(&id).map(|m| m.peer.member.clone());
                 say(
@@ -4548,6 +4977,7 @@ mod tests {
             let mut graph = g.clone();
             graph.job.name = name.into();
             entry(Change::Submit {
+                service: false,
                 graph,
                 stamp: Default::default(),
                 items,
@@ -4653,6 +5083,7 @@ mod tests {
                     vec![],
                 ],
                 graph: Some(g.clone()),
+                asks: vec![],
             }
         );
         for h in [hash(b"aaaaaaaa"), hash(b"bbbbbbbb"), hash(b"weights")] {
@@ -4808,6 +5239,7 @@ mod tests {
                 stamp: Default::default(),
                 inputs: vec![],
                 weights: vec![],
+                service: false,
             };
             match keeper.door(request, None).unwrap() {
                 Answering::Now(DoorAnswer::Refused { refusal }) => Some(refusal),
@@ -4834,6 +5266,7 @@ mod tests {
             stamp: Default::default(),
             inputs: vec![items("numbers", &[&item])],
             weights: vec![],
+            service: false,
         };
         assert!(matches!(
             keeper.door(request, None).unwrap(),
@@ -4892,6 +5325,7 @@ mod tests {
             &[],
             Trust::Owner,
             Some(&store),
+            false,
         );
         assert_eq!(
             handed.read,
@@ -5012,6 +5446,114 @@ mod tests {
     }
 
     #[test]
+    fn an_item_is_answered_once_its_results_are_written_and_refused_with_why_until_then() {
+        let temp = Temp::new("answer");
+        let path = temp.0.join("ledger.jsonl");
+        let path = path.to_str().unwrap();
+        let pool = Pool::new(vec![], vec![]);
+        let ledger = LedgerFile::create(path, pool.ledger()).unwrap();
+        let store = temp.store();
+        let (_, hash, _) = store.put_unsynced(&mut &2.0f32.to_le_bytes()[..]).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            handed: ledger.written,
+            synced: 5,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
+            idle_seconds: 900.0,
+            trust: Trust::Site,
+            store: Some(Arc::new(store)),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            moved: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
+            written: Vec::new(),
+            said: Vec::new(),
+        };
+        // Three items of one part with a result: item 0's written, item 1's taken and not yet
+        // synced (its line the sixth, the ledger synced through five), item 2's not in.
+        let kept = |at| Kept {
+            hash: hash.clone(),
+            dtype: Dtype::F32,
+            shape: vec![],
+            at,
+        };
+        keeper.runs.insert(
+            "serve".into(),
+            Run {
+                of: 3,
+                parts: 1,
+                results: BTreeMap::from([
+                    (("sum".into(), 0), kept(4)),
+                    (("sum".into(), 1), kept(6)),
+                ]),
+                ..Run::default()
+            },
+        );
+        let out = temp.0.join("out");
+        let out = out.to_str().unwrap();
+        let files = keeper.write_item("serve", 0, out).unwrap();
+        assert_eq!((files.len(), files[0].item), (1, 0));
+        for item in [1, 2] {
+            assert_eq!(
+                keeper.write_item("serve", item, out).unwrap_err(),
+                DoorRefusal::NotAnswered {
+                    job: "serve".into(),
+                    item,
+                    results: 0,
+                    of: 1,
+                }
+            );
+        }
+        assert_eq!(
+            keeper.write_item("serve", 3, out).unwrap_err(),
+            DoorRefusal::NoItem {
+                job: "serve".into(),
+                item: 3,
+                items: 3,
+            }
+        );
+        assert_eq!(
+            keeper.write_item("other", 0, out).unwrap_err(),
+            DoorRefusal::NoJob {
+                job: "other".into()
+            }
+        );
+        // Failed: an item whose results never come is refused as the job is, and one whose
+        // results are written is still answered.
+        let failure = Failure {
+            part: "sum".into(),
+            item: Some(2),
+            member: "laptop".into(),
+            reason: "the unit refused the step".into(),
+        };
+        let mut run = keeper.runs.remove("serve").unwrap();
+        run.failed = Some(failure.clone());
+        keeper.done.insert("serve".into(), run);
+        assert_eq!(
+            keeper.write_item("serve", 2, out).unwrap_err(),
+            DoorRefusal::Failed {
+                job: "serve".into(),
+                failure,
+            }
+        );
+        let again = temp.0.join("again");
+        assert_eq!(
+            keeper
+                .write_item("serve", 0, again.to_str().unwrap())
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn a_pull_waits_for_what_was_decided_and_not_for_a_step_noted_or_nothing_recorded() {
         let temp = Temp::new("decided");
         let path = temp.0.join("ledger.jsonl");
@@ -5041,6 +5583,7 @@ mod tests {
             said: Vec::new(),
         };
         let submit = Change::Submit {
+            service: false,
             graph: graph(Trust::Site, None, None),
             stamp: Default::default(),
             items: vec![],
@@ -5096,6 +5639,7 @@ mod tests {
             said: Vec::new(),
         };
         let submit = Change::Submit {
+            service: false,
             graph: graph(Trust::Site, None, None),
             stamp: Default::default(),
             items: vec![],
@@ -5150,6 +5694,7 @@ mod tests {
             said: Vec::new(),
         };
         let submit = Change::Submit {
+            service: false,
             graph: graph(Trust::Site, None, None),
             stamp: Default::default(),
             items: vec![],
@@ -5312,6 +5857,7 @@ mod tests {
         let at = |t: f64| base + Duration::from_secs_f64(t);
         let mut timer = Timer::new(&pool, 0.0, base);
         let submit = |graph: Graph| Change::Submit {
+            service: false,
             graph,
             stamp: Default::default(),
             items: vec![],
@@ -5429,6 +5975,7 @@ mod tests {
             said: Vec::new(),
         };
         let submit = Change::Submit {
+            service: false,
             graph: g.clone(),
             stamp: Default::default(),
             items: items.clone(),
@@ -5489,6 +6036,7 @@ mod tests {
             said: Vec::new(),
         };
         let submit = Change::Submit {
+            service: false,
             graph: graph(Trust::Site, None, None),
             stamp: Default::default(),
             items: vec![],
@@ -5518,6 +6066,7 @@ mod tests {
                         hash: crate::store::hash_of(b"sum"),
                         dtype: Dtype::F32,
                         shape: vec![],
+                        at: 0,
                     },
                 )]),
                 ..Run::default()
@@ -5601,6 +6150,7 @@ mod tests {
             said: Vec::new(),
         };
         let submit = Change::Submit {
+            service: false,
             graph: graph(Trust::Site, None, None),
             stamp: Default::default(),
             items: vec![],
@@ -5679,6 +6229,7 @@ mod tests {
             said: Vec::new(),
         };
         let submit = Change::Submit {
+            service: false,
             graph: graph(Trust::Site, None, None),
             stamp: Default::default(),
             items: vec![],
@@ -5814,6 +6365,7 @@ mod tests {
             mag_by::Entry {
                 at: 0.0,
                 change: Change::Submit {
+                    service: false,
                     graph: g,
                     stamp: Default::default(),
                     items: vec![],
@@ -5843,6 +6395,7 @@ mod tests {
         let g = graph(Trust::Site, None, None);
         let hash = crate::store::hash_of(b"aaaaaaaa");
         let submit = Change::Submit {
+            service: false,
             graph: g.clone(),
             stamp: Default::default(),
             items: vec![InputItems {
@@ -5890,6 +6443,7 @@ mod tests {
         assert!(data_of(&ledger).is_empty());
         // Submitted again: a new run, and the old results no longer this job's.
         ledger.entries.push(entry(Change::Submit {
+            service: false,
             graph: g,
             stamp: Default::default(),
             items: vec![],
@@ -5927,6 +6481,7 @@ mod tests {
     fn a_blob_is_never_given_a_level_below_one_the_pool_kept_it_at() {
         let item = crate::store::hash_of(b"aaaaaaaa");
         let submit = |g: Graph, items: Vec<String>| Change::Submit {
+            service: false,
             graph: g,
             stamp: Default::default(),
             items: vec![InputItems {
@@ -6014,6 +6569,7 @@ mod tests {
     fn a_result_is_kept_at_its_edges_level_and_refused_below_it_as_a_later_weight() {
         let result = crate::store::hash_of(b"rrrrrrrr");
         let submit = |g: Graph| Change::Submit {
+            service: false,
             graph: g,
             stamp: Default::default(),
             items: vec![InputItems {
@@ -6058,6 +6614,7 @@ mod tests {
         let temp = Temp::new("followed");
         let item = crate::store::hash_of(b"aaaaaaaa");
         let old = ledger_of(vec![Change::Submit {
+            service: false,
             graph: graph(Trust::Owner, None, None),
             stamp: Default::default(),
             items: vec![InputItems {
@@ -6099,6 +6656,7 @@ mod tests {
         };
         let mut ledger = ledger_of(vec![
             Change::Submit {
+                service: false,
                 graph: g.clone(),
                 stamp: Default::default(),
                 items: vec![InputItems {
@@ -6131,6 +6689,7 @@ mod tests {
         // Submitted again: it begins again, no longer failed.
         ledger.entries.extend(
             ledger_of(vec![Change::Submit {
+                service: false,
                 graph: g,
                 stamp: Default::default(),
                 items: vec![],

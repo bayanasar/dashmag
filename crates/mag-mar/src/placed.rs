@@ -207,6 +207,7 @@ impl Placed {
                     graph: w.graph.clone(),
                     items: (!told_before(w)).then(|| w.items.clone()),
                     pending: runs(&w.pending),
+                    service: w.service,
                 })
                 .collect(),
         }
@@ -267,6 +268,7 @@ impl Placed {
                     graph: w.graph,
                     items,
                     pending,
+                    service: w.service,
                 })
             })
             .collect::<Result<Vec<Work>, String>>()?;
@@ -304,6 +306,74 @@ impl Placed {
         })
     }
 
+    /// Items asked of the service `job` ([`Control::Asked`]), of its submission `submission`,
+    /// numbered from `first`: added to its work's items, each input's to its own, and to its
+    /// pending items; and held where its other items of the same input are, for the same
+    /// readers. Refused, with why, if its work here is of another submission, or `first` is not
+    /// the count of the items it holds: a word was missed, and the next [`Control::Placed`] with
+    /// its items mends it.
+    pub(crate) fn asked(
+        &mut self,
+        job: &str,
+        submission: u64,
+        first: u64,
+        items: &[mag_by::InputItems],
+    ) -> Result<(), String> {
+        let Some(work) = self
+            .work
+            .iter_mut()
+            .find(|w| w.graph.job.name == job && w.submission == submission)
+        else {
+            return Err(format!(
+                "it holds no work of `{job}` under the submission {submission}"
+            ));
+        };
+        let held = work.items.first().map_or(0, |i| i.items.len() as u64);
+        if first != held {
+            return Err(format!(
+                "they are numbered from {first}, and it holds {held} items of `{job}`"
+            ));
+        }
+        let count = items.first().map_or(0, |i| i.items.len() as u64);
+        let mut added = Vec::new();
+        for asked in items {
+            // Held as the input's items before them are, for each of their readers.
+            let before: BTreeSet<&String> = work
+                .items
+                .iter()
+                .filter(|i| i.input == asked.input)
+                .flat_map(|i| &i.items)
+                .collect();
+            let ways: BTreeSet<(String, String, u64, Trust)> = self
+                .blobs
+                .iter()
+                .filter(|b| b.job == job && before.contains(&b.hash))
+                .map(|b| (b.holder.clone(), b.reader.clone(), b.bytes, b.keep))
+                .collect();
+            for hash in &asked.items {
+                for (holder, reader, bytes, keep) in &ways {
+                    added.push(Holding {
+                        job: job.into(),
+                        hash: hash.clone(),
+                        bytes: *bytes,
+                        keep: *keep,
+                        holder: holder.clone(),
+                        reader: reader.clone(),
+                    });
+                }
+            }
+            match work.items.iter_mut().find(|i| i.input == asked.input) {
+                Some(held) => held.items.extend(asked.items.iter().cloned()),
+                None => work.items.push(asked.clone()),
+            }
+        }
+        work.pending.extend(first..first + count);
+        self.blobs.extend(added);
+        self.blobs.sort();
+        self.blobs.dedup();
+        Ok(())
+    }
+
     /// Which submission of `job` its work here is for ([`Work::submission`]), if it has work here.
     pub(crate) fn submission(&self, job: &str) -> Option<u64> {
         self.work(job).map(|w| w.submission)
@@ -316,11 +386,10 @@ impl Placed {
     }
 
     /// The first of `job`'s pending items here, where a runner of it begins; `u64::MAX` if none
-    /// is pending, or it has no work here.
+    /// is pending, or it has no work here. A service with none pending begins at the first item
+    /// asked next, the count of those it holds ([`first`]).
     pub(crate) fn first_pending(&self, job: &str) -> u64 {
-        self.work(job)
-            .and_then(|w| w.pending.first().copied())
-            .unwrap_or(u64::MAX)
+        self.work(job).map_or(u64::MAX, first)
     }
 
     /// Whether `peer` may open a channel for `job` to this member: the job is placed here, the
@@ -1470,6 +1539,19 @@ pub(crate) fn serve(
     });
 }
 
+/// The item a runner of `work` begins at: its first pending item; with none pending, for a
+/// service the first item asked next, the count of those it holds, and `u64::MAX` for any other
+/// job. What came for it before its runner began waits in its mailbox, counted as if the runner
+/// were on that item: a service's runner, waiting for an ask, takes what its peers send for the
+/// item asked as it comes.
+pub(crate) fn first(work: &Work) -> u64 {
+    match work.pending.first() {
+        Some(&item) => item,
+        None if work.service => work.items.first().map_or(0, |i| i.items.len() as u64),
+        None => u64::MAX,
+    }
+}
+
 /// `items` as runs of items one after another, each `[first, end)`, in their order.
 pub(crate) fn runs(items: &[u64]) -> Vec<[u64; 2]> {
     let mut runs: Vec<[u64; 2]> = Vec::new();
@@ -1748,7 +1830,63 @@ mod tests {
                 items: vec!["a".into(), "b".into(), "c".into()],
             }],
             pending: vec![0, 1, 2],
+            service: false,
         }
+    }
+
+    #[test]
+    fn a_runner_begins_at_its_first_pending_item_and_a_service_with_none_at_the_next_asked() {
+        let mut tally = work();
+        tally.pending = vec![1, 2];
+        assert_eq!(first(&tally), 1);
+        // Nothing pending: a job that is not a service has nothing to begin at, and a service
+        // begins at the next item asked of it, the count of those it holds.
+        tally.pending.clear();
+        assert_eq!(first(&tally), u64::MAX);
+        tally.service = true;
+        assert_eq!(first(&tally), 3);
+        tally.items.clear();
+        assert_eq!(first(&tally), 0);
+        let placed = Placed {
+            work: vec![tally],
+            ..Placed::default()
+        };
+        assert_eq!(placed.first_pending("tally"), 0);
+        assert_eq!(placed.first_pending("other"), u64::MAX);
+    }
+
+    #[test]
+    fn items_asked_are_added_after_those_held_pending_and_held_for_the_same_readers() {
+        let mut tally = work();
+        tally.service = true;
+        tally.pending.clear();
+        let mut placed = Placed {
+            work: vec![tally],
+            blobs: vec![holding("a", "laptop"), holding("b", "laptop")],
+            ..Placed::default()
+        };
+        let asked = |hashes: &[&str]| {
+            vec![mag_by::InputItems {
+                input: "numbers".into(),
+                dtype: mag_by::Dtype::F32,
+                shape: vec![2],
+                items: hashes.iter().map(|h| h.to_string()).collect(),
+            }]
+        };
+        placed.asked("tally", 0, 3, &asked(&["d", "e"])).unwrap();
+        let w = placed.work("tally").unwrap();
+        assert_eq!(w.items[0].items, ["a", "b", "c", "d", "e"]);
+        assert_eq!(w.pending, [3, 4]);
+        // Held for the laptop, as the input's items before them are.
+        for hash in ["d", "e"] {
+            assert!(placed.blobs.contains(&holding(hash, "laptop")), "{hash}");
+        }
+        // Numbered from what it does not hold, or of another submission: refused, nothing added.
+        let before = placed.clone();
+        assert!(placed.asked("tally", 0, 6, &asked(&["f"])).is_err());
+        assert!(placed.asked("tally", 1, 5, &asked(&["f"])).is_err());
+        assert!(placed.asked("other", 0, 5, &asked(&["f"])).is_err());
+        assert_eq!(placed, before);
     }
 
     #[test]

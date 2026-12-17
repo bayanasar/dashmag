@@ -55,6 +55,36 @@ pub enum DoorRequest {
             serde(default, skip_serializing_if = "Vec::is_empty")
         )]
         weights: Vec<String>,
+        /// The job is a service ([`crate::Change::Submit`]): it runs until it is ended, and
+        /// items are asked of it while it runs ([`DoorRequest::Ask`]). Written only when true.
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_false")
+        )]
+        service: bool,
+    },
+    /// Items asked of the service `job`, as files on the coordinator's machine as a
+    /// submission's are, under `key`, which the asker chooses: an ask of a key the job holds is
+    /// answered with that ask's items' numbers and writes nothing, if it asks the same items, and
+    /// is refused if it asks others. So a request whose answer was lost is asked again as the
+    /// same request. `interactive`: a person waits on them, and the job's first part takes them
+    /// ahead of any other at its next step.
+    Ask {
+        job: String,
+        key: String,
+        inputs: Vec<Items>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_false")
+        )]
+        interactive: bool,
+    },
+    /// The results of one item of a service, or of any job, once each is in, written as
+    /// [`DoorRequest::Result`] writes a job's.
+    Answer {
+        job: String,
+        item: u64,
+        directory: String,
     },
     /// A job ends, by its name: it finishes, or is withdrawn.
     End { job: String },
@@ -137,6 +167,25 @@ pub enum DoorAnswer {
     },
     /// The results of a job that is done, each written to its file.
     Results { job: String, files: Vec<ResultFile> },
+    /// The items asked are in the pool, and in its ledger: their numbers are `first` and the
+    /// `count - 1` after it. `again`: the key's ask was in already, the same items, and nothing
+    /// was written now.
+    Asked {
+        job: String,
+        first: u64,
+        count: u64,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_false")
+        )]
+        again: bool,
+    },
+    /// The results of one item, each written to its file.
+    Answered {
+        job: String,
+        item: u64,
+        files: Vec<ResultFile>,
+    },
     /// A device is taken back for the host's need: the device the pool chose, the record of the
     /// loop's run on its leave, which is in the pool's ledger, and whether it is given back.
     TakenBack {
@@ -169,7 +218,8 @@ impl DoorAnswer {
 }
 
 /// How far a job has run: how many of its results are in, of how many, one for each item and
-/// each part with a result. It is done when every one is; `failed`, why it ended before.
+/// each part with a result. It is done when every one is, but a service, which runs until it is
+/// ended, however many of the items asked of it are answered; `failed`, why it ended before.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",
@@ -189,12 +239,18 @@ pub struct Progress {
         )
     )]
     pub failed: Option<Failure>,
+    /// The job is a service. Written only when true (version 3).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "crate::is_false")
+    )]
+    pub service: bool,
 }
 
 impl Progress {
-    /// Whether every result is in.
+    /// Whether every result is in, of a job that is not a service.
     pub fn done(&self) -> bool {
-        self.results == self.of
+        self.results == self.of && !self.service
     }
 }
 
@@ -275,6 +331,19 @@ pub enum DoorRefusal {
     Failed { job: String, failure: Failure },
     /// A result's file could not be written. Why, in words; the files written before it stay.
     Unwritten { reason: String },
+    /// Items asked of a job that is not a service.
+    NotService { job: String },
+    /// Items asked under a key the job holds an ask of already, and not the same items.
+    KeyReused { job: String, key: String },
+    /// An item whose results are not all in: `results` of `of`, one for each part with a result.
+    NotAnswered {
+        job: String,
+        item: u64,
+        results: u64,
+        of: u64,
+    },
+    /// An item the job does not have: it has `items`.
+    NoItem { job: String, item: u64, items: u64 },
 }
 
 impl core::fmt::Display for DoorRefusal {
@@ -337,6 +406,29 @@ impl core::fmt::Display for DoorRefusal {
                 )
             }
             DoorRefusal::Unwritten { reason } => write!(f, "a result was not written: {reason}"),
+            DoorRefusal::NotService { job } => {
+                write!(
+                    f,
+                    "the job `{job}` is not a service: nothing is asked of it"
+                )
+            }
+            DoorRefusal::KeyReused { job, key } => write!(
+                f,
+                "the job `{job}` holds an ask of the key `{key}` already, of other items"
+            ),
+            DoorRefusal::NotAnswered {
+                job,
+                item,
+                results,
+                of,
+            } => write!(
+                f,
+                "item {item} of the job `{job}` is not answered yet: {results} of its {of} results \
+                 are in"
+            ),
+            DoorRefusal::NoItem { job, item, items } => {
+                write!(f, "the job `{job}` has no item {item}: it has {items}")
+            }
         }
     }
 }

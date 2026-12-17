@@ -68,6 +68,7 @@ fn written() -> Pool {
     next(
         &mut pool,
         Change::Submit {
+            service: false,
             graph: label,
             stamp: Stamp::default(),
             items: vec![],
@@ -84,6 +85,7 @@ fn written() -> Pool {
     next(
         &mut pool,
         Change::Submit {
+            service: false,
             graph: sweep,
             stamp: Stamp::default(),
             items: vec![],
@@ -117,6 +119,7 @@ fn written() -> Pool {
     next(
         &mut pool,
         Change::Submit {
+            service: false,
             graph: tally,
             stamp: Stamp::default(),
             items: vec![],
@@ -237,6 +240,7 @@ fn written() -> Pool {
     next(
         &mut pool,
         Change::Submit {
+            service: false,
             graph: scan,
             stamp: Stamp::default(),
             items: vec![InputItems {
@@ -311,6 +315,7 @@ fn written() -> Pool {
     next(
         &mut pool,
         Change::Submit {
+            service: false,
             graph: fan,
             stamp: Stamp::default(),
             items: vec![InputItems {
@@ -349,6 +354,7 @@ fn written() -> Pool {
     next(
         &mut pool,
         Change::Submit {
+            service: false,
             graph: deep,
             stamp: Stamp::default(),
             items: vec![],

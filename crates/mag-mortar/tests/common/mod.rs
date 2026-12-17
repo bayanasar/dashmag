@@ -129,6 +129,7 @@ pub fn pinned(mut p: Part, pin: Pin) -> Part {
 /// pool does not hold would move the time too, but the pool refuses it.
 pub fn tick(name: &str) -> Change {
     Change::Submit {
+        service: false,
         graph: job(
             name,
             1,
@@ -160,6 +161,7 @@ pub fn submit_items(graph: Graph, n: u64) -> Change {
         })
         .unwrap_or_default();
     Change::Submit {
+        service: false,
         graph,
         stamp: Stamp::default(),
         items,

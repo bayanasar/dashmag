@@ -88,6 +88,12 @@ pub use pool::{
     kept_off,
 };
 
+/// Whether a flag written only when true is left unwritten.
+#[cfg(feature = "graph")]
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 /// A step's `settled` where it is not written: a step is settled unless said otherwise
 /// ([`Control::Stepped`], [`Change::Step`]).
 #[cfg(feature = "graph")]

@@ -17,7 +17,8 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// The version of the words members send each other on a link. Its own, apart from each file's
 /// version and from the crate's.
 /// Version 2 closed, as the ledger's version 3 did, with M-1's acceptance on 2026-12-11. Version
-/// 3, open: a step's `settled` ([`Control::Stepped`]).
+/// 3, open: a step's `settled` ([`Control::Stepped`]); items asked of a service
+/// ([`Control::Asked`]).
 pub const WIRE_VERSION: u64 = 3;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may
@@ -188,6 +189,25 @@ pub enum Control {
         items_held: Vec<ItemsHeld>,
         work: Vec<WorkTold>,
     },
+    /// The coordinator's word: items were asked of the service `job`, of its submission
+    /// `submission` ([`crate::Change::Ask`]): each input's items by hash, numbered from `first`,
+    /// which is the count of the job's items before them. Said to each member the job's work is
+    /// said to, after the [`Control::Placed`] that holds the work, in the order the asks are in
+    /// the ledger: the member adds them to the work's items and to its pending ones, and the
+    /// blobs of `items_held` that stand for an input's items stand for them too. `interactive`:
+    /// the first part takes them ahead of any other item at its next step; written only when
+    /// true (version 3).
+    Asked {
+        job: String,
+        submission: u64,
+        first: u64,
+        items: Vec<InputItems>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_false")
+        )]
+        interactive: bool,
+    },
     /// The member's word: a part placed on its device `device` ran one step, on the item `item`
     /// (counted from 0), under the arrangement `arrangement` its runner runs under
     /// ([`Work::arrangement`]), in `seconds`, from its inputs being there to its outputs being
@@ -348,6 +368,14 @@ pub struct Work {
     pub items: Vec<InputItems>,
     /// The items still to run, in order, each counted from 0.
     pub pending: Vec<u64>,
+    /// The job is a service ([`crate::Change::Submit`]): items are asked of it while it runs
+    /// ([`Control::Asked`]), and its runners, through their pending items, wait for more until
+    /// they are stopped. Written only when true (version 3).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "crate::is_false")
+    )]
+    pub service: bool,
 }
 
 /// A job's [`Work`] as a [`Control::Placed`] says it. `items` is said only when the word before it
@@ -374,6 +402,11 @@ pub struct WorkTold {
     )]
     pub items: Option<Vec<InputItems>>,
     pub pending: Vec<[u64; 2]>,
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "crate::is_false")
+    )]
+    pub service: bool,
 }
 
 /// Every item of the input `input` of `job`'s work, held by `holder` for `reader`: a [`Holding`]

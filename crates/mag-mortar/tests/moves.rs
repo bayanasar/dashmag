@@ -49,6 +49,7 @@ impl Run {
             })
             .unwrap_or_default();
         self.apply(Change::Submit {
+            service: false,
             graph,
             stamp: Stamp::default(),
             items,

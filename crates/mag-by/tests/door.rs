@@ -51,6 +51,7 @@ fn a_request_submits_a_graph_with_its_stamp_ends_a_job_or_asks_the_status() {
         stamp: stamp.clone(),
         inputs: vec![],
         weights: vec![],
+        service: false,
     };
     round_trip(
         &submit,
@@ -68,6 +69,7 @@ fn a_request_submits_a_graph_with_its_stamp_ends_a_job_or_asks_the_status() {
             files: vec!["/srv/a.bin".into(), "/srv/b.bin".into()],
         }],
         weights: vec!["/srv/w.safetensors".into()],
+        service: false,
     };
     round_trip(
         &with_data,
@@ -94,6 +96,21 @@ fn a_request_submits_a_graph_with_its_stamp_ends_a_job_or_asks_the_status() {
         json!({ "end": { "job": "label-frames" } }),
     );
     round_trip(&DoorRequest::Status, json!("status"));
+    // A service: said only when it is one.
+    round_trip(
+        &DoorRequest::Submit {
+            graph: graph.clone(),
+            stamp: stamp.clone(),
+            inputs: vec![],
+            weights: vec![],
+            service: true,
+        },
+        json!({ "submit": {
+            "graph": serde_json::to_value(&graph).unwrap(),
+            "stamp": { "by": "ops", "priority_ceiling": 2 },
+            "service": true
+        } }),
+    );
     round_trip(
         &DoorRequest::Result {
             job: "tally".into(),
@@ -101,6 +118,50 @@ fn a_request_submits_a_graph_with_its_stamp_ends_a_job_or_asks_the_status() {
         },
         json!({ "result": { "job": "tally", "directory": "/out" } }),
     );
+    // Items asked of a service, under the asker's key; interactive said only when it is.
+    round_trip(
+        &DoorRequest::Ask {
+            job: "serve".into(),
+            key: "client-1/7".into(),
+            inputs: vec![Items {
+                input: "frames".into(),
+                files: vec!["/srv/c.bin".into()],
+            }],
+            interactive: false,
+        },
+        json!({ "ask": {
+            "job": "serve",
+            "key": "client-1/7",
+            "inputs": [{ "input": "frames", "files": ["/srv/c.bin"] }]
+        } }),
+    );
+    round_trip(
+        &DoorRequest::Ask {
+            job: "serve".into(),
+            key: "k".into(),
+            inputs: vec![],
+            interactive: true,
+        },
+        json!({ "ask": { "job": "serve", "key": "k", "inputs": [], "interactive": true } }),
+    );
+    round_trip(
+        &DoorRequest::Answer {
+            job: "serve".into(),
+            item: 7,
+            directory: "/out".into(),
+        },
+        json!({ "answer": { "job": "serve", "item": 7, "directory": "/out" } }),
+    );
+    for bad in [
+        json!({ "ask": { "job": "serve", "inputs": [] } }),
+        json!({ "ask": { "job": "serve", "key": "k" } }),
+        json!({ "answer": { "job": "serve", "directory": "/out" } }),
+    ] {
+        assert!(
+            serde_json::from_value::<DoorRequest>(bad.clone()).is_err(),
+            "{bad}"
+        );
+    }
     for bad in [
         json!({ "submit": { "graph": serde_json::to_value(&graph).unwrap() } }),
         json!({ "end": { "job": "label-frames", "by": "ops" } }),
@@ -276,21 +337,37 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
             results: 3,
             of: 3,
             failed: None,
+            service: false,
         },
         Progress {
             job: "label".into(),
             results: 1,
             of: 4,
             failed: None,
+            service: false,
         },
         Progress {
             job: "count".into(),
             results: 2,
             of: 4,
             failed: Some(failure.clone()),
+            service: false,
         },
     ];
     assert!(progress[0].done() && !progress[1].done() && !progress[2].done());
+    // A service is never done, every result asked of it in or not.
+    let serving = Progress {
+        job: "serve".into(),
+        results: 3,
+        of: 3,
+        failed: None,
+        service: true,
+    };
+    assert!(!serving.done());
+    assert_eq!(
+        serde_json::to_value(&serving).unwrap(),
+        json!({ "job": "serve", "results": 3, "of": 3, "service": true })
+    );
     round_trip(
         &DoorAnswer::Status {
             pool: pool.clone(),
@@ -328,8 +405,76 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
               "path": "/out/sum-0" }
         ] } }),
     );
+    // Items asked, their numbers; said again, the same numbers.
+    round_trip(
+        &DoorAnswer::Asked {
+            job: "serve".into(),
+            first: 12,
+            count: 2,
+            again: false,
+        },
+        json!({ "asked": { "job": "serve", "first": 12, "count": 2 } }),
+    );
+    round_trip(
+        &DoorAnswer::Asked {
+            job: "serve".into(),
+            first: 12,
+            count: 2,
+            again: true,
+        },
+        json!({ "asked": { "job": "serve", "first": 12, "count": 2, "again": true } }),
+    );
+    // One item's results, written to files.
+    round_trip(
+        &DoorAnswer::Answered {
+            job: "serve".into(),
+            item: 12,
+            files: vec![ResultFile {
+                part: "f".into(),
+                item: 12,
+                hash: "sha256:0c".into(),
+                dtype: Dtype::F32,
+                shape: vec![10],
+                path: "/out/f-12.safetensors".into(),
+            }],
+        },
+        json!({ "answered": { "job": "serve", "item": 12, "files": [
+            { "part": "f", "item": 12, "hash": "sha256:0c", "dtype": "f32", "shape": [10],
+              "path": "/out/f-12.safetensors" }
+        ] } }),
+    );
 
     for (refusal, expected) in [
+        (
+            DoorRefusal::NotService {
+                job: "tally".into(),
+            },
+            json!({ "not_service": { "job": "tally" } }),
+        ),
+        (
+            DoorRefusal::KeyReused {
+                job: "serve".into(),
+                key: "k".into(),
+            },
+            json!({ "key_reused": { "job": "serve", "key": "k" } }),
+        ),
+        (
+            DoorRefusal::NotAnswered {
+                job: "serve".into(),
+                item: 12,
+                results: 0,
+                of: 1,
+            },
+            json!({ "not_answered": { "job": "serve", "item": 12, "results": 0, "of": 1 } }),
+        ),
+        (
+            DoorRefusal::NoItem {
+                job: "serve".into(),
+                item: 14,
+                items: 14,
+            },
+            json!({ "no_item": { "job": "serve", "item": 14, "items": 14 } }),
+        ),
         (
             DoorRefusal::Unreadable {
                 error: "not JSON".into(),

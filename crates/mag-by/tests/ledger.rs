@@ -82,6 +82,7 @@ fn sample() -> Ledger {
             Entry {
                 at: 0.0,
                 change: Change::Submit {
+                    service: false,
                     graph,
                     stamp: Stamp {
                         by: Some("someone".into()),
@@ -250,6 +251,7 @@ fn a_ledger_written_as_lines_reads_back_and_writes_back_byte_for_byte() {
     assert_eq!(Ledger::from_lines(&header).unwrap().ledger, first);
     let mut unstamped = sample();
     unstamped.entries[0].change = Change::Submit {
+        service: false,
         graph: Graph::from_json(EXAMPLE).unwrap(),
         stamp: Stamp::default(),
         items: vec![],
@@ -599,6 +601,115 @@ fn a_squeeze_is_written_with_the_copies_it_takes_and_is_version_4s() {
 /// The coordinator's timer, version 4's one word: a tick and its record are written as `"tick"`
 /// and read back, and the schema takes them. Under a header of version 3 each is refused at its
 /// line; a ledger of version 3 with none reads as it did.
+/// A service, items asked of it and the record of the asking are version 4's, each written as
+/// such; a submission that is not a service says nothing of it, as before.
+#[test]
+fn a_service_and_its_asks_are_written_so_and_are_version_4s() {
+    let mut service = sample();
+    if let Change::Submit { service, .. } = &mut service.entries[0].change {
+        *service = true;
+    }
+    let items = vec![InputItems {
+        input: "frames".into(),
+        dtype: Dtype::F32,
+        shape: vec![2],
+        items: vec!["sha256:0c".into()],
+    }];
+    let ask = |interactive| Entry {
+        at: 13.0,
+        change: Change::Ask {
+            job: "label".into(),
+            key: "k".into(),
+            items: items.clone(),
+            interactive,
+        },
+        record: record(
+            Event::Asked {
+                job: "label".into(),
+                key: "k".into(),
+                first: 2,
+                count: 1,
+            },
+            vec![],
+            None,
+        ),
+    };
+    let mut asking = service.clone();
+    asking.entries.push(ask(false));
+    asking.entries.push(Entry {
+        at: 14.0,
+        ..ask(true)
+    });
+    let text = asking.to_lines();
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[1].contains(r#""service":true"#), "{}", lines[1]);
+    assert!(
+        sample()
+            .to_lines()
+            .lines()
+            .nth(1)
+            .is_some_and(|l| !l.contains("service"))
+    );
+    let last = lines[lines.len() - 2];
+    assert!(
+        last.contains(r#""change":{"ask":{"job":"label","key":"k","items":"#)
+            && !last.contains("interactive"),
+        "{last}"
+    );
+    assert!(lines[lines.len() - 1].contains(r#""interactive":true"#));
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, asking);
+    for line in &lines[1..] {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert!(validator().is_valid(&value), "{line}");
+    }
+    // Under version 3: the service at its line, an ask at its, its record without the ask.
+    let three = |ledger: &Ledger| {
+        Ledger::from_lines(
+            &ledger
+                .to_lines()
+                .replacen(r#""version":4"#, r#""version":3"#, 1),
+        )
+    };
+    let err = three(&service).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LedgerError::Later {
+                line: 2,
+                what: "a service (`service`)",
+                version: 4
+            }
+        ),
+        "{err:?}"
+    );
+    let mut asked = sample();
+    asked.entries.push(ask(false));
+    let line = 1 + asked.entries.len();
+    let err = three(&asked).unwrap_err();
+    assert!(
+        matches!(err, LedgerError::Later { line: l, what: "items asked of a service (`ask`)", version: 4 } if l == line),
+        "{err:?}"
+    );
+    // The record alone, under another change.
+    let mut recorded = sample();
+    recorded.entries.push(ask(false));
+    recorded.entries.last_mut().unwrap().change = Change::Leave {
+        device: device("b", 0),
+    };
+    let err = three(&recorded).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LedgerError::Later {
+                what: "a record of items asked of a service (`asked`)",
+                version: 4,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
 /// A step not settled says so, and is version 4's; a settled one says nothing, as every step
 /// before version 4, and reads back settled under any header.
 #[test]

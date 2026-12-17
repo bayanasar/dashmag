@@ -21,6 +21,7 @@ fn unmet(name: &str, parts: usize) -> Change {
         deadline_seconds: None,
     };
     Change::Submit {
+        service: false,
         graph: g,
         stamp: Stamp::default(),
         items: vec![],

@@ -27,6 +27,7 @@ impl Run {
         // A job that waits, so that `map` is submitted at the entry 1, and 0 is an earlier number.
         run.apply(tick("waits"));
         run.apply(Change::Submit {
+            service: false,
             graph: map(),
             stamp: Stamp::default(),
             items: vec![InputItems {

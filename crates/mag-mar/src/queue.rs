@@ -197,6 +197,11 @@ impl Queue {
         Some(items)
     }
 
+    /// Items asked of a service, each new: free from now, for the next pull or one held.
+    pub(crate) fn add(&mut self, items: impl IntoIterator<Item = u64>) {
+        self.free.extend(items);
+    }
+
     /// The part's first result of `item` came: it leaves the queue.
     pub(crate) fn result(&mut self, item: u64) {
         self.free.remove(&item);
@@ -230,6 +235,23 @@ mod tests {
             member: member.into(),
             index: 0,
         }
+    }
+
+    #[test]
+    fn items_added_to_a_queue_answer_a_pull_held_for_want_of_them() {
+        let (a, b) = (device("a"), device("b"));
+        let mut queue = Queue::new(vec![a.clone(), b.clone()], []);
+        // Nothing to give: held, both.
+        assert_eq!(pull(&mut queue, &a, &[], None), None);
+        assert_eq!(pull(&mut queue, &b, &[], None), None);
+        queue.add([0, 1]);
+        let answers = queue.answer_held(|_| None);
+        let given: Vec<(String, Vec<u64>)> = answers
+            .into_iter()
+            .map(|(d, _, items)| (d.member, items))
+            .collect();
+        assert_eq!(given, [("a".into(), vec![0]), ("b".into(), vec![1])]);
+        assert_eq!(queue.counts(), (0, 2));
     }
 
     #[test]

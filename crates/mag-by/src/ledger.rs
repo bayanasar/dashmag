@@ -331,6 +331,15 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     if matches!(entry.change, crate::Change::Step { settled: false, .. }) {
         return Some("a step not settled (`settled`)");
     }
+    if matches!(entry.change, crate::Change::Submit { service: true, .. }) {
+        return Some("a service (`service`)");
+    }
+    if matches!(entry.change, crate::Change::Ask { .. }) {
+        return Some("items asked of a service (`ask`)");
+    }
+    if matches!(entry.record.event, crate::Event::Asked { .. }) {
+        return Some("a record of items asked of a service (`asked`)");
+    }
     if matches!(entry.change, crate::Change::Tick) {
         return Some("a run of the loop on the coordinator's timer (`tick`)");
     }

@@ -686,6 +686,7 @@ mod tests {
                 graph,
                 items: vec![],
                 pending: vec![0, 1, 2],
+                service: false,
             }],
         }
     }

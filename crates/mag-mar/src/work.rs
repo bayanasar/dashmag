@@ -46,6 +46,7 @@
 //!
 //! Not built yet: a part's state between items, and moving a part with its state.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
@@ -743,7 +744,7 @@ impl Runners {
             let stop = Arc::new(AtomicBool::new(false));
             // It begins at its first pending item: what came for its arrangement before it began
             // waits for it in the mailbox, counted as if it were on that item.
-            let first = work.pending.first().copied().unwrap_or(u64::MAX);
+            let first = crate::placed::first(&work);
             let mailbox = mailbox_for(
                 &self.context.mailboxes,
                 (&job, work.submission, work.arrangement),
@@ -937,7 +938,30 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
     // ends, it first gives them a while to be taken ([`Outboxes`]).
     let mut outboxes = Outboxes::default();
     let mut settling = Settling::default();
-    for &item in &work.pending {
+    // A service's runner, through its pending items, waits for those asked after it began: each
+    // item from the count its work held on, as what is placed here holds them ([`item_of`]).
+    let mut pending: VecDeque<u64> = work.pending.iter().copied().collect();
+    let mut held = work.items.first().map_or(0, |i| i.items.len() as u64);
+    loop {
+        let item = match pending.pop_front() {
+            Some(item) => item,
+            None if work.service => {
+                let Some(now) = wait_for(stop, || {
+                    let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+                    let w = placed
+                        .work(job)
+                        .filter(|w| w.submission == work.submission)?;
+                    let now = w.items.first().map_or(0, |i| i.items.len() as u64);
+                    (now > held).then_some(now)
+                }) else {
+                    return;
+                };
+                pending.extend(held..now);
+                held = now;
+                continue;
+            }
+            None => break,
+        };
         // Stopped, it reaches no further: the item reached is the next runner's.
         if stop.load(Ordering::Relaxed) {
             return;
@@ -959,8 +983,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 if edge.to.as_deref() != Some(part.name.as_str()) {
                     continue;
                 }
-                let value = if let Some(items) = work.items.iter().find(|i| i.input == edge.from) {
-                    match read_item(context, stop, items, item, edge.dtype) {
+                let value = if graph.inputs.iter().any(|i| i.name == edge.from) {
+                    match read_item(context, stop, (work, &edge.from), item, edge.dtype) {
                         Some(Ok(value)) => value,
                         Some(Err(why)) => {
                             return failed(
@@ -1380,10 +1404,10 @@ fn read_inputs(
         .iter()
         .filter(|e| e.to.as_deref() == Some(part.name.as_str()))
     {
-        let Some(items) = work.items.iter().find(|i| i.input == edge.from) else {
+        if !work.graph.inputs.iter().any(|i| i.name == edge.from) {
             continue;
-        };
-        match read_item(context, stop, items, item, edge.dtype)? {
+        }
+        match read_item(context, stop, (work, &edge.from), item, edge.dtype)? {
             Ok(value) => inputs.push(value),
             Err(why) => {
                 return Some(Err(format!(
@@ -1720,24 +1744,65 @@ impl Drop for Outboxes {
     }
 }
 
-/// Item `item` of an input, read from the store once it is fetched, as a tensor of `dtype` and
-/// of the shape the input's items were handed in with; `None` if stopped first.
+/// Item `item` of the input `input` of `work`'s job, read from the store once it is fetched, as a
+/// tensor of `dtype` and of the shape the input's items were handed in with ([`item_of`]); `None`
+/// if stopped first.
 fn read_item(
     context: &Context,
     stop: &AtomicBool,
-    items: &mag_by::InputItems,
+    (work, input): (&Work, &str),
     item: u64,
     dtype: Dtype,
 ) -> Option<Result<HostTensor, String>> {
-    let Some(hash) = usize::try_from(item).ok().and_then(|i| items.items.get(i)) else {
-        return Some(Err(format!("it has no item {item}")));
+    let (hash, items) = match item_of(context, stop, work, input, item)? {
+        Ok(found) => found,
+        Err(why) => return Some(Err(why)),
     };
-    let path = wait_for(stop, || context.store.path(hash))?;
+    let path = wait_for(stop, || context.store.path(&hash))?;
     Some(
         std::fs::read(&path)
             .map_err(|e| format!("{}: {e}", path.display()))
-            .and_then(|bytes| item_tensor(items, item, dtype, bytes)),
+            .and_then(|bytes| item_tensor(&items, item, dtype, bytes)),
     )
+}
+
+/// The hash of item `item` of the input `input` of `work`'s job, and that input's items as held:
+/// as `work` gives them, or, for an item asked of a service after its runner began, as what is
+/// placed here gives them once the ask is told ([`Control::Asked`]), its items left out. Why not,
+/// if the job has no such item; `None` if stopped first.
+fn item_of<'a>(
+    context: &Context,
+    stop: &AtomicBool,
+    work: &'a Work,
+    input: &str,
+    item: u64,
+) -> Option<Result<(String, Cow<'a, mag_by::InputItems>), String>> {
+    let held = work.items.iter().find(|i| i.input == input);
+    let index = usize::try_from(item).ok();
+    if let Some((items, hash)) = held.and_then(|i| Some((i, i.items.get(index?)?))) {
+        return Some(Ok((hash.clone(), Cow::Borrowed(items))));
+    }
+    if !work.service {
+        return Some(Err(format!("it has no item {item}")));
+    }
+    let job = work.graph.job.name.as_str();
+    wait_for(stop, || {
+        let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+        let w = placed
+            .work(job)
+            .filter(|w| w.submission == work.submission)?;
+        let items = w.items.iter().find(|i| i.input == input)?;
+        let hash = items.items.get(index?)?;
+        Some(Ok((
+            hash.clone(),
+            Cow::Owned(mag_by::InputItems {
+                input: items.input.clone(),
+                dtype: items.dtype,
+                shape: items.shape.clone(),
+                items: Vec::new(),
+            }),
+        )))
+    })
 }
 
 /// Item `item` of `items`, its bytes `bytes`, as a tensor of `dtype` and of the items' shape;
@@ -2002,6 +2067,7 @@ mod tests {
                 graph: graph(&[("numbers", Some("a"))]),
                 items: vec![],
                 pending: vec![0],
+                service: false,
             }],
             ..Placed::default()
         })

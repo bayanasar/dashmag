@@ -19,6 +19,7 @@ fn one_part(name: &str, gib: u64) -> Graph {
 
 fn submit(graph: Graph) -> Change {
     Change::Submit {
+        service: false,
         graph,
         stamp: Stamp::default(),
         items: vec![],
@@ -137,6 +138,7 @@ fn a_job_this_version_refuses_is_left_out_and_returned_with_why() {
     old.entries.push(mag_by::Entry {
         at: 2000.0,
         change: Change::Submit {
+            service: false,
             graph: one_part("zero", 1),
             stamp: Stamp {
                 priority_ceiling: Some(0),

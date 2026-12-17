@@ -439,7 +439,9 @@ pub const REFUSED: u8 = 4;
 pub const NO_ANSWER: u8 = 5;
 
 const USAGE: &str = "usage: mag-mar door submit GRAPH.json [--stamp STAMP.json] \
-                     [--item INPUT FILE]... [--weight FILE]...\n       \
+                     [--service] [--item INPUT FILE]... [--weight FILE]...\n       \
+                     mag-mar door ask JOB --key KEY [--interactive] [--item INPUT FILE]...\n       \
+                     mag-mar door answer JOB ITEM DIRECTORY\n       \
                      mag-mar door end JOB\n       mag-mar door status\n       \
                      mag-mar door result JOB DIRECTORY\n       \
                      mag-mar door take-back KIND SECONDS";
@@ -450,6 +452,12 @@ const USAGE: &str = "usage: mag-mar door submit GRAPH.json [--stamp STAMP.json] 
 ///
 /// `result JOB DIRECTORY` writes the results of a job that is done as files in DIRECTORY, which
 /// the coordinator makes if it is not there, each `<part>-<item>`.
+///
+/// `submit --service` submits a service: it runs until it is ended, and items are asked of it.
+/// `ask JOB --key KEY` asks it the items given with `--item`, as a submission gives them, under
+/// KEY, which the asker chooses: asked again, the same items under the same key are answered with
+/// the numbers they were given, and nothing is asked twice. `answer JOB ITEM DIRECTORY` writes the
+/// results of one item, of a service or of any job, once all of them are in.
 ///
 /// `take-back KIND SECONDS` takes a device back by need: KIND is a kind of device in JSON, as
 /// `mag_by::DeviceKind` writes it and as status prints the kind the pool wants, `{}` for any
@@ -560,6 +568,25 @@ pub fn command(args: &[String]) -> u8 {
                  deadline, and it is yours now"
             ),
         ),
+        DoorAnswer::Asked {
+            job,
+            first,
+            count,
+            again,
+        } => (
+            ANSWERED,
+            format!(
+                "{count} items asked of `{job}`, numbered from {first}{}",
+                if *again { ", asked before" } else { "" }
+            ),
+        ),
+        DoorAnswer::Answered { job, item, files } => (
+            ANSWERED,
+            format!(
+                "the {} results of item {item} of `{job}` written",
+                files.len()
+            ),
+        ),
         DoorAnswer::Refused { refusal } => (REFUSED, format!("refused: {refusal}")),
     };
     eprintln!("mag-mar door: {said}");
@@ -592,11 +619,7 @@ fn request(args: &[String]) -> Result<DoorRequest, String> {
         [end, job] if end == "end" => Ok(DoorRequest::End { job: job.clone() }),
         [result, job, directory] if result == "result" => Ok(DoorRequest::Result {
             job: job.clone(),
-            directory: std::path::absolute(directory)
-                .map_err(|e| format!("{directory}: {e}"))?
-                .into_os_string()
-                .into_string()
-                .map_err(|d| format!("{}: not a path in UTF-8", d.display()))?,
+            directory: absolute_directory(directory)?,
         }),
         [take, kind, seconds] if take == "take-back" => {
             let kind: DeviceKind = serde_json::from_str(kind)
@@ -611,13 +634,54 @@ fn request(args: &[String]) -> Result<DoorRequest, String> {
                 deadline_seconds,
             }))
         }
+        [answer, job, item, directory] if answer == "answer" => Ok(DoorRequest::Answer {
+            job: job.clone(),
+            item: item
+                .parse()
+                .map_err(|_| format!("{item}: not an item's number"))?,
+            directory: absolute_directory(directory)?,
+        }),
+        [ask, job, rest @ ..] if ask == "ask" => {
+            let mut key = None;
+            let mut interactive = false;
+            let mut inputs: Vec<Items> = Vec::new();
+            let mut rest = rest;
+            while !rest.is_empty() {
+                rest = match rest {
+                    [flag, k, more @ ..] if flag == "--key" && key.is_none() => {
+                        key = Some(k.clone());
+                        more
+                    }
+                    [flag, more @ ..] if flag == "--interactive" && !interactive => {
+                        interactive = true;
+                        more
+                    }
+                    [flag, input, path, more @ ..] if flag == "--item" => {
+                        add_item(&mut inputs, input, absolute(path)?);
+                        more
+                    }
+                    _ => return Err(USAGE.into()),
+                };
+            }
+            Ok(DoorRequest::Ask {
+                job: job.clone(),
+                key: key.ok_or_else(|| format!("an ask names its key: {USAGE}"))?,
+                inputs,
+                interactive,
+            })
+        }
         [submit, graph, rest @ ..] if submit == "submit" => {
             let mut stamp = None;
+            let mut service = false;
             let mut inputs: Vec<Items> = Vec::new();
             let mut weights = Vec::new();
             let mut rest = rest;
             while !rest.is_empty() {
                 rest = match rest {
+                    [flag, more @ ..] if flag == "--service" && !service => {
+                        service = true;
+                        more
+                    }
                     [flag, path, more @ ..] if flag == "--stamp" && stamp.is_none() => {
                         stamp = Some(
                             serde_json::from_str(&read(path)?)
@@ -626,14 +690,7 @@ fn request(args: &[String]) -> Result<DoorRequest, String> {
                         more
                     }
                     [flag, input, path, more @ ..] if flag == "--item" => {
-                        let file = absolute(path)?;
-                        match inputs.iter_mut().find(|i| &i.input == input) {
-                            Some(items) => items.files.push(file),
-                            None => inputs.push(Items {
-                                input: input.clone(),
-                                files: vec![file],
-                            }),
-                        }
+                        add_item(&mut inputs, input, absolute(path)?);
                         more
                     }
                     [flag, path, more @ ..] if flag == "--weight" => {
@@ -649,10 +706,31 @@ fn request(args: &[String]) -> Result<DoorRequest, String> {
                 stamp: stamp.unwrap_or_default(),
                 inputs,
                 weights,
+                service,
             })
         }
         _ => Err(USAGE.into()),
     }
+}
+
+/// Adds `file` to the items of `input` in `inputs`, in the order given.
+fn add_item(inputs: &mut Vec<Items>, input: &str, file: String) {
+    match inputs.iter_mut().find(|i| i.input == input) {
+        Some(items) => items.files.push(file),
+        None => inputs.push(Items {
+            input: input.into(),
+            files: vec![file],
+        }),
+    }
+}
+
+/// `directory` as the coordinator is to write in it: absolute, whether it is there or not.
+fn absolute_directory(directory: &str) -> Result<String, String> {
+    std::path::absolute(directory)
+        .map_err(|e| format!("{directory}: {e}"))?
+        .into_os_string()
+        .into_string()
+        .map_err(|d| format!("{}: not a path in UTF-8", d.display()))
 }
 
 /// `path` as the coordinator is to read it: absolute, since the coordinator does not run in this
@@ -793,6 +871,7 @@ mod tests {
                 stamp,
                 inputs,
                 weights,
+                service: false,
             }) => {
                 assert_eq!(graph.job.name, "label-frames");
                 assert_eq!(stamp, Stamp::default());

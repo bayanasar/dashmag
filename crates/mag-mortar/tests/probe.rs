@@ -34,6 +34,7 @@ impl Run {
             t: 0.0,
         };
         run.apply(Change::Submit {
+            service: false,
             graph: map((fetch * FETCH_BYTES_PER_SECOND) as u64),
             stamp: Stamp::default(),
             items: vec![mag_by::InputItems {
@@ -337,6 +338,7 @@ fn another_job_s_submission_between_the_seconds_and_the_deadline_ends_no_trial()
     let mut run = tried();
     run.t += 6.0;
     let r = run.apply(Change::Submit {
+        service: false,
         graph: job(
             "other",
             1,
@@ -579,6 +581,7 @@ fn pair_run() -> Run {
         t: 0.0,
     };
     run.apply(Change::Submit {
+        service: false,
         graph,
         stamp: Stamp::default(),
         items: vec![mag_by::InputItems {

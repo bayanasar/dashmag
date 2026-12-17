@@ -416,6 +416,13 @@ pub enum ChangeError {
     Duplicate { job: String },
     /// The pool holds no job of this name, so it has nothing to end.
     NoJob { job: String },
+    /// Items asked of a job that is not a service ([`Change::Ask`]).
+    NotService { job: String },
+    /// Items asked under a key the job holds an ask of already: the door answers such an ask
+    /// with the one held, and writes nothing.
+    KeyHeld { job: String, key: String },
+    /// Items asked that are not one item or more of each of the job's inputs, as many of each.
+    Asked { reason: String },
     /// The time is not finite.
     Time,
 }
@@ -435,6 +442,16 @@ impl fmt::Display for ChangeError {
                 write!(f, "the pool already holds a job named `{job}`")
             }
             ChangeError::NoJob { job } => write!(f, "the pool holds no job named `{job}`"),
+            ChangeError::NotService { job } => {
+                write!(
+                    f,
+                    "the job `{job}` is not a service: nothing is asked of it"
+                )
+            }
+            ChangeError::KeyHeld { job, key } => {
+                write!(f, "the job `{job}` holds an ask of the key `{key}` already")
+            }
+            ChangeError::Asked { reason } => write!(f, "the items asked are refused: {reason}"),
             ChangeError::Time => write!(f, "the time is not finite"),
         }
     }
@@ -527,6 +544,61 @@ impl fmt::Display for HoldsJobs {
 
 impl std::error::Error for HoldsJobs {}
 
+/// The record of a change the loop does not run on: its event alone.
+fn quiet(event: Event) -> Record {
+    Record {
+        event,
+        candidates: vec![],
+        chosen: None,
+        greedy: false,
+        lowered: vec![],
+        trials: vec![],
+        kept_off: Default::default(),
+    }
+}
+
+/// An ask a service holds ([`Change::Ask`]).
+#[derive(Clone, Debug)]
+struct Ask {
+    first: u64,
+    items: Vec<InputItems>,
+    interactive: bool,
+}
+
+/// How many items `items` asks of a job of `graph`: one or more of each of its inputs, by name,
+/// each input once and as many items of each.
+fn asked_count(graph: &Graph, items: &[InputItems]) -> Result<u64, String> {
+    for i in &graph.inputs {
+        if !items.iter().any(|a| a.input == i.name) {
+            return Err(format!("no items of the input `{}`", i.name));
+        }
+    }
+    let mut count = None;
+    for (k, a) in items.iter().enumerate() {
+        if !graph.inputs.iter().any(|i| i.name == a.input) {
+            return Err(format!("the job has no input `{}`", a.input));
+        }
+        if items[..k].iter().any(|b| b.input == a.input) {
+            return Err(format!("the input `{}` is named twice", a.input));
+        }
+        match count {
+            None => count = Some(a.items.len()),
+            Some(n) if n != a.items.len() => {
+                return Err(format!(
+                    "the input `{}` has {} items, another {n}",
+                    a.input,
+                    a.items.len()
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    match count {
+        Some(n) if n > 0 => Ok(n as u64),
+        _ => Err("no item".into()),
+    }
+}
+
 /// A job the pool holds: its graph and stamp, the level each part is kept at, where its parts
 /// are, and how long it has waited.
 #[derive(Clone, Debug)]
@@ -540,9 +612,13 @@ struct Live {
     arranged: u64,
     waited: f64,
     best_alone: f64,
-    /// How many items its submission handed in: `None` for a job submitted with none, whose end
-    /// the pool does not know.
+    /// How many items it has: those its submission handed in, and for a service those asked of
+    /// it since; `None` for a job submitted with none that is not a service.
     items: Option<u64>,
+    /// Whether it is a service: it has no end of its own, items are asked of it while it runs.
+    service: bool,
+    /// A service's asks, by key: the first item's number, the items, and whether interactive.
+    asks: BTreeMap<String, Ask>,
     /// The results counted, by part and item.
     results: BTreeSet<(String, u64)>,
     /// The items every part with an edge out of the job has a result for.
@@ -721,9 +797,12 @@ struct OnTrial {
 }
 
 impl Live {
-    /// Its items without a result, if the pool knows how many it has.
+    /// Its items without a result, if it has an end the pool knows: a service has none.
     fn items_left(&self) -> Option<u64> {
-        self.items.map(|n| n.saturating_sub(self.done))
+        match self.service {
+            true => None,
+            false => self.items.map(|n| n.saturating_sub(self.done)),
+        }
     }
 
     /// The parts with an edge out of the job: an item is done once each has its result.
@@ -941,7 +1020,8 @@ impl Pool {
     /// A job submitted again starts waiting from 0, and is placed afresh: the ledger's words
     /// carry no job held where it was, nor its time waited, so a pool beginning from them could
     /// not be replayed from its own ledger. A job this version refuses, as a graph its check now
-    /// refuses, is left out and returned, with why.
+    /// refuses, is left out and returned, with why. A service's asks are taken again after every
+    /// job is, in the order they were, so its items keep their numbers.
     pub fn follow(old: &Ledger, follows: &str, at: f64) -> (Pool, Vec<(String, ChangeError)>) {
         let mut members: Vec<Member> = Vec::new();
         let mut report = |m: &Member| match members.iter_mut().find(|x| x.name == m.name) {
@@ -965,7 +1045,9 @@ impl Pool {
             .iter()
             .map(|o| (o.device.clone(), o.clone()))
             .collect();
-        let mut jobs: Vec<(Graph, Stamp, Vec<InputItems>)> = Vec::new();
+        let mut jobs: Vec<(Graph, Stamp, Vec<InputItems>, bool)> = Vec::new();
+        // A service's asks, carried with it.
+        let mut asks: Vec<Change> = Vec::new();
         let mut ended: Vec<Change> = Vec::new();
         for e in &old.entries {
             match &e.change {
@@ -983,9 +1065,12 @@ impl Pool {
                     graph,
                     stamp,
                     items,
-                } => jobs.push((graph.clone(), stamp.clone(), items.clone())),
+                    service,
+                } => jobs.push((graph.clone(), stamp.clone(), items.clone(), *service)),
+                Change::Ask { .. } => asks.push(e.change.clone()),
                 Change::End { job } | Change::Done { job } | Change::Failed { job, .. } => {
-                    jobs.retain(|(g, _, _)| &g.job.name != job)
+                    jobs.retain(|(g, _, _, _)| &g.job.name != job);
+                    asks.retain(|a| !matches!(a, Change::Ask { job: j, .. } if j == job));
                 }
                 // What ran of a job is this coordinator's to know, not the pool's.
                 Change::Step { .. }
@@ -1005,17 +1090,28 @@ impl Pool {
                 .expect("an end of a lease is always taken");
         }
         let mut refused = Vec::new();
-        for (graph, stamp, items) in jobs {
+        for (graph, stamp, items, service) in jobs {
             let job = graph.job.name.clone();
             if let Err(e) = pool.apply(
                 Change::Submit {
                     graph,
                     stamp,
                     items,
+                    service,
                 },
                 at,
             ) {
                 refused.push((job, e));
+            }
+        }
+        // A service's asks after it, in order, each an entry of the new ledger: its items are
+        // numbered as before. Those of a service left out are left out with it.
+        for ask in asks {
+            if let Change::Ask { job, .. } = &ask
+                && pool.jobs.iter().any(|j| &j.graph.job.name == job)
+            {
+                pool.apply(ask, at)
+                    .expect("an ask carried of a service held is taken as it was");
             }
         }
         (pool, refused)
@@ -1358,10 +1454,17 @@ impl Pool {
                 graph,
                 stamp,
                 items,
+                service,
             } => {
                 let count = items.first().map(|i| i.items.len() as u64);
-                self.arrive(graph.clone(), stamp.clone(), count, at)?
+                self.arrive(graph.clone(), stamp.clone(), (count, *service), at)?
             }
+            Change::Ask {
+                job,
+                key,
+                items,
+                interactive,
+            } => self.ask(job, key, items, *interactive, at)?,
             Change::End { job } => self.finish(job, at),
             Change::Join { member, offer } => self.add_device(member.clone(), offer.clone(), at),
             Change::Leave { device } => self.remove_device(device, at),
@@ -1606,6 +1709,7 @@ impl Pool {
     pub fn submit(&mut self, graph: Graph, stamp: Stamp, at: f64) -> Result<&Record, ChangeError> {
         self.apply(
             Change::Submit {
+                service: false,
                 graph,
                 stamp,
                 items: vec![],
@@ -1648,7 +1752,7 @@ impl Pool {
         &mut self,
         graph: Graph,
         stamp: Stamp,
-        items: Option<u64>,
+        (items, service): (Option<u64>, bool),
         at: f64,
     ) -> Result<Record, ChangeError> {
         let keeps = graph.keeps().map_err(ChangeError::Graph)?;
@@ -1674,7 +1778,13 @@ impl Pool {
             waited: 0.0,
             arranged: 0,
             best_alone: 0.0,
-            items,
+            items: if service {
+                Some(items.unwrap_or(0))
+            } else {
+                items
+            },
+            service,
+            asks: BTreeMap::new(),
             results: BTreeSet::new(),
             done: 0,
             steps: BTreeMap::new(),
@@ -1688,6 +1798,67 @@ impl Pool {
         self.advance(at);
         self.jobs.push(live);
         Ok(self.run(Event::Arrival { job: name }, Vec::new(), None))
+    }
+
+    /// Items asked of the service `job` under `key`: numbered on from its items, kept by key.
+    fn ask(
+        &mut self,
+        job: &str,
+        key: &str,
+        items: &[InputItems],
+        interactive: bool,
+        at: f64,
+    ) -> Result<Record, ChangeError> {
+        let Some(j) = self.jobs.iter().find(|j| j.graph.job.name == job) else {
+            return Err(ChangeError::NoJob { job: job.into() });
+        };
+        if !j.service {
+            return Err(ChangeError::NotService { job: job.into() });
+        }
+        if j.asks.contains_key(key) {
+            return Err(ChangeError::KeyHeld {
+                job: job.into(),
+                key: key.into(),
+            });
+        }
+        let count = asked_count(&j.graph, items).map_err(|reason| ChangeError::Asked { reason })?;
+        self.advance(at);
+        let j = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.graph.job.name == job)
+            .expect("found above");
+        let first = j.items.unwrap_or(0);
+        j.items = Some(first + count);
+        j.asks.insert(
+            key.into(),
+            Ask {
+                first,
+                items: items.to_vec(),
+                interactive,
+            },
+        );
+        Ok(quiet(Event::Asked {
+            job: job.into(),
+            key: key.into(),
+            first,
+            count,
+        }))
+    }
+
+    /// The ask of `key` that the service `job` holds: the first item's number, the items, and
+    /// whether they are interactive. What the door answers an ask asked again with.
+    pub fn asked(&self, job: &str, key: &str) -> Option<(u64, &[InputItems], bool)> {
+        let j = self.jobs.iter().find(|j| j.graph.job.name == job)?;
+        let a = j.asks.get(key)?;
+        Some((a.first, &a.items, a.interactive))
+    }
+
+    /// Whether the pool holds `job` as a service.
+    pub fn is_service(&self, job: &str) -> bool {
+        self.jobs
+            .iter()
+            .any(|j| j.graph.job.name == job && j.service)
     }
 
     fn finish(&mut self, job: &str, at: f64) -> Record {
@@ -3249,7 +3420,8 @@ impl Pool {
     /// holds now, or, with another job placed beside it, any device.
     fn leave_outs_at_most(&self, i: usize, touched: &[usize]) -> usize {
         let job = &self.jobs[i];
-        if !(0..job.graph.parts.len()).any(|p| copied(&job.graph, p)) || job.items.is_none() {
+        if !(0..job.graph.parts.len()).any(|p| copied(&job.graph, p)) || job.items_left().is_none()
+        {
             return 1;
         }
         let held = |d: &DeviceId| {
@@ -3275,7 +3447,8 @@ impl Pool {
     /// want, whether or not its own groups are there too. None for a job with no replicable part.
     fn contended(&self, built: &Built, i: usize, later: &[DeviceId]) -> Vec<DeviceId> {
         let job = &built.jobs[i];
-        if !(0..job.graph.parts.len()).any(|p| copied(&job.graph, p)) || job.items.is_none() {
+        if !(0..job.graph.parts.len()).any(|p| copied(&job.graph, p)) || job.items_left().is_none()
+        {
             return Vec::new();
         }
         self.offers

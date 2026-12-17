@@ -1040,6 +1040,32 @@ pub fn run(
                     None => say(&name, "is given items, and runs no part"),
                 }
             }
+            Event::Heard(Control::Asked {
+                job,
+                submission,
+                first,
+                items,
+                ..
+            }) => {
+                // Its runners read the work's items from what is placed here, and wait for these.
+                let asked = placed
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .asked(&job, submission, first, &items);
+                match asked {
+                    Ok(()) => {
+                        if let Some(fetcher) = &fetcher {
+                            crate::fetch::fetch(fetcher);
+                        }
+                    }
+                    Err(why) => say(
+                        &name,
+                        format_args!(
+                            "is told of items asked of `{job}`, and does not hold them: {why}"
+                        ),
+                    ),
+                }
+            }
             Event::Heard(Control::GiveBack {
                 device,
                 deadline_seconds,

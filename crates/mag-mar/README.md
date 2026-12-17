@@ -540,7 +540,10 @@ machine, with the coordinator's start file, asks the pool there:
 
     MAG_START=workstation.json mag-mar door status
     MAG_START=workstation.json mag-mar door submit GRAPH.json [--stamp STAMP.json] \
-        [--item INPUT FILE]... [--weight FILE]...
+        [--service] [--item INPUT FILE]... [--weight FILE]...
+    MAG_START=workstation.json mag-mar door ask JOB --key KEY [--interactive] \
+        [--item INPUT FILE]...
+    MAG_START=workstation.json mag-mar door answer JOB ITEM DIRECTORY
     MAG_START=workstation.json mag-mar door end JOB
     MAG_START=workstation.json mag-mar door result JOB DIRECTORY
     MAG_START=workstation.json mag-mar door take-back KIND SECONDS
@@ -579,9 +582,33 @@ machine, with the coordinator's start file, asks the pool there:
     submission that hands in nothing is placed as before, and runs nothing: its parts hold their
     devices with no item to read, until it is ended. It is kept so that placement can be tried
     without data; `status` names each such job. Handed no items, it has no end the pool knows, as
-    a service has none, so it is the one job at the door that a squeeze or a stop acts on: the
-    Slurm recipe's second scenario (`examples/slurm/contend.sh`) has one stopped for a job of
-    twice its priority. A service that runs, and what stopping one loses, are not built.
+    a service has none, so it is, with a service, a job at the door that a squeeze or a stop
+    acts on: the Slurm recipe's second scenario (`examples/slurm/contend.sh`) has one stopped
+    for a job of twice its priority.
+  - **`submit --service`** submits a service: a job with no end, kept with its graph whatever it
+    hands in, which runs until it is ended and takes items while it runs (`Change::Submit`'s
+    `service`, ledger version 4). It may hand in items, or none. It is never done: its results
+    all in, it waits for more, and `status` says so (`progress`'s `service`).
+  - **`ask`** asks a service the items given with `--item`, as `submit` gives them, under KEY,
+    which the asker chooses: read into the store, checked against the graph and against the
+    items it holds (one dtype and shape an input), written and synced (`Change::Ask`, ledger
+    version 4), then answered with the number of the first item and how many (`asked`). An
+    item's number is the count of the job's items before it. Asked again under the same key, the
+    same items are answered with the same numbers and nothing is written, so a request whose
+    answer was lost is asked again as it was; other items under a key held are refused
+    (`key_reused`). An ask of a job that is not a service is refused (`not_service`). Each member
+    holding the job's parts is told the items (`Control::Asked`, wire version 3) before the word
+    that gives them pending; a part whose copies share the items gives them to its copies' pulls,
+    one held for want of items answered at once. `--interactive` is written with the ask, and
+    taken ahead of other items by nothing yet. The coordinator reads an ask's files on its own
+    loop, not on the door's thread as a submission's.
+  - **`answer`** writes the results of one item of a job, a service or any other, as `result`
+    writes a job's: each `<part>-<item>.safetensors` in DIRECTORY, never over a file there. Until
+    every result of the item is in and its line synced, it is refused with how many are
+    (`not_answered`), so that no client is given what a crash could lose; an item the job does not
+    have is refused with how many it has (`no_item`), and one of a job that failed whose results
+    never came as the job is (`failed`). A job ended, or never submitted, has no items to answer
+    (`no_job`).
   - **`end`** ends a job by its name: `Change::End`, written and synced before it is answered,
     with the loop's record. A job the pool does not hold is refused, rather than written as the
     end of nothing.
@@ -943,7 +970,9 @@ sending (2026-11-25, three runs).
 - Batches sized on the three machines: 2 s and 8 steps are constants, which M-1's throughput
   run is to check.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.
-- A job with no end that runs: a service, whose requests come in while it runs. At the door a job
-  has no end only when it is handed no data, and then it runs nothing; so a squeeze or a stop
-  moves or stops a job that holds devices idle, and what a stopped service loses (its steps in
-  flight, its runners started again) is priced in `mag-mortar` and run by nothing.
+- Interactive items taken first: an ask's `--interactive` is in the ledger and on the wire, and
+  its items run in the order asked, as every other's.
+- A stopped or squeezed service: what it loses (its steps in flight, its runners started again)
+  is priced in `mag-mortar` and not yet measured against a service that runs.
+- A runner of a service waiting for items asked looks for them every 50 ms (`work::LOOK`): the
+  most an ask waits beyond its steps, not yet measured.

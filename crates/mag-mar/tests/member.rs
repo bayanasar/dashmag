@@ -1531,7 +1531,10 @@ fn a_job_submitted_at_the_door_is_written_before_it_is_answered_ended_and_replay
     let submitted = &ledger.entries[3];
     match &submitted.change {
         Change::Submit {
-            graph: g, stamp: s, ..
+            service: false,
+            graph: g,
+            stamp: s,
+            ..
         } => {
             assert_eq!(g.job.name, "tally");
             assert_eq!(s.by.as_deref(), Some("ops"));
@@ -4101,6 +4104,7 @@ fn placed_with_work(
                 items: items.to_vec(),
             }]),
             pending,
+            service: false,
         }],
     }
 }
@@ -8305,4 +8309,256 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
             .count(),
         16
     );
+}
+
+/// An item of the input `numbers` whose 1024 `f32`s are each `value`, at `name` in the pool's
+/// directory: its sum is 1024 `value`.
+fn valued_item(pool: &Pool, name: &str, value: f32) -> PathBuf {
+    let path = pool.dir.join(name);
+    let bytes: Vec<u8> = std::iter::repeat_n(value, 1024)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    write_item(&path, &bytes);
+    path
+}
+
+/// `door ask JOB --key KEY --item numbers ITEM`: the number the item was given, and whether it
+/// was asked before.
+fn ask_one(start: &Path, job: &str, key: &str, item: &Path) -> (u64, bool) {
+    let asked = door(
+        start,
+        &["ask", job, "--key", key, "--item", "numbers", path(item)],
+    );
+    match asked.answer {
+        Some(DoorAnswer::Asked {
+            first,
+            count: 1,
+            again,
+            ..
+        }) if asked.code == Some(0) => (first, again),
+        other => panic!("{other:?}: {}", asked.said),
+    }
+}
+
+/// The sum the job's `sum` gave item `item`, read from the file `door answer` wrote it to in
+/// `directory`: asked again while its results are not all in.
+fn answered_sum(start: &Path, job: &str, item: u64, directory: &Path) -> f32 {
+    let limit = Instant::now() + patiently();
+    let number = item.to_string();
+    loop {
+        let asked = door(start, &["answer", job, &number, path(directory)]);
+        match asked.answer {
+            Some(DoorAnswer::Answered { files, .. }) => {
+                assert_eq!(files.len(), 1, "{files:?}");
+                assert_eq!((files[0].part.as_str(), files[0].item), ("sum", item));
+                let bytes = std::fs::read(&files[0].path).unwrap();
+                let read = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+                let data = read.tensor("sum").unwrap().data().to_vec();
+                return f32::from_le_bytes(data.try_into().unwrap());
+            }
+            Some(DoorAnswer::Refused {
+                refusal: DoorRefusal::NotAnswered { .. },
+            }) if Instant::now() < limit => thread::sleep(Duration::from_millis(20)),
+            other => panic!("item {item}: {other:?}: {}", asked.said),
+        }
+    }
+}
+
+#[test]
+fn a_service_divided_over_two_members_answers_each_item_two_clients_ask_and_none_twice() {
+    let pool = Pool::new("service");
+    let start = pool.start("workstation", Some(&steady_address()), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+
+    // A service handed no items: placed, its parts on the laptop and the server, running none.
+    let graph = two_parts_on(&pool, "serve", ["laptop", "server"]);
+    let taken = door(&start, &["submit", path(&graph), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    laptop.says("runs `split` of the job `serve` on 0 items");
+    server.says("runs `sum` of the job `serve` on 0 items");
+    // Asked of what is not a service, or of no job: refused.
+    let one = valued_item(&pool, "one", 1.0);
+    let plain = two_parts_on(&pool, "plain", ["laptop", "server"]);
+    let plain_items = numbered_items(&pool, 1);
+    // Placed or waiting: it is in the pool either way.
+    let code = submit_with(&start, &plain, &plain_items).code;
+    assert!(matches!(code, Some(0 | 3)), "{code:?}");
+    assert_eq!(
+        refused_at(
+            &start,
+            &[
+                "ask",
+                "plain",
+                "--key",
+                "k",
+                "--item",
+                "numbers",
+                path(&one)
+            ]
+        ),
+        DoorRefusal::NotService {
+            job: "plain".into()
+        }
+    );
+    assert_eq!(
+        refused_at(
+            &start,
+            &["ask", "none", "--key", "k", "--item", "numbers", path(&one)]
+        ),
+        DoorRefusal::NoJob { job: "none".into() }
+    );
+    assert_eq!(door(&start, &["end", "plain"]).code, Some(0));
+
+    // Two clients at once, 25 asks each of one item, each answered before its next ask: every
+    // item numbered once, its sum the one asked.
+    let answers = pool.dir.join("answers");
+    let numbered: Vec<(String, u64, f32)> = thread::scope(|scope| {
+        let client = |name: &'static str, base: f32| {
+            let (pool, start, answers) = (&pool, &start, &answers);
+            scope.spawn(move || {
+                (0..25)
+                    .map(|k| {
+                        let key = format!("{name}-{k}");
+                        let value = base + k as f32;
+                        let item = valued_item(pool, &key, value);
+                        let (first, again) = ask_one(start, "serve", &key, &item);
+                        assert!(!again, "{key}");
+                        let sum = answered_sum(start, "serve", first, &answers.join(&key));
+                        assert_eq!(sum, 1024.0 * value, "{key}, item {first}");
+                        (key, first, value)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let (a, b) = (client("a", 1.0), client("b", 101.0));
+        [a.join().unwrap(), b.join().unwrap()].concat()
+    });
+    let mut items: Vec<u64> = numbered.iter().map(|(_, first, _)| *first).collect();
+    items.sort_unstable();
+    assert_eq!(items, (0..50).collect::<Vec<u64>>());
+
+    // An ask said again, its answer lost: the same number, nothing written; under a key held,
+    // other items are refused.
+    let lines = read_ledger(&pool).1.lines().count();
+    let (key, first, value) = &numbered[3];
+    let same = valued_item(&pool, "same", *value);
+    assert_eq!(ask_one(&start, "serve", key, &same), (*first, true));
+    assert_eq!(read_ledger(&pool).1.lines().count(), lines);
+    assert_eq!(
+        refused_at(
+            &start,
+            &[
+                "ask",
+                "serve",
+                "--key",
+                key,
+                "--item",
+                "numbers",
+                path(&one)
+            ]
+        ),
+        DoorRefusal::KeyReused {
+            job: "serve".into(),
+            key: key.clone(),
+        }
+    );
+    // An item it does not have, and the ledger: each item stepped once by each part, and the
+    // service not done.
+    assert!(matches!(
+        refused_at(&start, &["answer", "serve", "50", path(&answers)]),
+        DoorRefusal::NoItem { items: 50, .. }
+    ));
+    let ledger = read_ledger(&pool).0;
+    let mut steps: Vec<(String, u64)> = ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Step {
+                job, part, item, ..
+            } if job == "serve" => Some((part.clone(), *item)),
+            _ => None,
+        })
+        .collect();
+    steps.sort();
+    let once: Vec<(String, u64)> = ["split", "sum"]
+        .iter()
+        .flat_map(|part| (0..50).map(|i| (part.to_string(), i)))
+        .collect();
+    assert_eq!(steps, once);
+    assert!(
+        !ledger
+            .entries
+            .iter()
+            .any(|e| matches!(&e.change, Change::Done { job } if job == "serve"))
+    );
+
+    // The coordinator killed and started again: it knows the asks from its ledger, numbers the
+    // next from 50, and the members run it.
+    kill(&mut coordinating);
+    laptop.says("the control channel ended");
+    let start = pool.start("workstation", Some(&at), None);
+    with_state(&pool, &start);
+    let (_second, answers_at) = coordinator_from(Program::command(Some(&start)));
+    assert_eq!(answers_at, at);
+    laptop.says_times("joined the pool", 2);
+    server.says_times("joined the pool", 2);
+    assert_eq!(ask_one(&start, "serve", key, &same), (*first, true));
+    let late = valued_item(&pool, "late", 7.0);
+    let (late_item, _) = ask_one(&start, "serve", "late", &late);
+    assert_eq!(late_item, 50);
+    assert_eq!(
+        answered_sum(&start, "serve", 50, &answers.join("late")),
+        1024.0 * 7.0
+    );
+    assert_eq!(
+        answered_sum(&start, "serve", 3, &answers.join("three")),
+        numbered.iter().find(|(_, f, _)| *f == 3).unwrap().2 * 1024.0
+    );
+    // Ended, it is no job here: what it ran is answered no more.
+    let ended = door(&start, &["end", "serve"]);
+    assert_eq!(ended.code, Some(0), "{}", ended.said);
+    assert_eq!(
+        refused_at(&start, &["answer", "serve", "0", path(&answers)]),
+        DoorRefusal::NoJob {
+            job: "serve".into()
+        }
+    );
+}
+
+#[test]
+fn a_service_whose_first_part_is_the_coordinators_own_hands_its_next_part_each_item_asked() {
+    // `split` on the coordinator's own device, which reads each item where it is, and `sum` on
+    // the laptop, which waits for each ask: what `split` sends for an item the laptop's runner has
+    // not reached yet waits for it in its mailbox, however soon it comes.
+    let pool = Pool::new("served");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    // The laptop answers, so that the coordinator sends it what `split` makes.
+    let laptop_start = pool.start_in("laptop", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    let graph = two_parts_on(&pool, "near", ["workstation", "laptop"]);
+    let taken = door(&start, &["submit", path(&graph), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    coordinating.says("runs `split` of the job `near` on 0 items");
+    laptop.says("runs `sum` of the job `near` on 0 items");
+    let answers = pool.dir.join("answers");
+    for k in 0..20u64 {
+        let key = format!("k{k}");
+        let item = valued_item(&pool, &key, k as f32);
+        assert_eq!(ask_one(&start, "near", &key, &item), (k, false));
+        let sum = answered_sum(&start, "near", k, &answers.join(&key));
+        assert_eq!(sum, 1024.0 * k as f32, "item {k}");
+    }
 }

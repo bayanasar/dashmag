@@ -502,6 +502,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             items: vec!["sha256:01".into(), "sha256:02".into(), "sha256:03".into()],
         }],
         pending: vec![1, 2],
+        service: false,
     };
     let written = json!({
         "submission": 4,
@@ -524,6 +525,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         graph: work.graph.clone(),
         items: Some(work.items.clone()),
         pending: vec![[1, 3]],
+        service: false,
     };
     let written = json!({
         "submission": 4,
@@ -539,9 +541,19 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
     round_trip(
         &WorkTold {
             items: None,
-            ..told
+            ..told.clone()
         },
         again,
+    );
+    // A service's work says so; another's does not say `service` at all.
+    let mut served = written.clone();
+    served["service"] = json!(true);
+    round_trip(
+        &WorkTold {
+            service: true,
+            ..told.clone()
+        },
+        served,
     );
     let mut null = written;
     null["items"] = Value::Null;
@@ -605,6 +617,27 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         } }))
         .is_err()
     );
+    // Items asked of a service, numbered from `first`; interactive said only when it is.
+    let asked = |interactive| Control::Asked {
+        job: "serve".into(),
+        submission: 4,
+        first: 12,
+        items: vec![mag_by::InputItems {
+            input: "frames".into(),
+            dtype: Dtype::Bf16,
+            shape: vec![2],
+            items: vec!["sha256:0c".into()],
+        }],
+        interactive,
+    };
+    let said = json!({ "asked": {
+        "job": "serve", "submission": 4, "first": 12,
+        "items": [{ "input": "frames", "dtype": "bf16", "shape": [2], "items": ["sha256:0c"] }]
+    } });
+    round_trip(&asked(false), said.clone());
+    let mut interactive = said;
+    interactive["asked"]["interactive"] = json!(true);
+    round_trip(&asked(true), interactive);
     // The coordinator's word that the first so many steps said on the channel are recorded.
     round_trip(
         &Control::Recorded { steps: 7 },

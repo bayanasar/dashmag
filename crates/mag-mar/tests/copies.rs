@@ -34,6 +34,10 @@ fn main() -> std::process::ExitCode {
                 "a_coordinator_killed_while_a_copy_runs_makes_its_queue_again",
                 test::a_coordinator_killed_while_a_copy_runs_makes_its_queue_again,
             ),
+            (
+                "a_services_copies_share_the_items_asked_of_it_each_answered_once",
+                test::a_services_copies_share_the_items_asked_of_it_each_answered_once,
+            ),
         ],
     );
     #[cfg(not(unix))]
@@ -474,5 +478,95 @@ mod test {
         assert_eq!(started, 1, "{:#?}", laptop.said);
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
         assert!(again.terminate().success(), "{:#?}", again.said);
+    }
+
+    /// Item `i`'s result, `slow` of it, as `door answer` writes it in `directory`, asked again
+    /// while it is not in: its elements' bits.
+    fn answered(start: &Path, job: &str, item: u64, directory: &Path) -> Vec<u32> {
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (code, said, _) =
+                door(start, &["answer", job, &item.to_string(), &path(directory)]);
+            if code == Some(0) {
+                break;
+            }
+            assert!(said.contains("not answered yet"), "{said}");
+            assert!(
+                Instant::now() < limit,
+                "item {item} not answered in time: {said}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let file = std::fs::read(directory.join(format!("slow-{item}.safetensors"))).unwrap();
+        let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
+        tensors
+            .tensor("slow")
+            .unwrap()
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|e| u32::from_le_bytes(*e))
+            .collect()
+    }
+
+    pub fn a_services_copies_share_the_items_asked_of_it_each_answered_once() {
+        let files = Files::new("copies", "service");
+        let (mut workstation, mut laptop, start) = two_copies(&files, 40, 40);
+        let job = graph(&files, "served");
+        // A service, handed no items: its copies placed, pulling, given nothing yet.
+        let (code, said, _) = door(&start, &["submit", &path(&job), "--service"]);
+        assert_eq!(code, Some(0), "{said}");
+        // Five asks of four items each, all asked before any is answered: the copies' pulls
+        // held for want of items are answered as they come.
+        let n = 20;
+        let all = items(n);
+        for (k, asked) in all.chunks(4).enumerate() {
+            let key = format!("k{k}");
+            let mut args = vec![
+                "ask".to_string(),
+                "served".into(),
+                "--key".into(),
+                key.clone(),
+            ];
+            for (j, values) in asked.iter().enumerate() {
+                let file = files.f32_file(&format!("{key}-{j}"), "item", values);
+                args.extend(["--item".into(), "numbers".into(), path(&file)]);
+            }
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let (code, said, answer) = door(&start, &args);
+            assert_eq!(code, Some(0), "{said}");
+            let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+            assert_eq!(answer["asked"]["first"], 4 * k as u64, "{answer:#}");
+            assert_eq!(answer["asked"]["count"], 4, "{answer:#}");
+        }
+        // Each item's result, bit for bit, counted once, and run once by one copy or the other.
+        for (i, item) in all.iter().enumerate() {
+            let dir = files.dir.join(format!("answer-{i}"));
+            let got = answered(&start, "served", i as u64, &dir);
+            let want: Vec<u32> = item.iter().map(|v| (v * v).to_bits()).collect();
+            assert_eq!(got, want, "item {i}");
+        }
+        let counted = counted(&files, "served");
+        let mut items_counted: Vec<u64> = counted.iter().map(|(item, _)| *item).collect();
+        items_counted.sort_unstable();
+        assert_eq!(
+            items_counted,
+            (0..n as u64).collect::<Vec<_>>(),
+            "{counted:?}"
+        );
+        for member in ["workstation", "laptop"] {
+            let mut ran: Vec<u64> = steps(&files, member).iter().map(|s| s.item).collect();
+            let all = ran.len();
+            ran.sort_unstable();
+            ran.dedup();
+            assert_eq!(ran.len(), all, "{member} ran an item twice");
+        }
+        // A service is not done when all it was asked is answered: it runs until it is ended.
+        let status = door(&start, &["status"]);
+        assert!(!status.1.contains("`served` done"), "{}", status.1);
+        assert_eq!(door(&start, &["end", "served"]).0, Some(0));
+        assert!(laptop.terminate().success(), "{:#?}", laptop.said);
+        assert!(workstation.terminate().success(), "{:#?}", workstation.said);
     }
 }

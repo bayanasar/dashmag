@@ -168,6 +168,7 @@ fn kept_off(graph: &Graph, record: &Record) -> Vec<Removal> {
     let submission = [mag_by::Entry {
         at: 0.0,
         change: mag_by::Change::Submit {
+            service: false,
             graph: graph.clone(),
             stamp: Stamp::default(),
             items: Vec::new(),

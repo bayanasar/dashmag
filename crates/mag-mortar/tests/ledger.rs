@@ -44,6 +44,7 @@ fn local(name: &str, gib: u64) -> Graph {
 
 fn submit(graph: Graph) -> Change {
     Change::Submit {
+        service: false,
         graph,
         stamp: Stamp::default(),
         items: vec![],
