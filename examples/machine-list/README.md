@@ -736,11 +736,28 @@ Whole on one card the chain ran at 54% of the model alone before, and runs at 95
 parts' steps take 8.3 ms an item against the model's median step of 7.53 ms. Divided, the server's
 three parts set the chain's rate, 7.6 ms a step before and 7.4 after (43.9 and 45.0 items a second
 at most), while the workstation's seven parts took 11.2 ms an item before and 6.5 after; on this
-pair, a division onto a card this much slower costs the chain more than host values did. The cap
-forces the division here, and the crossing is not what limits it. Every item's logits, in all four
-runs, are the bits of the whole model run alone on the workstation's card (`machine-list-infer
-reference`); the whole model run alone on the server gives the same bits too (20 items checked), so
-this pair of cards does not exercise the cross-backend bound above.
+pair, a division onto a card this much slower costs the chain more than host values did. The chain
+is slower divided than whole, as is to be expected when a cap set to force a division sends parts
+to a slower card, and the crossing is not what limits it. Every item's logits, in all four runs, are
+the bits of the whole model run alone on the workstation's card (`machine-list-infer reference`):
+each part's bytes cross unchanged, and the parts on each card compute what they would alone. That
+is not a claim that the two backends agree with each other: that the whole model run alone on the
+server gives the same bits too (20 items checked) is a separate observation, and it means this
+pair of cards does not exercise the cross-backend bound above.
+
+**Kept on the device, queued or waited for.** A part that keeps its output on the device returns
+once its work is queued; the part that next waits for the device pays for it. The other way is to
+wait for the device at the end of each step that keeps a value there, so that each step's seconds
+are its own. Measured the same day, the same cards and items, each configuration twice in a row,
+with a build of this branch in which the runner waits so (it is not the runner on this branch):
+
+| | items a second, queued | waited for at each step's end |
+|---|---|---|
+| The chain whole on the workstation | 118.4, 117.4 | 86.1, 85.4 |
+| Divided, as above | 43.3, 43.1 | 42.3, 42.5 |
+
+Whole, the wait costs 27%, about 0.33 ms for each of the ten parts an item; divided, the server's
+three parts set the rate either way. Every logit in the eight runs has the whole model's bits.
 
 **Each part's memory, predicted and measured.** `machine-list-infer memory resnet18-f37072fd.pth`
 runs each piece alone, in a process of its own that has held nothing on the device before, one
