@@ -87,3 +87,16 @@ pub use pool::{
     Offer, POOL_FORMAT, POOL_VERSION, Place, Record, Removal, Trial, Weighed, is_member_name,
     kept_off,
 };
+
+/// A step's `settled` where it is not written: a step is settled unless said otherwise
+/// ([`Control::Stepped`], [`Change::Step`]).
+#[cfg(feature = "graph")]
+fn settled() -> bool {
+    true
+}
+
+/// Whether `settled` is left unwritten: it is, where it is true.
+#[cfg(feature = "graph")]
+fn is_settled(settled: &bool) -> bool {
+    *settled
+}

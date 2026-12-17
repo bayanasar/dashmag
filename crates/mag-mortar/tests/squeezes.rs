@@ -540,6 +540,7 @@ fn a_spread_copy_slower_than_its_stated_cost_is_not_moved_back() {
                 device: device("b", 0),
                 arrangement,
                 seconds: 0.15,
+                settled: true,
             },
             11.0,
         )

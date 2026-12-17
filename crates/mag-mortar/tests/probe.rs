@@ -54,8 +54,19 @@ impl Run {
         self.pool.apply(change, self.t).unwrap().clone()
     }
 
-    /// `member` ran `f` on each of `items`, each step taking `seconds`: the record of the last.
+    /// `member` ran `f` on each of `items`, each step taking `seconds`, settled: the records.
     fn steps(&mut self, member: &str, items: std::ops::Range<u64>, seconds: f64) -> Vec<Record> {
+        self.steps_said(member, items, seconds, true)
+    }
+
+    /// [`Run::steps`], each said `settled` or not.
+    fn steps_said(
+        &mut self,
+        member: &str,
+        items: std::ops::Range<u64>,
+        seconds: f64,
+        settled: bool,
+    ) -> Vec<Record> {
         items
             .map(|item| {
                 self.apply(Change::Step {
@@ -68,6 +79,7 @@ impl Run {
                     },
                     arrangement: 0,
                     seconds,
+                    settled,
                 })
             })
             .collect()
@@ -473,4 +485,203 @@ fn a_pool_that_tried_a_move_and_went_back_replays_from_its_lines() {
     assert_eq!(again.ledger(), run.pool.ledger());
     assert_eq!(again.arranged("map"), run.pool.arranged("map"));
     assert_eq!(again.measured(), run.pool.measured());
+}
+
+/// A runner leaves a step's work queued for the next part, which pays for it, and settles some
+/// items, whose steps wait for the device at both ends (`Control::Stepped`). The pool measures a
+/// part by its settled steps, and prices the parts of a job on a device at what all their steps
+/// take an item: here `f` alone, so at the mean of all its steps.
+#[test]
+fn a_part_is_measured_by_its_settled_steps_and_priced_at_all_its_steps_take() {
+    let mut run = Run::with(1000, 1.0, 0.2, 0);
+    // A runner's first item makes the device's kernels, and is not settled: before the trace.
+    run.steps_said("a", 0..1, 5.0, false);
+    // Settled, 0.2 s; between them, steps that left their work queued, 0.05 s.
+    for k in 0..9 {
+        run.steps_said("a", 1 + 2 * k..2 + 2 * k, 0.2, true);
+        run.steps_said("a", 2 + 2 * k..3 + 2 * k, 0.05, false);
+    }
+    run.results(0..19);
+    let measured = run.pool.measured();
+    assert_eq!(measured.len(), 1, "{measured:?}");
+    assert_eq!(measured[0].count, 9);
+    assert!(close(measured[0].mean_seconds, 0.2), "{measured:?}");
+    // The trial is budgeted at the rate where it runs: f's steps take 0.125 s an item, all of
+    // them, not the 0.2 s of its settled ones, nor the first's 5 s.
+    let r = run.join("b", 0.05, true);
+    let m = chosen_move(&r);
+    assert!(
+        close(m.trial_seconds.unwrap(), TRIAL_SHARE * 981.0 * 0.125),
+        "{m:?}"
+    );
+}
+
+/// Steps none of which is settled measure nothing: the part keeps its stated cost.
+#[test]
+fn steps_none_of_which_is_settled_leave_the_stated_cost() {
+    let mut run = Run::with(1000, 1.0, 0.2, 0);
+    run.steps_said("a", 0..10, 0.3, false);
+    run.results(0..10);
+    assert_eq!(run.pool.measured(), []);
+    let r = run.join("b", 0.05, true);
+    let m = chosen_move(&r);
+    assert!(
+        close(m.trial_seconds.unwrap(), TRIAL_SHARE * 990.0 * 0.1),
+        "{m:?}"
+    );
+}
+
+/// `pair`: `f` then `g`, each an atomic part of the unit `u`, `f` holding weights of 1 s to fetch,
+/// from the input `x` to the job's results; 1000 items on `a/0`, as [`Run::new`] places `map`.
+fn pair_run() -> Run {
+    let mut f = part("f", "u", Mark::Atomic, 1);
+    f.weights = vec![Blob {
+        hash: "sha256:weights".into(),
+        bytes: FETCH_BYTES_PER_SECOND as u64,
+        keep: Outside,
+    }];
+    let g = part("g", "u", Mark::Atomic, 1);
+    let graph = job(
+        "pair",
+        1,
+        vec![input("x", Outside)],
+        vec![f, g],
+        vec![edge("x", Some("f")), edge("f", Some("g")), edge("g", None)],
+    );
+    let mut run = Run {
+        pool: Pool::new(
+            ["a", "b", "c"].iter().map(|m| member(m, Owner)).collect(),
+            vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.1)])],
+        ),
+        t: 0.0,
+    };
+    run.apply(Change::Submit {
+        graph,
+        stamp: Stamp::default(),
+        items: vec![mag_by::InputItems {
+            input: "x".into(),
+            dtype: mag_by::Dtype::Bf16,
+            shape: vec![1],
+            items: (0..1000).map(|i| format!("sha256:{i:04}")).collect(),
+        }],
+    });
+    run
+}
+
+/// Part `part` of `pair` ran on `a/0` on `item` in `seconds`, settled or not.
+fn pair_step(run: &mut Run, part: &str, item: u64, seconds: f64, settled: bool) {
+    run.apply(Change::Step {
+        job: "pair".into(),
+        part: part.into(),
+        item,
+        device: device("a", 0),
+        arrangement: 0,
+        seconds,
+        settled,
+    });
+}
+
+/// `pair`'s result for each of `items`.
+fn pair_results(run: &mut Run, items: std::ops::Range<u64>) {
+    for item in items {
+        run.apply(Change::Result {
+            job: "pair".into(),
+            part: "g".into(),
+            item,
+            member: "a".into(),
+            hash: format!("sha256:r{item}"),
+            dtype: mag_by::Dtype::Bf16,
+            shape: vec![1],
+        });
+    }
+}
+
+/// The seconds `pair`'s trial may take, as the move `b`'s join makes gives them.
+fn pair_trial(run: &mut Run) -> f64 {
+    let r = run.join("b", 0.05, true);
+    let c = &r.candidates[r.chosen.expect("a candidate chosen")];
+    let m = c
+        .moved
+        .iter()
+        .find(|m| m.job == "pair")
+        .expect("pair moved");
+    m.trial_seconds.expect("pair on trial")
+}
+
+/// Two parts on one device, `f` leaving its work queued for `g`: priced together at what all their
+/// steps take, each in proportion to its settled seconds; while `g` has no settled step, `f` at its
+/// settled seconds, unscaled, and `g` at its stated cost.
+#[test]
+fn the_parts_on_a_device_are_priced_together_and_unscaled_while_one_has_no_settled_step() {
+    // Item 0 makes the kernels; items 1 to 9 settled, `f` 0.2 s and `g` 0.1 s; items 10 to 19
+    // not, `f` queuing in 0.01 s and `g` paying for it in 0.19 s.
+    let mut run = pair_run();
+    pair_step(&mut run, "f", 0, 5.0, false);
+    pair_step(&mut run, "g", 0, 5.0, false);
+    for item in 1..10 {
+        pair_step(&mut run, "f", item, 0.2, true);
+        pair_step(&mut run, "g", item, 0.1, true);
+    }
+    for item in 10..20 {
+        pair_step(&mut run, "f", item, 0.01, false);
+        pair_step(&mut run, "g", item, 0.19, false);
+    }
+    pair_results(&mut run, 0..20);
+    let all = (9.0 * 0.2 + 10.0 * 0.01) / 19.0 + (9.0 * 0.1 + 10.0 * 0.19) / 19.0;
+    let trial = pair_trial(&mut run);
+    assert!(close(trial, TRIAL_SHARE * 980.0 * all), "{trial}");
+
+    // `g` with no settled step: `f` at its settled 0.2 s, not scaled by its own steps alone (to
+    // 0.1 s), and `g` at its stated 0.1 s.
+    let mut run = pair_run();
+    for item in 0..20 {
+        let settled = item > 0 && item < 10;
+        pair_step(
+            &mut run,
+            "f",
+            item,
+            if settled { 0.2 } else { 0.01 },
+            settled,
+        );
+        pair_step(&mut run, "g", item, 0.1, false);
+    }
+    pair_results(&mut run, 0..20);
+    let trial = pair_trial(&mut run);
+    assert!(close(trial, TRIAL_SHARE * 980.0 * 0.3), "{trial}");
+}
+
+/// A runner begun again in place makes its kernels again: its first item, not settled, is not
+/// told in the kept trace, nor any step until its next settled one.
+#[test]
+fn a_runner_begun_again_in_place_is_traced_again_from_its_next_settled_step() {
+    let mut run = pair_run();
+    pair_step(&mut run, "f", 0, 5.0, false);
+    pair_step(&mut run, "g", 0, 5.0, false);
+    for item in 1..10 {
+        pair_step(&mut run, "f", item, 0.2, true);
+        pair_step(&mut run, "g", item, 0.1, true);
+    }
+    // `a`'s program was started again: it runs nothing of `pair`.
+    let placed = mag_by::Runs {
+        job: "pair".into(),
+        submission: 0,
+        arrangement: run.pool.arranged("pair").unwrap(),
+        parts: vec!["f".into(), "g".into()],
+    };
+    let record = run.apply(Change::Differs {
+        member: "a".into(),
+        placed: vec![placed],
+        said: vec![],
+    });
+    assert!(matches!(&record.event, mag_by::Event::Differs { began, .. } if began == &["pair"]));
+    // Its first item again, and one not settled after it, before the next settled one.
+    pair_step(&mut run, "f", 10, 5.0, false);
+    pair_step(&mut run, "g", 10, 5.0, false);
+    pair_step(&mut run, "f", 11, 7.0, false);
+    pair_step(&mut run, "g", 11, 7.0, false);
+    pair_step(&mut run, "f", 12, 0.2, true);
+    pair_step(&mut run, "g", 12, 0.1, true);
+    pair_results(&mut run, 0..13);
+    let trial = pair_trial(&mut run);
+    assert!(close(trial, TRIAL_SHARE * 987.0 * 0.3), "{trial}");
 }

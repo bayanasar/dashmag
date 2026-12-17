@@ -271,9 +271,21 @@ loses nothing: what its senders made under the new arrangement is refused until 
 again, and its old runner takes none of it. A runner starts again at the first pending item,
 whatever the one before it reached. Each step it says how long the part took
 (`mag_by::Control::Stepped`). A step that gives a value on the device may return before the device
-has done its work, which the next step to wait on it pays for: within a member, a part's seconds are
-its own only together with those of the parts that take what it makes, and their sum over the
-member's parts is the member's time an item.
+has done its work, which the next step to wait on it pays for: the sum of a member's steps is its
+time an item, but one step's seconds are not its part's own. So a runner settles some items: its
+first item makes the device's kernels and is settled in none; the next eight are settled
+(`mag_mortar::TRIAL_STEPS`), and after them one in every 32. In a settled item it waits for the
+device before the item's first step, outside the step's seconds, and at the end of each step that
+keeps a value on the device, inside them: for the work its own thread gave the device, on which its
+units step (`dash_mag::synchronize`). A step is said settled, its seconds its part's own, where
+nothing of the runner's was queued on the device when it began and what it made was done when it
+ended, whatever its unit: a step that brings a value back to host memory for a unit that takes host
+values pays for what was queued, and is not settled outside a settled item. A job whose units take
+and give host values alone has every step settled but its first item's. The pool measures a part by
+its settled steps, and prices a device's parts of a job together at what all their steps take an
+item (`mag-mortar`'s module doc). Whole on one RTX 5070 Ti, the recipe's ResNet-18 in ten parts runs
+at 118 items a second with nothing settled, 86 with every item settled, 114 with one in 16 and 115
+with one in 32 (the recipe's README, "The chain").
 
 The coordinator keeps each result by hash in its store and counts it once, by the part that made it
 and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted. Each

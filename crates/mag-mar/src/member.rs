@@ -1622,6 +1622,7 @@ mod tests {
             },
             arrangement: 0,
             seconds: 0.5,
+            settled: true,
         }
     }
 

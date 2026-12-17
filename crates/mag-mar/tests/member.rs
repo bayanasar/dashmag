@@ -5986,6 +5986,7 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
         device: on("server"),
         arrangement: 0,
         seconds,
+        settled: true,
     };
     let steps_of = |pool: &Pool| -> Vec<(u64, f64)> {
         read_ledger(pool)
@@ -6021,6 +6022,7 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
         device: on("laptop"),
         arrangement: 0,
         seconds: 0.25,
+        settled: true,
     };
     server.send_word(&elsewhere).unwrap();
     recorded_to(&mut server, 5);
@@ -7866,6 +7868,7 @@ fn while_a_sync_is_held_a_pull_is_answered_and_a_result_and_a_step_wait_for_it()
         device: copy.clone(),
         arrangement: work.arrangement,
         seconds: 0.01,
+        settled: true,
     })
     .unwrap();
     coordinating.says("takes the result of `sum` for item 0 of `noted` from `server`: 1 of 4");
@@ -8270,6 +8273,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
                 },
                 arrangement: 0,
                 seconds: 5.0,
+                settled: true,
             })
             .unwrap();
     }

@@ -492,19 +492,10 @@ fn f32s(values: impl IntoIterator<Item = i64>) -> Vec<f32> {
     values.into_iter().map(|v| v as f32).collect()
 }
 
-/// A job of units over tensors, `split`, `linear`, `relu`, `linear` and `sum`, handed in at the
-/// door with its items and its weights, runs on the member's one device, and its results come
-/// back at the door: each the value worked out here in integers, bit for bit, and each in the
-/// ledger once. Every element, product and sum is a small integer, exact in f32 on any backend.
-/// The layers are of 4 inputs to 3 outputs and 3 to 2, so that a layer's output has another shape
-/// than its input.
-#[test]
-fn a_job_of_units_over_tensors_handed_in_at_the_door_runs_to_its_results() {
-    let files = Files::new("job");
-    let start = files.start_keeping(&[(0, BACKEND)]);
-    let mut program = Program::start(&start, Some("0"));
-    program.says("serves the door");
-
+/// Submits the MLP job, `split`, `linear`, `relu`, `linear` and `sum`, at the door of the member
+/// started from `start`, with `items` items and its weights, and waits until it is done: where its
+/// results are.
+fn run_mlp(files: &Files, start: &Path, items: usize) -> PathBuf {
     let flat = |w: &[&[i64]]| f32s(w.iter().flat_map(|r| r.iter().copied()));
     let w1: Vec<&[i64]> = W1.iter().map(|r| r.as_slice()).collect();
     let w2: Vec<&[i64]> = W2.iter().map(|r| r.as_slice()).collect();
@@ -565,7 +556,7 @@ fn a_job_of_units_over_tensors_handed_in_at_the_door_runs_to_its_results() {
 
     let path = |p: &Path| p.to_str().unwrap().to_string();
     let mut args = vec!["submit".to_string(), path(&graph)];
-    for i in 0..ITEMS {
+    for i in 0..items {
         let (file, _) = files.f32_file(&format!("item{i}"), "item", &[ELEMENTS], &f32s(item(i)));
         args.extend(["--item".into(), "numbers".into(), path(&file)]);
     }
@@ -573,14 +564,14 @@ fn a_job_of_units_over_tensors_handed_in_at_the_door_runs_to_its_results() {
         args.extend(["--weight".into(), path(file)]);
     }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (code, said) = door(&start, &args);
+    let (code, said) = door(start, &args);
     assert_eq!(code, Some(0), "{said}");
 
     // Asked for its results until it is done: refused (4) while it runs.
     let results = files.dir.join("results");
     let limit = Instant::now() + Duration::from_secs(60);
     loop {
-        let (code, said) = door(&start, &["result", "mlp", &path(&results)]);
+        let (code, said) = door(start, &["result", "mlp", &path(&results)]);
         if code == Some(0) {
             break;
         }
@@ -589,6 +580,22 @@ fn a_job_of_units_over_tensors_handed_in_at_the_door_runs_to_its_results() {
         assert!(Instant::now() < limit, "not done after a minute: {said}");
         thread::sleep(Duration::from_millis(50));
     }
+    results
+}
+
+/// A job of units over tensors, `split`, `linear`, `relu`, `linear` and `sum`, handed in at the
+/// door with its items and its weights, runs on the member's one device, and its results come
+/// back at the door: each the value worked out here in integers, bit for bit, and each in the
+/// ledger once. Every element, product and sum is a small integer, exact in f32 on any backend.
+/// The layers are of 4 inputs to 3 outputs and 3 to 2, so that a layer's output has another shape
+/// than its input.
+#[test]
+fn a_job_of_units_over_tensors_handed_in_at_the_door_runs_to_its_results() {
+    let files = Files::new("job");
+    let start = files.start_keeping(&[(0, BACKEND)]);
+    let mut program = Program::start(&start, Some("0"));
+    program.says("serves the door");
+    let results = run_mlp(&files, &start, ITEMS);
     for i in 0..ITEMS {
         let file = std::fs::read(results.join(format!("sum-{i}.safetensors"))).unwrap();
         let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
@@ -637,6 +644,51 @@ fn a_job_of_units_over_tensors_handed_in_at_the_door_runs_to_its_results() {
         .map(|i| ("mlp".into(), "sum".into(), i))
         .collect();
     assert_eq!(counted, each_once);
+    assert!(program.terminate().success(), "{:#?}", program.said);
+}
+
+/// A runner leaves the work of a part that keeps its value on the device queued for the part after
+/// it, and settles some items: the first is settled in none (it makes the kernels), the next
+/// eight are, and then one in every 32 (the runner's `SETTLE_EVERY`). A step is settled where
+/// nothing of the runner's was queued when it began and it waited for what it kept: in the MLP,
+/// whose `linear` and `relu` keep their outputs on the device, every part's step is settled in a
+/// settled item, and in another only `split`'s right after a settled item, when nothing is queued:
+/// `sum` takes host values, and its input is brought back inside its step, which pays for what
+/// the layers left queued.
+#[test]
+fn a_step_is_settled_in_a_settled_item_and_one_that_pays_for_queued_work_is_not() {
+    let files = Files::new("settled");
+    let start = files.start_keeping(&[(0, BACKEND)]);
+    let mut program = Program::start(&start, Some("0"));
+    program.says("serves the door");
+    let items = 2 * 32 + 2;
+    run_mlp(&files, &start, items);
+    let ledger = std::fs::read_to_string(files.ledger()).unwrap();
+    let mut steps: Vec<(u64, String, bool)> = ledger
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+            let step = entry["change"].get("step")?;
+            Some((
+                step["item"].as_u64().unwrap(),
+                step["part"].as_str().unwrap().to_string(),
+                // Written only when false.
+                step.get("settled").is_none_or(|s| s.as_bool().unwrap()),
+            ))
+        })
+        .collect();
+    steps.sort();
+    assert_eq!(steps.len(), 5 * items, "{steps:?}");
+    let settles = |item: u64| item >= 1 && (item <= 8 || item.is_multiple_of(32));
+    for (item, part, settled) in &steps {
+        // `split` takes and gives host values: after a settled item nothing is queued, and its
+        // step is its own; after another, the layers' work is queued still.
+        let own = settles(*item) || (part == "split" && *item >= 1 && settles(item - 1));
+        assert_eq!(*settled, own, "item {item}, `{part}`");
+    }
+    // Between settled items, `sum` pays for what the layers left queued: not settled.
+    assert!(steps.contains(&(12, "sum".into(), false)), "{steps:?}");
     assert!(program.terminate().success(), "{:#?}", program.said);
 }
 

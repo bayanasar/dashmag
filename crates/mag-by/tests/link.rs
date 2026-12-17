@@ -18,7 +18,8 @@ where
 #[test]
 fn the_wire_has_its_own_version() {
     // 2: a join says where its member answers, and the coordinator says what is placed.
-    assert_eq!(WIRE_VERSION, 2);
+    // 3: a step says whether it is settled.
+    assert_eq!(WIRE_VERSION, 3);
 }
 
 #[test]
@@ -28,7 +29,7 @@ fn an_opening_names_its_wire_version_and_its_job() {
             wire: WIRE_VERSION,
             job: "label".into(),
         },
-        json!({ "wire": 2, "job": "label" }),
+        json!({ "wire": 3, "job": "label" }),
     );
     for bad in [
         json!({ "job": "label" }),
@@ -90,7 +91,7 @@ fn the_control_channel_is_for_no_job_a_name_no_job_may_have() {
             wire: WIRE_VERSION,
             job: CONTROL.into(),
         },
-        json!({ "wire": 2, "job": "" }),
+        json!({ "wire": 3, "job": "" }),
     );
     let mut graph = Graph::from_json(include_str!("../graphs/example.json")).unwrap();
     assert_eq!(graph.check(), Ok(()));
@@ -106,7 +107,7 @@ fn the_probe_channel_is_for_no_job_a_name_no_job_may_have() {
             wire: WIRE_VERSION,
             job: PROBE.into(),
         },
-        json!({ "wire": 2, "job": "/probe" }),
+        json!({ "wire": 3, "job": "/probe" }),
     );
     let mut graph = Graph::from_json(include_str!("../graphs/example.json")).unwrap();
     graph.job.name = PROBE.into();
@@ -556,6 +557,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             },
             arrangement: 7,
             seconds: 0.25,
+            settled: true,
         },
         json!({ "stepped": {
             "job": "tally",
@@ -564,6 +566,30 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             "device": { "member": "laptop", "index": 1 },
             "arrangement": 7,
             "seconds": 0.25,
+        } }),
+    );
+    // Not settled: said, as false; settled, left unsaid.
+    round_trip(
+        &Control::Stepped {
+            job: "tally".into(),
+            part: "total".into(),
+            item: 3,
+            device: DeviceId {
+                member: "laptop".into(),
+                index: 1,
+            },
+            arrangement: 7,
+            seconds: 0.125,
+            settled: false,
+        },
+        json!({ "stepped": {
+            "job": "tally",
+            "part": "total",
+            "item": 3,
+            "device": { "member": "laptop", "index": 1 },
+            "arrangement": 7,
+            "seconds": 0.125,
+            "settled": false,
         } }),
     );
     assert!(

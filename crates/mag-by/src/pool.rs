@@ -875,6 +875,11 @@ pub enum Change {
     /// `arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the
     /// device's member said: one entry for each step attempted, a step run again after its part
     /// was placed again included (version 3). The pool's arrangement is unchanged.
+    ///
+    /// `settled`: whether the seconds are the part's own, the device having had nothing queued
+    /// for the job when the step began and having finished what the step made when it ended
+    /// ([`crate::Control::Stepped`]). Written only when false; a step without it is settled, as
+    /// every step before it was, its outputs read back in host memory (version 4).
     Step {
         job: String,
         part: String,
@@ -882,6 +887,11 @@ pub enum Change {
         device: DeviceId,
         arrangement: u64,
         seconds: f64,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default = "crate::settled", skip_serializing_if = "crate::is_settled")
+        )]
+        settled: bool,
     },
     /// The result of `part` for the item `item` of `job`, from `member`, kept by `hash`: written
     /// once for each part and item, before it is counted, so that a coordinator that takes up the

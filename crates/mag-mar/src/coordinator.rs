@@ -2075,6 +2075,7 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                 device,
                 arrangement,
                 seconds,
+                ..
             } => {
                 if let Some(run) = runs.get_mut(job) {
                     let (count, total) = run.steps.entry(part.clone()).or_default();
@@ -2701,6 +2702,7 @@ impl Keeper {
             device,
             arrangement,
             seconds,
+            settled,
         } = word
         else {
             return Ok(());
@@ -2751,6 +2753,7 @@ impl Keeper {
             device,
             arrangement,
             seconds,
+            settled,
         }]);
         Ok(())
     }
@@ -5056,6 +5059,7 @@ mod tests {
             },
             arrangement: 0,
             seconds: 0.5,
+            settled: true,
         }]);
         keeper.record(vec![]).unwrap();
         assert_eq!(keeper.len(), decided + 1);
@@ -5107,6 +5111,7 @@ mod tests {
             },
             arrangement: 0,
             seconds: 0.5,
+            settled: true,
         }]);
         let lines = || std::fs::read_to_string(path).unwrap().lines().count();
         assert_eq!(lines(), 2, "a step noted is not written by itself");
@@ -5170,6 +5175,7 @@ mod tests {
             },
             arrangement,
             seconds,
+            settled: true,
         };
         // The same word twice, as a member says again a step it was not told is recorded.
         keeper.stepped("laptop", step("laptop", 0, 7, 0.5)).unwrap();
@@ -5331,6 +5337,7 @@ mod tests {
             device: offer("laptop", 0).device,
             arrangement: pool.arranged("tally").unwrap(),
             seconds: 0.5,
+            settled: true,
         };
         pool.apply(step, 105.0).unwrap();
         timer.look(&pool, 105.0, at(105.0));

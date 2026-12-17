@@ -16,9 +16,9 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 
 /// The version of the words members send each other on a link. Its own, apart from each file's
 /// version and from the crate's.
-/// Closed, as the ledger's version 3 is, with M-1's acceptance on 2026-12-11: a word added after
-/// it is version 3.
-pub const WIRE_VERSION: u64 = 2;
+/// Version 2 closed, as the ledger's version 3 did, with M-1's acceptance on 2026-12-11. Version
+/// 3, open: a step's `settled` ([`Control::Stepped`]).
+pub const WIRE_VERSION: u64 = 3;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may
 /// have ([`crate::Graph::check`] refuses it). A member opens one to the coordinator when its
@@ -192,6 +192,12 @@ pub enum Control {
     /// (counted from 0), under the arrangement `arrangement` its runner runs under
     /// ([`Work::arrangement`]), in `seconds`, from its inputs being there to its outputs being
     /// made. What the pool measures a part's rate by, on the device that ran it.
+    ///
+    /// `settled`: whether `seconds` are the part's own. A step's work may be left queued on the
+    /// device for a part after it on the member, which then pays for it; a settled step began with
+    /// nothing of the job's queued on the device and ended once the device had finished what it
+    /// made. The pool measures a part's cost by its settled steps, and a member's time an item
+    /// by all of them. Written only when false (version 3).
     Stepped {
         job: String,
         part: String,
@@ -199,6 +205,11 @@ pub enum Control {
         device: DeviceId,
         arrangement: u64,
         seconds: f64,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default = "crate::settled", skip_serializing_if = "crate::is_settled")
+        )]
+        settled: bool,
     },
     /// The coordinator's word: the first `steps` [`Control::Stepped`] the member said on this
     /// control channel are in the ledger, written and synced. A member keeps each step it has not

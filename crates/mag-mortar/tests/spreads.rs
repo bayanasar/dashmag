@@ -685,6 +685,7 @@ fn a_trial_gone_back_frees_its_device_for_the_next_run() {
         },
         arrangement: 0,
         seconds,
+        settled: true,
     };
     for item in 0..10 {
         next(&mut pool, step(item, "a", 0.1));
@@ -936,6 +937,7 @@ fn a_device_freed_while_a_job_is_on_trial_is_weighed_once_the_trial_is_over() {
         device: device(member, 0),
         arrangement: 0,
         seconds,
+        settled: true,
     };
     for item in 0..10 {
         next(&mut pool, step(item, "a", 0.1));

@@ -58,6 +58,7 @@ impl Run {
                 },
                 arrangement: 0,
                 seconds: 0.1,
+                settled: true,
             });
         }
     }

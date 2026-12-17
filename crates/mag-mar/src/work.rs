@@ -936,6 +936,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
     // What goes to each other member, held there until it says it took it. However the runner
     // ends, it first gives them a while to be taken ([`Outboxes`]).
     let mut outboxes = Outboxes::default();
+    let mut settling = Settling::default();
     for &item in &work.pending {
         // Stopped, it reaches no further: the item reached is the next runner's.
         if stop.load(Ordering::Relaxed) {
@@ -946,6 +947,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
         // What this member's parts made for this item, by edge.
         // A value on the device stays there for a part here ([`step_part`]).
         let mut made: BTreeMap<usize, Value> = BTreeMap::new();
+        let turn = settling.next();
         for &p in &mine {
             // A step boundary: stopped, it begins no step.
             if stop.load(Ordering::Relaxed) {
@@ -992,6 +994,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 places,
                 (p, device),
                 (unit.as_mut(), &here),
+                (&mut settling, turn),
                 item,
                 inputs,
             ) else {
@@ -1200,6 +1203,7 @@ fn run_copy(
         });
         // The items whose inputs the reader was asked for, not yet taken: the first of the batch.
         let mut reading: VecDeque<u64> = VecDeque::new();
+        let mut settling = Settling::default();
         loop {
             // A step boundary: stopped, or a result it made not sent, it begins no step.
             if stop.load(Ordering::Relaxed) || unsent.load(Ordering::Relaxed) {
@@ -1256,6 +1260,7 @@ fn run_copy(
             let Some(inputs) = taken(&reads, stop, item) else {
                 return;
             };
+            let turn = settling.next();
             // The next items' inputs read while this one steps.
             for next_item in to_read(&batch, &mut reading) {
                 if ask.send(next_item).is_err() {
@@ -1282,6 +1287,7 @@ fn run_copy(
                 places,
                 (p, device),
                 (unit.as_mut(), &|_| false),
+                (&mut settling, turn),
                 item,
                 inputs,
             ) else {
@@ -1431,12 +1437,94 @@ fn make_unit(
 /// inputs. A step that gives a value on the device may return before the device has done its work,
 /// which the next step to wait on it then pays for: within a member, a step's seconds are its
 /// part's only together with those of the parts that take what it makes.
+/// After a runner's first [`mag_mortar::TRIAL_STEPS`] settled items, one item in this many is
+/// settled: the rest leave their work queued on the device for the part after them, as the member
+/// runs fastest ([`Settling`]).
+pub(crate) const SETTLE_EVERY: u64 = 32;
+
+/// Which of a runner's items it settles, and whether the device has work of the runner's queued
+/// that nothing has waited for. A step is settled, its seconds its part's own
+/// (`mag_by::Control::Stepped`), where the device had nothing of the runner's queued when it began
+/// and had finished what it made when it ended: in a settled item the runner waits for the device
+/// before the item's first step, outside its seconds, and at the end of each step that keeps a
+/// value on the device, inside them. A step whose values all go to host memory is settled wherever
+/// nothing was queued before it, so a job whose units take and give host values alone has every
+/// step settled but its runner's first item's, which makes the device's kernels and is settled in
+/// none: a part's trace begins after it.
+#[derive(Debug, Default)]
+struct Settling {
+    items: u64,
+    queued: bool,
+}
+
+/// One item's turn of a [`Settling`]: whether it is the runner's first, and whether it is settled.
+#[derive(Clone, Copy, Debug)]
+struct Turn {
+    first: bool,
+    settle: bool,
+}
+
+impl Settling {
+    /// The next item's turn: the first is not settled, the next [`mag_mortar::TRIAL_STEPS`] are,
+    /// and after them one in every [`SETTLE_EVERY`].
+    fn next(&mut self) -> Turn {
+        let n = self.items;
+        self.items += 1;
+        Turn {
+            first: n == 0,
+            settle: n >= 1 && (n <= mag_mortar::TRIAL_STEPS || n.is_multiple_of(SETTLE_EVERY)),
+        }
+    }
+}
+
+/// Waits for the device to finish what this thread gave it, where the build has one: the runner's
+/// own work, as its units step on its thread (`dash_mag::synchronize`); what another thread gave
+/// the device it may not wait for.
+fn synchronize() -> Result<(), String> {
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    dash_mag::synchronize().map_err(|e| format!("waiting for the device: {}", e.0))?;
+    Ok(())
+}
+
+/// Evaluates the values `made` keeps on the device and waits for the device, where the build has
+/// one: whether any was kept.
+fn settle(made: &[(usize, Value)]) -> Result<bool, String> {
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    {
+        let held: Vec<&dash_mag::Tensor> = made
+            .iter()
+            .filter_map(|(_, v)| match v {
+                Value::Device(d) => Some(&d.0),
+                Value::Host(_) => None,
+            })
+            .collect();
+        if held.is_empty() {
+            return Ok(false);
+        }
+        dash_mag::eval(&held).map_err(|e| format!("evaluating what it made: {}", e.0))?;
+        synchronize()?;
+        Ok(true)
+    }
+    #[cfg(not(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx")))]
+    {
+        let _ = made;
+        Ok(false)
+    }
+}
+
+/// Whether `made` keeps a value on the device.
+fn keeps_device(made: &[(usize, Value)]) -> bool {
+    made.iter().any(|(_, v)| !matches!(v, Value::Host(_)))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn step_part(
     context: &Context,
     work: &Work,
     places: &[Place],
     (p, device): (usize, &DeviceId),
     (unit, kept): (&mut dyn Unit, &dyn Fn(usize) -> bool),
+    (settling, turn): (&mut Settling, Turn),
     item: u64,
     mut inputs: Vec<Value>,
 ) -> Option<Vec<(usize, Value)>> {
@@ -1453,6 +1541,15 @@ fn step_part(
             reason,
         );
     };
+    // A settled item begins with nothing of the runner's queued on the device.
+    if turn.settle && settling.queued {
+        if let Err(why) = synchronize() {
+            failed(why);
+            return None;
+        }
+        settling.queued = false;
+    }
+    let clear = !settling.queued;
     let began = Instant::now();
     if let Err(why) = hand_in(unit.takes_device(), &mut inputs) {
         failed(why);
@@ -1465,8 +1562,19 @@ fn step_part(
             return None;
         }
     };
-    let made = hand_out(graph, &part.name, outputs, kept);
+    let made = hand_out(graph, &part.name, outputs, kept).and_then(|made| {
+        let waited = turn.settle && settle(&made)?;
+        Ok((made, waited))
+    });
     let seconds = began.elapsed().as_secs_f64();
+    let settled = match &made {
+        Ok((made, waited)) => {
+            let queues = keeps_device(made) && !waited;
+            settling.queued |= queues;
+            !turn.first && clear && !queues
+        }
+        Err(_) => false,
+    };
     (context.tell)(Control::Stepped {
         job: job.into(),
         part: part.name.clone(),
@@ -1474,9 +1582,10 @@ fn step_part(
         device: device.clone(),
         arrangement: work.arrangement,
         seconds,
+        settled,
     });
     match made {
-        Ok(made) => Some(made),
+        Ok((made, _)) => Some(made),
         Err(why) => {
             failed(why);
             None

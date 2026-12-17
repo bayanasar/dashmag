@@ -328,6 +328,9 @@ fn entry(text: &str, line: usize, version: u64) -> Result<Entry, LedgerError> {
 
 /// What in `entry` version 4 added, if anything: refused under an earlier header.
 fn version_4(entry: &Entry) -> Option<&'static str> {
+    if matches!(entry.change, crate::Change::Step { settled: false, .. }) {
+        return Some("a step not settled (`settled`)");
+    }
     if matches!(entry.change, crate::Change::Tick) {
         return Some("a run of the loop on the coordinator's timer (`tick`)");
     }

@@ -599,6 +599,56 @@ fn a_squeeze_is_written_with_the_copies_it_takes_and_is_version_4s() {
 /// The coordinator's timer, version 4's one word: a tick and its record are written as `"tick"`
 /// and read back, and the schema takes them. Under a header of version 3 each is refused at its
 /// line; a ledger of version 3 with none reads as it did.
+/// A step not settled says so, and is version 4's; a settled one says nothing, as every step
+/// before version 4, and reads back settled under any header.
+#[test]
+fn a_step_not_settled_is_written_so_and_is_version_4s() {
+    let step = |settled: bool| Entry {
+        at: 13.0,
+        change: Change::Step {
+            job: "label".into(),
+            part: "b0".into(),
+            item: 2,
+            device: device("b", 0),
+            arrangement: 0,
+            seconds: 0.25,
+            settled,
+        },
+        record: record(
+            Event::Step {
+                job: "label".into(),
+                part: "b0".into(),
+                item: 2,
+            },
+            vec![],
+            None,
+        ),
+    };
+    for settled in [false, true] {
+        let mut ledger = sample();
+        ledger.entries.push(step(settled));
+        let text = ledger.to_lines();
+        let last = text.lines().last().unwrap();
+        assert_eq!(last.contains(r#""settled":false"#), !settled, "{last}");
+        assert!(!last.contains(r#""settled":true"#), "{last}");
+        assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+        let line: Value = serde_json::from_str(last).unwrap();
+        assert!(validator().is_valid(&line), "{last}");
+        let three = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+        let read = Ledger::from_lines(&three);
+        if settled {
+            assert_eq!(read.unwrap().ledger, ledger);
+        } else {
+            let err = read.unwrap_err();
+            let line = 1 + ledger.entries.len();
+            assert!(
+                matches!(err, LedgerError::Later { line: l, what: "a step not settled (`settled`)", version: 4 } if l == line),
+                "{err:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_run_on_the_timer_is_written_and_read_back_and_is_version_4s() {
     let mut ledger = sample();
@@ -807,6 +857,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
                 },
                 arrangement: 0,
                 seconds: 0.25,
+                settled: true,
             },
             quiet(Event::Step {
                 job: "label".into(),
