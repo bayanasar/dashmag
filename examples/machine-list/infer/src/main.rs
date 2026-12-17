@@ -6,6 +6,9 @@
 //!     machine-list-infer items OUT [IMAGE...]    JPEG images made items, one file each in OUT;
 //!                                                with none given, their paths on standard input
 //!     machine-list-infer graph WEIGHT ITEM [JOB] the job's graph, on standard output
+//!     machine-list-infer chain WEIGHT OUT [JOB]  the checkpoint split into one file per piece,
+//!                                                `OUT/PART.safetensors`, and the chain's graph
+//!                                                of them, on standard output (M-6)
 //!     machine-list-infer standalone WEIGHT ITEM... [--device N] [--seconds S]
 //!                                                the unit alone on one device: items a second
 //!     machine-list-infer reference WEIGHT OUT ITEM... [--device N]
@@ -25,6 +28,7 @@ const USAGE: &str = "usage: machine-list-infer, with MAG_START naming the member
        machine-list-infer door ...
        machine-list-infer items OUT [IMAGE.jpg...]
        machine-list-infer graph WEIGHT ITEM [JOB]
+       machine-list-infer chain WEIGHT OUT [JOB]
        machine-list-infer standalone WEIGHT ITEM... [--device N] [--seconds S]
        machine-list-infer reference WEIGHT OUT ITEM... [--device N]
        machine-list-infer throughput LEDGER JOB [MEMBER=RATE]...";
@@ -37,6 +41,7 @@ fn main() -> ExitCode {
     let tool = match args.split_first() {
         Some((first, rest)) if first == "items" => items(rest),
         Some((first, rest)) if first == "graph" => write_graph(rest),
+        Some((first, rest)) if first == "chain" => write_chain(rest),
         Some((first, rest)) if first == "standalone" => run_standalone(rest),
         Some((first, rest)) if first == "reference" => write_reference(rest),
         Some((first, rest)) if first == "throughput" => read_throughput(rest),
@@ -115,6 +120,27 @@ fn write_graph(args: &[String]) -> Result<(), String> {
         &machine_list_infer::blob(&bytes),
         item.bytes.len() as u64,
     );
+    println!("{}", serde_json::to_string_pretty(&graph).expect("JSON"));
+    Ok(())
+}
+
+/// `chain WEIGHT OUT [JOB]`: each piece's file, `OUT/PART.safetensors`, and the chain's graph,
+/// each item `[1, 3, CROP, CROP]`. Each piece is a weight to hand in with `--weight` at the door.
+fn write_chain(args: &[String]) -> Result<(), String> {
+    use machine_list_infer::{CROP, chain};
+    let (weight, out, job) = match args {
+        [w, o] => (w, o, "deep"),
+        [w, o, j] => (w, o, j.as_str()),
+        _ => return usage(),
+    };
+    std::fs::create_dir_all(out).map_err(|e| format!("{out}: {e}"))?;
+    let mut weights = Vec::new();
+    for (piece, bytes) in chain::split(Path::new(weight))? {
+        let path = Path::new(out).join(format!("{}.safetensors", chain::part(piece)));
+        std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        weights.push((piece, machine_list_infer::blob(&bytes)));
+    }
+    let graph = chain::graph(job, &weights, [1, CROP as u64, CROP as u64]);
     println!("{}", serde_json::to_string_pretty(&graph).expect("JSON"));
     Ok(())
 }

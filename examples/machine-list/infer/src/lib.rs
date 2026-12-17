@@ -705,6 +705,19 @@ mod tests {
 
     #[test]
     #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    fn a_checkpoint_split_is_its_pieces_in_order_each_as_the_model_gives_it() {
+        let (model, pieces) = drawn();
+        let dir = std::env::temp_dir().join(format!("infer-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("resnet18.safetensors");
+        std::fs::write(&path, model.to_safetensors().unwrap()).unwrap();
+        let split = chain::split(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(split.unwrap() == pieces);
+    }
+
+    #[test]
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
     fn a_piece_unit_refuses_two_weights_and_a_file_of_two_pieces() {
         let (_, pieces) = drawn();
         let dir = std::env::temp_dir().join(format!("infer-refuse-{}", std::process::id()));
