@@ -83,7 +83,9 @@ pub fn eval_async(tensors: &[&Tensor]) -> Result<()> {
 /// work's own, and not paid by whoever next reads a tensor back. On Burn's CUDA and ROCm the work
 /// is queued and runs while the host goes on, and [`eval`] does not wait for it; on MLX, what was
 /// evaluated with [`eval_async`] runs so, and a tensor not yet evaluated is not computed by this:
-/// evaluate it first. Flex runs each operation as it is called, and has nothing to wait for.
+/// evaluate it first; it waits for the CPU's stream too, which runs f64 there. Flex runs each
+/// operation as it is called, and has nothing to wait for. Before any tensor, it waits for nothing
+/// and does not fix the device ([`crate::use_device`]).
 pub fn synchronize() -> Result<()> {
     Selected::sync()
 }

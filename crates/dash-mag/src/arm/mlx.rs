@@ -285,7 +285,9 @@ impl Arm for Mlx {
     }
 
     fn sync() -> Result<()> {
-        Ok(dash_mlx::mlx::synchronize()?)
+        // The GPU's stream, and the CPU's, which runs what is f64 ([`on`]).
+        dash_mlx::mlx::synchronize()?;
+        Ok(with_cpu(dash_mlx::mlx::synchronize)?)
     }
 
     fn memory() -> Option<Memory> {

@@ -1171,6 +1171,11 @@ impl Arm for Burn {
     }
 
     fn sync() -> Result<()> {
+        // No device chosen and none made: nothing was given to one. Making it here would fix the
+        // device, as the first tensor does, and `use_device` would refuse another after.
+        if INDEX.get().is_none() {
+            return Ok(());
+        }
         Dispatch::sync(device().as_dispatch()).map_err(failed)
     }
 
