@@ -819,6 +819,24 @@ mod tests {
 
     #[test]
     #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    fn a_piece_measured_says_which_it_is_and_its_prediction_where_the_device_reports_memory() {
+        let (_, pieces) = drawn();
+        let item = [1, 32, 32];
+        for (piece, bytes) in [&pieces[0], &pieces[9]] {
+            let measured = chain::measure(bytes, item).unwrap();
+            assert_eq!(measured.is_some(), dash_mag::memory().is_some());
+            if let Some(m) = measured {
+                assert_eq!(m.piece, *piece);
+                let predicted = chain::live_bytes(*piece, item, bytes.len() as u64);
+                assert_eq!(m.predicted, predicted);
+                assert_eq!(m.peak, dash_mag::memory().unwrap().peak.is_some());
+            }
+        }
+        assert!(chain::measure(b"not a file", item).is_err() || dash_mag::memory().is_none());
+    }
+
+    #[test]
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
     fn a_checkpoint_split_is_its_pieces_in_order_each_as_the_model_gives_it() {
         let (model, pieces) = drawn();
         let dir = std::env::temp_dir().join(format!("infer-split-{}", std::process::id()));

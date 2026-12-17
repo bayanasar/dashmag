@@ -2408,11 +2408,12 @@ On `main`, and re-runnable by anyone who checks it out.
   chain's rate. Every logit the same bits as the whole model alone. One run of each, on one pair
   of cards, the server's an integrated GPU and not the R9700 (busy with other work that day): a
   figure of the loop's, not a bound.
-- The chain's parts' memory, predicted from shapes, is low on MLX by about one copy of the weights
-  (`dash-mlx` transposes each convolution's weight at every call), the blocks' peaks twice the
-  prediction and the stem's 2.76 times it; CUDA's floor passes it in the last four blocks by 18%
-  to 32% (the recipe's README, "Each part's memory"). Whether the prediction counts the copy, at
-  the cost of a chain's sum of about 111 MiB instead of 66.7, is open.
+- The chain's parts' memory, predicted from shapes, is low on MLX: the blocks' peaks 2.0 to 2.8
+  times the prediction and the stem's 2.76, as `dash-mlx`'s convolution copies its weight and
+  activations to channels-last at every call (about one copy of the weights in the last two blocks,
+  the activations' copies in the rest); CUDA's floor passes it in the last four blocks by 18% to
+  32% (the recipe's README, "Each part's memory"). Whether the prediction counts those copies, at
+  the cost of a chain's sum of about 111 MiB instead of 66.7 for the weights' alone, is open.
 - J6's fetch rate was a stand-in, 125 MB/s, far above two links measured (2026-12-06, `mag-mar`'s
   `examples/fetch_time.rs`, each member dialling the coordinator at the address the three machines'
   run used, CPUs shared): about 16 MB/s on one (one blob of 1 GB at 14.4 and 15.8 MB/s; 300 items of

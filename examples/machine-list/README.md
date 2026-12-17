@@ -761,12 +761,13 @@ intermediates not counted: a floor. Measured 2026-12-17, each figure the same in
 | layer4.1 | 18.40 | 37.07 (2.01) | 24.23 (1.32) |
 | heads | 2.06 | 2.07 (1.00) | 2.12 (1.03) |
 
-In brackets, measured over predicted. The prediction is low on MLX by about one copy of the
-weights: `dash-mlx`'s convolution transposes each weight to channels-last at every call
-(`dash-mlx/src/conv2d.rs`), and in the blocks whose weights dominate, the peak is twice the
-prediction. The stem's peak is 2.76 times it, more than the weights explain (0.04 MiB): the
-channels-last copies of its input and output and the convolution's own work space, not broken down
-here. On CUDA the floor passes the prediction in the last four blocks by 18% to 32%, the cause not
-established. The parts' `memory_bytes` are the prediction as above, which the runs on this page
-were divided by; a prediction that counts the weights' copy, at the cost of more than the floor on
-CUDA, would make the chain's sum about 111 MiB instead of 66.7.
+In brackets, measured over predicted. The prediction is low on MLX, every block's peak 2.0 to 2.8
+times it: `dash-mlx`'s convolution makes channels-last copies of its weight and its input at every
+call, and of its output back (`dash-mlx/src/conv2d.rs`). In the last two blocks, whose weights
+dominate, the peak is the prediction and about one copy of the weights; in the earlier blocks and
+the stem, whose weights are small, the activations' copies make the rest, with the convolution's
+own work space, not broken down here. On CUDA the floor passes the prediction in the last four
+blocks by 18% to 32%, the cause not established. The parts' `memory_bytes` are the prediction as
+above, which the runs on this page were divided by; a prediction that counts the weights' copy,
+at the cost of more than the floor on CUDA, would make the chain's sum about 111 MiB instead of
+66.7.
