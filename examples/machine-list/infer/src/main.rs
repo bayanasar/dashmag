@@ -9,6 +9,9 @@
 //!     machine-list-infer chain WEIGHT OUT [JOB]  the checkpoint split into one file per piece,
 //!                                                `OUT/PART.safetensors`, and the chain's graph
 //!                                                of them, on standard output (M-6)
+//!     machine-list-infer memory WEIGHT [N H W]   each piece's memory, predicted and measured
+//!                                                alone on the device, at an item [N, 3, H, W]
+//!                                                (by default [1, 3, 224, 224]) (M-6)
 //!     machine-list-infer standalone WEIGHT ITEM... [--device N] [--seconds S]
 //!                                                the unit alone on one device: items a second
 //!     machine-list-infer reference WEIGHT OUT ITEM... [--device N]
@@ -29,6 +32,7 @@ const USAGE: &str = "usage: machine-list-infer, with MAG_START naming the member
        machine-list-infer items OUT [IMAGE.jpg...]
        machine-list-infer graph WEIGHT ITEM [JOB]
        machine-list-infer chain WEIGHT OUT [JOB]
+       machine-list-infer memory WEIGHT [N H W]
        machine-list-infer standalone WEIGHT ITEM... [--device N] [--seconds S]
        machine-list-infer reference WEIGHT OUT ITEM... [--device N]
        machine-list-infer throughput LEDGER JOB [MEMBER=RATE]...";
@@ -42,6 +46,8 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "items" => items(rest),
         Some((first, rest)) if first == "graph" => write_graph(rest),
         Some((first, rest)) if first == "chain" => write_chain(rest),
+        Some((first, rest)) if first == "memory" => read_memory(rest),
+        Some((first, rest)) if first == "memory-piece" => read_piece_memory(rest),
         Some((first, rest)) if first == "standalone" => run_standalone(rest),
         Some((first, rest)) if first == "reference" => write_reference(rest),
         Some((first, rest)) if first == "throughput" => read_throughput(rest),
@@ -143,6 +149,101 @@ fn write_chain(args: &[String]) -> Result<(), String> {
     let graph = chain::graph(job, &weights, [1, CROP as u64, CROP as u64]);
     println!("{}", serde_json::to_string_pretty(&graph).expect("JSON"));
     Ok(())
+}
+
+/// `memory WEIGHT [N H W]`: each piece's memory, predicted and measured, a line each. Each piece
+/// is measured in a process of its own (`memory-piece`), which holds nothing on the device before
+/// it ([`chain::measure`]).
+fn read_memory(args: &[String]) -> Result<(), String> {
+    use machine_list_infer::{CROP, chain};
+    if !BACKEND {
+        return Err(NO_BACKEND.trim_start_matches("machine-list-infer: ").into());
+    }
+    let (weight, item) = match args {
+        [w] => (w, [1, CROP as u64, CROP as u64]),
+        [w, n, h, x] => (w, item_of(n, h, x)?),
+        _ => return usage(),
+    };
+    let dir =
+        std::env::temp_dir().join(format!("machine-list-infer-memory-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let pieces = chain::split(Path::new(weight));
+    let measured = pieces.and_then(|pieces| {
+        let me = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+        pieces
+            .into_iter()
+            .map(|(piece, bytes)| {
+                let file = dir.join(format!("{}.safetensors", chain::part(piece)));
+                std::fs::write(&file, &bytes).map_err(|e| format!("{}: {e}", file.display()))?;
+                let out = std::process::Command::new(&me)
+                    .arg("memory-piece")
+                    .arg(&file)
+                    .args(item.map(|d| d.to_string()))
+                    .output()
+                    .map_err(|e| format!("{}: {e}", me.display()))?;
+                let said = String::from_utf8_lossy(&out.stdout);
+                if !out.status.success() {
+                    return Err(format!(
+                        "{}: {}",
+                        chain::part(piece),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                Ok(said.trim().to_string())
+            })
+            .collect::<Result<Vec<_>, String>>()
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let lines = measured?;
+    println!(
+        "memory of each piece on {}, at [{}, 3, {}, {}], each in a process of its own:",
+        dash_mag::describe(),
+        item[0],
+        item[1],
+        item[2]
+    );
+    for line in lines {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// `memory-piece FILE N H W`: one piece's memory, measured in this process, as one line.
+fn read_piece_memory(args: &[String]) -> Result<(), String> {
+    use machine_list_infer::chain;
+    let [file, n, h, w] = args else {
+        return usage();
+    };
+    let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+    let Some(m) = chain::measure(&bytes, item_of(n, h, w)?)? else {
+        return Err(format!(
+            "the device, {}, reports no memory",
+            dash_mag::describe()
+        ));
+    };
+    let mib = |b: u64| b as f64 / f64::from(1 << 20);
+    println!(
+        "{:<9} predicted {:7.2} MiB, {} {:7.2} MiB, {:.2} of the prediction",
+        chain::part(m.piece),
+        mib(m.predicted),
+        if m.peak {
+            "peak"
+        } else {
+            "held after the step (a floor)"
+        },
+        mib(m.measured),
+        m.measured as f64 / m.predicted as f64
+    );
+    Ok(())
+}
+
+/// An item's `[N, H, W]`, each a count above 0.
+fn item_of(n: &str, h: &str, w: &str) -> Result<[u64; 3], String> {
+    let d = |s: &str| s.parse::<u64>().ok().filter(|&d| d > 0);
+    match (d(n), d(h), d(w)) {
+        (Some(n), Some(h), Some(w)) => Ok([n, h, w]),
+        _ => Err("N, H and W are counts above 0".into()),
+    }
 }
 
 /// `standalone WEIGHT ITEM... [--device N] [--seconds S]`.

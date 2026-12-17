@@ -741,3 +741,32 @@ forces the division here, and the crossing is not what limits it. Every item's l
 runs, are the bits of the whole model run alone on the workstation's card (`machine-list-infer
 reference`); the whole model run alone on the server gives the same bits too (20 items checked), so
 this pair of cards does not exercise the cross-backend bound above.
+
+**Each part's memory, predicted and measured.** `machine-list-infer memory resnet18-f37072fd.pth`
+runs each piece alone, in a process of its own that has held nothing on the device before, one
+step at `[1, 3, 224, 224]`, and sets beside the part's `memory_bytes` what the device held: on MLX
+the peak of live tensors during the step (`dash_mag::Memory::peak`, reset before it); on CubeCL's
+CUDA and ROCm, which keep no peak, what was held once the step's output was computed, its freed
+intermediates not counted: a floor. Measured 2026-12-17, each figure the same in two or three runs:
+
+| part | predicted, MiB | MLX peak (Apple M6) | CUDA floor (RTX 5070 Ti) |
+|---|---|---|---|
+| stem | 9.80 | 27.02 (2.76) | 1.57 (0.16) |
+| layer1.0, layer1.1 | 3.35 | 7.86 (2.35) | 2.13 (0.64) |
+| layer2.0 | 2.80 | 7.76 (2.77) | 2.47 (0.89) |
+| layer2.1 | 2.66 | 5.99 (2.25) | 2.38 (0.89) |
+| layer3.0 | 4.47 | 10.01 (2.24) | 5.29 (1.18) |
+| layer3.1 | 5.27 | 10.96 (2.08) | 6.45 (1.22) |
+| layer4.0 | 14.50 | 29.19 (2.01) | 18.85 (1.30) |
+| layer4.1 | 18.40 | 37.07 (2.01) | 24.23 (1.32) |
+| heads | 2.06 | 2.07 (1.00) | 2.12 (1.03) |
+
+In brackets, measured over predicted. The prediction is low on MLX by about one copy of the
+weights: `dash-mlx`'s convolution transposes each weight to channels-last at every call
+(`dash-mlx/src/conv2d.rs`), and in the blocks whose weights dominate, the peak is twice the
+prediction. The stem's peak is 2.76 times it, more than the weights explain (0.04 MiB): the
+channels-last copies of its input and output and the convolution's own work space, not broken down
+here. On CUDA the floor passes the prediction in the last four blocks by 18% to 32%, the cause not
+established. The parts' `memory_bytes` are the prediction as above, which the runs on this page
+were divided by; a prediction that counts the weights' copy, at the cost of more than the floor on
+CUDA, would make the chain's sum about 111 MiB instead of 66.7.

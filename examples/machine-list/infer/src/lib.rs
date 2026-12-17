@@ -325,6 +325,56 @@ pub mod chain {
         weight_bytes + 4 * (elements(&input) + 3 * largest)
     }
 
+    /// One piece's memory, predicted ([`live_bytes`]) and measured: what the device held at most
+    /// in live tensors while the piece ran one step alone, its weights and input among them, above
+    /// what it held before the piece was made. Where the backend keeps a peak (MLX) that is the
+    /// peak; where it does not (CubeCL's CUDA and ROCm) it is what was held once the step's output
+    /// was computed, the step's freed intermediates not in it: a floor, not the peak.
+    ///
+    /// Measured in a process that has held nothing on the device before: in one that has, MLX
+    /// was seen to count a run's tensors as held after they were dropped, until some later step,
+    /// so that a second run's reading of what was held before was too high by the first's.
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Measured {
+        pub piece: Piece,
+        pub predicted: u64,
+        pub measured: u64,
+        pub peak: bool,
+    }
+
+    /// The piece whose file `bytes` is, made from it and run one step on an item `[n, 3, h, w]`
+    /// of random values, its memory predicted and measured ([`Measured`]); `None` where the
+    /// backend reports no memory. To be called once in a process, before anything else there
+    /// touches the device.
+    pub fn measure(bytes: &[u8], item: [u64; 3]) -> Result<Option<Measured>, String> {
+        let e = |e: dash_mag::Error| e.0;
+        let Some(before) = dash_mag::memory() else {
+            return Ok(None);
+        };
+        let model = ResNetPiece::from_safetensors(Depth::R18, &[CLASSES], bytes).map_err(e)?;
+        let piece = model.piece();
+        let [n, h, w] = item;
+        let input: Vec<usize> = if piece == Piece::Stem {
+            [n, 3, h, w].iter().map(|&d| d as usize).collect()
+        } else {
+            shapes(piece, item).0.iter().map(|&d| d as usize).collect()
+        };
+        let x = (dash_mag::random::Rng::new(1))
+            .uniform_tensor(&input, -2.0, 2.0)
+            .map_err(e)?;
+        dash_mag::eval(&[&x]).map_err(e)?;
+        dash_mag::reset_peak_memory();
+        let y = model.forward(&x).map_err(e)?;
+        dash_mag::eval(&y.iter().collect::<Vec<_>>()).map_err(e)?;
+        let after = dash_mag::memory().ok_or("the backend stopped reporting memory")?;
+        Ok(Some(Measured {
+            piece,
+            predicted: live_bytes(piece, item, bytes.len() as u64),
+            measured: (after.peak.unwrap_or(after.active)).saturating_sub(before.active) as u64,
+            peak: after.peak.is_some(),
+        }))
+    }
+
     /// The job's graph, `job`: the input `images`, each item `[n, 3, h, w]` of `f32` for `item`
     /// `[n, h, w]` (`[1, CROP, CROP]` in the recipe), through one `resnet18-piece` part per piece,
     /// in a chain, each holding its own `weights` (one per piece, in [`Depth::pieces`]' order, as
