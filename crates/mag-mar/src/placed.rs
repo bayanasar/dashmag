@@ -607,10 +607,14 @@ impl Placed {
         }
         let items = work.items.first().map_or(0, |i| i.items.len()) as u64;
         if tensor.step >= items {
-            return Err(NotReceived::for_good(format!(
-                "its step is {}, and the job has {items} items",
-                tensor.step
-            )));
+            // A service's items grow under one submission: an item asked that this member has not
+            // been told of yet is told of by a word to come.
+            let why = format!("its step is {}, and the job has {items} items", tensor.step);
+            return Err(if work.service {
+                NotReceived::until_told(why)
+            } else {
+                NotReceived::for_good(why)
+            });
         }
         if tensor.dtype != edge.dtype || tensor.bytes != edge.bytes {
             return Err(NotReceived::for_good(format!(
@@ -2283,6 +2287,24 @@ mod tests {
             assert!(refused.reason.contains(why), "{refused}");
             assert_eq!(refused.until_told, until_told, "{refused}");
         }
+        // A service's item past those it was told of: until told, as an ask adds it.
+        let mut served = server.clone();
+        for w in &mut served.work {
+            w.service = true;
+        }
+        let refused = served
+            .may_receive(
+                "server",
+                "laptop",
+                "tally",
+                &tensor("halves", Some("total"), 3, 16),
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            refused.reason.contains("its step is 3") && refused.until_told,
+            "{refused:?}"
+        );
         // `laptop` runs `halves`, not `total`: it takes nothing for `total`, until told.
         let laptop = Placed::of("laptop", &pool, announce, reads, "workstation", |_| {
             Some(work())

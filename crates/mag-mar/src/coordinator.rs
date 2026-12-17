@@ -3030,13 +3030,15 @@ impl Keeper {
             .map(|((part, _), kept)| (part, kept))
             .collect();
         if (results.len() as u64) < run.parts {
-            // Of a job that failed, the rest never come.
+            // Of a job that failed, the rest never come: said once its failure is synced, so
+            // that no client is told of a failure a crash could lose, as its results are not
+            // ([`Keeper::write_results`]).
             return Err(match &run.failed {
-                Some(failure) => DoorRefusal::Failed {
+                Some(failure) if self.synced >= run.ended_at => DoorRefusal::Failed {
                     job: job.into(),
                     failure: failure.clone(),
                 },
-                None => DoorRefusal::NotAnswered {
+                _ => DoorRefusal::NotAnswered {
                     job: job.into(),
                     item,
                     results: results.len() as u64,
@@ -5535,7 +5537,19 @@ mod tests {
         };
         let mut run = keeper.runs.remove("serve").unwrap();
         run.failed = Some(failure.clone());
+        run.ended_at = 6;
         keeper.done.insert("serve".into(), run);
+        // Not until the failure's line is synced: a crash before it would run the job again.
+        assert_eq!(
+            keeper.write_item("serve", 2, out).unwrap_err(),
+            DoorRefusal::NotAnswered {
+                job: "serve".into(),
+                item: 2,
+                results: 0,
+                of: 1,
+            }
+        );
+        keeper.synced = 6;
         assert_eq!(
             keeper.write_item("serve", 2, out).unwrap_err(),
             DoorRefusal::Failed {
