@@ -746,6 +746,17 @@ is not a claim that the two backends agree with each other: that the whole model
 server gives the same bits too (20 items checked) is a separate observation, and it means this
 pair of cards does not exercise the cross-backend bound above.
 
+**The CUDA card and the Mac.** The same chain, 2026-12-17, the workstation's RTX 5070 Ti and the
+laptop an Apple M6 Mac mini (MLX), 111 ms away and fetching at 2.6 MB a second, each offered at
+40 MiB; the first 200 of the same images. The Mac's stated rate is the faster, so it was filled
+first: seven parts on the Mac, three on the workstation. Every item's top class is the whole
+model's on either card, and its logits are within 2.1e-5 of the whole model's run alone on the
+workstation's card (median 9.5e-6, p95 1.5e-5) and as near those run alone on the Mac (p95
+1.7e-5), against the bound of 2e-4 between two backends; the whole model run alone on each card
+differs by at most 3.1e-5 between them. None is bit for bit, as is to be expected across two
+backends. The rate, 11.0 items a second from the first step to the last result, is the link's:
+each image crosses to the Mac, and its parts' steps took 2.0 s of the run's 18.2.
+
 Whole, the chain is 5% below the model alone (116.8 against 122.8 items a second; 117.9 with no
 item settled in the runs below). What that comes from is not established. What is measured: the
 ten parts' steps take 8.3 ms an item against the model's median step of 7.53 ms, so most of it is
