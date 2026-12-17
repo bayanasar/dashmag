@@ -103,6 +103,17 @@
 //!    frees, and a candidate is listed only where a squeezed-for job is placed on every device it
 //!    takes, so one set serves one job: two starved jobs that want different devices of one
 //!    holder are served one a run.
+//!    Since loop 15 a running job with no end whose chain is divided (M-6) has, besides its
+//!    copies, one way for each device a group of the chain is on that a starved job's placement
+//!    wants and that holds no other part of the job: the chain divided again over its other
+//!    devices by the rule that divides a waiting chain, each group on a device of its own
+//!    ([`Move::Squeeze`], its `taken` the parts that were on the device given up). Onto a
+//!    device freed and free for it, as loop 11 spreads copies, the chain is divided again over
+//!    its devices and that one ([`Move::Spread`]): the spread back. A running job's cuts are
+//!    then those its places say, where its device changes along the chain, set from the places a
+//!    record commits, so that a replay finds them again. Either is scored as a move of a job with
+//!    no end (3, below), and only an arrival or an end moves it: a squeeze is for a starved job,
+//!    a spread back onto a device freed.
 //!    A squeeze is priced and scored as a move of a job with no end (3, below), with no bar, no
 //!    floor and no trial: nothing undoes it, since the squeezed job still runs and gets a device
 //!    back only when one is freed. Each running job takes one of its ways in a candidate, so two
@@ -346,8 +357,9 @@ use mag_by::{
 /// candidate without a stop places, past a bar of [`STOP_BAR`] and the floor of a job a stop
 /// placed; loop 14 divides a chain no device holds whole, fastest filled first, and times the
 /// edges between a chain's parts that cross between members in the rate model, J6's comparison
-/// leaving them out (M-6).
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.14");
+/// leaving them out (M-6); loop 15 squeezes a divided chain of a running job with no end off one
+/// of its devices, divided again over its others, and spreads it back onto a device freed (M-6).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.15");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -2405,7 +2417,9 @@ impl Pool {
                 let placed = candidates[c].arrangements[touched.len() + k].clone();
                 // A job stopped waits, its wait counted from 0, as a running job's is; it has a
                 // floor again only where a stop places it again.
-                let back = std::mem::replace(&mut self.jobs[j].arrangement, placed).places;
+                let back = self.jobs[j].arrangement.places.clone();
+                redivide(&mut self.jobs[j], &placed.places);
+                self.jobs[j].arrangement = placed;
                 if let Some(seconds) = candidates[c].moved[k].trial_seconds {
                     let moved = self.jobs[j]
                         .arrangement
@@ -2856,7 +2870,55 @@ impl Pool {
             }
             ways.push(places);
         }
+        // Each divided chain, for each wanted device a group of it is on and no other part of the
+        // job: the chain divided again over its other devices (M-6).
+        for c in j.cuts.keys().copied() {
+            for d in self.chain_devices(j, c) {
+                if !wanted.iter().any(|w| w.contains(&d)) {
+                    continue;
+                }
+                let others = (0..places.len())
+                    .filter(|p| !chain_parts(&j.graph, c).contains(p))
+                    .any(|p| devices_of(&places[p]).contains(&&d));
+                if others {
+                    continue;
+                }
+                let keep: Vec<DeviceId> = (self.chain_devices(j, c).into_iter())
+                    .filter(|e| *e != d)
+                    .collect();
+                if let Some(way) = self.chain_on(j, c, &keep)
+                    && !ways.contains(&way)
+                {
+                    ways.push(way);
+                }
+            }
+        }
         ways
+    }
+
+    /// The devices chain `c` of `j` is on, each once, in the pool's order.
+    fn chain_devices(&self, j: &Live, c: usize) -> Vec<DeviceId> {
+        let parts = chain_parts(&j.graph, c);
+        (self.offers.iter())
+            .map(|o| o.device.clone())
+            .filter(|d| (parts.iter()).any(|&p| devices_of(&j.arrangement.places[p]).contains(&d)))
+            .collect()
+    }
+
+    /// `j`'s places with chain `c` divided over the devices `devices` ([`Pool::divide`]), its
+    /// other parts where they are; None where it cannot be, or where it is so already.
+    fn chain_on(&self, j: &Live, c: usize, devices: &[DeviceId]) -> Option<Vec<Place>> {
+        let (at, on) = self.divide(j, c, |d| devices.contains(&self.offers[d].device))?;
+        let parts = chain_parts(&j.graph, c);
+        let mut places = j.arrangement.places.clone();
+        let mut group = 0;
+        for (k, &p) in parts.iter().enumerate() {
+            if at.contains(&k) {
+                group += 1;
+            }
+            places[p] = Place::On(self.offers[on[group]].device.clone());
+        }
+        (places != j.arrangement.places).then_some(places)
     }
 
     /// Whether running job `j`, its trial aside, would weigh a spread onto device `d`: it has
@@ -2907,9 +2969,10 @@ impl Pool {
         if j.trial.is_some() {
             return Vec::new();
         }
+        let mut ways = self.chain_spreads(i, freed);
         let lacking: Vec<&DeviceId> = freed.iter().filter(|d| self.may_spread(j, d)).collect();
         if lacking.is_empty() {
-            return Vec::new();
+            return ways;
         }
         let copies: Vec<usize> = (0..j.graph.parts.len())
             .filter(|&p| matches!(j.arrangement.places[p], Place::Copies(_)) && spreadable(j, p))
@@ -2933,7 +2996,6 @@ impl Pool {
                 on.sort();
             }
         };
-        let mut ways: Vec<Vec<Place>> = Vec::new();
         let keep = |places: Vec<Place>, ways: &mut Vec<Vec<Place>>| {
             if places != j.arrangement.places && !ways.contains(&places) {
                 ways.push(places);
@@ -2956,6 +3018,32 @@ impl Pool {
                 }
             }
             keep(places, &mut ways);
+        }
+        ways
+    }
+
+    /// The spreads back of running job `i` with no end, not on trial: each divided chain of it,
+    /// for each device freed that is free for it ([`Pool::free_for_no_end`]), divided again over
+    /// its devices and that one (M-6).
+    fn chain_spreads(&self, i: usize, freed: &[DeviceId]) -> Vec<Vec<Place>> {
+        let j = &self.jobs[i];
+        if j.waiting() || j.items_left().is_some() || j.trial.is_some() {
+            return Vec::new();
+        }
+        let mut ways: Vec<Vec<Place>> = Vec::new();
+        for c in j.cuts.keys().copied() {
+            for d in freed.iter().filter(|d| self.free_for_no_end(d)) {
+                let mut devices = self.chain_devices(j, c);
+                if devices.contains(d) {
+                    continue;
+                }
+                devices.push(d.clone());
+                if let Some(way) = self.chain_on(j, c, &devices)
+                    && !ways.contains(&way)
+                {
+                    ways.push(way);
+                }
+            }
         }
         ways
     }
@@ -3343,7 +3431,7 @@ impl Pool {
                     for (s, c) in squeezes.iter().enumerate() {
                         let Some(c) = c else { continue };
                         let i = shifts[s].0;
-                        start.jobs[i].arrangement.places = shifts[s].1[*c].clone();
+                        redivide(&mut start.jobs[i], &shifts[s].1[*c]);
                         start.migrated.push((i, hows[s][*c].clone()));
                     }
                     let partial = self.place_waiting(start, touched, combo, &wants, leave);
@@ -3358,7 +3446,7 @@ impl Pool {
                             continue;
                         }
                         let i = shifts[s].0;
-                        built.jobs[i].arrangement.places = shifts[s].1[*c].clone();
+                        redivide(&mut built.jobs[i], &shifts[s].1[*c]);
                         built.migrated.push((i, hows[s][*c].clone()));
                     }
                     // In the order of the running jobs, squeezed or moved.
@@ -3920,48 +4008,64 @@ impl Pool {
     fn division(&self, j: &Live) -> BTreeMap<usize, Vec<usize>> {
         let g = &j.graph;
         let mut cuts = BTreeMap::new();
-        for (c, chain) in g.chains.iter().enumerate() {
-            let parts: Vec<usize> = (chain.parts.iter())
-                .filter_map(|n| g.parts.iter().position(|p| &p.name == n))
-                .collect();
+        for c in 0..g.chains.len() {
+            let parts = chain_parts(g, c);
             let whole =
                 (self.offers.iter()).any(|o| self.group_kept_off(j, &parts, &o.device).is_empty());
             if whole {
                 continue;
             }
-            let mut devices: Vec<(f64, usize)> = (self.offers.iter().enumerate())
-                .filter(|(_, o)| {
-                    (parts.iter()).all(|&p| self.eligibility(j, p, &o.device).is_none())
-                })
-                .map(|(d, o)| {
-                    let seconds = (parts.iter())
-                        .map(|&p| self.cost(o, &g.parts[p].unit).seconds_per_step)
-                        .sum::<f64>();
-                    (seconds, d)
-                })
-                .collect();
-            devices.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            let mut at = Vec::new();
-            let mut next = 0;
-            for (_, d) in devices {
-                if next == parts.len() {
-                    break;
-                }
-                let room = self.offers[d].memory_bytes;
-                let (begin, mut used) = (next, 0u64);
-                while next < parts.len() && used + g.parts[parts[next]].memory_bytes <= room {
-                    used += g.parts[parts[next]].memory_bytes;
-                    next += 1;
-                }
-                if next > begin && begin > 0 {
-                    at.push(begin);
-                }
-            }
-            if next == parts.len() {
+            if let Some((at, _)) = self.divide(j, c, |_| true) {
                 cuts.insert(c, at);
             }
         }
         cuts
+    }
+
+    /// Chain `c` of `j` divided fastest filled first, as [`Pool::division`] divides it, over the
+    /// devices, by their index among the offers, that `on` allows: where each group after the
+    /// first begins, and each group's device, by its index, each group on one of its own. None
+    /// where the chain's parts outrun those devices, or one of its parts fits on none.
+    fn divide(
+        &self,
+        j: &Live,
+        c: usize,
+        on: impl Fn(usize) -> bool,
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
+        let g = &j.graph;
+        let parts = chain_parts(g, c);
+        let mut devices: Vec<(f64, usize)> = (self.offers.iter().enumerate())
+            .filter(|&(d, o)| {
+                on(d) && (parts.iter()).all(|&p| self.eligibility(j, p, &o.device).is_none())
+            })
+            .map(|(d, o)| {
+                let seconds = (parts.iter())
+                    .map(|&p| self.cost(o, &g.parts[p].unit).seconds_per_step)
+                    .sum::<f64>();
+                (seconds, d)
+            })
+            .collect();
+        devices.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let (mut at, mut on_devices) = (Vec::new(), Vec::new());
+        let mut next = 0;
+        for (_, d) in devices {
+            if next == parts.len() {
+                break;
+            }
+            let room = self.offers[d].memory_bytes;
+            let (begin, mut used) = (next, 0u64);
+            while next < parts.len() && used + g.parts[parts[next]].memory_bytes <= room {
+                used += g.parts[parts[next]].memory_bytes;
+                next += 1;
+            }
+            if next > begin {
+                if begin > 0 {
+                    at.push(begin);
+                }
+                on_devices.push(d);
+            }
+        }
+        (next == parts.len()).then_some((at, on_devices))
     }
 
     /// The seconds an item of `j`, placed at `places`, spends on the edges between two parts of
@@ -4184,6 +4288,25 @@ fn how(j: &Live, places: &[Place]) -> Move {
         .map(|v| v.into_iter().flatten().collect());
     let regrouped = (was.iter().zip(places))
         .any(|(was, will)| was != will && !matches!(will, Place::Copies(_)));
+    // A job with no end divided again among devices (M-6): onto fewer, a squeeze, with the parts
+    // taken off the devices it leaves; onto more, a spread.
+    let on_only = (was.iter().zip(places))
+        .all(|(was, will)| was == will || matches!((was, will), (Place::On(_), Place::On(_))));
+    if taken.is_none() && regrouped && on_only && j.items_left().is_none() {
+        let before: BTreeSet<&DeviceId> = was.iter().flat_map(devices_of).collect();
+        let after: BTreeSet<&DeviceId> = places.iter().flat_map(devices_of).collect();
+        if after.is_subset(&before) && after != before {
+            let taken = (was.iter().enumerate())
+                .flat_map(|(p, place)| devices_of(place).into_iter().map(move |d| (p, d)))
+                .filter(|(_, d)| !after.contains(d))
+                .map(|(p, d)| (j.graph.parts[p].name.clone(), d.clone()))
+                .collect();
+            return Move::Squeeze { taken };
+        }
+        if before.is_subset(&after) && after != before {
+            return Move::Spread;
+        }
+    }
     match taken {
         Some(taken) => Move::Squeeze { taken },
         None if regrouped => Move::Migrate,
@@ -4221,6 +4344,46 @@ fn squeezes_used(built: &Built, starved: &[usize]) -> bool {
         }),
         _ => true,
     })
+}
+
+/// Sets `j`'s places to `places` and, for a job with no end, where they move a part of a chain
+/// from one device to another, its cuts to where the chain's device changes: a chain divided
+/// again by a squeeze or a spread back puts each group on a device of its own
+/// ([`Pool::divide`]), so its places say its cuts, and a replay, which takes the places from the
+/// record, finds the same.
+fn redivide(j: &mut Live, places: &[Place]) {
+    let g = &j.graph;
+    // A job with an end moves its groups whole (J6), its cuts as they were.
+    let chains = if j.items_left().is_none() {
+        g.chains.len()
+    } else {
+        0
+    };
+    for c in 0..chains {
+        let parts = chain_parts(g, c);
+        let moved = parts.iter().any(|&p| {
+            matches!((&j.arrangement.places[p], &places[p]),
+                (Place::On(a), Place::On(b)) if a != b)
+        });
+        if !moved {
+            continue;
+        }
+        let on: Vec<&DeviceId> = parts.iter().flat_map(|&p| devices_of(&places[p])).collect();
+        let at: Vec<usize> = (1..on.len()).filter(|&k| on[k] != on[k - 1]).collect();
+        if at.is_empty() {
+            j.cuts.remove(&c);
+        } else {
+            j.cuts.insert(c, at);
+        }
+    }
+    j.arrangement.places = places.to_vec();
+}
+
+/// The parts of chain `c` of `g`, by their index among its parts, in the chain's order.
+fn chain_parts(g: &Graph, c: usize) -> Vec<usize> {
+    (g.chains[c].parts.iter())
+        .filter_map(|n| g.parts.iter().position(|p| &p.name == n))
+        .collect()
 }
 
 /// The devices a place uses.

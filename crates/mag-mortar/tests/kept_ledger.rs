@@ -449,3 +449,45 @@ fn the_kept_ledger_holds_the_decisions_it_is_kept_for() {
         assert!(records.iter().any(|r| event(&r.event)));
     }
 }
+
+fn kept_squeeze() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/kept/squeeze.jsonl")
+}
+
+/// The changes the second kept ledger was written from: a service whose chain is divided over
+/// three devices, squeezed off one for a job of twice its priority, the loop ticking while the
+/// job runs, and spread back when it ends (loop 15).
+fn squeezed() -> Pool {
+    let mut pool = served();
+    pool.apply(submit_items(urgent(), 10), 1.0).unwrap();
+    pool.apply(Change::Tick, 2.0).unwrap();
+    pool.end("urgent", 3.0).unwrap();
+    pool
+}
+
+#[test]
+fn a_ledger_of_a_squeezed_chain_replays_to_the_records_it_logged() {
+    let path = kept_squeeze();
+    if std::env::var_os("MAG_KEEP_LEDGER").is_some() {
+        std::fs::write(&path, squeezed().ledger().to_lines()).unwrap();
+    }
+    let read = Ledger::from_lines(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(read.ledger.written_by.as_deref(), Some(VERSION));
+    let pool = Pool::replay(&read.ledger).unwrap_or_else(|e| {
+        panic!("{e:?}: raise the loop's number, and write the kept ledgers again")
+    });
+    assert_eq!(pool.ledger(), &read.ledger);
+    // It holds the squeeze of the chain and its spread back, each the chosen candidate's.
+    let chosen: Vec<&mag_by::Candidate> = (read.ledger.entries.iter())
+        .filter_map(|e| e.record.chosen.map(|c| &e.record.candidates[c]))
+        .collect();
+    assert!(chosen.iter().any(|c| {
+        c.moves.iter().any(|m| {
+            matches!(m, mag_by::Move::Squeeze { taken } if taken.iter().any(|(p, _)| p == "p0"))
+        })
+    }));
+    assert!(chosen.iter().any(|c| {
+        (c.arrangements.iter().zip(&c.moves))
+            .any(|(a, m)| a.job == "serve" && *m == mag_by::Move::Spread)
+    }));
+}

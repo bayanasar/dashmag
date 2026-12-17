@@ -4,7 +4,7 @@
 
 use mag_by::{
     Backend, Blob, Chain, Change, Cost, DeviceId, Dtype, Edge, Graph, Input, Job, Mark, Member,
-    Need, Offer, Part, Pin, Step, Tolerance, Unit,
+    Need, Offer, Part, Pin, Place, Step, Tolerance, Unit,
 };
 // The words most tests use, so that each test names a level as it reads.
 #[allow(unused_imports)]
@@ -166,4 +166,68 @@ pub fn submit_items(graph: Graph, n: u64) -> Change {
         stamp: Stamp::default(),
         items,
     }
+}
+
+/// A chain of `gib.len()` parts of the unit `block`, `p0`, `p1` and on, each of the memory given,
+/// each edge between two of them 1 MiB; its items come in at `x` and its result is the last's.
+pub fn chain(name: &str, gib: &[u64]) -> Graph {
+    let names: Vec<String> = (0..gib.len()).map(|k| format!("p{k}")).collect();
+    let parts = (names.iter().zip(gib))
+        .map(|(n, &g)| part(n, "block", Mark::Atomic, g))
+        .collect();
+    let mut edges = vec![edge("x", Some(&names[0]))];
+    edges.extend(names.windows(2).map(|w| edge(&w[0], Some(&w[1]))));
+    edges.push(edge(names.last().unwrap(), None));
+    let mut g = job(name, 1, vec![input("x", Owner)], parts, edges);
+    g.chains.push(mag_by::Chain {
+        name: "blocks".into(),
+        parts: names,
+    });
+    g
+}
+
+/// A pool of `a`, `b` and `c`, one device each, of 8, 8 and 12 GiB, `a` the fastest at `block`
+/// and at `u`, `c` the slowest at `block`; with `serve`, a chain of three parts of 5 GiB, as a
+/// service: divided over all three, one part on each.
+pub fn served() -> mag_mortar::Pool {
+    let costs = |s: f64| [("block", s), ("u", if s == 0.01 { 0.005 } else { 0.01 })];
+    let mut pool = mag_mortar::Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 8, &costs(0.01)),
+            offer(device("b", 0), Backend::Cuda, 8, &costs(0.02)),
+            offer(device("c", 0), Backend::Cuda, 12, &costs(0.04)),
+        ],
+    );
+    pool.apply(
+        Change::Submit {
+            graph: chain("serve", &[5, 5, 5]),
+            stamp: Stamp::default(),
+            items: vec![],
+            service: true,
+        },
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(
+        pool.arrangement("serve").unwrap().places,
+        [
+            Place::On(device("a", 0)),
+            Place::On(device("b", 0)),
+            Place::On(device("c", 0))
+        ]
+    );
+    pool
+}
+
+/// `urgent`, of priority 2: one atomic part of 8 GiB, which no device holds beside a part of
+/// `serve`.
+pub fn urgent() -> Graph {
+    job(
+        "urgent",
+        2,
+        vec![input("y", Owner)],
+        vec![part("u0", "u", Mark::Atomic, 8)],
+        vec![edge("y", Some("u0")), edge("u0", None)],
+    )
 }

@@ -4,29 +4,12 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Graph, Mark, Place, Removal};
+use mag_by::{Backend, Place, Removal};
 use mag_mortar::{CROSSING_SECONDS, FETCH_BYTES_PER_SECOND, Pool};
+use std::collections::BTreeSet;
 
 fn on(member: &str) -> Place {
     Place::On(device(member, 0))
-}
-
-/// A chain of `gib.len()` parts of the unit `block`, `p0`, `p1` and on, each of the memory given,
-/// each edge between two of them 1 MiB; its items come in at `x` and its result is the last's.
-fn chain(name: &str, gib: &[u64]) -> Graph {
-    let names: Vec<String> = (0..gib.len()).map(|k| format!("p{k}")).collect();
-    let parts = (names.iter().zip(gib))
-        .map(|(n, &g)| part(n, "block", Mark::Atomic, g))
-        .collect();
-    let mut edges = vec![edge("x", Some(&names[0]))];
-    edges.extend(names.windows(2).map(|w| edge(&w[0], Some(&w[1]))));
-    edges.push(edge(names.last().unwrap(), None));
-    let mut g = job(name, 1, vec![input("x", Owner)], parts, edges);
-    g.chains.push(mag_by::Chain {
-        name: "blocks".into(),
-        parts: names,
-    });
-    g
 }
 
 /// A pool of one device a member, each `(member, memory in GiB, seconds a step of block)`.
@@ -268,4 +251,85 @@ fn a_running_divided_chain_keeps_its_division_and_a_move_times_its_edges_once() 
         let places = &pool.arrangement("model").unwrap().places;
         assert_eq!(places[0], places[1], "{gib}: {places:?}");
     }
+}
+
+#[test]
+fn a_divided_service_is_squeezed_off_one_device_for_a_job_and_spreads_back_when_it_ends() {
+    let mut pool = served();
+    let r = pool.apply(submit_items(urgent(), 10), 1.0).unwrap().clone();
+    // One candidate a device that could be freed: `a`, the chain then `b` and `c`; or `b`, the
+    // chain `a` and `c`. Not `c`: the other two do not hold the chain. The chain's rate is the
+    // same either way, bound by `c`; `urgent` runs faster on `a`, and the score chooses it.
+    let squeezes: Vec<(&Vec<mag_by::Arrangement>, &mag_by::Move)> = (r.candidates.iter())
+        .flat_map(|c| (c.moves.iter()).map(move |m| (&c.arrangements, m)))
+        .filter(|(_, m)| matches!(m, mag_by::Move::Squeeze { .. }))
+        .collect();
+    let freed: BTreeSet<String> = (squeezes.iter())
+        .map(|(_, m)| match m {
+            mag_by::Move::Squeeze { taken } => {
+                assert_eq!(taken.len(), 1, "{m:?}");
+                taken[0].1.member.clone()
+            }
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(freed, BTreeSet::from(["a".into(), "b".into()]), "{r:#?}");
+    let chosen = &r.candidates[r.chosen.expect("a candidate chosen")];
+    assert!(
+        chosen.moves.contains(&mag_by::Move::Squeeze {
+            taken: vec![("p0".into(), device("a", 0))]
+        }),
+        "{chosen:#?}"
+    );
+    assert_eq!(
+        pool.arrangement("serve").unwrap().places,
+        [on("b"), on("c"), on("c")]
+    );
+    assert_eq!(pool.arrangement("urgent").unwrap().places, [on("a")]);
+    // The job ends: `a` is freed, and the service spreads back over the three, as before.
+    let r = pool.end("urgent", 2.0).unwrap().clone();
+    let chosen = &r.candidates[r.chosen.expect("a spread back chosen")];
+    assert!(chosen.moves.contains(&mag_by::Move::Spread), "{chosen:#?}");
+    assert_eq!(
+        pool.arrangement("serve").unwrap().places,
+        [on("a"), on("b"), on("c")]
+    );
+    // Replayed from its changes, the pool reaches each record again, its cuts with them.
+    Pool::replay(pool.ledger()).unwrap();
+}
+
+#[test]
+fn a_divided_service_moves_only_on_an_arrival_or_an_end_once_each() {
+    // Three jobs, one after another, each arriving, the loop ticking while it runs, and ending:
+    // each arrival squeezes the service once, each end spreads it back once, and nothing else
+    // moves it.
+    let mut pool = served();
+    let moves_serve = |r: &mag_by::Record| {
+        r.chosen.is_some_and(|c| {
+            (r.candidates[c].arrangements.iter())
+                .zip(&r.candidates[c].moves)
+                .any(|(a, m)| a.job == "serve" && *m != mag_by::Move::Fit)
+        })
+    };
+    let mut at = 1.0;
+    for k in 0..3 {
+        let mut g = urgent();
+        g.job.name = format!("urgent-{k}");
+        let r = pool.apply(submit_items(g, 10), at).unwrap().clone();
+        assert!(moves_serve(&r), "{k}: {r:#?}");
+        for _ in 0..3 {
+            at += 0.5;
+            let r = pool.apply(mag_by::Change::Tick, at).unwrap().clone();
+            assert!(!moves_serve(&r), "{k}: {r:#?}");
+        }
+        at += 0.5;
+        let r = pool.end(&format!("urgent-{k}"), at).unwrap().clone();
+        assert!(moves_serve(&r), "{k}: {r:#?}");
+        assert_eq!(
+            pool.arrangement("serve").unwrap().places,
+            [on("a"), on("b"), on("c")]
+        );
+        at += 0.5;
+    }
+    Pool::replay(pool.ledger()).unwrap();
 }
