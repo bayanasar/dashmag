@@ -2401,6 +2401,12 @@ On `main`, and re-runnable by anyone who checks it out.
   and refuses a later one (`take_result`), and ignores a failure said by a member a part no longer
   runs on (`makes`), but nothing stops the parts a cut-off member still runs. That stop is M-6.2's,
   with its test (the designer's reading on the issue on M-6, point 6).
+- M-6.1's chain divided between two cards is measured once, edges as host values, before
+  `Value::Device` (the recipe's README, "The chain"): ResNet-18 in ten parts, 2000 images, 66.8
+  items a second whole on an RTX 5070 Ti, 42.5 divided onto it and a Radeon 890M by a cap of 40
+  MiB an offer, the integrated card's three parts the chain's rate; every logit the same bits as
+  the whole model alone. One run of each, on one pair of cards, the server's an integrated GPU and
+  not the R9700 (busy with other work that day): a figure of the loop's, not a bound.
 - J6's fetch rate was a stand-in, 125 MB/s, far above two links measured (2026-12-06, `mag-mar`'s
   `examples/fetch_time.rs`, each member dialling the coordinator at the address the three machines'
   run used, CPUs shared): about 16 MB/s on one (one blob of 1 GB at 14.4 and 15.8 MB/s; 300 items of

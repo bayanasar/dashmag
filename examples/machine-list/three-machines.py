@@ -3,6 +3,8 @@ the README's commands cannot say in bash. It takes the helpers of `three-contain
 
     three-machines.py write DIR ITEMS ADDRESS   start files, pool, graphs, weights and items in DIR
     three-machines.py check DIR ITEMS MEMBER    the results, and the ledger, MEMBER taken back
+    three-machines.py chain DIR ADDRESS CAP     start files for the chain's run (M-6): the
+                                                workstation and the server, each offer CAP bytes
 
 `write` takes the address the coordinator, the workstation, answers at, as every other machine
 dials it, and the certificates `certs new DIR/certs workstation server laptop` made. It writes a
@@ -323,11 +325,54 @@ def check(dir, items, member):
     print(f"ledger: {member} left with {before} of {items} results in, and joined again")
 
 
+# The chain's run: each member's stated step of `resnet18-piece`, the whole model's step as
+# measured alone on its card in M-1 (items a second), over the chain's ten pieces.
+CHAIN_RATES = {"workstation": 113.6, "server": 20.3}
+
+
+def chain(dir, address, cap):
+    """Start files for the chain's run in DIR/workstation and DIR/server, each offer of CAP bytes.
+
+    The cap is what the loop is told a device holds, set to force a division; nothing limits what
+    a member allocates. Each offer states the piece's cost, so that the fastest is filled first.
+    """
+    authority = open(os.path.join(dir, "certs", "authority.pem")).read()
+    members = {m: MEMBERS[m] for m in CHAIN_RATES}
+    offers = []
+    for m in sorted(members):
+        o = offer(m)
+        o["memory_bytes"] = cap
+        o["costs"] = [
+            {
+                "unit": {"name": "resnet18-piece", "version": 1},
+                "seconds_per_step": 1.0 / CHAIN_RATES[m] / 10,
+                "band": 1.0,
+                "estimate": False,
+            }
+        ]
+        offers.append(o)
+    pool = {
+        "at": 0.0,
+        "members": [
+            {"name": m, "trust": "owner", "give_back_seconds": s} for m, (_, s) in members.items()
+        ],
+        "offers": offers,
+        "jobs": [],
+        "formats": [],
+    }
+    for member in members:
+        certificate(dir, member, member)
+        with open(os.path.join(dir, member, "start.json"), "w") as f:
+            json.dump(start(member, pool, authority, address), f, indent=2)
+
+
 if __name__ == "__main__":
     command, args = sys.argv[1], sys.argv[2:]
     if command == "write":
         write(args[0], int(args[1]), args[2])
     elif command == "check":
         check(args[0], int(args[1]), args[2])
+    elif command == "chain":
+        chain(args[0], args[1], int(args[2]))
     else:
         sys.exit(__doc__)

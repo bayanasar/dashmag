@@ -698,3 +698,42 @@ The pool test of `machine-list-infer` runs the chain in two members whose device
 than the chain's prediction and more than half of it, on random weights and small images: the loop
 divides it between them, the edge at the division crosses as a host value, and each item's logits
 are the whole model's run alone, bit for bit.
+
+**Running it on two machines.** The workstation and the server, each built as in the inference
+job above. On the workstation, from the repository's root, the checkpoint split and the start
+files, each device offered at 40 MiB, less than the chain's 66.7 MiB and more than its half:
+
+    machine-list-infer chain resnet18-f37072fd.pth DIR/pieces deep > DIR/deep.json
+    cargo run --locked -q -p mag-mar --features issue --example certs -- \
+        new DIR/certs workstation server
+    python3 examples/machine-list/three-machines.py chain DIR ADDRESS:7340 41943040
+
+Each offer states the piece's step, the whole model's step alone on that card in M-1 over its ten
+pieces, so the loop fills the faster card first: the workstation takes the stem and the first six
+blocks, 31.7 MiB, and the server the last two blocks and the heads, 35.0 MiB. Start the members
+as for the inference job, and submit with each piece's file a weight:
+
+    items=(); for f in ../items/*; do items+=(--item images "$f"); done
+    weights=(); for f in ../pieces/*.safetensors; do weights+=(--weight "$f"); done
+    MAG_START=start.json machine-list-infer door submit ../deep.json "${items[@]}" "${weights[@]}"
+
+For the chain on one card, the same with each device offered 1 GiB: the chain is placed whole, on
+the faster card. `door result deep DIR/results` writes each item's logits, `heads-I.safetensors`;
+`machine-list-infer throughput workstation/ledger.jsonl deep` reads the job's rate from the ledger.
+
+**Measured.** 2026-12-17, the workstation an RTX 5070 Ti, the server a Radeon 890M (an integrated
+GPU, gfx1150), over Tailscale, each card idle; the first 2000 of Imagenette's validation images,
+edges as host values:
+
+| | items a second | the slower member's step |
+|---|---|---|
+| The chain whole on the workstation | 66.8 | 1.47 ms (20000 steps) |
+| Divided: 7 parts on the workstation, 3 on the server | 42.5 | 7.6 ms on the server (6000 steps) |
+
+Divided, the server's three parts take 22.8 ms an item, so the chain runs at its rate (43.9 items a
+second at most), while the workstation's seven parts take 11.2 ms an item. Divided onto a slower
+card the chain is slower than on the faster card alone: here the division is forced by the cap,
+and the cost of crossing is not what limits it. Every item's logits, both runs, are the bits of
+the whole model run alone on the workstation's card (`machine-list-infer reference`); the whole
+model run alone on the server gives the same bits too (20 items checked), so this pair of cards
+does not exercise the cross-backend bound above.
