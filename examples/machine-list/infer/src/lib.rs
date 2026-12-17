@@ -161,31 +161,87 @@ impl PieceForward {
 }
 
 impl Unit for PieceForward {
+    /// It takes the piece before's output where it stays on the device, and gives its own there:
+    /// on one member the chain's tensors stay on the device from its first part to its last.
+    fn takes_device(&self) -> bool {
+        // As the arms below that take one are built: `mag-mar` may have a backend this crate's
+        // features do not name, so that its device values exist and this unit cannot take them.
+        cfg!(any(
+            feature = "flex",
+            feature = "cuda",
+            feature = "rocm",
+            feature = "mlx"
+        ))
+    }
+
     fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
-        let (x, _) = unit::one_f32(PIECE_UNIT, inputs)?;
-        let shape: Vec<usize> = x.shape.iter().map(|&d| d as usize).collect();
-        if !matches!(shape.as_slice(), &[n, c, h, w] if n > 0 && c > 0 && h > 0 && w > 0) {
-            return Err(UnitError::Input {
-                unit: PIECE_UNIT,
-                index: 0,
-                why: format!(
-                    "its shape {:?} is not [N, C, H, W], none of them 0",
-                    x.shape
-                ),
-            });
-        }
         let device = |e: dash_mag::Error| UnitError::Device {
             unit: PIECE_UNIT,
             why: e.0,
         };
-        let x = Tensor::from_bytes(&x.bytes, &shape, DType::F32).map_err(device)?;
+        let [input] = inputs else {
+            return Err(UnitError::Inputs {
+                unit: PIECE_UNIT,
+                takes: 1,
+                given: inputs.len(),
+            });
+        };
+        let x = match input {
+            #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+            Value::Device(t) if t.0.dtype() == DType::F32 => t.0.clone(),
+            #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+            Value::Device(t) => {
+                return Err(UnitError::Input {
+                    unit: PIECE_UNIT,
+                    index: 0,
+                    why: format!("its dtype is {:?}, not F32", t.0.dtype()),
+                });
+            }
+            _ => {
+                let (x, _) = unit::f32_input(PIECE_UNIT, 0, input)?;
+                let shape: Vec<usize> = x.shape.iter().map(|&d| d as usize).collect();
+                if !matches!(shape.as_slice(), &[n, c, h, w] if n > 0 && c > 0 && h > 0 && w > 0) {
+                    return Err(not_nchw(&x.shape));
+                }
+                Tensor::from_bytes(&x.bytes, &shape, DType::F32).map_err(device)?
+            }
+        };
+        if !matches!(x.shape().as_slice(), &[n, c, h, w] if n > 0 && c > 0 && h > 0 && w > 0) {
+            let shape: Vec<u64> = x.shape().iter().map(|&d| d as u64).collect();
+            return Err(not_nchw(&shape));
+        }
         // The stem and a block give one tensor; the heads one per head, and this model has one.
         let y = self.piece.forward(&x).map_err(device)?.remove(0);
-        Ok(vec![Value::Host(HostTensor {
+        Ok(vec![given(y)?])
+    }
+}
+
+/// The refusal of an input not `[N, C, H, W]`.
+fn not_nchw(shape: &[u64]) -> UnitError {
+    UnitError::Input {
+        unit: PIECE_UNIT,
+        index: 0,
+        why: format!("its shape {shape:?} is not [N, C, H, W], none of them 0"),
+    }
+}
+
+/// A piece's output: on the device, in a build with a backend; else, read back, in host memory.
+fn given(y: Tensor) -> Result<Value, UnitError> {
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    {
+        Ok(Value::Device(unit::DeviceTensor(y)))
+    }
+    #[cfg(not(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx")))]
+    {
+        let bytes = y.to_bytes().map_err(|e| UnitError::Device {
+            unit: PIECE_UNIT,
+            why: e.0,
+        })?;
+        Ok(Value::Host(HostTensor {
             dtype: Dtype::F32,
             shape: y.shape().iter().map(|&d| d as u64).collect(),
-            bytes: y.to_bytes().map_err(device)?,
-        })])
+            bytes,
+        }))
     }
 }
 
@@ -663,15 +719,12 @@ mod tests {
         let x = dash_mag::random::Rng::new(6)
             .uniform_tensor(&[2, 3, 70, 45], -2.0, 2.0)
             .unwrap();
-        let mut value = Value::Host(HostTensor {
-            dtype: Dtype::F32,
-            shape: x.shape().iter().map(|&d| d as u64).collect(),
-            bytes: x.to_bytes().unwrap(),
-        });
+        let want = model.forward(&x).unwrap().remove(0).to_bytes().unwrap();
         let name = mag_by::Unit {
             name: PIECE_UNIT.into(),
             version: PIECE_VERSION,
         };
+        let mut made = Vec::new();
         for (piece, bytes) in &pieces {
             let path = dir.join(format!("{}.safetensors", chain::part(*piece)));
             std::fs::write(&path, bytes).unwrap();
@@ -680,27 +733,38 @@ mod tests {
                 blob: &blob,
                 path: &path,
             }];
-            let mut unit = units().make(&name, &weights).unwrap();
-            let (input, output) = chain::shapes(*piece, item);
-            let Value::Host(t) = &value else {
-                panic!("a host value")
-            };
-            assert_eq!(t.shape, input, "{piece:?}");
-            value = unit.step(std::slice::from_ref(&value)).unwrap().remove(0);
-            let Value::Host(t) = &value else {
-                panic!("a host value")
-            };
-            assert_eq!(t.shape, output, "{piece:?}");
+            made.push((*piece, units().make(&name, &weights).unwrap()));
         }
         let _ = std::fs::remove_dir_all(&dir);
-        let Value::Host(got) = value else {
-            panic!("a host value")
+        let shape = |value: &Value| match value {
+            Value::Host(t) => t.shape.clone(),
+            Value::Device(t) => t.shape(),
+            _ => unreachable!(),
         };
-        let want = model.forward(&x).unwrap().remove(0).to_bytes().unwrap();
-        assert!(
-            got.bytes == want,
-            "the chain's logits differ from the model's"
-        );
+        // Each output kept on the device for the next unit, as on one member; and each brought
+        // to host memory first, as between two.
+        for kept in [true, false] {
+            let mut value = Value::Host(HostTensor {
+                dtype: Dtype::F32,
+                shape: x.shape().iter().map(|&d| d as u64).collect(),
+                bytes: x.to_bytes().unwrap(),
+            });
+            for (piece, unit) in &mut made {
+                let (input, output) = chain::shapes(*piece, item);
+                assert_eq!(shape(&value), input, "{piece:?}");
+                if !kept {
+                    value = Value::Host(value.into_host().unwrap());
+                }
+                value = unit.step(std::slice::from_ref(&value)).unwrap().remove(0);
+                assert!(matches!(value, Value::Device(_)), "{piece:?}");
+                assert_eq!(shape(&value), output, "{piece:?}");
+            }
+            let got = value.into_host().unwrap();
+            assert!(
+                got.bytes == want,
+                "the chain's logits differ from the model's, kept on the device: {kept}"
+            );
+        }
     }
 
     #[test]

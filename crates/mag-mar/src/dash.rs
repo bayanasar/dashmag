@@ -3,10 +3,12 @@
 //! device the member runs them on, which its offer is of. In a build with a backend feature only:
 //! `flex`, `cuda`, `rocm` or `mlx`.
 //!
-//! Each unit takes and gives tensors in host memory, as every unit does ([`Value`]): at each step
-//! its inputs are made tensors on the device, and its output comes back. `linear`'s weights are
-//! made tensors on the device once, as the unit is made. What each computes is in the [crate's
-//! units](crate::unit).
+//! Each unit takes tensors in host memory or on the device ([`Value`], [`Unit::takes_device`]):
+//! an input in host memory is made a tensor on the device at the step. Each gives its output on
+//! the device, where the next part on the member takes it, or the runner brings it to host memory
+//! for one that does not, for another member, or for a result. An output with no elements is given
+//! in host memory, as the device is not asked for it. `linear`'s weights are made tensors on the
+//! device once, as the unit is made. What each computes is in the [crate's units](crate::unit).
 
 use dash_mag::{DType, Tensor};
 use mag_by::{Backend, Dtype, Offer, Tolerance};
@@ -14,7 +16,7 @@ use mag_by::{Backend, Dtype, Offer, Tolerance};
 use crate::member::DeviceError;
 
 use crate::unit::{
-    HostTensor, Registry, Unit, UnitError, Value, Weight, f32_input, no_weights, one_f32,
+    DeviceTensor, HostTensor, Registry, Unit, UnitError, Value, Weight, f32_input, no_weights,
 };
 
 /// The backend the units run on, as the build chose it: `cuda` over `rocm` over Flex, as
@@ -110,24 +112,73 @@ fn dims(t: &HostTensor) -> Vec<usize> {
     t.shape.iter().map(|&d| d as usize).collect()
 }
 
-/// Input `index`, `t`, as a tensor on the device: refused, as the input, where `dash-mag` refuses
-/// it, as for a rank above its 6.
-fn on_device(unit: &'static str, index: usize, t: &HostTensor) -> Result<Tensor, UnitError> {
-    Tensor::from_bytes(&t.bytes, &dims(t), DType::F32).map_err(|e| UnitError::Input {
-        unit,
-        index,
-        why: e.0,
-    })
+/// An `f32` input, in host memory or on the device.
+enum Input<'a> {
+    Host(&'a HostTensor),
+    Device(&'a Tensor),
 }
 
-/// A tensor on the device, back in host memory.
-fn on_host(unit: &'static str, t: &Tensor) -> Result<Value, UnitError> {
-    let bytes = t.to_bytes().map_err(device(unit))?;
-    Ok(Value::Host(HostTensor {
-        dtype: Dtype::F32,
-        shape: t.shape().iter().map(|&d| d as u64).collect(),
-        bytes,
-    }))
+impl Input<'_> {
+    /// The input as a tensor on the device: made from its bytes if in host memory, refused, as
+    /// input `index`, where `dash-mag` refuses it, as for a rank above its 6.
+    fn on_device(&self, unit: &'static str, index: usize) -> Result<Tensor, UnitError> {
+        match self {
+            Input::Host(t) => {
+                Tensor::from_bytes(&t.bytes, &dims(t), DType::F32).map_err(|e| UnitError::Input {
+                    unit,
+                    index,
+                    why: e.0,
+                })
+            }
+            Input::Device(t) => Ok((*t).clone()),
+        }
+    }
+}
+
+/// Input `index` of a unit, an `f32` tensor in host memory or on the device: the input, its shape
+/// and its elements' count. One in host memory is checked as [`f32_input`] checks it.
+fn f32_any<'a>(
+    unit: &'static str,
+    index: usize,
+    input: &'a Value,
+) -> Result<(Input<'a>, Vec<u64>, usize), UnitError> {
+    match input {
+        Value::Host(_) => {
+            let (t, n) = f32_input(unit, index, input)?;
+            Ok((Input::Host(t), t.shape.clone(), n))
+        }
+        Value::Device(t) => {
+            if t.0.dtype() != DType::F32 {
+                return Err(UnitError::Input {
+                    unit,
+                    index,
+                    why: format!("its dtype is {:?}, not F32", t.0.dtype()),
+                });
+            }
+            let n = t.0.shape().iter().product();
+            Ok((Input::Device(&t.0), t.shape(), n))
+        }
+    }
+}
+
+/// A unit's one input, an `f32` tensor in host memory or on the device.
+fn one_f32_any<'a>(
+    unit: &'static str,
+    inputs: &'a [Value],
+) -> Result<(Input<'a>, Vec<u64>, usize), UnitError> {
+    let [input] = inputs else {
+        return Err(UnitError::Inputs {
+            unit,
+            takes: 1,
+            given: inputs.len(),
+        });
+    };
+    f32_any(unit, 0, input)
+}
+
+/// A tensor the unit made, given on the device.
+fn given(t: Tensor) -> Value {
+    Value::Device(DeviceTensor(t))
 }
 
 /// An `f32` tensor of `shape` with no elements: what a unit gives without asking the device.
@@ -214,9 +265,13 @@ impl Linear {
 }
 
 impl Unit for Linear {
+    fn takes_device(&self) -> bool {
+        true
+    }
+
     fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
-        let (x, n) = one_f32("linear", inputs)?;
-        let batch = match x.shape.split_last() {
+        let (x, x_shape, n) = one_f32_any("linear", inputs)?;
+        let batch = match x_shape.split_last() {
             Some((&last, batch)) if last == self.inputs => batch,
             _ => {
                 return Err(UnitError::Input {
@@ -224,7 +279,7 @@ impl Unit for Linear {
                     index: 0,
                     why: format!(
                         "its shape {:?} does not end in {}, `W`'s columns",
-                        x.shape, self.inputs
+                        x_shape, self.inputs
                     ),
                 });
             }
@@ -233,11 +288,11 @@ impl Unit for Linear {
         if n == 0 {
             return Ok(vec![empty(shape)]);
         }
-        let y = on_device("linear", 0, x)?
+        let y = (x.on_device("linear", 0)?)
             .matmul(&self.wt)
             .and_then(|xw| xw.add(&self.b))
             .map_err(device("linear"))?;
-        Ok(vec![on_host("linear", &y)?])
+        Ok(vec![given(y)])
     }
 }
 
@@ -252,13 +307,17 @@ impl Relu {
 }
 
 impl Unit for Relu {
+    fn takes_device(&self) -> bool {
+        true
+    }
+
     fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
-        let (x, n) = one_f32("relu", inputs)?;
+        let (x, shape, n) = one_f32_any("relu", inputs)?;
         if n == 0 {
-            return Ok(vec![empty(x.shape.clone())]);
+            return Ok(vec![empty(shape)]);
         }
-        let y = dash_mag::activation::relu(&on_device("relu", 0, x)?).map_err(device("relu"))?;
-        Ok(vec![on_host("relu", &y)?])
+        let y = dash_mag::activation::relu(&x.on_device("relu", 0)?).map_err(device("relu"))?;
+        Ok(vec![given(y)])
     }
 }
 
@@ -273,6 +332,10 @@ impl Add {
 }
 
 impl Unit for Add {
+    fn takes_device(&self) -> bool {
+        true
+    }
+
     fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
         let [a, b] = inputs else {
             return Err(UnitError::Inputs {
@@ -281,22 +344,22 @@ impl Unit for Add {
                 given: inputs.len(),
             });
         };
-        let (a, n) = f32_input("add", 0, a)?;
-        let (b, _) = f32_input("add", 1, b)?;
-        if a.shape != b.shape {
+        let (a, a_shape, n) = f32_any("add", 0, a)?;
+        let (b, b_shape, _) = f32_any("add", 1, b)?;
+        if a_shape != b_shape {
             return Err(UnitError::Input {
                 unit: "add",
                 index: 1,
-                why: format!("its shape {:?} is not input 0's, {:?}", b.shape, a.shape),
+                why: format!("its shape {b_shape:?} is not input 0's, {a_shape:?}"),
             });
         }
         if n == 0 {
-            return Ok(vec![empty(a.shape.clone())]);
+            return Ok(vec![empty(a_shape)]);
         }
-        let y = on_device("add", 0, a)?
-            .add(&on_device("add", 1, b)?)
+        let y = (a.on_device("add", 0)?)
+            .add(&b.on_device("add", 1)?)
             .map_err(device("add"))?;
-        Ok(vec![on_host("add", &y)?])
+        Ok(vec![given(y)])
     }
 }
 
@@ -318,7 +381,7 @@ mod tests {
 
     /// A value's shape and its elements' bits, so that +0 and -0 differ.
     fn bits(value: &Value) -> (Vec<u64>, Vec<u32>) {
-        let Value::Host(t) = value;
+        let t = value.clone().into_host().unwrap();
         assert_eq!(t.dtype, Dtype::F32);
         let bits = t
             .bytes
@@ -601,6 +664,60 @@ mod tests {
             bits(&add.step(&[none.clone(), none]).unwrap()[0]),
             of(&[0, 3], &[])
         );
+    }
+
+    /// A value on the device, of `shape` and `values`.
+    fn on_device(shape: &[usize], values: &[f32]) -> Value {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        Value::Device(DeviceTensor(
+            Tensor::from_bytes(&bytes, shape, DType::F32).unwrap(),
+        ))
+    }
+
+    #[test]
+    fn each_unit_takes_a_value_on_the_device_as_in_host_memory_and_gives_its_output_there() {
+        let dir = dir("device");
+        let (blob, paths) = (blob(), linear(&dir));
+        let mut linear = make("linear", &weights(&blob, &paths)).unwrap();
+        let mut relu = make("relu", &[]).unwrap();
+        let mut add = make("add", &[]).unwrap();
+        for unit in [&linear, &relu, &add] {
+            assert!(unit.takes_device());
+        }
+        let rows = [1.0, -1.0, 2.0, 0.0, 1.0, 0.25];
+        let from_host = linear.step(&[f32s(&[2, 3], &rows)]).unwrap().remove(0);
+        let from_device = linear.step(&[on_device(&[2, 3], &rows)]).unwrap().remove(0);
+        assert!(matches!(from_host, Value::Device(_)));
+        assert!(matches!(from_device, Value::Device(_)));
+        assert_eq!(bits(&from_device), of(&[2, 2], &[5.5, 10.0, 3.25, 5.5]));
+        // One unit's output, taken by the next as it came.
+        let y = relu.step(&[from_device]).unwrap().remove(0);
+        assert!(matches!(y, Value::Device(_)));
+        let sum = add
+            .step(&[y.clone(), f32s(&[2, 2], &[1.0, 1.0, 1.0, 1.0])])
+            .unwrap()
+            .remove(0);
+        assert_eq!(bits(&sum), of(&[2, 2], &[6.5, 11.0, 4.25, 6.5]));
+        // The shape is read from the device: one that does not end in `W`'s columns is refused.
+        assert!(matches!(
+            linear.step(&[on_device(&[3, 2], &rows)]),
+            Err(UnitError::Input {
+                unit: "linear",
+                index: 0,
+                ..
+            })
+        ));
+        // A device value not f32 is refused as one in host memory is.
+        let i32s = Value::Device(DeviceTensor(Tensor::from_i32(&[1, 2], &[2]).unwrap()));
+        assert!(matches!(
+            relu.step(&[i32s]),
+            Err(UnitError::Input {
+                unit: "relu",
+                index: 0,
+                ..
+            })
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

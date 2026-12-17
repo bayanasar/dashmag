@@ -144,8 +144,35 @@ pub(crate) fn element_bytes(dtype: Dtype) -> u64 {
 }
 
 /// Why a part's output `value` is not what `edge` carries: its dtype or size, or a shape that
-/// does not fill its bytes, which is how a result is written out at the door.
-fn output_refused(value: &HostTensor, edge: &mag_by::Edge) -> Option<String> {
+/// does not fill its bytes, which is how a result is written out at the door. A value on the
+/// device is judged by its dtype and shape, its elements not read.
+fn output_refused(value: &Value, edge: &mag_by::Edge) -> Option<String> {
+    // Of one variant in a build without a backend, of two with one.
+    #[allow(clippy::infallible_destructuring_match)]
+    let value = match value {
+        Value::Host(t) => t,
+        #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+        Value::Device(t) => {
+            let shape = t.shape();
+            return match t.dtype() {
+                Some(dtype) if dtype == edge.dtype => {
+                    (!crate::tensors::fills(dtype, &shape, edge.bytes)).then(|| {
+                        format!(
+                            "it made {dtype:?} of shape {shape:?} for {}, which is not {} bytes",
+                            to_name(edge.to.as_deref()),
+                            edge.bytes
+                        )
+                    })
+                }
+                _ => Some(format!(
+                    "it made {:?} on the device for {}, and the edge carries {:?}",
+                    t.0.dtype(),
+                    to_name(edge.to.as_deref()),
+                    edge.dtype
+                )),
+            };
+        }
+    };
     if value.dtype != edge.dtype || value.bytes.len() as u64 != edge.bytes {
         return Some(format!(
             "it made {:?} of {} bytes for {}, and the edge carries {:?} of {}",
@@ -917,7 +944,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
         // On it, before it takes anything for it: what was kept uncounted for it is counted.
         mailbox.reach(item);
         // What this member's parts made for this item, by edge.
-        let mut made: BTreeMap<usize, HostTensor> = BTreeMap::new();
+        // A value on the device stays there for a part here ([`step_part`]).
+        let mut made: BTreeMap<usize, Value> = BTreeMap::new();
         for &p in &mine {
             // A step boundary: stopped, it begins no step.
             if stop.load(Ordering::Relaxed) {
@@ -942,7 +970,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                         None => return,
                     }
                 } else if let Some(value) = made.remove(&k) {
-                    value
+                    inputs.push(value);
+                    continue;
                 } else {
                     match mailbox.take(&edge.from, &part.name, item, stop) {
                         Some(value) => value,
@@ -953,27 +982,28 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             }
             let unit = units.get_mut(&p).expect("made above");
             let device = devices[&p];
+            let here = |k: usize| {
+                (graph.edges[k].to.as_deref())
+                    .is_some_and(|to| mine.iter().any(|&q| graph.parts[q].name == to))
+            };
             let Some(outputs) = step_part(
                 context,
                 work,
                 places,
                 (p, device),
-                unit.as_mut(),
+                (unit.as_mut(), &here),
                 item,
-                &inputs,
+                inputs,
             ) else {
                 return;
             };
             for (k, value) in outputs {
                 let edge = &graph.edges[k];
-                let here = edge
-                    .to
-                    .as_deref()
-                    .is_some_and(|to| mine.iter().any(|&q| graph.parts[q].name == to));
-                if here {
+                if here(k) {
                     made.insert(k, value);
                     continue;
                 }
+                let value = hosted(value);
                 let tensor = Tensor {
                     from: part.name.clone(),
                     to: edge.to.clone(),
@@ -1233,7 +1263,7 @@ fn run_copy(
                 }
             }
             let inputs = match inputs {
-                Some(Ok(inputs)) => inputs,
+                Some(Ok(inputs)) => inputs.into_iter().map(Value::Host).collect(),
                 Some(Err(why)) => {
                     return fail(
                         context,
@@ -1251,12 +1281,14 @@ fn run_copy(
                 work,
                 places,
                 (p, device),
-                unit.as_mut(),
+                (unit.as_mut(), &|_| false),
                 item,
-                &inputs,
+                inputs,
             ) else {
                 return;
             };
+            let outputs: Vec<(usize, HostTensor)> =
+                outputs.into_iter().map(|(k, v)| (k, hosted(v))).collect();
             sending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1300,7 +1332,7 @@ struct Sending {
 }
 
 /// An item's inputs as [`read_inputs`] gives them.
-type Read = Option<Result<Vec<Value>, String>>;
+type Read = Option<Result<Vec<HostTensor>, String>>;
 
 /// Raises its flag when dropped.
 struct Raise<'a>(&'a AtomicBool);
@@ -1346,7 +1378,7 @@ fn read_inputs(
             continue;
         };
         match read_item(context, stop, items, item, edge.dtype)? {
-            Ok(value) => inputs.push(Value::Host(value)),
+            Ok(value) => inputs.push(value),
             Err(why) => {
                 return Some(Err(format!(
                     "its input `{}` could not be read: {why}",
@@ -1390,15 +1422,24 @@ fn make_unit(
 /// the index of the edge out that carries each, in the order of its edges out. `None` once the
 /// part has failed, its unit refusing the step or making outputs its edges do not carry, which is
 /// said ([`fail`]).
+///
+/// What it made for an edge `kept` says is to a part on this member stays as the unit gave it, on
+/// the device if there; anything else is brought to host memory ([`hosted`]). An input on the
+/// device, to a unit that does not take one ([`Unit::takes_device`]), is brought to host memory
+/// first. Both are inside the step's seconds: the step that made a value for another member, or
+/// a result, pays for bringing it back, and the step whose unit takes only host values, for its
+/// inputs. A step that gives a value on the device may return before the device has done its work,
+/// which the next step to wait on it then pays for: within a member, a step's seconds are its
+/// part's only together with those of the parts that take what it makes.
 fn step_part(
     context: &Context,
     work: &Work,
     places: &[Place],
     (p, device): (usize, &DeviceId),
-    unit: &mut dyn Unit,
+    (unit, kept): (&mut dyn Unit, &dyn Fn(usize) -> bool),
     item: u64,
-    inputs: &[Value],
-) -> Option<Vec<(usize, HostTensor)>> {
+    mut inputs: Vec<Value>,
+) -> Option<Vec<(usize, Value)>> {
     let graph = &work.graph;
     let job = graph.job.name.as_str();
     let part = &graph.parts[p];
@@ -1413,13 +1454,18 @@ fn step_part(
         );
     };
     let began = Instant::now();
-    let outputs = match unit.step(inputs) {
+    if let Err(why) = hand_in(unit.takes_device(), &mut inputs) {
+        failed(why);
+        return None;
+    }
+    let outputs = match unit.step(&inputs) {
         Ok(outputs) => outputs,
         Err(e) => {
             failed(format!("its unit refused the step: {e}"));
             return None;
         }
     };
+    let made = hand_out(graph, &part.name, outputs, kept);
     let seconds = began.elapsed().as_secs_f64();
     (context.tell)(Control::Stepped {
         job: job.into(),
@@ -1429,27 +1475,90 @@ fn step_part(
         arrangement: work.arrangement,
         seconds,
     });
+    match made {
+        Ok(made) => Some(made),
+        Err(why) => {
+            failed(why);
+            None
+        }
+    }
+}
+
+/// `inputs` as a unit is given them: each on the device brought to host memory, unless the unit
+/// takes device values; or why one could not be.
+fn hand_in(takes_device: bool, inputs: &mut [Value]) -> Result<(), String> {
+    if takes_device {
+        return Ok(());
+    }
+    for (index, input) in inputs.iter_mut().enumerate() {
+        if !matches!(input, Value::Host(_)) {
+            let t = std::mem::replace(input, empty_value())
+                .into_host()
+                .map_err(|why| {
+                    format!("its input {index} could not be read from the device: {why}")
+                })?;
+            *input = Value::Host(t);
+        }
+    }
+    Ok(())
+}
+
+/// What the part `part` of `graph` made, `outputs` in the order of its edges out, by the index of
+/// the edge that carries each: each held to its edge ([`output_refused`]), and brought to host
+/// memory unless `kept` says its edge is to a part on this member; or why not.
+fn hand_out(
+    graph: &Graph,
+    part: &str,
+    outputs: Vec<Value>,
+    kept: &dyn Fn(usize) -> bool,
+) -> Result<Vec<(usize, Value)>, String> {
     let out: Vec<usize> = (0..graph.edges.len())
-        .filter(|&k| graph.edges[k].from == part.name)
+        .filter(|&k| graph.edges[k].from == part)
         .collect();
     if outputs.len() != out.len() {
-        failed(format!(
+        return Err(format!(
             "it made {} outputs, and it has {} edges out",
             outputs.len(),
             out.len()
         ));
-        return None;
     }
     let mut made = Vec::with_capacity(out.len());
     for (k, output) in out.into_iter().zip(outputs) {
-        let Value::Host(value) = output;
-        if let Some(why) = output_refused(&value, &graph.edges[k]) {
-            failed(why);
-            return None;
+        if let Some(why) = output_refused(&output, &graph.edges[k]) {
+            return Err(why);
         }
-        made.push((k, value));
+        if kept(k) || matches!(output, Value::Host(_)) {
+            made.push((k, output));
+            continue;
+        }
+        let t = output.into_host().map_err(|why| {
+            format!(
+                "what it made for {} could not be read from the device: {why}",
+                to_name(graph.edges[k].to.as_deref())
+            )
+        })?;
+        made.push((k, Value::Host(t)));
     }
-    Some(made)
+    Ok(made)
+}
+
+/// A value [`step_part`] brought to host memory, as it brings every one not kept for a part on
+/// this member.
+fn hosted(value: Value) -> HostTensor {
+    match value {
+        Value::Host(t) => t,
+        #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+        Value::Device(_) => unreachable!("a value not kept on the member is in host memory"),
+    }
+}
+
+/// A value of no elements, put in an input's place while it is brought to host memory.
+fn empty_value() -> Value {
+    Value::Host(HostTensor {
+        dtype: Dtype::Bytes,
+        shape: Vec::new(),
+        bytes: Vec::new(),
+    })
 }
 
 /// The part `part` of `job`'s submission `submission`, run on the placing `places`, failed, at
@@ -1892,10 +2001,12 @@ mod tests {
     fn an_output_is_held_to_its_edges_dtype_size_and_a_shape_that_fills_it() {
         let edge: mag_by::Edge =
             serde_json::from_str(r#"{ "from": "sum", "dtype": "f32", "bytes": 8 }"#).unwrap();
-        let value = |dtype, shape: Vec<u64>, n: usize| HostTensor {
-            dtype,
-            shape,
-            bytes: vec![0; n],
+        let value = |dtype, shape: Vec<u64>, n: usize| {
+            Value::Host(HostTensor {
+                dtype,
+                shape,
+                bytes: vec![0; n],
+            })
         };
         assert_eq!(output_refused(&value(Dtype::F32, vec![2], 8), &edge), None);
         assert_eq!(
@@ -1910,6 +2021,65 @@ mod tests {
             output_refused(&value(Dtype::F32, vec![], 8), &edge).unwrap(),
             "it made F32 of shape [] for a result, which is not 8 bytes"
         );
+    }
+
+    #[test]
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    fn a_device_value_stays_for_a_part_here_and_is_brought_back_for_anything_else() {
+        use crate::unit::DeviceTensor;
+        let on_device = |values: &[f32]| {
+            let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            Value::Device(DeviceTensor(
+                dash_mag::Tensor::from_bytes(&bytes, &[values.len()], dash_mag::DType::F32)
+                    .unwrap(),
+            ))
+        };
+        let host = |values: &[f32]| {
+            Value::Host(HostTensor {
+                dtype: Dtype::F32,
+                shape: vec![values.len() as u64],
+                bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            })
+        };
+        // `a` gives `b`, here, and `c`, on another member, and a result.
+        let mut graph = graph(&[("a", Some("b")), ("a", Some("c")), ("a", None)]);
+        for edge in &mut graph.edges {
+            edge.bytes = 8;
+        }
+        let here = |k: usize| k == 0;
+        let made = hand_out(
+            &graph,
+            "a",
+            vec![
+                on_device(&[1.0, 2.0]),
+                on_device(&[3.0, 4.0]),
+                on_device(&[5.0, 6.0]),
+            ],
+            &here,
+        )
+        .unwrap();
+        assert_eq!(made.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [0, 1, 2]);
+        assert!(matches!(made[0].1, Value::Device(_)));
+        assert_eq!(made[1].1, host(&[3.0, 4.0]));
+        assert_eq!(made[2].1, host(&[5.0, 6.0]));
+        // Judged by its shape on the device, unread.
+        let wrong = hand_out(
+            &graph,
+            "a",
+            vec![on_device(&[1.0]), host(&[0.0, 0.0]), host(&[0.0, 0.0])],
+            &here,
+        );
+        assert_eq!(
+            wrong.unwrap_err(),
+            "it made F32 of shape [1] for `b`, which is not 8 bytes"
+        );
+        // A unit that takes host values only is given its input there; one that takes device
+        // values, as it came.
+        let mut inputs = vec![on_device(&[7.0, 8.0]), host(&[9.0, 10.0])];
+        hand_in(true, &mut inputs).unwrap();
+        assert!(matches!(inputs[0], Value::Device(_)));
+        hand_in(false, &mut inputs).unwrap();
+        assert_eq!(inputs, [host(&[7.0, 8.0]), host(&[9.0, 10.0])]);
     }
 
     impl Mailbox {

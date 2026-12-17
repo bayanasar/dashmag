@@ -18,10 +18,13 @@ A part's unit is a function built into the program, found by the name and versio
 gives. `mag_mar::unit::Registry` maps each to a constructor, which takes the part's weights (each
 a blob and the file holding it) and returns the unit; the unit runs one item at a time,
 `Unit::step`, its inputs in the order of the part's edges in and its outputs in the order of its
-edges out, on the thread that made it. A value is `mag_mar::unit::Value`, a tensor in host memory
-today and non-exhaustive, so that a tensor kept on a device from one part to the next can be one,
-without a unit already written changing. The built-in ones hold no weights and no state between
-items:
+edges out, on the thread that made it. A value is `mag_mar::unit::Value`: a tensor in host memory,
+or in a build with a backend feature a tensor on the member's device (`Value::Device`), kept there
+from one part to the next on the member. A unit is given device values only if it says it takes
+them (`Unit::takes_device`, `false` unless it says otherwise): one that does not, as the built-in
+ones and a unit written for host values, is given its inputs in host memory, as before. What goes
+to another member, or is a result, is brought to host memory by the step that made it, inside its
+seconds. The built-in ones hold no weights and no state between items:
 
 - `split`, version 1: one `f32` tensor of `n` elements, `n` even, to one of shape `[2, n/2]`, the
   same bytes as two rows.
@@ -31,8 +34,9 @@ items:
 A program built with one of the backend features, `flex`, `cuda`, `rocm` or `mlx`, each passed
 through to `dash-mag` (`cuda` over `rocm` over `flex`, as `dash-mag` takes them; `mlx` on macOS,
 and only it there), carries three units over tensors besides, each a few lines over
-`dash_mag::Tensor` and so the same on every backend. Each moves its inputs to the device and its
-output back at every step, and holds no state between items:
+`dash_mag::Tensor` and so the same on every backend. Each takes its inputs on the device or in
+host memory, moving the latter to the device, and gives its output on the device; it holds no
+state between items:
 
 - `linear`, version 1: `x·Wᵀ + b`. It holds two weights, `W` of shape `[out, in]` and `b` of
   shape `[out]`, each a safetensors file of one `f32` tensor, made tensors on the device once.
@@ -266,7 +270,10 @@ for it already, is counted at once (or with the one held) and dropped. A member 
 loses nothing: what its senders made under the new arrangement is refused until it is told, and sent
 again, and its old runner takes none of it. A runner starts again at the first pending item,
 whatever the one before it reached. Each step it says how long the part took
-(`mag_by::Control::Stepped`).
+(`mag_by::Control::Stepped`). A step that gives a value on the device may return before the device
+has done its work, which the next step to wait on it pays for: within a member, a part's seconds are
+its own only together with those of the parts that take what it makes, and their sum over the
+member's parts is the member's time an item.
 
 The coordinator keeps each result by hash in its store and counts it once, by the part that made it
 and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted. Each

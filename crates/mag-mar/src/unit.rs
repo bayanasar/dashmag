@@ -4,9 +4,12 @@
 //! A [`Registry`] maps each unit's name and version to a constructor, [`Make`], which takes the
 //! part's weights and returns the unit ready to run. A unit runs one step at a time
 //! ([`Unit::step`]): one item in, its outputs out, each a [`Value`]. A value is a tensor in host
-//! memory today, the units over tensors' too, which move their inputs to the device and their
-//! outputs back at each step; [`Value`] is non-exhaustive so that a tensor kept on a device, from
-//! one part to the next on one member, can be one too, without a unit already written changing.
+//! memory, or in a build with a backend feature a tensor on the member's device, kept there from
+//! one part to the next on the member (`Value::Device`). A unit is given a device value only if
+//! it says it takes one ([`Unit::takes_device`]); a unit that does not, as the built-in `split` and
+//! `sum`, is given host values only, a device value brought back for it, so that a unit written for
+//! host values is run as it was. Whatever goes to another member, or is a result, is brought to
+//! host memory first.
 //!
 //! The registry of this program holds the built-in units ([`Registry::builtin`]):
 //!
@@ -49,6 +52,87 @@ use mag_by::{Blob, Dtype};
 pub enum Value {
     /// A tensor in host memory.
     Host(HostTensor),
+    /// A tensor on the member's device, as `dash-mag` holds it: given by a unit over tensors and
+    /// kept there for a part on the same member that takes it ([`Unit::takes_device`]).
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    Device(DeviceTensor),
+}
+
+impl Value {
+    /// The value in host memory: itself if there already, else its elements read from the device,
+    /// or why they could not be.
+    pub fn into_host(self) -> Result<HostTensor, String> {
+        match self {
+            Value::Host(t) => Ok(t),
+            #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+            Value::Device(t) => t.to_host(),
+        }
+    }
+}
+
+/// A tensor on the member's device, kept on the thread that made it, as `dash-mag` keeps its
+/// tensors: a unit's step runs on its job's runner, so a device value given by one part is taken
+/// by the next on the same thread.
+#[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+#[derive(Clone, Debug)]
+pub struct DeviceTensor(pub dash_mag::Tensor);
+
+#[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+impl DeviceTensor {
+    /// Its dtype, as an edge names it, where its elements can be read back into host memory as
+    /// that dtype's bytes: the floating dtypes, `i32` and `bool`; `None` for any other (`i64`,
+    /// which `dash-mag` reads back only narrowed to `i32`).
+    pub fn dtype(&self) -> Option<Dtype> {
+        match self.0.dtype() {
+            dash_mag::DType::F64 => Some(Dtype::F64),
+            dash_mag::DType::F32 => Some(Dtype::F32),
+            dash_mag::DType::BF16 => Some(Dtype::Bf16),
+            dash_mag::DType::F16 => Some(Dtype::F16),
+            dash_mag::DType::I32 => Some(Dtype::I32),
+            dash_mag::DType::Bool => Some(Dtype::Bool),
+            _ => None,
+        }
+    }
+
+    /// Its shape.
+    pub fn shape(&self) -> Vec<u64> {
+        self.0.shape().iter().map(|&d| d as u64).collect()
+    }
+
+    /// Its elements read from the device into host memory, little-endian, a byte for each
+    /// `bool`; or why they could not be.
+    pub fn to_host(&self) -> Result<HostTensor, String> {
+        let dtype = self.dtype().ok_or_else(|| {
+            format!(
+                "its dtype {:?} is not one read back as an edge carries it",
+                self.0.dtype()
+            )
+        })?;
+        let bytes = match dtype {
+            Dtype::I32 => (self.0.to_i32().map_err(|e| e.0)?)
+                .into_iter()
+                .flat_map(i32::to_le_bytes)
+                .collect(),
+            Dtype::Bool => (self.0.to_bool().map_err(|e| e.0)?)
+                .into_iter()
+                .map(u8::from)
+                .collect(),
+            _ => self.0.to_bytes().map_err(|e| e.0)?,
+        };
+        Ok(HostTensor {
+            dtype,
+            shape: self.shape(),
+            bytes,
+        })
+    }
+}
+
+/// Two device values are equal if their dtypes, shapes and elements are, read from the device.
+#[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+impl PartialEq for DeviceTensor {
+    fn eq(&self, other: &DeviceTensor) -> bool {
+        matches!((self.to_host(), other.to_host()), (Ok(a), Ok(b)) if a == b)
+    }
 }
 
 /// A tensor in host memory: its elements in row-major order over `shape`, each little-endian,
@@ -76,6 +160,12 @@ pub trait Unit {
     /// Runs one step: one item's inputs, in the order of the part's edges into it, to its
     /// outputs, in the order of its edges out.
     fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError>;
+
+    /// Whether it takes device values (`Value::Device`) as inputs. One that does not, as by
+    /// default, is given host values only. A unit may give device values either way.
+    fn takes_device(&self) -> bool {
+        false
+    }
 }
 
 /// Makes a unit with the part's weights.
@@ -234,8 +324,14 @@ pub fn f32_input<'a>(
     index: usize,
     input: &'a Value,
 ) -> Result<(&'a HostTensor, usize), UnitError> {
-    let Value::Host(t) = input;
     let why = |why: String| UnitError::Input { unit, index, why };
+    // Of one variant in a build without a backend, of two with one.
+    #[allow(clippy::infallible_destructuring_match)]
+    let t = match input {
+        Value::Host(t) => t,
+        #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+        Value::Device(_) => return Err(why("it is on the device, and not in host memory".into())),
+    };
     if t.dtype != Dtype::F32 {
         return Err(why(format!("its dtype is {:?}, not F32", t.dtype)));
     }
@@ -322,6 +418,32 @@ mod tests {
             shape: shape.to_vec(),
             bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
         })
+    }
+
+    #[test]
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    fn a_device_value_reads_back_as_the_bytes_its_edge_carries() {
+        use dash_mag::{DType, Tensor};
+        let back = |t: Tensor| DeviceTensor(t).to_host().unwrap();
+        let f32s = back(Tensor::from_bytes(&[0, 0, 128, 63], &[1], DType::F32).unwrap());
+        assert_eq!(
+            (f32s.dtype, f32s.shape, f32s.bytes),
+            (Dtype::F32, vec![1], vec![0, 0, 128, 63])
+        );
+        let i32s = back(Tensor::from_i32(&[1, -2], &[2]).unwrap());
+        assert_eq!(
+            (i32s.dtype, i32s.bytes),
+            (
+                Dtype::I32,
+                [1i32.to_le_bytes(), (-2i32).to_le_bytes()].concat()
+            )
+        );
+        let bools = back(Tensor::from_bool(&[true, false, true], &[3]).unwrap());
+        assert_eq!((bools.dtype, bools.bytes), (Dtype::Bool, vec![1, 0, 1]));
+        // Equal by what they hold.
+        let a = DeviceTensor(Tensor::from_i32(&[3], &[1]).unwrap());
+        assert_eq!(a, DeviceTensor(Tensor::from_i32(&[3], &[1]).unwrap()));
+        assert_ne!(a, DeviceTensor(Tensor::from_i32(&[4], &[1]).unwrap()));
     }
 
     fn unit(name: &str, version: u32) -> mag_by::Unit {
