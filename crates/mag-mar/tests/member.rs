@@ -9517,6 +9517,14 @@ fn a_coordinator_killed_during_a_squeeze_has_each_part_on_one_device_and_answers
         );
         thread::spawn(move || submit_with(&start, &urgent, &items))
     };
+    // Taken, and the squeeze made in the coordinator's pool, its entry handed to the writer
+    // that holds it: the status does not wait for a sync.
+    let limit = Instant::now() + Duration::from_secs(10);
+    while s.devices("urgent").len() != 1 {
+        assert!(Instant::now() < limit, "{:?}", status_at(&s.start));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(s.devices("serve").len(), 2);
     thread::sleep(HELD);
     s.restart();
     s.sync.off();
