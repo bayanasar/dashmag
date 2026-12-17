@@ -322,6 +322,36 @@ fn written() -> Pool {
     // A run on the coordinator's timer, nothing else having happened (ledger version 4).
     next(&mut pool, Change::Tick);
     next(&mut pool, Change::End { job: "scan".into() });
+    // `fan` withdrawn; then a chain of 36 GiB, which no device holds whole: divided, `lab` filled
+    // first, its edge across timed in its rate (loop 14).
+    next(&mut pool, Change::End { job: "fan".into() });
+    let mut deep = job(
+        "deep",
+        1,
+        vec![],
+        vec![
+            part("d0", "u", Mark::Atomic, 12),
+            part("d1", "u", Mark::Atomic, 12),
+            part("d2", "u", Mark::Atomic, 12),
+        ],
+        vec![
+            edge("d0", Some("d1")),
+            edge("d1", Some("d2")),
+            edge("d2", None),
+        ],
+    );
+    deep.chains.push(mag_by::Chain {
+        name: "layers".into(),
+        parts: vec!["d0".into(), "d1".into(), "d2".into()],
+    });
+    next(
+        &mut pool,
+        Change::Submit {
+            graph: deep,
+            stamp: Stamp::default(),
+            items: vec![],
+        },
+    );
     pool
 }
 
@@ -385,6 +415,21 @@ fn the_kept_ledger_holds_the_decisions_it_is_kept_for() {
         matches!(&r.event, Event::End { job } if job == "scan")
             && r.chosen
                 .is_some_and(|c| r.candidates[c].moves == [mag_by::Move::Spread])
+    }));
+    // A chain divided between two devices.
+    assert!(records.iter().any(|r| {
+        matches!(&r.event, Event::Arrival { job } if job == "deep")
+            && r.chosen.is_some_and(|c| {
+                let places = &r.candidates[c]
+                    .arrangements
+                    .iter()
+                    .find(|a| a.job == "deep");
+                places.is_some_and(|a| {
+                    a.places[0] == a.places[1]
+                        && a.places[1] != a.places[2]
+                        && !a.places.contains(&mag_by::Place::Waiting)
+                })
+            })
     }));
     for event in [
         |e: &Event| matches!(e, Event::Step { .. }),

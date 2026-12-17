@@ -13,11 +13,19 @@
 //! 1. **Generate** candidate arrangements: each touched job either waits or is placed. A chain's
 //!    parts go together on one device, and each other atomic part on one device, as does a
 //!    replicable part whose copies could not share the items ([`mag_by::Graph::shares_items`]),
-//!    each a group of its own. A group is listed only on the devices it may go on: every part of
-//!    it eligible there (2, below) and the device's memory holding the group alone. For every
-//!    other device the record's `kept_off` says why, each part with its first reason, or the
-//!    group's memory alone ([`Removal::Alone`]); it is written for a job only where it differs
-//!    from the job's last ([`mag_by::Record::kept_off`]). A replicable part that shares them then
+//!    each a group of its own. A chain no device holds whole, its memory or a part's eligibility,
+//!    is divided (M-6): the devices every part of it may go on are filled fastest first, each
+//!    with the chain's next parts while their memory fits what it offers, and each run of parts
+//!    a device took is a group; a chain they cannot hold between them is not divided, and waits.
+//!    A waiting job's chains are divided afresh at each run of the loop, from the pool as it is;
+//!    a running job keeps its division. Its groups are then placed as any are, a group on any
+//!    device that holds it, so the score chooses among the ways, with the edges between the
+//!    chain's parts that cross between members timed (3, below). A group is listed only on the
+//!    devices it may go on: every part of it eligible there (2, below) and the device's memory
+//!    holding the group alone. For every other device the record's `kept_off` says why, each
+//!    part with its first reason, or the group's memory alone ([`Removal::Alone`]); it is written
+//!    for a job only where it differs from the job's last ([`mag_by::Record::kept_off`]). A
+//!    replicable part that shares them then
 //!    gets a copy on every device that may take it and has room for it beside what is placed there
 //!    (running jobs' parts and the candidate's own); a device left out is recorded with why.
 //!    Beside that candidate, for a job
@@ -175,6 +183,11 @@
 //!    over the model's seconds under the candidate, with the edges that would begin to:
 //!    `rate_now × (1 / rate_now + stops) / (1 / modelled + begins)`. With no edge changed it is
 //!    the model's; the rate now stays the model's, so no rate outside such a comparison changes.
+//!    An edge between two parts of one chain is not among those: where it crosses between
+//!    members, which only a division makes, the model itself adds its seconds, timed the same
+//!    way, to each item's, its rate `1 / (1 / rate + crossing)` (M-6); a move's record still
+//!    lists the rates of the members that take them, and counts their estimate in the gain's
+//!    band as it counts the edges that change.
 //!    So the move is charged once, the score stays a rate that sums with the other jobs', and
 //!    for the job alone the move wins only where the seconds it saves on its items left are
 //!    more than the seconds it stops. The record gives both figures, each with its band
@@ -263,7 +276,8 @@
 //!   constants, as no member states or measures them;
 //! - dividing a device's time between the jobs on it by priority, as the design has it, rather
 //!   than a step of each in turn (M-6);
-//! - dividing a chain across devices, and squeezing a running job (M-6). Sharing a device with a
+//! - dividing a chain by what each device has free beside other jobs, rather than by what it
+//!   offers whole, or more than one way; squeezing a running job (M-6). Sharing a device with a
 //!   running job is chosen by score, as any placement is: the running job's slowing weighed at its
 //!   priority, with nothing to give the device back to it after. A running job moves its groups
 //!   only on a join (J6), and only onto the device that joined, and spreads otherwise only onto a
@@ -321,8 +335,10 @@ use mag_by::{
 /// placements, and gives a part in copies one device, where loop 11 counted every set of the
 /// devices it may use; loop 13 stops a running job with no end whole for a starved job no
 /// candidate without a stop places, past a bar of [`STOP_BAR`] and the floor of a job a stop
-/// placed.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.13");
+/// placed; loop 14 divides a chain no device holds whole, fastest filled first, and times the
+/// edges between a chain's parts that cross between members in the rate model, J6's comparison
+/// leaving them out (M-6).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.14");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -534,6 +550,11 @@ struct Live {
     /// changes alone, so [`Pool::replay`], which compares each record with the one logged, reaches
     /// the same.
     floor_end: Option<f64>,
+    /// Where each chain no device holds whole is divided, by the chain's index in its graph: the
+    /// positions in the chain where a group after the first begins ([`Pool::division`]). Worked
+    /// out each time the loop runs while the job waits, from the pool as it is, so the same
+    /// changes give the same; kept while it runs, as its places hold it.
+    cuts: BTreeMap<usize, Vec<usize>>,
 }
 
 /// The steps told of a part or a unit on a device: how many, and their seconds summed and
@@ -655,19 +676,22 @@ impl Live {
             .any(|p| matches!(p, Place::Waiting))
     }
 
-    /// The groups placed as one: each chain's parts, and each atomic part outside a chain.
+    /// The groups placed as one: each chain's parts, or each run of them between its cuts where
+    /// it is divided ([`Live::cuts`]), and each atomic part outside a chain.
     fn groups(&self) -> Vec<Vec<usize>> {
         let g = &self.graph;
-        let mut groups: Vec<Vec<usize>> = g
-            .chains
-            .iter()
-            .map(|c| {
-                c.parts
-                    .iter()
-                    .filter_map(|n| g.parts.iter().position(|p| &p.name == n))
-                    .collect()
-            })
-            .collect();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (c, chain) in g.chains.iter().enumerate() {
+            let parts: Vec<usize> = (chain.parts.iter())
+                .filter_map(|n| g.parts.iter().position(|p| &p.name == n))
+                .collect();
+            let mut begin = 0;
+            for &cut in self.cuts.get(&c).into_iter().flatten() {
+                groups.push(parts[begin..cut].to_vec());
+                begin = cut;
+            }
+            groups.push(parts[begin..].to_vec());
+        }
         for i in 0..g.parts.len() {
             if !copied(g, i) && !groups.iter().any(|gr| gr.contains(&i)) {
                 groups.push(vec![i]);
@@ -1553,7 +1577,9 @@ impl Pool {
             trace: BTreeMap::new(),
             trial: None,
             floor_end: None,
+            cuts: BTreeMap::new(),
         };
+        live.cuts = self.division(&live);
         live.best_alone = self.best_alone(&live);
         self.advance(at);
         self.jobs.push(live);
@@ -1813,6 +1839,10 @@ impl Pool {
         let touched: Vec<usize> = (0..self.jobs.len())
             .filter(|&i| self.jobs[i].waiting())
             .collect();
+        // A waiting job's chains are divided afresh, for the pool as it now is.
+        for &i in &touched {
+            self.jobs[i].cuts = self.division(&self.jobs[i]);
+        }
         // Counted, not built: a job has the product over its groups of the devices each may go on
         // ([`Pool::group_devices`]) placements, each with its copies' ways to leave out the devices
         // they contend for, and each job may wait. Where those ways pass the bound and one way a
@@ -2696,8 +2726,14 @@ impl Pool {
         let rerun_seconds = j.steps.values().fold(0.0, |a, b| a + b);
         let rate_of = |m: &str| self.fetch_rate(m).0;
         let (begins, stops, takers) = crossings(j, places, &rate_of);
+        // The edges within a chain that cross, now and under the candidate, are in both rates
+        // already; their rates are recorded, and their estimate counted in the gain's band.
+        let (chained_now, takers_now) = self.chain_crossings(j, &j.arrangement.places);
+        let (chained_then, takers_then) = self.chain_crossings(j, places);
         let mut priced: BTreeSet<&str> = fetches.keys().copied().collect();
         priced.extend(takers);
+        priced.extend(takers_now);
+        priced.extend(takers_then);
         let fetch_rates = priced
             .into_iter()
             .map(|m| {
@@ -2741,7 +2777,7 @@ impl Pool {
             gain_seconds: now - then,
             gain_band_seconds: now * band_now
                 + left_f * scale * modelled * band
-                + left_f * scale * (begins + stops) * ESTIMATE_BAND,
+                + left_f * scale * (begins + stops + chained_now + chained_then) * ESTIMATE_BAND,
             trial_seconds: None,
         }
     }
@@ -3525,6 +3561,14 @@ impl Pool {
                             .sum::<f64>()
                     })
                     .fold(f64::INFINITY, f64::min);
+                // A divided chain's items spend the time of its edges that cross between members
+                // besides its parts' steps.
+                let crossing = self.crossing_seconds(j, &j.arrangement.places);
+                let rate = if crossing > 0.0 && rate > 0.0 && rate.is_finite() {
+                    1.0 / (1.0 / rate + crossing)
+                } else {
+                    rate
+                };
                 let rate = if rate.is_finite() { rate } else { 0.0 };
                 (name, (rate, band[name]))
             })
@@ -3572,6 +3616,94 @@ impl Pool {
     /// The job's best rate alone on the pool as it now is, among the arrangements a run would list
     /// for it alone: every one where its placements on the devices each group may go on are within
     /// [`EXHAUSTIVE`], the greedy one past it.
+    /// Where `j`'s chains are divided, as [`Live::cuts`] holds it: a chain some device in the
+    /// pool holds whole, its memory and every part eligible there, is not; one no device does is
+    /// divided fastest filled first. The devices every part of the chain may go on are taken in
+    /// order of the chain's stated or estimated seconds a step there, all its parts summed, the
+    /// fastest first, the pool's order among equals; each is given the chain's next parts, in
+    /// order, while their memory fits in what it offers, and a group ends where the next part
+    /// does not fit. A chain whose parts outrun those devices, or one of whose parts fits on none,
+    /// is not divided: it waits, as before, kept off every device ([`Removal::Alone`]).
+    ///
+    /// This divides by what each device offers whole, not what it has free beside other jobs, and
+    /// builds one division; the candidates place its groups as any groups are placed, a group on
+    /// any device that holds it, so two may share a device, and the score, with the time of each
+    /// edge that crosses between members ([`Pool::crossing_seconds`]), chooses among them.
+    fn division(&self, j: &Live) -> BTreeMap<usize, Vec<usize>> {
+        let g = &j.graph;
+        let mut cuts = BTreeMap::new();
+        for (c, chain) in g.chains.iter().enumerate() {
+            let parts: Vec<usize> = (chain.parts.iter())
+                .filter_map(|n| g.parts.iter().position(|p| &p.name == n))
+                .collect();
+            let whole =
+                (self.offers.iter()).any(|o| self.group_kept_off(j, &parts, &o.device).is_empty());
+            if whole {
+                continue;
+            }
+            let mut devices: Vec<(f64, usize)> = (self.offers.iter().enumerate())
+                .filter(|(_, o)| {
+                    (parts.iter()).all(|&p| self.eligibility(j, p, &o.device).is_none())
+                })
+                .map(|(d, o)| {
+                    let seconds = (parts.iter())
+                        .map(|&p| self.cost(o, &g.parts[p].unit).seconds_per_step)
+                        .sum::<f64>();
+                    (seconds, d)
+                })
+                .collect();
+            devices.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            let mut at = Vec::new();
+            let mut next = 0;
+            for (_, d) in devices {
+                if next == parts.len() {
+                    break;
+                }
+                let room = self.offers[d].memory_bytes;
+                let (begin, mut used) = (next, 0u64);
+                while next < parts.len() && used + g.parts[parts[next]].memory_bytes <= room {
+                    used += g.parts[parts[next]].memory_bytes;
+                    next += 1;
+                }
+                if next > begin && begin > 0 {
+                    at.push(begin);
+                }
+            }
+            if next == parts.len() {
+                cuts.insert(c, at);
+            }
+        }
+        cuts
+    }
+
+    /// The seconds an item of `j`, placed at `places`, spends on the edges between two parts of
+    /// one chain that cross between members, the edges a division makes: each timed as J6 times
+    /// an edge ([`crossings`]), its bytes at the rate the member taking them fetches at, as it
+    /// stated it or as [`FETCH_BYTES_PER_SECOND`] stands in, and [`CROSSING_SECONDS`]; summed, as
+    /// an item crosses each in turn. 0 where none crosses. Every other edge is timed only where a
+    /// move changes it, as before: the rate model times none.
+    fn crossing_seconds(&self, j: &Live, places: &[Place]) -> f64 {
+        self.chain_crossings(j, places).0
+    }
+
+    /// [`Pool::crossing_seconds`], with the members that take those edges.
+    fn chain_crossings<'a>(&self, j: &Live, places: &'a [Place]) -> (f64, BTreeSet<&'a str>) {
+        let g = &j.graph;
+        let on = |p: usize| devices_of(&places[p]).first().map(|d| d.member.as_str());
+        let mut takers = BTreeSet::new();
+        let seconds = (g.edges.iter())
+            .filter_map(|e| {
+                let (a, b) = chained(j, e)?;
+                let (from, to) = (on(a)?, on(b)?);
+                (from != to).then(|| {
+                    takers.insert(to);
+                    e.bytes as f64 / self.fetch_rate(to).0 + CROSSING_SECONDS
+                })
+            })
+            .fold(0.0, |a, b| a + b);
+        (seconds, takers)
+    }
+
     fn best_alone(&self, job: &Live) -> f64 {
         let mut alone = Pool {
             members: self.members.clone(),
@@ -3592,6 +3724,7 @@ impl Pool {
             .places
             .iter_mut()
             .for_each(|p| *p = Place::Waiting);
+        alone.jobs[0].cuts = alone.division(&alone.jobs[0]);
         let lists = vec![alone.group_devices(&alone.jobs[0])];
         let built = if placements(&lists[0]) > EXHAUSTIVE as f64 {
             vec![alone.greedy(&[0])]
@@ -3636,6 +3769,8 @@ fn crossings<'a>(
     places: &'a [Place],
     rate: &dyn Fn(&str) -> f64,
 ) -> (f64, f64, BTreeSet<&'a str>) {
+    // An edge within a chain is in the rate model already ([`Pool::crossing_seconds`]).
+    let chained = |e: &mag_by::Edge| chained(j, e).is_some();
     let index = |name: &str| j.graph.parts.iter().position(|p| p.name == name);
     let local = |places: &[Place], a: usize, b: usize| {
         let (ma, mb) = (members_of(&places[a]), members_of(&places[b]));
@@ -3655,7 +3790,7 @@ fn crossings<'a>(
         takers.extend(to);
         bytes as f64 / slowest + CROSSING_SECONDS
     };
-    for e in &j.graph.edges {
+    for e in j.graph.edges.iter().filter(|e| !chained(e)) {
         let (Some(a), Some(b)) = (index(&e.from), e.to.as_deref().and_then(index)) else {
             continue;
         };
@@ -3666,6 +3801,19 @@ fn crossings<'a>(
         }
     }
     (begins, stops, takers)
+}
+
+/// The parts at the ends of edge `e` of `j`, by index, where both are parts of one chain of its
+/// graph.
+fn chained(j: &Live, e: &mag_by::Edge) -> Option<(usize, usize)> {
+    let g = &j.graph;
+    let to = e.to.as_deref()?;
+    g.chains
+        .iter()
+        .any(|c| c.parts.iter().any(|p| p == &e.from) && c.parts.iter().any(|p| p == to))
+        .then_some(())?;
+    let index = |name: &str| g.parts.iter().position(|p| p.name == name);
+    Some((index(&e.from)?, index(to)?))
 }
 
 /// The kind of device that takes the parts `set` of job `j` together: see [`Pool::wants`].

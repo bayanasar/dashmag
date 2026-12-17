@@ -182,7 +182,7 @@ fn a_pin_to_a_member_holds_however_slow_that_member_is() {
 #[test]
 fn a_chain_s_parts_stay_on_one_device_where_dividing_them_would_score_higher() {
     // Divided, each card would take 0.01 s a step; together one takes 0.02. The chain stays
-    // together: dividing it across devices is a later step's.
+    // together: a chain some device holds whole is not divided (`divisions.rs`).
     let mut pool = Pool::new(
         vec![member("a", Owner), member("b", Owner)],
         vec![
