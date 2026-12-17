@@ -1548,9 +1548,10 @@ struct Run {
     queues: BTreeMap<String, Queue>,
     /// Why it ended before its results were all in: a part failed.
     failed: Option<Failure>,
-    /// The ledger's length once its `Done` or `Failed` was taken: the door gives its results, or
-    /// says why it failed, only once the ledger is synced that far, its last results' lines with
-    /// it. 0 for a job ended in a ledger taken up, which is on the disk already.
+    /// The ledger's length once its `Done` or `Failed` was taken: an answer at the door that says
+    /// it ended, its status or its results, waits until the ledger is synced that far, its last
+    /// results' lines with it ([`Keeper::ended_reported`]). 0 for a job ended in a ledger taken
+    /// up, which is on the disk already.
     ended_at: usize,
 }
 
@@ -2544,6 +2545,40 @@ impl Keeper {
         }
     }
 
+    /// The answer to `request` at the door ([`Keeper::door`]), and how far the ledger must be
+    /// synced before it goes: through what it wrote, and through the end of each job it says
+    /// ended ([`Keeper::ended_reported`]). An answer that wrote nothing and says no job ended,
+    /// a refusal or the status of jobs still running, goes at once (0).
+    fn answer(
+        &mut self,
+        request: DoorRequest,
+        handed: Option<Handed>,
+    ) -> Result<(usize, Answering), MemberError> {
+        let before = self.len();
+        let ended = self.ended_reported(&request);
+        let answering = self.door(request, handed)?;
+        let wrote = if self.len() > before { self.len() } else { 0 };
+        Ok((wrote.max(ended), answering))
+    }
+
+    /// How far the ledger must be synced before the answer to `request` goes: the end of each
+    /// ended job it reports: the pool's status every one, a request for an end the job's. A job's
+    /// end is handed to the ledger's writer when it is taken, and synced later: told sooner, a
+    /// client could read the ledger without it, or be told of an end a crash then loses. Any
+    /// other request reports no end.
+    fn ended_reported(&self, request: &DoorRequest) -> usize {
+        match request {
+            DoorRequest::Status => self.done.values().map(|run| run.ended_at).max(),
+            // An end asked of a job ended is refused, the pool holding it no more: that too says
+            // it ended. Its results are refused until then, not held ([`Keeper::write_results`]):
+            // held, they would be written out first, and a crash before the sync would leave
+            // files that the same request, made again, would refuse to write over.
+            DoorRequest::End { job } => self.done.get(job).map(|run| run.ended_at),
+            _ => None,
+        }
+        .unwrap_or(0)
+    }
+
     /// How far each job with data has run, and each done, in order of name within each.
     fn progress(&self) -> Vec<Progress> {
         self.runs
@@ -2560,7 +2595,8 @@ impl Keeper {
 
     /// Writes the results of `job`, which is done, as files in `directory`, made if it is not
     /// there: each `<part>-<item>`, its bytes from the store, never over a file there already.
-    /// A job whose end is not yet synced is not done here: refused as [`DoorRefusal::NotDone`].
+    /// A job whose end is not yet synced is not done here: refused as [`DoorRefusal::NotDone`],
+    /// and nothing is written.
     fn write_results(&self, job: &str, directory: &str) -> Result<Vec<ResultFile>, DoorRefusal> {
         if let Some(run) = self.runs.get(job) {
             return Err(DoorRefusal::NotDone {
@@ -2573,7 +2609,9 @@ impl Keeper {
             return Err(DoorRefusal::NoJob { job: job.into() });
         };
         // Its end handed to the ledger's writer and not yet synced: not done to anyone outside,
-        // who could read the ledger without it, or lose it to a crash after being answered.
+        // who could read the ledger without it, or lose it to a crash after being answered. The
+        // status that would say it ended waits for that sync ([`Keeper::ended_reported`]), so a
+        // client that hears it ended is given its results.
         if self.synced < run.ended_at {
             return Err(DoorRefusal::NotDone {
                 job: job.into(),
@@ -4126,15 +4164,8 @@ pub(crate) fn run(
                 reply,
             } => {
                 // Synced first: the answer, and the word to a member to give a device back, wait
-                // for what `door` wrote, and only for that. An answer that wrote nothing, the
-                // pool's status or a refusal, goes at once.
-                let before = keeper.len();
-                let answering = keeper.door(request, handed.map(|h| *h))?;
-                let need = if keeper.len() > before {
-                    keeper.len()
-                } else {
-                    0
-                };
+                // for what `door` wrote, and for the end of each job the answer says ended.
+                let (need, answering) = keeper.answer(request, handed.map(|h| *h))?;
                 let (device, deadline_seconds, record) = match answering {
                     Answering::Now(answer) => {
                         holding.doors.push((need, reply, answer));
@@ -5528,6 +5559,8 @@ mod tests {
         fail_at(&mut keeper, said("laptop", 0, &now, 1));
         assert!(!keeper.runs.contains_key("tally"));
         assert!(keeper.done["tally"].failed.is_some());
+        // Its end is where the door's answers that say it failed wait for the ledger.
+        assert_eq!(keeper.done["tally"].ended_at, keeper.len());
         assert!(keeper.pool.arrangement("tally").is_none());
     }
 
@@ -5608,7 +5641,7 @@ mod tests {
     }
 
     #[test]
-    fn a_job_is_done_at_the_door_only_once_its_end_is_synced() {
+    fn the_door_says_a_job_ended_only_once_its_end_is_synced() {
         let temp = Temp::new("done-synced");
         let pool = Pool::new(vec![], vec![]);
         // The lines go to a writer that has synced nothing yet: this test holds its other end.
@@ -5674,22 +5707,87 @@ mod tests {
         assert!(keeper.done.contains_key("tally"));
         let handed: usize = lines.try_iter().map(|l: Lines| l.entries).max().unwrap();
         assert_eq!(handed, keeper.len());
+        // A job that failed, its end at the same line: what is said of it waits as well.
+        let failure = Failure {
+            part: "sum".into(),
+            item: Some(0),
+            member: "laptop".into(),
+            reason: "its unit refused the step".into(),
+        };
+        keeper.done.insert(
+            "other".into(),
+            Run {
+                failed: Some(failure),
+                ended_at: handed,
+                ..Run::default()
+            },
+        );
         let out = temp.0.join("results");
-        let out = out.to_str().unwrap();
-        // Synced short of its end: not done at the door, and nothing written out.
+        let out = out.to_str().unwrap().to_string();
+        let result = |job: &str| DoorRequest::Result {
+            job: job.into(),
+            directory: out.clone(),
+        };
+        // Synced short of the end: the status that says `tally` done and `other` failed waits
+        // for that line, and so does an end asked of either; their results are refused as not
+        // done, at once, and nothing is written.
         keeper.synced(handed - 1);
+        let (need, status) = keeper.answer(DoorRequest::Status, None).unwrap();
+        assert_eq!(need, handed);
+        let Answering::Now(DoorAnswer::Status { progress, .. }) = status else {
+            panic!("not a status");
+        };
+        assert!(progress.iter().any(|p| p.job == "tally" && p.done()));
+        assert!(
+            progress
+                .iter()
+                .any(|p| p.job == "other" && p.failed.is_some())
+        );
+        for job in ["tally", "other"] {
+            let (need, refused) = keeper.answer(result(job), None).unwrap();
+            assert_eq!(need, 0);
+            assert!(matches!(
+                refused,
+                Answering::Now(DoorAnswer::Refused {
+                    refusal: DoorRefusal::NotDone { .. }
+                })
+            ));
+        }
+        assert!(!temp.0.join("results").exists());
+        // An end asked of either is refused, as the pool holds neither: that waits as well.
+        let (need, end) = keeper
+            .answer(
+                DoorRequest::End {
+                    job: "tally".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(need, handed);
         assert!(matches!(
-            keeper.write_results("tally", out),
-            Err(DoorRefusal::NotDone {
-                results: 1,
-                of: 1,
-                ..
+            end,
+            Answering::Now(DoorAnswer::Refused {
+                refusal: DoorRefusal::NoJob { .. }
             })
         ));
-        assert!(!temp.0.join("results").exists());
-        // Synced through its end: done.
+        // Synced through the end: the results of the one done, and why the other failed.
         keeper.synced(handed);
-        assert_eq!(keeper.write_results("tally", out).unwrap().len(), 1);
+        let (_, results) = keeper.answer(result("tally"), None).unwrap();
+        let Answering::Now(DoorAnswer::Results { files, .. }) = results else {
+            panic!("no results");
+        };
+        assert_eq!(files.len(), 1);
+        let (_, failed) = keeper.answer(result("other"), None).unwrap();
+        assert!(matches!(
+            failed,
+            Answering::Now(DoorAnswer::Refused {
+                refusal: DoorRefusal::Failed { .. }
+            })
+        ));
+        // An answer that says no job ended goes at once: no such job, or a pool with none ended.
+        assert_eq!(keeper.answer(result("none"), None).unwrap().0, 0);
+        keeper.done.clear();
+        assert_eq!(keeper.answer(DoorRequest::Status, None).unwrap().0, 0);
     }
 
     #[test]
