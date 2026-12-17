@@ -242,8 +242,11 @@ fn the_pieces_in_order_are_the_model() {
                 .forward_stem(&Tensor::zeros(&[1, 1, 64, 64], DType::F32).unwrap())
                 .is_err()
         );
-        // The heads refuse what no last block gives: another rank, or another width.
+        // The heads refuse what no last block gives: another rank, or another width. The refusal
+        // is the heads' own, not a head's further down: a model with no heads, which would
+        // otherwise give an empty list for any input, refuses the same.
         let c = depth.features();
+        let headless = ResNet::init(depth, &[], &mut Rng::new(5)).unwrap();
         for shape in [
             vec![c],
             vec![2, c],
@@ -252,8 +255,17 @@ fn the_pieces_in_order_are_the_model() {
             vec![2, 64, 3, 3],
         ] {
             let y = Tensor::zeros(&shape, DType::F32).unwrap();
-            assert!(model.forward_heads(&y).is_err(), "{depth:?} {shape:?}");
+            for m in [&model, &headless] {
+                let e = m.forward_heads(&y).unwrap_err().0;
+                assert!(
+                    e.contains("the heads take the last block's"),
+                    "{depth:?} {shape:?}: {e}"
+                );
+            }
         }
+        // And a model with no heads gives no logits for what a last block gives.
+        let y = Tensor::zeros(&[2, c, 3, 3], DType::F32).unwrap();
+        assert!(headless.forward_heads(&y).unwrap().is_empty());
     }
 }
 
