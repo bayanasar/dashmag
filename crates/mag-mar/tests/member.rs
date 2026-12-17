@@ -9221,3 +9221,200 @@ fn a_service_stopped_for_a_job_answers_each_item_asked_once_when_placed_again() 
         .count();
     assert!((1..=2).contains(&steps), "{steps}");
 }
+
+/// J3 on the pool test: a service whose chain, `s0` and `s1` of `split` and `sum`, is divided over
+/// the workstation's device and the server's two, one part on each; a job of twice its priority
+/// arrives needing a whole device. The loop squeezes the chain off one device, onto the other two,
+/// with each other way it had in the record; the service answers on two meanwhile; when the job
+/// ends, it spreads back over three. Each item asked, before, during and after, is answered once.
+#[test]
+fn a_divided_service_is_squeezed_for_a_job_answers_on_two_and_spreads_back() {
+    let costs = |member: &str, index: u32, gib: u64, split: f64, sum: f64| Offer {
+        device: DeviceId {
+            member: member.into(),
+            index,
+        },
+        costs: [("split", split), ("sum", sum)]
+            .into_iter()
+            .map(|(unit, seconds)| mag_by::Cost {
+                unit: mag_by::Unit {
+                    name: unit.into(),
+                    version: 1,
+                },
+                seconds_per_step: seconds,
+                band: 0.05,
+                estimate: false,
+            })
+            .collect(),
+        ..offer(member, index, gib << 30)
+    };
+    let mut described = description();
+    described.members.retain(|m| m.name != "laptop");
+    described.offers = vec![
+        costs("workstation", 0, 8, 0.01, 0.005),
+        costs("server", 0, 8, 0.02, 0.01),
+        costs("server", 1, 12, 0.04, 0.01),
+    ];
+    let pool = Pool::new("squeezed");
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, described.clone());
+    with_state(&pool, &start);
+    // The coordinator's steps wait while a file is there: the job's, on its device, so that it
+    // runs long enough to be seen.
+    let hold = pool.dir.join("hold-step");
+    let mut command = Program::command(Some(&start));
+    command.env(mag_mar::member::HOLD_STEP, &hold);
+    let (mut coordinating, at) = coordinator_from(command);
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), described);
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let part = |name: &str, unit: &str| {
+        serde_json::json!({
+            "name": name,
+            "unit": { "name": unit, "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 5u64 << 30,
+            "weights": [],
+            "tolerance": "exact"
+        })
+    };
+    let graph = serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": "serve", "priority": 1 },
+        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+        "parts": [part("s0", "split"), part("s1", "split"), part("sum", "sum")],
+        "chains": [{ "name": "layers", "parts": ["s0", "s1", "sum"] }],
+        "edges": [
+            { "from": "numbers", "to": "s0", "dtype": "f32", "bytes": 4096 },
+            { "from": "s0", "to": "s1", "dtype": "f32", "bytes": 4096 },
+            { "from": "s1", "to": "sum", "dtype": "f32", "bytes": 4096 },
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let path_of = pool.dir.join("serve.json");
+    let text = serde_json::to_string_pretty(&graph).unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    std::fs::write(&path_of, text).unwrap();
+    let taken = door(&start, &["submit", path(&path_of), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let on = |member: &str, index: u32| {
+        Place::On(DeviceId {
+            member: member.into(),
+            index,
+        })
+    };
+    let spread = [on("workstation", 0), on("server", 0), on("server", 1)];
+    assert_eq!(status_at(&start).jobs[0].arrangement.places, spread);
+    let answers = pool.dir.join("answers");
+    let mut asked = 0u64;
+    let ask = |start: &Path, asked: &mut u64| {
+        let key = format!("k{asked}");
+        let item = valued_item(&pool, &key, (*asked + 1) as f32);
+        assert_eq!(ask_one(start, "serve", &key, &item), (*asked, false));
+        *asked += 1;
+    };
+    for _ in 0..3 {
+        ask(&start, &mut asked);
+    }
+    for item in 0..asked {
+        let sum = answered_sum(&start, "serve", item, &answers.join(format!("k{item}")));
+        assert_eq!(sum, (item + 1) as f32 * 1024.0);
+    }
+    std::fs::write(&hold, b"").unwrap();
+    // The job: one part of 8 GiB, which no device holds beside a part of the chain.
+    let urgent = pool.dir.join("urgent.json");
+    let text = serde_json::to_string_pretty(&serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": "urgent", "priority": 2 },
+        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+        "parts": [{
+            "name": "sum",
+            "unit": { "name": "sum", "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 8u64 << 30,
+            "weights": [],
+            "tolerance": "exact"
+        }],
+        "chains": [],
+        "edges": [
+            { "from": "numbers", "to": "sum", "dtype": "f32", "bytes": 4096 },
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    }))
+    .unwrap();
+    std::fs::write(&urgent, text).unwrap();
+    let taken = submit_with(&start, &urgent, &numbered_items(&pool, 3));
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    for _ in 0..3 {
+        ask(&start, &mut asked);
+    }
+    // The squeeze, and each other way the loop had: off the workstation's device or the server's
+    // first; not its second, as the other two do not hold the chain.
+    let (ledger, _) = read_ledger(&pool);
+    let record = &(ledger.entries.iter())
+        .find(|e| matches!(&e.change, Change::Submit { graph, .. } if graph.job.name == "urgent"))
+        .unwrap()
+        .record;
+    let squeezed: std::collections::BTreeSet<DeviceId> = (record.candidates.iter())
+        .flat_map(|c| &c.moves)
+        .filter_map(|m| match m {
+            mag_by::Move::Squeeze { taken } => taken.first().map(|(_, d)| d.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(squeezed.len(), 2, "{squeezed:?}");
+    let chosen = &record.candidates[record.chosen.unwrap()];
+    assert!(
+        (chosen.moves.iter()).any(|m| matches!(m, mag_by::Move::Squeeze { .. })),
+        "{chosen:?}"
+    );
+    let held = status_at(&start);
+    let devices = |job: &str| -> std::collections::BTreeSet<DeviceId> {
+        (held.jobs.iter())
+            .filter(|j| j.arrangement.job == job)
+            .flat_map(|j| j.arrangement.places.clone())
+            .filter_map(|p| match p {
+                Place::On(d) => Some(d),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(devices("serve").len(), 2, "{held:?}");
+    assert_eq!(devices("urgent").len(), 1, "{held:?}");
+    assert!(devices("serve").is_disjoint(&devices("urgent")), "{held:?}");
+    // It answers on two while the job runs, the items asked as it arrived and since.
+    for item in 3..asked {
+        let sum = answered_sum(&start, "serve", item, &answers.join(format!("k{item}")));
+        assert_eq!(sum, (item + 1) as f32 * 1024.0);
+    }
+    // The job's steps let go: it ends, and the service spreads back over three.
+    std::fs::remove_file(&hold).unwrap();
+    coordinating.says("`urgent` is done, its 3 results in");
+    let k = asked;
+    let limit = Instant::now() + Duration::from_secs(10);
+    while status_at(&start).jobs[0].arrangement.places != spread {
+        assert!(Instant::now() < limit, "{:?}", status_at(&start));
+        thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..3 {
+        ask(&start, &mut asked);
+    }
+    for item in k..asked {
+        let sum = answered_sum(&start, "serve", item, &answers.join(format!("k{item}")));
+        assert_eq!(sum, (item + 1) as f32 * 1024.0);
+    }
+    // Each answered once.
+    let (ledger, _) = read_ledger(&pool);
+    let results: Vec<u64> = (ledger.entries.iter())
+        .filter_map(|e| match &e.change {
+            Change::Result { job, item, .. } if job == "serve" => Some(*item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, (0..asked).collect::<Vec<_>>());
+    assert!(!coordinating.said("already"), "{:#?}", coordinating.said);
+}

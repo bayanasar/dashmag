@@ -1016,7 +1016,11 @@ sending (2026-11-25, three runs).
   started again) is priced in `mag-mortar` and not yet measured against a service that runs on
   the machines. On the pool test, a service stopped whole for a job of twice its priority keeps
   each item asked, before the stop and while it is stopped, and answers each once when it is
-  placed again; the step in flight at the stop is the one that may run twice.
+  placed again; the step in flight at the stop is the one that may run twice. A service whose
+  chain is divided over three devices is squeezed off the one the score frees for a job of twice
+  its priority, onto its other two (`mag-mortar`'s loop 15), the other way it had in the record;
+  it answers on two while the job runs, and spreads back over three when the job ends, each item
+  answered once. On the machines, with three devices, not yet run.
 - A runner of a service waiting for items asked looks for them every 50 ms (`work::LOOK`): the
   most an ask waits beyond its steps. An item asked with nothing running took 9 ms more at the
   median than one asked during a batch, which this may account for; not measured on its own.
