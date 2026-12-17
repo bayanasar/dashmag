@@ -2396,6 +2396,11 @@ On `main`, and re-runnable by anyone who checks it out.
   Not measured: each operation's own time at 1 and 20 threads, which wants a sampling profiler that
   neither machine has; the region's cost is measured instead, with no model in it.
 ## Not sealed
+- After a member is cut off, a job's results may come from it and from the member its parts were
+  placed on again, the first counted: the coordinator counts each part's result for an item once
+  and refuses a later one (`take_result`), and ignores a failure said by a member a part no longer
+  runs on (`makes`), but nothing stops the parts a cut-off member still runs. That stop is M-6.2's,
+  with its test (the designer's reading on the issue on M-6, point 6).
 - J6's fetch rate was a stand-in, 125 MB/s, far above two links measured (2026-12-06, `mag-mar`'s
   `examples/fetch_time.rs`, each member dialling the coordinator at the address the three machines'
   run used, CPUs shared): about 16 MB/s on one (one blob of 1 GB at 14.4 and 15.8 MB/s; 300 items of

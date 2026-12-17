@@ -669,3 +669,32 @@ waits for the items of its batch to arrive: on a card that runs the unit faster 
 brings the items, the job's throughput is the links', not the cards'. The throughput command
 shows it if so: each member's rate of its own steps near its standalone rate, and the job's below
 their sum.
+
+## The chain: ResNet-18 divided between machines (M-6)
+
+M-6's first stage runs one model over several cards: a chain of parts that no one device holds,
+divided between them. The model is the inference job's, ResNet-18, as ten parts in one chain: its
+stem, its eight blocks and its heads, each a part of the unit `resnet18-piece` at version 1, which
+holds that piece's tensors alone (`dash_models::ResNetPiece`) and runs it as the whole model's
+forward runs it. `machine_list_infer::chain` splits the checkpoint into one file per piece, each a
+weight of its own, and makes the chain's graph: each part declares the memory its piece is
+predicted to hold at most at once, from shapes (its weights, its input, and three tensors as large
+as the largest it makes), and each edge carries the tensor one piece gives the next.
+
+**What the loop is told, and what it is not.** A chain some device holds whole is placed whole. To
+divide this one, each machine's start file lists less memory than the chain's predicted sum, and
+more than half of it: `mag-mar` holds an offer to what is listed and to what the backend reports,
+the smaller (`mag-mar`'s `dash.rs`, `capped`). That cap is on the loop's view only: nothing limits
+what a member allocates. So a run here shows that the pool was told the chain could not fit on one
+device, not that it could not; the cap is set to force a division.
+
+**What the results are held to.** On one backend, divided and undivided, bit for bit: the same
+kernels run in the same order, and a division moves a tensor's bytes unchanged. Across backends,
+each pair's gap on the logits is reported against the bound `dash-models`' ResNet tests hold every
+logit to against torch's: 3e-5 on Flex and 1e-4 on any other device, so 2e-4 between two of CUDA,
+ROCm and MLX, and 1.3e-4 between Flex and one of them.
+
+The pool test of `machine-list-infer` runs the chain in two members whose devices each offer less
+than the chain's prediction and more than half of it, on random weights and small images: the loop
+divides it between them, the edge at the division crosses as a host value, and each item's logits
+are the whole model's run alone, bit for bit.
