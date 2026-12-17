@@ -442,21 +442,21 @@ impl ResNet {
     /// One piece of the model, its tensors shared with it: with [`ResNetPiece::to_safetensors`],
     /// the file a part that runs that piece holds, and no more of the model.
     pub fn piece(&self, piece: Piece) -> Result<ResNetPiece> {
-        Ok(match piece {
-            Piece::Stem => ResNetPiece::Stem(self.stem.clone()),
+        Ok(ResNetPiece(match piece {
+            Piece::Stem => Kind::Stem(self.stem.clone()),
             Piece::Block { stage, index } => {
                 self.depth.block(stage, index)?;
-                ResNetPiece::Block {
+                Kind::Block {
                     stage,
                     index,
                     block: self.stages[stage][index].clone(),
                 }
             }
-            Piece::Heads => ResNetPiece::Heads {
+            Piece::Heads => Kind::Heads {
                 depth: self.depth,
                 heads: self.heads.clone(),
             },
-        })
+        }))
     }
 
     /// The pooled feature, `[N, depth.features()]`, of an NCHW f32 input normalised as the
@@ -525,8 +525,15 @@ fn run_heads(depth: Depth, heads: &[Linear], y: &Tensor) -> Result<Vec<Tensor>> 
 /// chain holds when the model is divided between devices. Its forward, in eval mode, is what the
 /// piece does inside [`ResNet::forward`], the same operations in the same order, so the pieces
 /// run in the order of [`Depth::pieces`] give the model's logits bit for bit.
+///
+/// Made only from a model ([`ResNet::piece`]) or a piece's file ([`Self::from_safetensors`]), so
+/// that which piece it is ([`Self::piece`]) and what it holds agree.
 #[derive(Clone, Debug)]
-pub enum ResNetPiece {
+pub struct ResNetPiece(Kind);
+
+/// What a [`ResNetPiece`] holds, by the piece it is.
+#[derive(Clone, Debug)]
+enum Kind {
     Stem(ConvBn),
     Block {
         stage: usize,
@@ -548,12 +555,9 @@ impl ResNetPiece {
     /// A model with no heads has no file for its heads: one with no tensor is refused.
     pub fn from_safetensors(depth: Depth, heads: &[usize], bytes: &[u8]) -> Result<Self> {
         let mut file = Reader::new(bytes)?;
-        let mut pieces: Vec<Option<Piece>> = file
-            .names()
-            .into_iter()
-            .filter(|n| !n.ends_with("num_batches_tracked"))
-            .map(Piece::of_tensor)
-            .collect();
+        // Each name, a batch norm's counter among them, tells its piece by its prefix.
+        let mut pieces: Vec<Option<Piece>> =
+            file.names().into_iter().map(Piece::of_tensor).collect();
         pieces.sort_by_key(|p| format!("{p:?}"));
         pieces.dedup();
         let piece = match pieces.as_slice() {
@@ -566,18 +570,16 @@ impl ResNetPiece {
             }
         };
         let model = match piece {
-            Piece::Stem => {
-                ResNetPiece::Stem(ConvBn::read(&mut file, ["conv1", "bn1"], [3, STEM], 7, 2)?)
-            }
+            Piece::Stem => Kind::Stem(ConvBn::read(&mut file, ["conv1", "bn1"], [3, STEM], 7, 2)?),
             Piece::Block { stage, index } => {
                 let (input, width, stride) = depth.block(stage, index)?;
-                ResNetPiece::Block {
+                Kind::Block {
                     stage,
                     index,
                     block: Block::read(&mut file, &piece.name(), depth, input, width, stride)?,
                 }
             }
-            Piece::Heads => ResNetPiece::Heads {
+            Piece::Heads => Kind::Heads {
                 depth,
                 heads: heads
                     .iter()
@@ -589,28 +591,28 @@ impl ResNetPiece {
             },
         };
         file.finish()?;
-        Ok(model)
+        Ok(ResNetPiece(model))
     }
 
     /// Which piece it is.
     pub fn piece(&self) -> Piece {
-        match self {
-            ResNetPiece::Stem(_) => Piece::Stem,
-            ResNetPiece::Block { stage, index, .. } => Piece::Block {
+        match &self.0 {
+            Kind::Stem(_) => Piece::Stem,
+            Kind::Block { stage, index, .. } => Piece::Block {
                 stage: *stage,
                 index: *index,
             },
-            ResNetPiece::Heads { .. } => Piece::Heads,
+            Kind::Heads { .. } => Piece::Heads,
         }
     }
 
     /// In eval mode, what the piece does inside [`ResNet::forward`]: an `[N, C, H, W]` tensor
     /// for the stem and each block, one `[N, width]` tensor of logits per head for the heads.
     pub fn forward(&self, x: &Tensor) -> Result<Vec<Tensor>> {
-        match self {
-            ResNetPiece::Stem(stem) => Ok(vec![run_stem(stem, x, &mut Mode::Eval)?]),
-            ResNetPiece::Block { block, .. } => Ok(vec![block.forward(x)?]),
-            ResNetPiece::Heads { depth, heads } => run_heads(*depth, heads, x),
+        match &self.0 {
+            Kind::Stem(stem) => Ok(vec![run_stem(stem, x, &mut Mode::Eval)?]),
+            Kind::Block { block, .. } => Ok(vec![block.forward(x)?]),
+            Kind::Heads { depth, heads } => run_heads(*depth, heads, x),
         }
     }
 
@@ -623,10 +625,10 @@ impl ResNetPiece {
 
 impl Walk for ResNetPiece {
     fn walk(&mut self, f: &mut Visit) {
-        match self {
-            ResNetPiece::Stem(stem) => stem.visit(f),
-            ResNetPiece::Block { block, .. } => block.visit(f),
-            ResNetPiece::Heads { heads, .. } => {
+        match &mut self.0 {
+            Kind::Stem(stem) => stem.visit(f),
+            Kind::Block { block, .. } => block.visit(f),
+            Kind::Heads { heads, .. } => {
                 for (k, head) in heads.iter_mut().enumerate() {
                     head.visit(&format!("heads.{k}"), f);
                 }
