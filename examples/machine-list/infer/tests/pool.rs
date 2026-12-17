@@ -52,6 +52,8 @@ const BACKEND: Backend = if cfg!(target_os = "macos") {
 struct Files {
     dir: PathBuf,
     authority: Authority,
+    /// What each device offers: 1 GiB, or less, for a job that must be divided.
+    memory: u64,
 }
 
 impl Files {
@@ -63,6 +65,7 @@ impl Files {
         Files {
             dir,
             authority: Authority::new(1).unwrap(),
+            memory: 1 << 30,
         }
     }
 
@@ -90,7 +93,7 @@ impl Files {
         let start = Start {
             member: member.into(),
             listen: Some(listen.into()),
-            pool: pool(),
+            pool: pool(self.memory),
             authority: self.authority.certificate().into(),
             peers: vec![Peer {
                 member: other.into(),
@@ -126,8 +129,8 @@ impl Drop for Files {
     }
 }
 
-/// `workstation` and `laptop`, one device of the build's backend each, of 1 GiB.
-fn pool() -> Description {
+/// `workstation` and `laptop`, one device of the build's backend each, each offering `memory`.
+fn pool(memory: u64) -> Description {
     let member = |name: &str| Member {
         name: name.into(),
         trust: Trust::Owner,
@@ -141,7 +144,7 @@ fn pool() -> Description {
             index: 0,
         },
         backend: BACKEND,
-        memory_bytes: 1 << 30,
+        memory_bytes: memory,
         tolerances: vec![Tolerance::F32],
         dtypes: vec![Dtype::F32],
         costs: vec![],
@@ -470,6 +473,132 @@ fn two_copies_share_the_items_and_each_result_is_the_models_own_bit_for_bit() {
     for (device, gifts) in &ran.gifts {
         assert!(*gifts > 1, "{device} was given {gifts} batches");
     }
+}
+
+/// ResNet-18 as a chain of ten parts, one piece each, every part holding only its piece's tensors,
+/// in a pool whose two devices each offer less than the chain's predicted memory and more than
+/// half of it: the loop divides the chain between them, the edge at the division crosses from
+/// one member to the other as a host value, and each item's logits are, bit for bit, the whole
+/// model's run alone in this process. The offers are what the loop is told: set here to force a
+/// division, nothing limits what either member allocates.
+#[test]
+fn a_chain_no_device_holds_is_divided_between_two_and_gives_the_models_logits_bit_for_bit() {
+    use dash_models::resnet::Piece;
+    use machine_list_infer::chain;
+
+    let mut files = Files::new("chain");
+    let model = ResNet::init(Depth::R18, &[CLASSES], &mut Rng::new(18)).unwrap();
+    let shape = [1usize, 3, 32, 32];
+    let item = [1u64, 32, 32];
+    let mut weights: Vec<(Piece, mag_by::Blob)> = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for piece in Depth::R18.pieces() {
+        let bytes = model.piece(piece).unwrap().to_safetensors().unwrap();
+        let path = files
+            .dir
+            .join(format!("{}.safetensors", chain::part(piece)));
+        std::fs::write(&path, &bytes).unwrap();
+        weights.push((piece, machine_list_infer::blob(&bytes)));
+        paths.push(path);
+    }
+    let graph = chain::graph("deep", &weights, item);
+    let needs: Vec<u64> = (graph["parts"].as_array().unwrap().iter())
+        .map(|p| p["memory_bytes"].as_u64().unwrap())
+        .collect();
+    let whole: u64 = needs.iter().sum();
+    // Less than the whole chain, more than half of it and its largest part.
+    files.memory = (whole / 2 + needs.iter().max().unwrap()).min(whole - 1);
+    assert!(files.memory < whole);
+
+    let at = free_address();
+    let start = files.start("workstation", &at, &at);
+    let laptop_start = files.start("laptop", "127.0.0.1:0", &at);
+    let mut workstation = Program::start(&start);
+    workstation.says("serves the door");
+    let mut laptop = Program::start(&laptop_start);
+    laptop.says("joined the pool");
+
+    let n = 6;
+    let images: Vec<Vec<f32>> = (0..n)
+        .map(|i| image(2000 + i as u64, 3 * 32 * 32))
+        .collect();
+    let graph_file = files.dir.join("deep.json");
+    std::fs::write(&graph_file, serde_json::to_string_pretty(&graph).unwrap()).unwrap();
+    let mut args = vec!["submit".to_string(), graph_file.to_str().unwrap().into()];
+    let items = files.dir.join("items");
+    std::fs::create_dir_all(&items).unwrap();
+    for (i, image) in images.iter().enumerate() {
+        let file = items.join(format!("{i:05}.safetensors"));
+        std::fs::write(&file, item::file(&shape, image)).unwrap();
+        args.extend([
+            "--item".into(),
+            "images".into(),
+            file.to_str().unwrap().into(),
+        ]);
+    }
+    for path in &paths {
+        args.extend(["--weight".into(), path.to_str().unwrap().into()]);
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, said, answer) = door(&start, &args);
+    assert_eq!(code, Some(0), "{said}");
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    let places = answer
+        .pointer("/submitted/arrangement/places")
+        .and_then(|p| p.as_array())
+        .unwrap_or_else(|| panic!("{answer:#}"))
+        .clone();
+    let members: std::collections::BTreeSet<&str> = (places.iter())
+        .map(|p| {
+            p.pointer("/on/member")
+                .and_then(|m| m.as_str())
+                .unwrap_or_else(|| panic!("{p}"))
+        })
+        .collect();
+    assert_eq!(members.len(), 2, "divided between the two: {places:#?}");
+    // Each member's run of parts is one stretch of the chain.
+    let changes = places.windows(2).filter(|w| w[0] != w[1]).count();
+    assert_eq!(changes, 1, "{places:#?}");
+
+    let results = files.dir.join("results-deep");
+    let limit = Instant::now() + Duration::from_secs(600);
+    loop {
+        let (code, said, _) = door(&start, &["result", "deep", results.to_str().unwrap()]);
+        if code == Some(0) {
+            break;
+        }
+        assert!(matches!(code, Some(4) | Some(5)), "{said}");
+        assert!(!said.contains("` failed: "), "{said}");
+        assert!(
+            Instant::now() < limit,
+            "not done in time: {said}\n{:#?}\n{:#?}",
+            workstation.all_said(),
+            laptop.all_said()
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    for (i, image) in images.iter().enumerate() {
+        let file = std::fs::read(results.join(format!("heads-{i}.safetensors"))).unwrap();
+        let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
+        let t = tensors.tensor("heads").unwrap();
+        assert_eq!(t.shape(), [1, CLASSES], "item {i}");
+        same_bits(i, &bits(t.data()), &forward(&model, image, shape));
+    }
+    // Each item's result counted once, and each part's steps on the member it was placed on.
+    let ledger = files.ledger();
+    let counted = (ledger.iter())
+        .filter_map(|e| e.pointer("/change/result"))
+        .filter(|r| r["job"] == "deep")
+        .count();
+    assert_eq!(counted, n);
+    let stepped: std::collections::BTreeSet<&str> = (ledger.iter())
+        .filter_map(|e| e.pointer("/change/step"))
+        .filter(|s| s["job"] == "deep")
+        .map(|s| s["device"]["member"].as_str().unwrap())
+        .collect();
+    assert_eq!(stepped, members);
+    assert!(laptop.terminate(), "{:#?}", laptop.all_said());
+    assert!(workstation.terminate(), "{:#?}", workstation.all_said());
 }
 
 /// `DASH_TORCHVISION`, or torch hub's cache.

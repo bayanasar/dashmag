@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use dash_mag::{DType, Tensor};
-use dash_models::resnet::{Depth, ResNet};
+use dash_models::resnet::{Depth, Piece, ResNet, ResNetPiece};
 use mag_by::{Blob, Dtype, Trust};
 use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
 
@@ -46,10 +46,16 @@ pub const BACKEND: bool = cfg!(any(
     feature = "mlx"
 ));
 
-/// The units the program carries: `mag-mar`'s own, and `resnet18`.
+/// The unit that runs one piece of ResNet-18, and its version: the parts of a chain that divides
+/// the model between devices ([`chain`]).
+pub const PIECE_UNIT: &str = "resnet18-piece";
+pub const PIECE_VERSION: u32 = 1;
+
+/// The units the program carries: `mag-mar`'s own, `resnet18` and `resnet18-piece`.
 pub fn units() -> Registry {
     let mut units = Registry::builtin();
     units.register(UNIT, VERSION, Forward::make);
+    units.register(PIECE_UNIT, PIECE_VERSION, PieceForward::make);
     units
 }
 
@@ -120,6 +126,201 @@ impl Unit for Forward {
             shape: y.shape().iter().map(|&d| d as u64).collect(),
             bytes: y.to_bytes().map_err(device)?,
         })])
+    }
+}
+
+/// `resnet18-piece`, version 1: one piece of ResNet-18, on the device, built from that piece's
+/// tensors alone, its one weight: which piece is told by their names
+/// ([`ResNetPiece::from_safetensors`]). Its input is one `f32` tensor, `[N, 3, H, W]` for the stem,
+/// the piece before's output for the others; its output the piece's, `[N, C, H, W]`, or the
+/// logits, `[N, 1000]`, for the heads. It holds nothing from one item to the next.
+struct PieceForward {
+    piece: ResNetPiece,
+}
+
+impl PieceForward {
+    fn make(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+        let [weight] = weights else {
+            return Err(UnitError::Weights {
+                unit: PIECE_UNIT,
+                holds: 1,
+                given: weights.len(),
+            });
+        };
+        let unreadable = |why: String| UnitError::Weight {
+            unit: PIECE_UNIT,
+            index: 0,
+            why: format!("the blob {}: {why}", weight.blob.hash),
+        };
+        let bytes = std::fs::read(weight.path)
+            .map_err(|e| unreadable(format!("{}: {e}", weight.path.display())))?;
+        let piece = ResNetPiece::from_safetensors(Depth::R18, &[CLASSES], &bytes)
+            .map_err(|e| unreadable(e.0))?;
+        Ok(Box::new(PieceForward { piece }))
+    }
+}
+
+impl Unit for PieceForward {
+    fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
+        let (x, _) = unit::one_f32(PIECE_UNIT, inputs)?;
+        let shape: Vec<usize> = x.shape.iter().map(|&d| d as usize).collect();
+        if !matches!(shape.as_slice(), &[n, c, h, w] if n > 0 && c > 0 && h > 0 && w > 0) {
+            return Err(UnitError::Input {
+                unit: PIECE_UNIT,
+                index: 0,
+                why: format!(
+                    "its shape {:?} is not [N, C, H, W], none of them 0",
+                    x.shape
+                ),
+            });
+        }
+        let device = |e: dash_mag::Error| UnitError::Device {
+            unit: PIECE_UNIT,
+            why: e.0,
+        };
+        let x = Tensor::from_bytes(&x.bytes, &shape, DType::F32).map_err(device)?;
+        // The stem and a block give one tensor; the heads one per head, and this model has one.
+        let y = self.piece.forward(&x).map_err(device)?.remove(0);
+        Ok(vec![Value::Host(HostTensor {
+            dtype: Dtype::F32,
+            shape: y.shape().iter().map(|&d| d as u64).collect(),
+            bytes: y.to_bytes().map_err(device)?,
+        })])
+    }
+}
+
+/// The chain that divides ResNet-18 between devices: one part per piece, each holding only its
+/// piece's tensors, what is placed and measured in M-6.
+pub mod chain {
+    use super::*;
+
+    /// The checkpoint at `path`, read as [`model`] reads it, split into one file per piece, in the
+    /// order the forward runs them ([`Depth::pieces`]): each a weight of its own.
+    pub fn split(path: &Path) -> Result<Vec<(Piece, Vec<u8>)>, String> {
+        let model = model(path)?;
+        Depth::R18
+            .pieces()
+            .into_iter()
+            .map(|piece| {
+                let bytes = model.piece(piece).and_then(|p| p.to_safetensors());
+                bytes.map(|b| (piece, b)).map_err(|e| e.0)
+            })
+            .collect()
+    }
+
+    /// A part's name for `piece`: `stem`, `layer1.0` to `layer4.1`, `heads`.
+    pub fn part(piece: Piece) -> String {
+        match piece {
+            Piece::Stem => "stem".into(),
+            other => other.name(),
+        }
+    }
+
+    /// The shape `piece` takes and the shape it gives, for an item of `[n, 3, h, w]`: the stem
+    /// and each first block of a stage after the first halve each side, rounded up, the max
+    /// pooling once more; the heads give the logits.
+    pub fn shapes(piece: Piece, [n, h, w]: [u64; 3]) -> ([u64; 4], Vec<u64>) {
+        let half = |x: u64| x.div_ceil(2);
+        let (h4, w4) = (half(half(h)), half(half(w)));
+        // The sides at stage `s`, each stage after the first halving them, and its channels.
+        let side = |s: usize| {
+            let (mut a, mut b) = (h4, w4);
+            for _ in 0..s {
+                (a, b) = (half(a), half(b));
+            }
+            (a, b)
+        };
+        let channels = |s: usize| 64u64 << s;
+        match piece {
+            Piece::Stem => ([n, 3, h, w], vec![n, 64, h4, w4]),
+            Piece::Block { stage, index } => {
+                let (oh, ow) = side(stage);
+                let input = if stage > 0 && index == 0 {
+                    let (ih, iw) = side(stage - 1);
+                    [n, channels(stage - 1), ih, iw]
+                } else {
+                    [n, channels(stage), oh, ow]
+                };
+                (input, vec![n, channels(stage), oh, ow])
+            }
+            Piece::Heads => {
+                let (ih, iw) = side(3);
+                ([n, 512, ih, iw], vec![n, CLASSES as u64])
+            }
+        }
+    }
+
+    /// The largest set of tensors `piece` holds alive at once in a forward of an item of
+    /// `[n, 3, h, w]`, in bytes, predicted from shapes: its weights, `weight_bytes`; its input,
+    /// kept to the end where a block adds it; and three tensors as large as the largest it makes,
+    /// an operation's input and output alive at once and the identity path's. For the stem the
+    /// largest is the convolution's output, before the pooling quarters it. A prediction, which
+    /// M-6 compares with what MLX measures of each piece; the parts declare it.
+    pub fn live_bytes(piece: Piece, item: [u64; 3], weight_bytes: u64) -> u64 {
+        let (input, output) = shapes(piece, item);
+        let elements = |s: &[u64]| s.iter().product::<u64>();
+        let largest = match piece {
+            Piece::Stem => {
+                let [n, _, h, w] = input;
+                n * 64 * h.div_ceil(2) * w.div_ceil(2)
+            }
+            _ => elements(&output),
+        };
+        weight_bytes + 4 * (elements(&input) + 3 * largest)
+    }
+
+    /// The job's graph, `job`: the input `images`, each item `[n, 3, h, w]` of `f32` for `item`
+    /// `[n, h, w]` (`[1, CROP, CROP]` in the recipe), through one `resnet18-piece` part per piece,
+    /// in a chain, each holding its own `weights` (one per piece, in [`Depth::pieces`]' order, as
+    /// [`split`] gives them) and declaring the memory [`live_bytes`] predicts; the heads' logits
+    /// are the job's result. Each edge carries the tensor one piece gives the next.
+    pub fn graph(job: &str, weights: &[(Piece, Blob)], item: [u64; 3]) -> serde_json::Value {
+        let [n, h, w] = item;
+        let bytes = |shape: &[u64]| 4 * shape.iter().product::<u64>();
+        let parts: Vec<serde_json::Value> = weights
+            .iter()
+            .map(|(piece, blob)| {
+                serde_json::json!({
+                    "name": part(*piece),
+                    "unit": { "name": PIECE_UNIT, "version": PIECE_VERSION },
+                    "mark": "atomic",
+                    "step": "item",
+                    "memory_bytes": live_bytes(*piece, item, blob.bytes),
+                    "weights": [blob],
+                    "tolerance": "f32"
+                })
+            })
+            .collect();
+        let names: Vec<String> = weights.iter().map(|(p, _)| part(*p)).collect();
+        let (first, _) = weights.first().map(|(p, _)| shapes(*p, item)).unzip();
+        let mut edges = vec![serde_json::json!({
+            "from": "images",
+            "to": names.first(),
+            "dtype": "f32",
+            "bytes": first.map_or(0, |s| bytes(&s)),
+        })];
+        for (k, (piece, _)) in weights.iter().enumerate() {
+            let (_, out) = shapes(*piece, item);
+            let mut edge = serde_json::json!({
+                "from": names[k],
+                "dtype": "f32",
+                "bytes": bytes(&out),
+            });
+            // The last piece's output is the job's result: an edge to no part.
+            if let Some(next) = names.get(k + 1) {
+                edge["to"] = next.as_str().into();
+            }
+            edges.push(edge);
+        }
+        serde_json::json!({
+            "format": "mag-graph",
+            "version": 2,
+            "job": { "name": job, "priority": 1 },
+            "inputs": [{ "name": "images", "bytes": bytes(&[n, 3, h, w]), "keep": "site" }],
+            "parts": parts,
+            "chains": [{ "name": "resnet18", "parts": names }],
+            "edges": edges
+        })
     }
 }
 
@@ -439,6 +640,167 @@ pub mod throughput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pieces of a ResNet-18 drawn from a seed, as `resnet18-piece` holds them, and the
+    /// model.
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    fn drawn() -> (ResNet, Vec<(Piece, Vec<u8>)>) {
+        let model =
+            ResNet::init(Depth::R18, &[CLASSES], &mut dash_mag::random::Rng::new(18)).unwrap();
+        let pieces = (Depth::R18.pieces().into_iter())
+            .map(|p| (p, model.piece(p).unwrap().to_safetensors().unwrap()))
+            .collect();
+        (model, pieces)
+    }
+
+    #[test]
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    fn the_chain_of_units_gives_the_models_logits_bit_for_bit_and_the_shapes_it_says() {
+        let (model, pieces) = drawn();
+        let dir = std::env::temp_dir().join(format!("infer-chain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let item = [2u64, 70, 45];
+        let x = dash_mag::random::Rng::new(6)
+            .uniform_tensor(&[2, 3, 70, 45], -2.0, 2.0)
+            .unwrap();
+        let mut value = Value::Host(HostTensor {
+            dtype: Dtype::F32,
+            shape: x.shape().iter().map(|&d| d as u64).collect(),
+            bytes: x.to_bytes().unwrap(),
+        });
+        let name = mag_by::Unit {
+            name: PIECE_UNIT.into(),
+            version: PIECE_VERSION,
+        };
+        for (piece, bytes) in &pieces {
+            let path = dir.join(format!("{}.safetensors", chain::part(*piece)));
+            std::fs::write(&path, bytes).unwrap();
+            let blob = blob(bytes);
+            let weights = [Weight {
+                blob: &blob,
+                path: &path,
+            }];
+            let mut unit = units().make(&name, &weights).unwrap();
+            let (input, output) = chain::shapes(*piece, item);
+            let Value::Host(t) = &value else {
+                panic!("a host value")
+            };
+            assert_eq!(t.shape, input, "{piece:?}");
+            value = unit.step(std::slice::from_ref(&value)).unwrap().remove(0);
+            let Value::Host(t) = &value else {
+                panic!("a host value")
+            };
+            assert_eq!(t.shape, output, "{piece:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let Value::Host(got) = value else {
+            panic!("a host value")
+        };
+        let want = model.forward(&x).unwrap().remove(0).to_bytes().unwrap();
+        assert!(
+            got.bytes == want,
+            "the chain's logits differ from the model's"
+        );
+    }
+
+    #[test]
+    #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+    fn a_piece_unit_refuses_two_weights_and_a_file_of_two_pieces() {
+        let (_, pieces) = drawn();
+        let dir = std::env::temp_dir().join(format!("infer-refuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = mag_by::Unit {
+            name: PIECE_UNIT.into(),
+            version: PIECE_VERSION,
+        };
+        let path = dir.join("stem.safetensors");
+        std::fs::write(&path, &pieces[0].1).unwrap();
+        let blob = blob(&pieces[0].1);
+        let one = Weight {
+            blob: &blob,
+            path: &path,
+        };
+        let two = [
+            Weight {
+                blob: &blob,
+                path: &path,
+            },
+            one,
+        ];
+        assert!(units().make(&name, &two).is_err());
+        // The whole model's file is the tensors of every piece: not one piece's.
+        let model = dir.join("model.safetensors");
+        let whole = ResNet::init(Depth::R18, &[CLASSES], &mut dash_mag::random::Rng::new(18))
+            .unwrap()
+            .to_safetensors()
+            .unwrap();
+        std::fs::write(&model, &whole).unwrap();
+        let whole_blob = super::blob(&whole);
+        let e = units()
+            .make(
+                &name,
+                &[Weight {
+                    blob: &whole_blob,
+                    path: &model,
+                }],
+            )
+            .err()
+            .unwrap()
+            .to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(e.contains("not of one piece"), "{e}");
+    }
+
+    #[test]
+    fn the_chains_graph_is_one_a_pool_takes_each_part_holding_its_own_piece() {
+        let weights: Vec<(Piece, Blob)> = (Depth::R18.pieces().into_iter())
+            .enumerate()
+            .map(|(k, p)| (p, blob(format!("piece {k}").as_bytes())))
+            .collect();
+        let json = chain::graph("deep", &weights, [1, CROP as u64, CROP as u64]);
+        let graph = mag_by::Graph::from_json(&json.to_string()).unwrap();
+        graph.check().unwrap();
+        assert_eq!(graph.parts.len(), 10);
+        assert_eq!(graph.chains.len(), 1);
+        assert_eq!(graph.chains[0].parts.len(), 10);
+        let names: Vec<&str> = graph.parts.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names[0], "stem");
+        assert_eq!(names[1], "layer1.0");
+        assert_eq!(names[9], "heads");
+        for (part, (_, blob)) in graph.parts.iter().zip(&weights) {
+            assert_eq!(part.weights, std::slice::from_ref(blob), "{}", part.name);
+            assert!(part.memory_bytes > 0);
+        }
+        // Each edge between parts carries what the shapes say: the stem's output into the first
+        // block, 64 by 56 by 56, and the logits out.
+        let edge = |from: &str| graph.edges.iter().find(|e| e.from == from).unwrap();
+        assert_eq!(edge("stem").bytes, 4 * 64 * 56 * 56);
+        assert_eq!(edge("layer2.0").bytes, 4 * 128 * 28 * 28);
+        assert_eq!(edge("heads").bytes, 4 * CLASSES as u64);
+        assert!(edge("heads").to.is_none());
+        assert_eq!(edge("images").bytes, 4 * 3 * 224 * 224);
+    }
+
+    #[test]
+    fn a_blocks_predicted_live_set_is_its_weights_its_input_and_three_of_its_largest() {
+        let item = [1, 224, 224];
+        // The first block of the second stage: 64 by 56 by 56 in, 128 by 28 by 28 out.
+        let block = Piece::Block { stage: 1, index: 0 };
+        assert_eq!(
+            chain::live_bytes(block, item, 1000),
+            1000 + 4 * (64 * 56 * 56 + 3 * 128 * 28 * 28)
+        );
+        // The stem: its input and three of its convolution's output, 64 by 112 by 112.
+        assert_eq!(
+            chain::live_bytes(Piece::Stem, item, 0),
+            4 * (3 * 224 * 224 + 3 * 64 * 112 * 112)
+        );
+        // The heads: 512 by 7 by 7 in, the logits out.
+        assert_eq!(
+            chain::live_bytes(Piece::Heads, item, 0),
+            4 * (512 * 7 * 7 + 3 * CLASSES as u64)
+        );
+    }
 
     /// A ledger's lines: a header, then each entry at its time.
     fn ledger(entries: &[(f64, serde_json::Value)]) -> String {
