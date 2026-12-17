@@ -65,7 +65,8 @@ impl std::fmt::Debug for Tensor {
 }
 
 /// Computes these tensors now, where the side computes lazily: a training or generation loop
-/// bounds what it holds with this, as it would on MLX.
+/// bounds what it holds with this, as it would on MLX. On Burn's sides it returns at once: their
+/// work is queued as it is made, and this does not wait for it; [`synchronize`] does.
 pub fn eval(tensors: &[&Tensor]) -> Result<()> {
     let arrays: Vec<&A> = tensors.iter().map(|t| &t.0).collect();
     Selected::eval(&arrays)
