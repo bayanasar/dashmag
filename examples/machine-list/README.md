@@ -722,18 +722,22 @@ the faster card. `door result deep DIR/results` writes each item's logits, `head
 `machine-list-infer throughput workstation/ledger.jsonl deep` reads the job's rate from the ledger.
 
 **Measured.** 2026-12-17, the workstation an RTX 5070 Ti, the server a Radeon 890M (an integrated
-GPU, gfx1150), over Tailscale, each card idle; the first 2000 of Imagenette's validation images,
-edges as host values:
+GPU, gfx1150), over Tailscale, each card idle; the first 2000 of Imagenette's validation images.
+Before, every edge crossed host memory; after, an edge between two parts on one member stays on the
+device (`mag_mar::unit::Value::Device`), and only the edge between members, and the results, cross:
 
-| | items a second | the slower member's step |
+| | items a second, before | after |
 |---|---|---|
-| The chain whole on the workstation | 66.8 | 1.47 ms (20000 steps) |
-| Divided: 7 parts on the workstation, 3 on the server | 42.5 | 7.6 ms on the server (6000 steps) |
+| ResNet-18 alone on the workstation's card (`standalone`, 60 s) | | 122.8 |
+| The chain whole on the workstation | 66.8 | 116.8 |
+| Divided: 7 parts on the workstation, 3 on the server | 42.5 | 43.8 |
 
-Divided, the server's three parts take 22.8 ms an item, so the chain runs at its rate (43.9 items a
-second at most), while the workstation's seven parts take 11.2 ms an item. Divided onto a slower
-card the chain is slower than on the faster card alone: here the division is forced by the cap,
-and the cost of crossing is not what limits it. Every item's logits, both runs, are the bits of
-the whole model run alone on the workstation's card (`machine-list-infer reference`); the whole
-model run alone on the server gives the same bits too (20 items checked), so this pair of cards
-does not exercise the cross-backend bound above.
+Whole on one card the chain ran at 54% of the model alone before, and runs at 95% after: the ten
+parts' steps take 8.3 ms an item against the model's median step of 7.53 ms. Divided, the server's
+three parts set the chain's rate, 7.6 ms a step before and 7.4 after (43.9 and 45.0 items a second
+at most), while the workstation's seven parts took 11.2 ms an item before and 6.5 after; on this
+pair, a division onto a card this much slower costs the chain more than host values did. The cap
+forces the division here, and the crossing is not what limits it. Every item's logits, in all four
+runs, are the bits of the whole model run alone on the workstation's card (`machine-list-infer
+reference`); the whole model run alone on the server gives the same bits too (20 items checked), so
+this pair of cards does not exercise the cross-backend bound above.
