@@ -199,32 +199,35 @@
 //!    which are lost too (small beside a step for the recipe's units, about 0.1 s for 64 MiB of
 //!    weights).
 //!
-//!    Where the two figures' bands overlap, the prediction cannot say that the move pays, and
-//!    the move is tried: the move itself, on trial, one arrangement a job as ever. Its trial may
-//!    take [`TRIAL_SHARE`] of the job's remaining time at the rate measured where it runs: the
-//!    rate model on its runners' live trace, a part's cost on a device the mean of its settled
-//!    steps there once it has [`TRIAL_STEPS`] of them, its stated cost before. A settled step's
-//!    seconds are its part's own (`mag_by::Control::Stepped`); the steps between leave their work
-//!    queued for the next part, and the member's time an item is all of them. So the parts of a
-//!    job on a device are priced together at that time, each at a share of it in proportion to
-//!    its settled seconds ([`TRIAL_STEPS`]; a trace begins at a part's first settled step, after
-//!    the runner's first item, which makes the device's kernels). A candidate whose two stops,
-//!    there and back, are more than that is removed ([`mag_by::Removal::Trial`]): the job stays.
-//!    A job on trial is moved by no other join. The trial ends with the step that gives each
-//!    part moved [`TRIAL_STEPS`] settled ones on its new device; past its seconds, with the job's
-//!    own step or result once each part moved has told one settled step there (a step of a part
-//!    that did not move, or from a device a part left, ends nothing before then); and past
-//!    [`TRIAL_DEADLINE`] times its seconds, with any change. Another job's change or a member's
-//!    report before the deadline ends nothing, so a trial is not judged on no step because a change
-//!    happened to come. A change that moves the job ends its trial too. The change that ends it
-//!    holds in its record what it measured and the choice ([`mag_by::Trial`]).
-//!    Going back is weighed as any J6 move: its rate the one measured before the move, against
-//!    the rate measured on trial (each part's settled steps since the move, however few, scaled
-//!    as before a move; a part moved that has told none taken at the trial's seconds so far a
-//!    step at least), its own stop charged, the first one spent and not counted again. It goes
-//!    back where that pays. The
-//!    steps are real work, and their results count once. No clock but the changes' times: a
-//!    replay sees the same steps at the same times and decides the same.
+//!    Where the two figures' bands overlap, the prediction cannot say that the move pays, and the
+//!    move is tried: the move itself, on trial, one arrangement a job as ever. Its trial may take
+//!    [`TRIAL_SHARE`] of the job's remaining time at the rate measured where it runs: the rate
+//!    model on its runners' live trace, a part's cost on a device the mean of its settled steps
+//!    there once it has [`TRIAL_STEPS`] of them and every part of the job there has told a step
+//!    past its runner's settled window, its stated cost before. A settled step's seconds are its
+//!    part's own (`mag_by::Control::Stepped`); the steps between leave their work queued for the
+//!    next part, and the member's time an item is all of them. So the parts of a job on a device
+//!    are priced together at that time, as the steps past their windows give it, each at a share of
+//!    it in proportion to its settled seconds. A runner's first item makes the device's kernels and
+//!    is settled in none; its next [`TRIAL_STEPS`] are all settled, so the member's time is not
+//!    read from them (`Traced`). A candidate whose two stops, there and back, are more than that is
+//!    removed ([`mag_by::Removal::Trial`]): the job stays. A job on trial is moved by no other
+//!    join. The trial ends with the step that gives each part moved [`TRIAL_STEPS`] settled ones on
+//!    its new device and as many past its settled window, so that the rate on trial is measured as
+//!    the rate before it was; past its seconds, with the job's own step or result once each part
+//!    moved has told one settled step there (a step of a part that did not move, or from a device a
+//!    part left, ends nothing before then); and past [`TRIAL_DEADLINE`] times its seconds, with any
+//!    change. Another job's change or a member's report before the deadline ends nothing, so a
+//!    trial is not judged on no step because a change happened to come. A change that moves the job
+//!    ends its trial too. The change that ends it holds in its record what it measured and the
+//!    choice ([`mag_by::Trial`]). Going back is weighed as any J6 move: its rate the one measured
+//!    before the move, against the rate measured on trial (each part's settled steps since the
+//!    move, however few, scaled as before a move; unscaled where a part on its device has told no
+//!    step past its window, as a trial ended past its seconds may; a part moved that has told no
+//!    settled step taken at the trial's seconds so far a step at least), its own stop charged, the
+//!    first one spent and not counted again. It goes back where that pays. The steps are real work,
+//!    and their results count once. No clock but the changes' times: a replay sees the same steps
+//!    at the same times and decides the same.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //!
@@ -379,8 +382,9 @@ pub const CROSSING_SECONDS: f64 = 0.001;
 
 /// The settled steps of a part on a device from which their mean, scaled to what the device's
 /// steps of the job take an item, is its measured cost: before a move, the cost of a part where
-/// it runs, and a trial's end, once each part moved has as many on its new device. A member
-/// settles a part's first steps under each arrangement, as many as this after its first item.
+/// it runs, and a trial's end, once each part moved has as many on its new device, and as many
+/// steps past them. A member settles a part's first steps under each arrangement, as many as
+/// this after its first item: the steps past them are the member's as it runs.
 pub const TRIAL_STEPS: u64 = 8;
 
 /// The share of a job's remaining time, at the rate measured where it runs, that a trial of a
@@ -607,61 +611,76 @@ impl Tally {
     }
 }
 
-/// The steps told of one part of a job on one device ([`Live::trace`]), from its first settled
-/// step (`mag_by::Control::Stepped`): all of them, and the settled ones among them. A runner's
-/// first item makes the device's kernels for its parts' shapes, which no step after it pays
-/// again, and is not settled: the trace begins after it, and, where the runner begins again in
-/// place, goes on after its next settled step ([`Traced::begin_again`]).
+/// The steps told of one part of a job on one device ([`Live::trace`]): its settled steps
+/// (`mag_by::Control::Stepped`), and every step told past its runner's settled window, settled
+/// or not.
+///
+/// A runner's first item makes the device's kernels for its parts' shapes, which no step after
+/// it pays again, and is not settled; its next [`TRIAL_STEPS`] are all settled, and after them
+/// one in 32. The steps of that window wait for the device at every part, which the member's
+/// steps after it do not: so the member's time as it runs is taken from the steps after the
+/// window alone (`after`), and the window, begun again with the runner
+/// ([`Traced::begin_again`]), is never in it.
 #[derive(Clone, Copy, Debug, Default)]
 struct Traced {
-    all: Tally,
     settled: Tally,
-    /// Whether a settled step came since the runner last began: the steps until it are not told.
-    open: bool,
+    after: Tally,
+    /// The settled steps since the runner last began: the window is past at [`TRIAL_STEPS`].
+    since: u64,
 }
 
 impl Traced {
     /// Tells a step: whether it is counted as settled.
     fn add(&mut self, seconds: f64, settled: bool) -> bool {
+        if self.since >= TRIAL_STEPS {
+            self.after.add(seconds);
+        }
         if settled {
             self.settled.add(seconds);
-            self.open = true;
-        }
-        if self.open {
-            self.all.add(seconds);
+            self.since += 1;
         }
         settled
     }
 
     /// The part's runner begins again on the device, kept: its first item makes the kernels
-    /// again, and the steps until its next settled one are not told.
+    /// again, and its settled window is again before its steps are told as the member runs.
     fn begin_again(&mut self) {
-        self.open = false;
+        self.since = 0;
     }
 }
 
 /// Part `p`'s cost on device `d`, measured by job `j`'s trace once its settled steps there are at
 /// least `at_least`: their mean, scaled so that the parts of the job on the device cost together
-/// what the device's steps take an item, all of them, settled or not. A settled step waits for
-/// the device at both its ends, which steps that leave their work queued for the next part do
-/// not; the settled seconds are each part's own, and their sum above the member's time an item.
-/// So the parts are priced at their share of what they take together, in proportion to their
-/// own seconds. Where any part of the job placed on the device has no settled step there yet,
-/// unscaled: its settled seconds, above what the part costs as the member runs.
-fn traced_cost(j: &Live, p: usize, d: &DeviceId, stated: Cost, at_least: u64) -> Option<Cost> {
+/// what the device's steps take an item as the member runs, past their settled windows. A
+/// settled step waits for the device at both its ends, which steps that leave their work queued
+/// for the next part do not; the settled seconds are each part's own, and their sum above the
+/// member's time an item. So the parts are priced at their share of what they take together,
+/// in proportion to their own seconds.
+///
+/// Where any part of the job placed on the device has told no step past its window there yet,
+/// the trace cannot say what the member's steps take: with `past` the cost is not measured
+/// (`None`), and otherwise it is the part's settled seconds, unscaled, above what the part costs
+/// as the member runs.
+fn traced_cost(
+    j: &Live,
+    p: usize,
+    d: &DeviceId,
+    stated: Cost,
+    (at_least, past): (u64, bool),
+) -> Option<Cost> {
     let t = j.trace.get(&(p, d.clone()))?;
     if t.settled.count < at_least.max(1) {
         return None;
     }
     // Every part of the job placed on the device, whether it has told a step or not.
-    let (mut all, mut settled, mut whole) = (0.0, 0.0, true);
+    let (mut after, mut settled, mut whole) = (0.0, 0.0, true);
     for (q, place) in j.arrangement.places.iter().enumerate() {
         if !devices_of(place).contains(&d) {
             continue;
         }
         match j.trace.get(&(q, d.clone())) {
-            Some(q) if q.settled.count > 0 => {
-                all += q.all.mean();
+            Some(q) if q.settled.count > 0 && q.after.count > 0 => {
+                after += q.after.mean();
                 settled += q.settled.mean();
             }
             _ => {
@@ -670,10 +689,10 @@ fn traced_cost(j: &Live, p: usize, d: &DeviceId, stated: Cost, at_least: u64) ->
             }
         }
     }
-    let scale = if whole && settled > 0.0 {
-        all / settled
-    } else {
-        1.0
+    let scale = match whole && settled > 0.0 {
+        true => after / settled,
+        false if past => return None,
+        false => 1.0,
     };
     let cost = t.settled.cost(stated);
     Some(Cost {
@@ -2873,29 +2892,30 @@ impl Pool {
     fn rate_before(&self, i: usize) -> (f64, f64) {
         let j = &self.jobs[i];
         let cost = |p: usize, d: &DeviceId, stated: Cost| {
-            traced_cost(j, p, d, stated.clone(), TRIAL_STEPS).unwrap_or(stated)
+            traced_cost(j, p, d, stated.clone(), (TRIAL_STEPS, true)).unwrap_or(stated)
         };
         self.rates_by(&self.jobs, Some((i, &cost)))[j.graph.job.name.as_str()]
     }
 
     /// Ends the trials that a change at `at` ends: each told past [`TRIAL_DEADLINE`] times its
     /// seconds, and, after a step or a result of job `stepped`, its trial once each part moved
-    /// has [`TRIAL_STEPS`] on its new device, or past its seconds once each has one.
+    /// has [`TRIAL_STEPS`] settled steps on its new device and as many past its settled window
+    /// ([`Traced`]), or past its seconds once each has a settled step.
     fn end_trials(&mut self, at: f64, stepped: Option<&str>) -> Vec<Trial> {
         let mut ended = Vec::new();
         for i in 0..self.jobs.len() {
             let j = &self.jobs[i];
             let Some(t) = &j.trial else { continue };
             let own = stepped == Some(j.graph.job.name.as_str());
-            let told = |n: u64| {
+            let told = |settled: u64, after: u64| {
                 t.moved.iter().all(|(p, d)| {
                     j.trace
                         .get(&(*p, d.clone()))
-                        .is_some_and(|s| s.settled.count >= n)
+                        .is_some_and(|s| s.settled.count >= settled && s.after.count >= after)
                 })
             };
-            let measured = own && told(TRIAL_STEPS);
-            let past = own && at > t.began + t.seconds && told(1);
+            let measured = own && told(TRIAL_STEPS, TRIAL_STEPS);
+            let past = own && at > t.began + t.seconds && told(1, 0);
             if measured || past || at > t.began + TRIAL_DEADLINE * t.seconds {
                 ended.push(self.end_trial(i, at));
             }
@@ -2910,18 +2930,25 @@ impl Pool {
         let t = self.jobs[i].trial.take().expect("a job on trial");
         let j = &self.jobs[i];
         // Each part's cost on trial: the mean of its settled steps since the move, however few,
-        // scaled as before a move; a part moved that has told none there takes at least the
-        // trial's seconds so far a step.
+        // scaled as before a move by the steps past their settled windows; where a part on its
+        // device has told none past its window (a trial past its seconds or its deadline),
+        // unscaled. A part moved that has told no settled step there takes at least the trial's
+        // seconds so far a step.
         let elapsed = (at - t.began).max(0.0);
-        let cost =
-            |p: usize, d: &DeviceId, stated: Cost| match traced_cost(j, p, d, stated.clone(), 1) {
-                Some(c) => c,
-                None if t.moved.contains(&(p, d.clone())) => Cost {
-                    seconds_per_step: stated.seconds_per_step.max(elapsed),
-                    ..stated
-                },
-                None => stated,
-            };
+        let cost = |p: usize, d: &DeviceId, stated: Cost| match traced_cost(
+            j,
+            p,
+            d,
+            stated.clone(),
+            (1, false),
+        ) {
+            Some(c) => c,
+            None if t.moved.contains(&(p, d.clone())) => Cost {
+                seconds_per_step: stated.seconds_per_step.max(elapsed),
+                ..stated
+            },
+            None => stated,
+        };
         let measured = self.rates_by(&self.jobs, Some((i, &cost)))[j.graph.job.name.as_str()];
         // The pool's tallies, as `measured` gives them: every step of each unit on each device,
         // of any job, not the job's trace the rates are worked from (`Trial::costs`).

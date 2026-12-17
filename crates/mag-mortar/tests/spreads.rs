@@ -745,7 +745,7 @@ fn a_trial_gone_back_frees_its_device_for_the_next_run() {
     }
     next(&mut pool, change);
     assert_eq!(places(&pool, "infer"), [copies(&["c"])]);
-    for item in 10..18 {
+    for item in 10..26 {
         next(&mut pool, step(item, "b", 0.2));
     }
     assert_eq!(places(&pool, "map"), [on("a")]);
@@ -906,8 +906,8 @@ fn a_job_of_seventy_parts_with_a_copy_on_the_freed_device_already_has_no_spread(
 fn a_device_freed_while_a_job_is_on_trial_is_weighed_once_the_trial_is_over() {
     // `atomic`, kept to `c`, runs there; `infer`, 1000 items, takes `a` alone, leaving `c` out.
     // `b` joins with an estimate, and `infer` spreads onto it on trial. `atomic` ends during the
-    // trial: a job on trial has no spread, so `c` stays to be weighed. Eight steps on `b` end the
-    // trial, `infer` staying; a step runs no loop, so the next change weighs `c`, and `infer`
+    // trial: a job on trial has no spread, so `c` stays to be weighed. Sixteen steps on `b` end
+    // the trial, `infer` staying; a step runs no loop, so the next change weighs `c`, and `infer`
     // spreads onto it.
     let mut pool = Pool::new(
         ["a", "b", "c"].iter().map(|m| member(m, Owner)).collect(),
@@ -970,9 +970,23 @@ fn a_device_freed_while_a_job_is_on_trial_is_weighed_once_the_trial_is_over() {
     assert!(r.trials.is_empty(), "{r:#?}");
     assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
     assert_eq!(places(&pool, "infer"), [copies(&["a", "b"])]);
+    // Sixteen steps on `b`, the runner's settled window and as many past it, each item's result
+    // in after its step.
     let mut ended = Vec::new();
-    for item in 10..18 {
+    for item in 10..26 {
         ended.extend(next(&mut pool, step(item, "b", 0.05)).trials);
+        next(
+            &mut pool,
+            Change::Result {
+                job: "infer".into(),
+                part: "r0".into(),
+                item,
+                member: "b".into(),
+                hash: format!("sha256:r{item}"),
+                dtype: mag_by::Dtype::Bf16,
+                shape: vec![1],
+            },
+        );
     }
     assert_eq!(ended.len(), 1, "{ended:#?}");
     assert!(!ended[0].went_back, "{ended:#?}");

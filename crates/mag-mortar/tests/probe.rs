@@ -200,13 +200,14 @@ fn a_move_whose_bands_overlap_is_tried_and_one_whose_bands_do_not_is_made_as_pre
 fn a_trial_measured_slower_goes_back_and_its_record_holds_the_figures() {
     let mut run = tried();
     let arranged = run.pool.arranged("map").unwrap();
-    // Seven steps on `b`, twice as long as on `a`: the trial goes on.
-    for r in run.steps("b", 10..17, 0.2) {
+    // Fifteen steps on `b`, twice as long as on `a`: the trial goes on, through the runner's
+    // settled window of eight and seven after it.
+    for r in run.steps("b", 10..25, 0.2) {
         assert!(r.trials.is_empty(), "{r:#?}");
     }
     assert_eq!(run.places(), [on("b")]);
-    // The eighth ends it.
-    let r = &run.steps("b", 17..18, 0.2)[0];
+    // The eighth after the window ends it.
+    let r = &run.steps("b", 25..26, 0.2)[0];
     let t = ended(r);
     assert_eq!(t.job, "map");
     assert!(close(t.rate_predicted, 20.0) && close(t.rate_predicted_band, ESTIMATE_BAND));
@@ -224,9 +225,9 @@ fn a_trial_measured_slower_goes_back_and_its_record_holds_the_figures() {
     let on_b = &t.costs[1];
     assert_eq!(on_b.device, device("b", 0));
     assert!(close(on_b.predicted_seconds, 0.05) && close(on_b.predicted_band, ESTIMATE_BAND));
-    assert!(close(on_b.mean_seconds, 0.2) && on_b.count == 8);
+    assert!(close(on_b.mean_seconds, 0.2) && on_b.count == 16);
     assert!(close(on_b.difference(), 3.0));
-    // Going back: 990 items at 5 a second, 198 s, against 99 s at 10; its stop the eight steps
+    // Going back: 990 items at 5 a second, 198 s, against 99 s at 10; its stop the sixteen steps
     // run on `b` and half a step there in flight, `a` holding the weights.
     let back = t.back.as_ref().unwrap();
     assert!(
@@ -234,9 +235,9 @@ fn a_trial_measured_slower_goes_back_and_its_record_holds_the_figures() {
         "{back:?}"
     );
     assert!(close(back.fetch_seconds, 0.0), "{back:?}");
-    assert!(close(back.rerun_seconds, 1.6) && close(back.in_flight_seconds, 0.1));
+    assert!(close(back.rerun_seconds, 3.2) && close(back.in_flight_seconds, 0.1));
     assert!(
-        close(back.stop_seconds, 1.7) && close(back.gain_seconds, 99.0),
+        close(back.stop_seconds, 3.3) && close(back.gain_seconds, 99.0),
         "{back:?}"
     );
     assert!(back.trial_seconds.is_none());
@@ -244,13 +245,13 @@ fn a_trial_measured_slower_goes_back_and_its_record_holds_the_figures() {
     assert_eq!(run.places(), [on("a")]);
     assert!(run.pool.arranged("map").unwrap() > arranged);
     // Ended once: the next step ends nothing.
-    assert!(run.steps("a", 18..19, 0.1)[0].trials.is_empty());
+    assert!(run.steps("a", 26..27, 0.1)[0].trials.is_empty());
 }
 
 #[test]
 fn a_trial_measured_faster_stands() {
     let mut run = tried();
-    let r = run.steps("b", 10..18, 0.04).pop().unwrap();
+    let r = run.steps("b", 10..26, 0.04).pop().unwrap();
     let t = ended(&r);
     assert!(close(t.rate_measured, 25.0), "{t:?}");
     let back = t.back.as_ref().unwrap();
@@ -261,22 +262,23 @@ fn a_trial_measured_faster_stands() {
 
 #[test]
 fn going_back_is_charged_its_own_stop_and_not_the_first_again() {
-    // 1.5 ms a step slower on `b`: 1.485 s saved going back, against its own stop of 0.86 s (eight
-    // steps of 0.1015 s and half of one); with the first stop of 1.05 s too it would not go.
+    // 2 ms a step slower on `b`: 1.98 s saved going back, against its own stop of 1.683 s
+    // (sixteen steps of 0.102 s and half of one); with the first stop of 1.05 s too it would not
+    // go.
     let mut run = tried();
-    let r = run.steps("b", 10..18, 0.1015).pop().unwrap();
+    let r = run.steps("b", 10..26, 0.102).pop().unwrap();
     let back = ended(&r).back.clone().unwrap();
     assert!(
-        close(back.stop_seconds, 8.0 * 0.1015 + 0.1015 / 2.0),
+        close(back.stop_seconds, 16.0 * 0.102 + 0.102 / 2.0),
         "{back:?}"
     );
-    assert!(close(back.gain_seconds, 990.0 * 0.0015), "{back:?}");
+    assert!(close(back.gain_seconds, 990.0 * 0.002), "{back:?}");
     assert!(ended(&r).went_back);
     assert_eq!(run.places(), [on("a")]);
 
-    // 0.5 ms slower: 0.495 s saved, less than its own stop of 0.85 s: it stands.
+    // 0.5 ms slower: 0.495 s saved, less than its own stop of 1.66 s: it stands.
     let mut run = tried();
-    let r = run.steps("b", 10..18, 0.1005).pop().unwrap();
+    let r = run.steps("b", 10..26, 0.1005).pop().unwrap();
     assert!(!ended(&r).went_back, "{r:#?}");
     assert_eq!(run.places(), [on("b")]);
 }
@@ -376,13 +378,14 @@ fn the_job_s_own_change_past_its_seconds_ends_nothing_until_the_part_moved_has_t
 }
 
 #[test]
-fn staying_is_measured_from_the_steps_already_run_once_there_are_eight() {
-    // Seven steps of 0.2 s on `a` since its runners began: its stated 0.1 s stands, and the trial
-    // is 5% of the 99.3 s its 993 items take at 10 a second.
-    let mut run = Run::with(1000, 1.0, 0.2, TRIAL_STEPS - 1);
+fn staying_is_measured_from_the_steps_already_run_once_past_the_settled_window() {
+    // Eight steps of 0.2 s on `a` since its runners began, the runner's settled window, and none
+    // after it: its stated 0.1 s stands, and the trial is 5% of the 99.2 s its 992 items take at
+    // 10 a second.
+    let mut run = Run::with(1000, 1.0, 0.2, TRIAL_STEPS);
     let r = run.join("b", 0.05, true);
     let m = chosen_move(&r);
-    assert!(close(m.trial_seconds.unwrap(), TRIAL_SHARE * 99.3), "{m:?}");
+    assert!(close(m.trial_seconds.unwrap(), TRIAL_SHARE * 99.2), "{m:?}");
 
     let mut run = Run::new(1000, 1.0, 0.2);
     let r = run.join("b", 0.05, true);
@@ -393,7 +396,7 @@ fn staying_is_measured_from_the_steps_already_run_once_there_are_eight() {
         "{m:?}"
     );
     // Staying is not run again: the trial measures `b` alone, against `a` as measured.
-    let r = run.steps("b", 10..18, 0.1).pop().unwrap();
+    let r = run.steps("b", 10..26, 0.1).pop().unwrap();
     let t = ended(&r);
     assert!(
         close(t.rate_before, 5.0) && close(t.rate_measured, 10.0),
@@ -407,9 +410,9 @@ fn the_live_trace_begins_again_with_each_move() {
     // Back on `a` after a trial lost, three steps of 0.2 s there since: fewer than eight, so its
     // stated 0.1 s stands, and the ten steps before the trial do not count.
     let mut run = tried();
-    run.steps("b", 10..18, 0.2);
+    run.steps("b", 10..26, 0.2);
     assert_eq!(run.places(), [on("a")]);
-    run.steps("a", 18..21, 0.2);
+    run.steps("a", 26..29, 0.2);
     let r = run.join("c", 0.05, true);
     let m = chosen_move(&r);
     assert!(
@@ -475,10 +478,10 @@ fn the_steps_measured_on_each_device_are_given_with_their_predictions() {
 #[test]
 fn a_pool_that_tried_a_move_and_went_back_replays_from_its_lines() {
     let mut run = tried();
-    run.steps("b", 10..18, 0.2);
+    run.steps("b", 10..26, 0.2);
     assert_eq!(run.places(), [on("a")]);
     run.t += 10.0;
-    run.steps("a", 18..20, 0.1);
+    run.steps("a", 26..28, 0.1);
     let lines = run.pool.ledger().to_lines();
     let read = mag_by::Ledger::from_lines(&lines).unwrap();
     let again = Pool::replay(&read.ledger).unwrap();
@@ -488,30 +491,31 @@ fn a_pool_that_tried_a_move_and_went_back_replays_from_its_lines() {
 }
 
 /// A runner leaves a step's work queued for the next part, which pays for it, and settles some
-/// items, whose steps wait for the device at both ends (`Control::Stepped`). The pool measures a
-/// part by its settled steps, and prices the parts of a job on a device at what all their steps
-/// take an item: here `f` alone, so at the mean of all its steps.
+/// items, whose steps wait for the device at both ends (`Control::Stepped`): its first item
+/// none, as it makes the kernels, its next eight all, then one in 32. The pool measures a part by
+/// its settled steps, and prices the parts of a job on a device at what their steps past that
+/// window take an item: here `f` alone, so at the mean of its steps after the window.
 #[test]
-fn a_part_is_measured_by_its_settled_steps_and_priced_at_all_its_steps_take() {
+fn a_part_is_measured_by_its_settled_steps_and_priced_at_what_its_steps_past_the_window_take() {
     let mut run = Run::with(1000, 1.0, 0.2, 0);
-    // A runner's first item makes the device's kernels, and is not settled: before the trace.
     run.steps_said("a", 0..1, 5.0, false);
-    // Settled, 0.2 s; between them, steps that left their work queued, 0.05 s.
-    for k in 0..9 {
-        run.steps_said("a", 1 + 2 * k..2 + 2 * k, 0.2, true);
-        run.steps_said("a", 2 + 2 * k..3 + 2 * k, 0.05, false);
-    }
-    run.results(0..19);
+    run.steps_said("a", 1..9, 0.2, true);
+    // After the window, steps that left their work queued, 0.05 s, and one settled in 32.
+    run.steps_said("a", 9..32, 0.05, false);
+    run.steps_said("a", 32..33, 0.2, true);
+    run.steps_said("a", 33..41, 0.05, false);
+    run.results(0..41);
     let measured = run.pool.measured();
     assert_eq!(measured.len(), 1, "{measured:?}");
     assert_eq!(measured[0].count, 9);
     assert!(close(measured[0].mean_seconds, 0.2), "{measured:?}");
-    // The trial is budgeted at the rate where it runs: f's steps take 0.125 s an item, all of
-    // them, not the 0.2 s of its settled ones, nor the first's 5 s.
+    // The trial is budgeted at the rate where it runs: f's steps past the window take
+    // (31 × 0.05 + 0.2) / 32 s an item, not the 0.2 s of its settled ones, nor the first's 5 s.
     let r = run.join("b", 0.05, true);
     let m = chosen_move(&r);
+    let after = (31.0 * 0.05 + 0.2) / 32.0;
     assert!(
-        close(m.trial_seconds.unwrap(), TRIAL_SHARE * 981.0 * 0.125),
+        close(m.trial_seconds.unwrap(), TRIAL_SHARE * 959.0 * after),
         "{m:?}"
     );
 }
@@ -570,11 +574,22 @@ fn pair_run() -> Run {
 
 /// Part `part` of `pair` ran on `a/0` on `item` in `seconds`, settled or not.
 fn pair_step(run: &mut Run, part: &str, item: u64, seconds: f64, settled: bool) {
+    pair_step_on(run, "a", (part, item), seconds, settled);
+}
+
+/// [`pair_step`], on `member`'s device 0.
+fn pair_step_on(
+    run: &mut Run,
+    member: &str,
+    (part, item): (&str, u64),
+    seconds: f64,
+    settled: bool,
+) {
     run.apply(Change::Step {
         job: "pair".into(),
         part: part.into(),
         item,
-        device: device("a", 0),
+        device: device(member, 0),
         arrangement: 0,
         seconds,
         settled,
@@ -608,9 +623,9 @@ fn pair_trial(run: &mut Run) -> f64 {
     m.trial_seconds.expect("pair on trial")
 }
 
-/// Two parts on one device, `f` leaving its work queued for `g`: priced together at what all their
-/// steps take, each in proportion to its settled seconds; while `g` has no settled step, `f` at its
-/// settled seconds, unscaled, and `g` at its stated cost.
+/// Two parts on one device, `f` leaving its work queued for `g`: priced together at what their
+/// steps past the settled window take, each in proportion to its settled seconds; while `g` has no
+/// settled step, the device's steps are not measured, and both are at their stated costs.
 #[test]
 fn the_parts_on_a_device_are_priced_together_and_unscaled_while_one_has_no_settled_step() {
     // Item 0 makes the kernels; items 1 to 9 settled, `f` 0.2 s and `g` 0.1 s; items 10 to 19
@@ -627,12 +642,13 @@ fn the_parts_on_a_device_are_priced_together_and_unscaled_while_one_has_no_settl
         pair_step(&mut run, "g", item, 0.19, false);
     }
     pair_results(&mut run, 0..20);
-    let all = (9.0 * 0.2 + 10.0 * 0.01) / 19.0 + (9.0 * 0.1 + 10.0 * 0.19) / 19.0;
+    // Past the window of items 1 to 8: item 9, settled, and items 10 to 19.
+    let after = (0.2 + 10.0 * 0.01) / 11.0 + (0.1 + 10.0 * 0.19) / 11.0;
     let trial = pair_trial(&mut run);
-    assert!(close(trial, TRIAL_SHARE * 980.0 * all), "{trial}");
+    assert!(close(trial, TRIAL_SHARE * 980.0 * after), "{trial}");
 
-    // `g` with no settled step: `f` at its settled 0.2 s, not scaled by its own steps alone (to
-    // 0.1 s), and `g` at its stated 0.1 s.
+    // `g` with no settled step: `f` not at its settled 0.2 s, nor scaled by its own steps alone,
+    // but at its stated 0.1 s, as `g` is.
     let mut run = pair_run();
     for item in 0..20 {
         let settled = item > 0 && item < 10;
@@ -647,11 +663,11 @@ fn the_parts_on_a_device_are_priced_together_and_unscaled_while_one_has_no_settl
     }
     pair_results(&mut run, 0..20);
     let trial = pair_trial(&mut run);
-    assert!(close(trial, TRIAL_SHARE * 980.0 * 0.3), "{trial}");
+    assert!(close(trial, TRIAL_SHARE * 980.0 * 0.2), "{trial}");
 }
 
-/// A runner begun again in place makes its kernels again: its first item, not settled, is not
-/// told in the kept trace, nor any step until its next settled one.
+/// A runner begun again in place makes its kernels again and settles its next eight items: none of
+/// its steps is told as the member runs until that window is past again.
 #[test]
 fn a_runner_begun_again_in_place_is_traced_again_from_its_next_settled_step() {
     let mut run = pair_run();
@@ -684,4 +700,84 @@ fn a_runner_begun_again_in_place_is_traced_again_from_its_next_settled_step() {
     pair_results(&mut run, 0..13);
     let trial = pair_trial(&mut run);
     assert!(close(trial, TRIAL_SHARE * 987.0 * 0.3), "{trial}");
+}
+
+/// `pair` run on `member` on `items` as a runner with device values runs it, `items.start` its
+/// first: that item not settled (5 s, making the kernels), the next eight settled, `f` at
+/// `settled.0` s and `g` at `settled.1`, the rest not, `f` queuing in `queued.0` s and `g` paying
+/// for it in `queued.1`. The records of every step.
+fn pair_runs(
+    run: &mut Run,
+    member: &str,
+    items: std::ops::Range<u64>,
+    settled: (f64, f64),
+    queued: (f64, f64),
+) -> Vec<Record> {
+    let first = items.start;
+    let mut records = Vec::new();
+    for item in items {
+        let (s, (tf, tg)) = match item - first {
+            0 => (false, (5.0, 5.0)),
+            1..=8 => (true, settled),
+            _ => (false, queued),
+        };
+        for (part, seconds) in [("f", tf), ("g", tg)] {
+            records.push(run.apply(Change::Step {
+                job: "pair".into(),
+                part: part.into(),
+                item,
+                device: device(member, 0),
+                arrangement: 0,
+                seconds,
+                settled: s,
+            }));
+        }
+    }
+    records
+}
+
+/// A trial of a job with device values is measured as the rate before it was, past the settled
+/// window: a device that runs faster as the member runs is kept, though its settled steps summed
+/// are slower than the old device runs; one that runs slower is gone back from. The trial ends
+/// with the step that gives each part moved its eighth past the window, not before.
+#[test]
+fn a_trial_of_device_values_is_judged_past_the_settled_window() {
+    // `a`: settled, `f` 0.2 s and `g` 0.1 s; as it runs, 0.2 s an item, 5 a second.
+    for (scale, back) in [(0.8, false), (1.25, true)] {
+        let mut run = pair_run();
+        pair_runs(&mut run, "a", 0..300, (0.2, 0.1), (0.01, 0.19));
+        pair_results(&mut run, 0..300);
+        let r = run.join("b", 0.05, true);
+        let c = &r.candidates[r.chosen.expect("a candidate chosen")];
+        assert!(c.moved.iter().any(|m| m.trial_seconds.is_some()), "{r:#?}");
+        // `b`, in the same proportions, `scale` times as long: its window and seven past it, and
+        // `f`'s eighth past it, end nothing.
+        let (s, q) = ((0.2 * scale, 0.1 * scale), (0.01 * scale, 0.19 * scale));
+        let records = pair_runs(&mut run, "b", 300..317, s, q);
+        let (last, before) = records.split_last().unwrap();
+        assert!(before.iter().all(|r| r.trials.is_empty()));
+        // `g`'s ends it.
+        let t = ended(last);
+        assert!(close(t.rate_before, 5.0), "{t:?}");
+        assert!(close(t.rate_measured, 5.0 / scale), "{t:?}");
+        assert_eq!(t.went_back, back, "{t:?}");
+    }
+}
+
+/// A job that has run no further than its runner's settled window is priced where it runs at its
+/// stated costs, not at its settled seconds summed: they are not what the member's steps take.
+#[test]
+fn a_job_not_past_its_settled_window_is_priced_at_its_stated_costs() {
+    let mut run = pair_run();
+    pair_runs(&mut run, "a", 0..9, (0.2, 0.1), (0.01, 0.19));
+    pair_results(&mut run, 0..9);
+    let trial = pair_trial(&mut run);
+    assert!(close(trial, TRIAL_SHARE * 991.0 * 0.2), "{trial}");
+    // One item past it, and it is measured: 0.25 s an item as it runs, neither the 0.3 s of the
+    // settled steps summed nor the stated 0.2 s.
+    let mut run = pair_run();
+    pair_runs(&mut run, "a", 0..10, (0.2, 0.1), (0.01, 0.24));
+    pair_results(&mut run, 0..10);
+    let trial = pair_trial(&mut run);
+    assert!(close(trial, TRIAL_SHARE * 990.0 * 0.25), "{trial}");
 }

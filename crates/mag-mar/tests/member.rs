@@ -8258,10 +8258,11 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
         "not on trial: {text}"
     );
 
-    // Eight steps of 5 s each on the laptop, said with nothing asked at the door after them:
-    // the eighth ends the trial, the job measured at 0.2 a second against 1 before, and it goes
-    // back to the server. Both are told so at once, under the eighth step's entry.
-    for item in 0..8 {
+    // Sixteen steps of 5 s each on the laptop, said with nothing asked at the door after them:
+    // the runner's settled window of eight and eight past it, the last ending the trial, the job
+    // measured at 0.2 a second against 1 before, and it goes back to the server. Both are told so
+    // at once, under the last step's entry.
+    for item in 0..16 {
         laptop
             .send_word(&Control::Stepped {
                 job: "tried".into(),
@@ -8302,6 +8303,6 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
             .iter()
             .filter(|e| matches!(e.change, Change::Step { .. }))
             .count(),
-        8
+        16
     );
 }

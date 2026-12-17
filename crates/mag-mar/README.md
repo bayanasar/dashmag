@@ -282,10 +282,11 @@ nothing of the runner's was queued on the device when it began and what it made 
 ended, whatever its unit: a step that brings a value back to host memory for a unit that takes host
 values pays for what was queued, and is not settled outside a settled item. A job whose units take
 and give host values alone has every step settled but its first item's. The pool measures a part by
-its settled steps, and prices a device's parts of a job together at what all their steps take an
-item (`mag-mortar`'s module doc). Whole on one RTX 5070 Ti, the recipe's ResNet-18 in ten parts runs
-at 118 items a second with nothing settled, 86 with every item settled, 114 with one in 16 and 115
-with one in 32 (the recipe's README, "The chain").
+its settled steps, and prices a device's parts of a job together at what their steps take an item
+past the runner's settled window, the first item and the next eight (`mag-mortar`'s module doc).
+Whole on one RTX 5070 Ti, the recipe's ResNet-18 in ten parts runs at 118 items a second with
+nothing settled, 86 with every item settled, 114 with one in 16 and 115 with one in 32 (the recipe's
+README, "The chain").
 
 The coordinator keeps each result by hash in its store and counts it once, by the part that made it
 and its item (`Change::Result`, ledger version 3): one sent again is said, and not counted. Each
