@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use dash_core::{ModelSpec, OutputSpec};
 use dash_mag::random::Rng;
 use dash_mag::{DType, Tensor};
-use dash_models::resnet::{Depth, ResNet};
+use dash_models::resnet::{Depth, Piece, ResNet, ResNetPiece};
 use dash_models::{ARCHITECTURES, Model};
 
 /// Every tensor of a safetensors file by name: its shape and values.
@@ -267,6 +267,119 @@ fn the_pieces_in_order_are_the_model() {
         let y = Tensor::zeros(&[2, c, 3, 3], DType::F32).unwrap();
         assert!(headless.forward_heads(&y).unwrap().is_empty());
     }
+}
+
+/// Each piece, written as a file of its own and read back from it alone, run in the order of
+/// `Depth::pieces`, gives the whole model's logits bit for bit, for every depth; the pieces' files
+/// hold every tensor of the model's file once between them, each piece only its own.
+#[test]
+fn each_piece_from_its_own_file_and_in_order_the_pieces_are_the_model() {
+    let heads = [3, 2];
+    for depth in Depth::ALL {
+        let model = ResNet::init(depth, &heads, &mut Rng::new(5)).unwrap();
+        let pieces = depth.pieces();
+        let blocks: usize = depth.blocks().iter().sum();
+        assert_eq!(pieces.len(), blocks + 2, "{depth:?}");
+        assert_eq!(pieces[0], Piece::Stem);
+        assert_eq!(pieces[pieces.len() - 1], Piece::Heads);
+        let x = Rng::new(6)
+            .uniform_tensor(&[2, 3, 70, 45], -2.0, 2.0)
+            .unwrap();
+        let mut y = vec![x.clone()];
+        let mut held = BTreeMap::new();
+        for &piece in &pieces {
+            let bytes = model.piece(piece).unwrap().to_safetensors().unwrap();
+            for (name, t) in tensors(&bytes) {
+                assert_eq!(Piece::of_tensor(&name), Some(piece), "{depth:?} {name}");
+                assert!(held.insert(name.clone(), t).is_none(), "{name} twice");
+            }
+            let read = ResNetPiece::from_safetensors(depth, &heads, &bytes).unwrap();
+            assert_eq!(read.piece(), piece);
+            let [input] = y.as_slice() else {
+                panic!(
+                    "{depth:?}: a piece before the heads gave {} tensors",
+                    y.len()
+                );
+            };
+            y = read.forward(input).unwrap();
+        }
+        assert_eq!(held, tensors(&model.to_safetensors().unwrap()), "{depth:?}");
+        let whole = model.forward(&x).unwrap();
+        assert_eq!(y.len(), whole.len());
+        let bits = |t: &Tensor| {
+            let v = t.to_f32().unwrap();
+            (t.shape(), v.iter().map(|f| f.to_bits()).collect::<Vec<_>>())
+        };
+        for (p, w) in y.iter().zip(&whole) {
+            assert_eq!(bits(p), bits(w), "{depth:?}");
+        }
+    }
+}
+
+/// A piece's file is read as strictly as the model's: tensors of two pieces, or of none, a missing
+/// tensor, a block the depth does not have and a block of another depth's shapes are refused; a
+/// name is a piece's only as torch's file spells it.
+#[test]
+fn a_piece_is_read_strictly() {
+    let heads = [4];
+    let model = ResNet::init(Depth::R18, &heads, &mut Rng::new(4)).unwrap();
+    let file = |piece| tensors(&model.piece(piece).unwrap().to_safetensors().unwrap());
+    let read = |t: &BTreeMap<String, (Vec<usize>, Vec<f32>)>, depth, heads: &[usize]| {
+        ResNetPiece::from_safetensors(depth, heads, &serialize(t)).map(|p| p.piece())
+    };
+    let block = Piece::Block { stage: 1, index: 0 };
+    assert_eq!(read(&file(block), Depth::R18, &heads).unwrap(), block);
+
+    let mut two = file(Piece::Stem);
+    two.extend(file(block));
+    let e = read(&two, Depth::R18, &heads).unwrap_err().0;
+    assert!(e.contains("not of one piece"), "{e}");
+    let e = read(&BTreeMap::new(), Depth::R18, &heads).unwrap_err().0;
+    assert!(e.contains("holds no tensor"), "{e}");
+    let mut stray = file(Piece::Heads);
+    stray.insert("fc.weight".into(), (vec![4, 512], vec![0.0; 4 * 512]));
+    assert!(read(&stray, Depth::R18, &heads).is_err());
+
+    let mut missing = file(block);
+    missing.remove("layer2.0.downsample.1.running_var");
+    let e = read(&missing, Depth::R18, &heads).unwrap_err().0;
+    assert!(e.contains("layer2.0.downsample.1.running_var"), "{e}");
+    let mut counters = file(Piece::Stem);
+    counters.insert("bn1.num_batches_tracked".into(), (vec![], vec![0.0]));
+    assert_eq!(read(&counters, Depth::R18, &heads).unwrap(), Piece::Stem);
+
+    // ResNet-34's third block of the first stage, which ResNet-18 has not; ResNet-18's block read
+    // as ResNet-50's, a bottleneck; more heads than the file has.
+    let r34 = ResNet::init(Depth::R34, &heads, &mut Rng::new(4)).unwrap();
+    let third = Piece::Block { stage: 0, index: 2 };
+    let bytes = r34.piece(third).unwrap().to_safetensors().unwrap();
+    let e = ResNetPiece::from_safetensors(Depth::R18, &heads, &bytes)
+        .unwrap_err()
+        .0;
+    assert!(e.contains("no block 2 in stage 0"), "{e}");
+    assert!(model.piece(third).is_err());
+    assert!(model.piece(Piece::Block { stage: 4, index: 0 }).is_err());
+    assert!(read(&file(block), Depth::R50, &heads).is_err());
+    let e = read(&file(Piece::Heads), Depth::R18, &[4, 4])
+        .unwrap_err()
+        .0;
+    assert!(e.contains("heads.1.weight"), "{e}");
+
+    for (name, piece) in [
+        ("conv1.weight", Some(Piece::Stem)),
+        ("bn1.running_mean", Some(Piece::Stem)),
+        (
+            "layer4.1.bn2.bias",
+            Some(Piece::Block { stage: 3, index: 1 }),
+        ),
+        ("heads.0.bias", Some(Piece::Heads)),
+        ("layer0.0.conv1.weight", None),
+        ("layer1.conv1.weight", None),
+        ("fc.weight", None),
+    ] {
+        assert_eq!(Piece::of_tensor(name), piece, "{name}");
+    }
+    assert_eq!(Piece::Block { stage: 3, index: 1 }.name(), "layer4.1");
 }
 
 /// Loading is strict: a missing tensor, one the model has no place for (a downsample where the

@@ -49,6 +49,11 @@ impl<'a> Reader<'a> {
         Tensor::from_bytes(view.data(), shape, dtype)?.as_dtype(DType::F32)
     }
 
+    /// The names of the file's tensors, in no order.
+    pub(crate) fn names(&self) -> Vec<&str> {
+        self.file.names()
+    }
+
     /// Refuses a file that misses a tensor the architecture names, or holds one it does not.
     pub(crate) fn finish(self) -> Result<()> {
         if !self.missing.is_empty() {

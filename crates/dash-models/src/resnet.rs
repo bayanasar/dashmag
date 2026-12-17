@@ -104,6 +104,80 @@ impl Depth {
     pub fn features(self) -> usize {
         512 * self.expansion()
     }
+
+    /// Its pieces in the order its forward runs them: the stem, each block of each stage, the
+    /// heads. ResNet-18 has 10, ResNet-34 and ResNet-50 18.
+    pub fn pieces(self) -> Vec<Piece> {
+        let blocks = self
+            .blocks()
+            .into_iter()
+            .enumerate()
+            .flat_map(|(stage, n)| (0..n).map(move |index| Piece::Block { stage, index }));
+        std::iter::once(Piece::Stem)
+            .chain(blocks)
+            .chain(std::iter::once(Piece::Heads))
+            .collect()
+    }
+
+    /// The channels block `index` of `stage` takes, its stage's width, and its stride. Refuses a
+    /// block the depth does not have.
+    fn block(self, stage: usize, index: usize) -> Result<(usize, usize, usize)> {
+        if stage >= 4 || index >= self.blocks()[stage] {
+            return Err(Error(format!(
+                "{} has no block {index} in stage {stage}",
+                self.arch()
+            )));
+        }
+        let width = STEM << stage;
+        let input = match (stage, index) {
+            (0, 0) => STEM,
+            (_, 0) => (width / 2) * self.expansion(),
+            _ => width * self.expansion(),
+        };
+        let stride = if stage > 0 && index == 0 { 2 } else { 1 };
+        Ok((input, width, stride))
+    }
+}
+
+/// One piece of a ResNet's forward, as [`Depth::pieces`] lists them: what a part of a chain runs
+/// when the model is divided between devices, one piece or a run of them each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Piece {
+    /// The 7x7 convolution, its batch norm, ReLU and the max pooling: [`ResNet::forward_stem`].
+    Stem,
+    /// Block `index` of stage `stage`, both from 0: torch's `layer{stage + 1}.{index}`.
+    Block { stage: usize, index: usize },
+    /// The global average pooling and the heads: [`ResNet::forward_heads`].
+    Heads,
+}
+
+impl Piece {
+    /// The prefix of its tensors' names in torch's file: `conv1`, `layer2.0` or `heads`. The stem's
+    /// tensors are `conv1` and `bn1`.
+    pub fn name(self) -> String {
+        match self {
+            Piece::Stem => "conv1".into(),
+            Piece::Block { stage, index } => format!("layer{}.{index}", stage + 1),
+            Piece::Heads => "heads".into(),
+        }
+    }
+
+    /// The piece a tensor of this name in torch's file belongs to, if any.
+    pub fn of_tensor(name: &str) -> Option<Piece> {
+        let mut parts = name.split('.');
+        match parts.next()? {
+            "conv1" | "bn1" => Some(Piece::Stem),
+            "heads" => Some(Piece::Heads),
+            layer => {
+                let stage: usize = layer.strip_prefix("layer")?.parse().ok()?;
+                let index = parts.next()?.parse().ok()?;
+                Some(Piece::Block {
+                    stage: stage.checked_sub(1)?,
+                    index,
+                })
+            }
+        }
+    }
 }
 
 /// Batch norm as torch has it by default.
@@ -288,15 +362,12 @@ impl ResNet {
 
     fn build(file: &mut impl Source, depth: Depth, heads: &[usize]) -> Result<Self> {
         let stem = ConvBn::read(file, ["conv1", "bn1"], [3, STEM], 7, 2)?;
-        let mut input = STEM;
         let mut stages: [Vec<Block>; 4] = Default::default();
         for (i, stage) in stages.iter_mut().enumerate() {
-            let width = STEM << i;
             for b in 0..depth.blocks()[i] {
-                let stride = if i > 0 && b == 0 { 2 } else { 1 };
-                let path = format!("layer{}.{b}", i + 1);
+                let (input, width, stride) = depth.block(i, b)?;
+                let path = Piece::Block { stage: i, index: b }.name();
                 stage.push(Block::read(file, &path, depth, input, width, stride)?);
-                input = width * depth.expansion();
             }
         }
         let heads = heads
@@ -347,14 +418,7 @@ impl ResNet {
     }
 
     fn run_stem(&self, x: &Tensor, mode: &mut Mode) -> Result<Tensor> {
-        if x.rank() != 4 || x.shape()[1] != 3 {
-            return Err(Error(format!(
-                "ResNet: the input is [N, 3, H, W], got {:?}",
-                x.shape()
-            )));
-        }
-        let y = relu(&self.stem.run(x, mode)?)?;
-        max_pool2d(&y, 3, 2, 1)
+        run_stem(&self.stem, x, mode)
     }
 
     /// The stem in eval mode: the 7x7 convolution, its batch norm, ReLU and the 3x3 max pooling,
@@ -372,15 +436,27 @@ impl ResNet {
     /// pooling, then one `[N, width]` tensor of logits per head, in the order the heads were
     /// given. See [`Self::forward_stem`].
     pub fn forward_heads(&self, y: &Tensor) -> Result<Vec<Tensor>> {
-        let features = self.depth.features();
-        if y.rank() != 4 || y.shape()[1] != features {
-            return Err(Error(format!(
-                "ResNet: the heads take the last block's [N, {features}, H, W], got {:?}",
-                y.shape()
-            )));
-        }
-        let z = global_average_pool(y)?;
-        self.heads.iter().map(|h| h.forward(&z)).collect()
+        run_heads(self.depth, &self.heads, y)
+    }
+
+    /// One piece of the model, its tensors shared with it: with [`ResNetPiece::to_safetensors`],
+    /// the file a part that runs that piece holds, and no more of the model.
+    pub fn piece(&self, piece: Piece) -> Result<ResNetPiece> {
+        Ok(match piece {
+            Piece::Stem => ResNetPiece::Stem(self.stem.clone()),
+            Piece::Block { stage, index } => {
+                self.depth.block(stage, index)?;
+                ResNetPiece::Block {
+                    stage,
+                    index,
+                    block: self.stages[stage][index].clone(),
+                }
+            }
+            Piece::Heads => ResNetPiece::Heads {
+                depth: self.depth,
+                heads: self.heads.clone(),
+            },
+        })
     }
 
     /// The pooled feature, `[N, depth.features()]`, of an NCHW f32 input normalised as the
@@ -416,6 +492,146 @@ impl ResNet {
     /// `num_batches_tracked` counters, and with `fc` for `heads.0`).
     pub fn to_safetensors(&self) -> Result<Vec<u8>> {
         layers::to_safetensors(self)
+    }
+}
+
+/// The stem: the input checked to be `[N, 3, H, W]`, then the convolution, batch norm, ReLU and
+/// max pooling.
+fn run_stem(stem: &ConvBn, x: &Tensor, mode: &mut Mode) -> Result<Tensor> {
+    if x.rank() != 4 || x.shape()[1] != 3 {
+        return Err(Error(format!(
+            "ResNet: the input is [N, 3, H, W], got {:?}",
+            x.shape()
+        )));
+    }
+    let y = relu(&stem.run(x, mode)?)?;
+    max_pool2d(&y, 3, 2, 1)
+}
+
+/// The heads on the last block's output, checked to be `[N, depth.features(), H, W]`.
+fn run_heads(depth: Depth, heads: &[Linear], y: &Tensor) -> Result<Vec<Tensor>> {
+    let features = depth.features();
+    if y.rank() != 4 || y.shape()[1] != features {
+        return Err(Error(format!(
+            "ResNet: the heads take the last block's [N, {features}, H, W], got {:?}",
+            y.shape()
+        )));
+    }
+    let z = global_average_pool(y)?;
+    heads.iter().map(|h| h.forward(&z)).collect()
+}
+
+/// One piece of a ResNet ([`Piece`]), built from that piece's tensors alone: what a part of a
+/// chain holds when the model is divided between devices. Its forward, in eval mode, is what the
+/// piece does inside [`ResNet::forward`], the same operations in the same order, so the pieces
+/// run in the order of [`Depth::pieces`] give the model's logits bit for bit.
+#[derive(Clone, Debug)]
+pub enum ResNetPiece {
+    Stem(ConvBn),
+    Block {
+        stage: usize,
+        index: usize,
+        block: Block,
+    },
+    Heads {
+        depth: Depth,
+        heads: Vec<Linear>,
+    },
+}
+
+impl ResNetPiece {
+    /// The piece of a ResNet of `depth` whose tensors a safetensors file holds, in torch's names
+    /// and layouts, as [`Self::to_safetensors`] writes them; for the heads, one per entry of
+    /// `heads`, as wide as it says. Which piece is told by the names. Refuses a file that holds
+    /// tensors of more than one piece or of none, misses one of its piece's, holds one its piece
+    /// has no place for, or holds one of another shape: as strict as [`ResNet::from_safetensors`].
+    /// A model with no heads has no file for its heads: one with no tensor is refused.
+    pub fn from_safetensors(depth: Depth, heads: &[usize], bytes: &[u8]) -> Result<Self> {
+        let mut file = Reader::new(bytes)?;
+        let mut pieces: Vec<Option<Piece>> = file
+            .names()
+            .into_iter()
+            .filter(|n| !n.ends_with("num_batches_tracked"))
+            .map(Piece::of_tensor)
+            .collect();
+        pieces.sort_by_key(|p| format!("{p:?}"));
+        pieces.dedup();
+        let piece = match pieces.as_slice() {
+            [Some(piece)] => *piece,
+            [] => return Err(Error("ResNet: a piece's file holds no tensor".into())),
+            _ => {
+                return Err(Error(format!(
+                    "ResNet: a piece's file holds the tensors of {pieces:?}, not of one piece"
+                )));
+            }
+        };
+        let model = match piece {
+            Piece::Stem => {
+                ResNetPiece::Stem(ConvBn::read(&mut file, ["conv1", "bn1"], [3, STEM], 7, 2)?)
+            }
+            Piece::Block { stage, index } => {
+                let (input, width, stride) = depth.block(stage, index)?;
+                ResNetPiece::Block {
+                    stage,
+                    index,
+                    block: Block::read(&mut file, &piece.name(), depth, input, width, stride)?,
+                }
+            }
+            Piece::Heads => ResNetPiece::Heads {
+                depth,
+                heads: heads
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &n)| {
+                        Linear::read(&mut file, &format!("heads.{k}"), depth.features(), n)
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+            },
+        };
+        file.finish()?;
+        Ok(model)
+    }
+
+    /// Which piece it is.
+    pub fn piece(&self) -> Piece {
+        match self {
+            ResNetPiece::Stem(_) => Piece::Stem,
+            ResNetPiece::Block { stage, index, .. } => Piece::Block {
+                stage: *stage,
+                index: *index,
+            },
+            ResNetPiece::Heads { .. } => Piece::Heads,
+        }
+    }
+
+    /// In eval mode, what the piece does inside [`ResNet::forward`]: an `[N, C, H, W]` tensor
+    /// for the stem and each block, one `[N, width]` tensor of logits per head for the heads.
+    pub fn forward(&self, x: &Tensor) -> Result<Vec<Tensor>> {
+        match self {
+            ResNetPiece::Stem(stem) => Ok(vec![run_stem(stem, x, &mut Mode::Eval)?]),
+            ResNetPiece::Block { block, .. } => Ok(vec![block.forward(x)?]),
+            ResNetPiece::Heads { depth, heads } => run_heads(*depth, heads, x),
+        }
+    }
+
+    /// Its tensors as safetensors bytes in torch's names and layouts: what
+    /// [`Self::from_safetensors`] reads.
+    pub fn to_safetensors(&self) -> Result<Vec<u8>> {
+        layers::to_safetensors(self)
+    }
+}
+
+impl Walk for ResNetPiece {
+    fn walk(&mut self, f: &mut Visit) {
+        match self {
+            ResNetPiece::Stem(stem) => stem.visit(f),
+            ResNetPiece::Block { block, .. } => block.visit(f),
+            ResNetPiece::Heads { heads, .. } => {
+                for (k, head) in heads.iter_mut().enumerate() {
+                    head.visit(&format!("heads.{k}"), f);
+                }
+            }
+        }
     }
 }
 

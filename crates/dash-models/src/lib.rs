@@ -47,7 +47,7 @@ use dash_mag::{Result, Tensor};
 pub use blazeface::BlazeFace;
 pub use face_mesh::FaceMesh;
 pub use mobilenet_v3::MobileNetV3Small;
-pub use resnet::{Depth, ResNet};
+pub use resnet::{Depth, Piece, ResNet, ResNetPiece};
 
 /// The architectures this crate builds, by the name a [`ModelSpec`] gives them.
 pub const ARCHITECTURES: &[&str] = &["mobilenet_v3_small", "resnet18", "resnet34", "resnet50"];
