@@ -339,7 +339,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The part `part` of `job` ran a step on the item `item` on `device`, under the arrangement\n`arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the\ndevice's member said: one entry for each step attempted, a step run again after its part\nwas placed again included (version 3). The pool's arrangement is unchanged.\n\n`settled`: whether the seconds are the part's own, the device having had nothing queued\nfor the job when the step began and having finished what the step made when it ended\n([`crate::Control::Stepped`]). Written only when false; a step without it is settled, as\nevery step before it was, its outputs read back in host memory (version 4).",
+          "description": "The part `part` of `job` ran a step on the item `item` on `device`, under the arrangement\n`arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the\ndevice's member said: one entry for each step attempted, a step run again after its part\nwas placed again included (version 3). The pool's arrangement is unchanged.\n\n`settled`: whether the seconds are the part's own, the device having had nothing of its\nrunner's work queued when the step began and having finished what the step made when it\nended\n([`crate::Control::Stepped`]). Written only when false; a step without it is settled, as\nevery step before it was, its outputs read back in host memory (version 4).",
           "properties": {
             "step": {
               "additionalProperties": false,

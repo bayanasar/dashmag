@@ -3118,7 +3118,7 @@ impl Keeper {
             .iter()
             .map(|(part, (count, total))| {
                 format!(
-                    "`{part}` {count} steps, {:.3} ms each",
+                    "`{part}` {count} steps, {:.3} ms each on average, settled or not",
                     1e3 * total / (*count).max(1) as f64
                 )
             })

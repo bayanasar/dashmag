@@ -195,9 +195,9 @@ pub enum Control {
     ///
     /// `settled`: whether `seconds` are the part's own. A step's work may be left queued on the
     /// device for a part after it on the member, which then pays for it; a settled step began with
-    /// nothing of the job's queued on the device and ended once the device had finished what it
-    /// made. The pool measures a part's cost by its settled steps, and a member's time an item
-    /// by all of them. Written only when false (version 3).
+    /// nothing of its runner's work queued on the device and ended once the device had finished
+    /// what it made. The pool measures a part's cost by its settled steps, and a member's time an
+    /// item by its steps past the runner's settled window. Written only when false (version 3).
     Stepped {
         job: String,
         part: String,
