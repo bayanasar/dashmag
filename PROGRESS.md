@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-16
+updated: 2026-12-17
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -3253,12 +3253,13 @@ On `main`, and re-runnable by anyone who checks it out.
   Not built: a batch sized by what its member can fetch as well as by its step rate (a copy on a
   slow link holds items the others could run), and a result handed to its outbox named in one pull
   only.
-- The pool under Slurm (M-S; Bayanasar's order of 2026-12-04, M-1 first) — run in Docker on CPU, not
-  in CI: `examples/slurm/`, a Slurm 24.11.5 cluster of a controller and four compute nodes, the
-  coordinator a Slurm job of its own on a partition never preempted, the members one job array, a
-  lease each, each lease issuing its member a new certificate from the pool's authority on the
-  shared storage and writing its start file as it starts, and running `mag-mar` in a job step; the
-  door a step of the coordinator's job (`srun --jobid --overlap`).
+- The pool under Slurm (M-S; Bayanasar's order of 2026-12-04, M-1 first; accepted on 2026-12-17,
+  Decisions) — run in Docker on CPU, not in CI: `examples/slurm/`, a Slurm 24.11.5 cluster of a
+  controller and four compute nodes, the coordinator a Slurm job of its own on a partition never
+  preempted, the members one job array, a lease each, each lease issuing its member a new
+  certificate from the pool's authority on the shared storage and writing its start file as it
+  starts, and running `mag-mar` in a job step; the door a step of the coordinator's job (`srun
+  --jobid --overlap`).
   `run.sh`, 2026-12-07: two jobs submitted at the door and placed against each other; a member's
   lease preempted by a job of a higher partition while it ran a part, its program told by Slurm with
   SIGTERM 0.7 s after that job was submitted and exiting 0 0.06 s after, within its
@@ -3268,17 +3269,18 @@ On `main`, and re-runnable by anyone who checks it out.
   Two things of Slurm's it is built around: a preempted job's steps are sent SIGTERM at once and its
   batch script only after the GraceTime and the controller's next check (25 to 31 s in the batch
   script), and QOS preemption needs the accounting daemon, so it preempts by partition tiers.
-  `contend.sh`, 2026-12-16 (the designer's plan on the issue on deployment recipes, for
-  Bayanasar's decision of that day that contention is shown under Slurm before M-S is accepted):
-  two members whose devices, as the description declares them (24 MiB against parts of 16 MiB;
-  nothing allocates near either), hold one part each, so a job of two parts wants both. Of three
-  jobs, `tally-b` (priority 1) and `tally-c` (2), submitted while `tally-a` ran, were each
+  `contend.sh`, 2026-12-16 (the author's plan on the issue on deployment recipes, approved by the
+  designer, for Bayanasar's decision of that day that contention is shown under Slurm before M-S is
+  accepted): two members whose devices, as the description declares them (24 MiB against parts of 16
+  MiB; nothing allocates near either), hold one part each, so a job of two parts wants both. Of
+  three jobs, `tally-b` (priority 1) and `tally-c` (2), submitted while `tally-a` ran, were each
   answered that it waits; `tally-a`'s done placed `tally-c`, the later, by J14's order (2 x (60 +
-  19.0) against 1 x (60 + 19.9)), and `tally-b` waited on until `tally-c`'s done; no record held a
-  squeeze or a stop. Then `holder`, submitted with no items, so with no end the pool knows, held
-  both devices running nothing, and `tally-d` (priority 2) stopped it on arrival (`Move::Stop`,
-  its record's choice), `holder` placed again at `tally-d`'s done. 4000 results bit for bit, each
-  in the ledger once. `run.sh` run again the same day, every check held.
+  19.0) against 1 x (60 + 19.9), the waits in seconds rounded to a tenth), and `tally-b` waited on
+  until `tally-c`'s done; no record held a squeeze or a stop. Then `holder`, submitted with no
+  items, so with no end the pool knows, held both devices running nothing, and `tally-d` (priority
+  2) stopped it on arrival (`Move::Stop`, its record's choice), `holder` placed again at `tally-d`'s
+  done. 4000 results bit for bit, each in the ledger once. `run.sh` run again the same day, every
+  check held.
   A job with no end at the door is one handed no data, which runs nothing: so the squeeze and the
   stop act in a running pool only on a job holding devices idle, and what a stopped service loses
   is priced in `mag-mortar` and run by nothing (a service that runs is M-6's).
@@ -3930,6 +3932,21 @@ On `main`, and re-runnable by anyone who checks it out.
   another factor. So nothing in the code changed. The bar's factor (`STOP_BAR`, 2) and the floor
   of a job a stop placed (`STOP_FLOOR_TIMES`, 20) were not ruled on apart: they stand as built,
   the designer's proposal.
+- 2026-12-17 M-S is accepted — Bayanasar's acceptance, 「接受 M-S」, given on the table of its items
+  as they stand on main `cadf51ee` (the issue on deployment recipes), with the designer's reading
+  of it. Two jobs submitted at the door were placed against each other by the pool under Slurm:
+  in `contend.sh`, `tally-b` and `tally-c` both waited for the same two devices, and the later
+  was placed first by J14's order. A member preempted by Slurm exited 0, 0.09 s and 0.06 s after
+  its notice, within its `give_back_seconds` (5 s) (Not sealed, the pool under Slurm). Beyond the
+  accept list: a stop on arrival in a running pool, of a job that runs nothing.
+  The evidence is runs made by hand on one machine, on 2026-12-14 and 2026-12-16, on main
+  `12e51b98` and `96ed6ff6` (whose crates are those of `34bef64a`); the recipe is not in CI. The
+  costs written in its descriptions are 20 to 1,000 times those measured, which decides nothing
+  in these runs.
+  Accepted without being shown under Slurm: a squeeze (it needs a part in copies whose copies
+  share the items); a stopped service that was running, a job with no end at the door being one
+  handed no data (M-6); costs measured; the members' names from the allocation; GPUs (GRES); the
+  recipe in CI.
 ## Open
 - The chunked gated delta rule's time with f32 inputs against bf16, at 16384 tokens on an idle RTX
   5070 Ti (2026-11-23 the card was in use by another process when it was taken, so nothing is
