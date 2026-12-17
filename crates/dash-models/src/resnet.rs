@@ -372,6 +372,13 @@ impl ResNet {
     /// pooling, then one `[N, width]` tensor of logits per head, in the order the heads were
     /// given. See [`Self::forward_stem`].
     pub fn forward_heads(&self, y: &Tensor) -> Result<Vec<Tensor>> {
+        let features = self.depth.features();
+        if y.rank() != 4 || y.shape()[1] != features {
+            return Err(Error(format!(
+                "ResNet: the heads take the last block's [N, {features}, H, W], got {:?}",
+                y.shape()
+            )));
+        }
         let z = global_average_pool(y)?;
         self.heads.iter().map(|h| h.forward(&z)).collect()
     }

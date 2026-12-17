@@ -242,6 +242,18 @@ fn the_pieces_in_order_are_the_model() {
                 .forward_stem(&Tensor::zeros(&[1, 1, 64, 64], DType::F32).unwrap())
                 .is_err()
         );
+        // The heads refuse what no last block gives: another rank, or another width.
+        let c = depth.features();
+        for shape in [
+            vec![c],
+            vec![2, c],
+            vec![2, c, 3],
+            vec![2, c, 2, 2, 1],
+            vec![2, 64, 3, 3],
+        ] {
+            let y = Tensor::zeros(&shape, DType::F32).unwrap();
+            assert!(model.forward_heads(&y).is_err(), "{depth:?} {shape:?}");
+        }
     }
 }
 
