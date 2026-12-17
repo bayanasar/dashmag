@@ -2,11 +2,12 @@
 //!
 //!   cargo run --release -p dash-mag --features cuda --example synchronize_cost -- [waits] [size]
 //!
-//! Two figures. First the time of one wait with nothing queued: the median of `waits` (default
-//! 1000), with the lowest and highest. Then, in rounds, `size x size` (default 4096) f32 products,
-//! eight in a row, queued and evaluated with [`dash_mag::eval_async`], then the wait, then one
-//! number of the result read back: if the wait takes as long as the products and the read after it
-//! almost nothing, the wait is what paid for the work. Round 0 also compiles the kernels.
+//! Two figures, the work queued and waited for on one thread. First the time of one wait with
+//! nothing queued: the median of `waits` (default 1000), with the lowest and highest. Then, in
+//! rounds, `size x size` (default 4096) f32 products, eight in a row, queued and evaluated with
+//! [`dash_mag::eval_async`], then the wait, then one number of the result read back: if the wait
+//! takes as long as the products and the read after it almost nothing, the wait is what paid for
+//! the work. Round 0 also compiles the kernels.
 
 use std::time::Instant;
 
@@ -22,7 +23,7 @@ fn main() {
         .skip(1)
         .map(|a| a.parse().expect("waits and size are counts"))
         .collect();
-    let waits = args.first().copied().unwrap_or(1000);
+    let waits = args.first().copied().unwrap_or(1000).max(1);
     let size = args.get(1).copied().unwrap_or(4096);
     println!("{}", dash_mag::describe());
 

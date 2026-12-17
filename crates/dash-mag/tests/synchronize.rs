@@ -1,9 +1,11 @@
-//! [`dash_mag::synchronize`]: it waits for the device, and changes no tensor.
+//! [`dash_mag::synchronize`] changes no tensor, after evaluated work and after queued work. That
+//! it waits for the device, the reads here cannot show: reading a tensor back waits by itself. The
+//! wait is shown by `examples/synchronize_cost.rs`, by the time it takes.
 
 use dash_mag::random::Rng;
 
 #[test]
-fn synchronizing_waits_and_leaves_every_tensor_as_it_was() {
+fn synchronizing_leaves_every_tensor_as_it_was() {
     // With nothing queued.
     dash_mag::synchronize().unwrap();
     let a = Rng::new(1).uniform_tensor(&[64, 64], -1.0, 1.0).unwrap();

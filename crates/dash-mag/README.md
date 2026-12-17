@@ -118,8 +118,10 @@ MLX what `MLX_ENABLE_TF32` says, read as MLX reads it, since MLX runs them in TF
 has the units for it (an Apple M6 does) unless the variable is 0, and mlx-c does not say which
 GPUs have them; on Flex no. On CUDA and ROCm asking fixes the device too.
 
-`dash_mag::synchronize()` waits for the device to finish the work it was given, so that a caller
-can time a stretch of work as its own rather than leave it to whoever next reads a tensor back.
+`dash_mag::synchronize()` waits for the device to finish the work the calling thread gave it, so
+that the thread can time a stretch of work as its own rather than leave it to whoever next reads a
+tensor back. Work another thread gave the device it may not wait for: on Burn's sides each thread
+queues on a stream of its own, and on MLX the wait is the stream of the thread's device setting.
 `eval` on Burn's sides does not wait: CUDA and ROCm queue the work and the host goes on. On MLX a
 tensor not yet evaluated is not computed by the wait: evaluate it first. Measured 2026-12-17 with
 `examples/synchronize_cost.rs` (eight products of 4096 by 4096 in f32, then the wait, then one
@@ -131,8 +133,9 @@ number read back), the wait with nothing queued, and after the products, in a ro
 | ROCm, Radeon 890M | 6 us | 1.15 s | 0.1 to 0.3 ms |
 | MLX, Apple M6 | 13 us | 226 ms | under 0.01 ms |
 
-The wait takes the products' time and leaves the read nothing to wait for. Flex has nothing to
-wait for.
+The wait takes the products' time and leaves the read nothing to wait for; all on one thread.
+Flex has nothing to wait for. Why CUDA's wait with nothing queued is an order above ROCm's and
+MLX's is not known.
 
 ## On MLX
 
