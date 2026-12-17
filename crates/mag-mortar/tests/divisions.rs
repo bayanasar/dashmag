@@ -69,6 +69,22 @@ fn a_chain_no_device_holds_is_divided_the_fastest_device_filled_first() {
 }
 
 #[test]
+fn devices_equally_fast_are_filled_in_the_pool_s_order() {
+    // 24 GiB on two cards of one speed, of 8 and 16 GiB: the pool's order among equals is the
+    // devices' names, so `a`, of 8, is filled first and takes the first part, `b` the other two.
+    // Filled the other way among equals, `b` would take the first two and `a` the third.
+    let mut pool = pool(&[("b", 16, 0.01), ("a", 8, 0.01)]);
+    let r = pool
+        .submit(chain("model", &[8, 8, 8]), Stamp::default(), 0.0)
+        .unwrap();
+    assert!(r.chosen.is_some(), "{r:#?}");
+    assert_eq!(
+        pool.arrangement("model").unwrap().places,
+        [on("a"), on("b"), on("b")]
+    );
+}
+
+#[test]
 fn the_groups_of_a_division_go_on_any_device_that_holds_them_and_the_score_chooses() {
     // The division is two groups, the first two parts and the third. Placed the other way
     // round, `b` takes 16 GiB, the first two parts, and `a` the third: the busiest device then
