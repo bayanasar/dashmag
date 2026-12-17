@@ -3279,8 +3279,8 @@ On `main`, and re-runnable by anyone who checks it out.
   until `tally-c`'s done; no record held a squeeze or a stop. Then `holder`, submitted with no
   items, so with no end the pool knows, held both devices running nothing, and `tally-d` (priority
   2) stopped it on arrival (`Move::Stop`, its record's choice), `holder` placed again at `tally-d`'s
-  done. 4000 results bit for bit, each in the ledger once. `run.sh` run again the same day, every
-  check held.
+  done. 4000 results bit for bit, each in the ledger once. `run.sh` run again on 2026-12-14 (main
+  `12e51b98`; exiting 0 0.09 s after its notice) and on 2026-12-16 (0.06 s), every check held.
   A job with no end at the door is one handed no data, which runs nothing: so the squeeze and the
   stop act in a running pool only on a job holding devices idle, and what a stopped service loses
   is priced in `mag-mortar` and run by nothing (a service that runs is M-6's).

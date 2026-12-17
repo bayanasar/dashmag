@@ -163,6 +163,12 @@ a tenth of a CPU (so that a part is still running when its lease is preempted):
 - **The lease came back.** Queued again, it started again 147 s after its program exited, and
   joined again with a new certificate.
 
+Run again on 2026-12-14, on main `12e51b98`, every check held: `tally-a` was placed with `split`
+on member-3 and `sum` on member-2, `tally-b` both on member-1; member-2 had its notice 1.04 s
+after the urgent job was submitted, stopped its part at a step boundary, and exited 0 0.09 s after
+its notice, 432 of `tally-a`'s `sum` steps run on it and 2568 on member-3 after it left; 6000
+results, each once; the lease started again once the urgent job ended, and joined again.
+
 Run again on 2026-12-16, after `pool.py` gained the second scenario, every check held:
 `tally-a` was placed with `split` on member-3 and `sum` on member-2, `tally-b` both on member-1;
 member-2's lease was preempted with 339 of `tally-a`'s results in, its program told 0.9 s after
