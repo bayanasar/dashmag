@@ -9090,21 +9090,25 @@ fn a_service_whose_pinned_member_is_killed_pauses_with_its_reason_and_answers_on
     );
     // The leave's line is written on a thread of its own: read once it is in.
     let limit = Instant::now() + Duration::from_secs(10);
-    let pinned = loop {
+    let ledger = loop {
         let (ledger, _) = read_ledger(&pool);
-        let pinned: Vec<String> = ledger
-            .kept_off("serve")
-            .iter()
-            .filter_map(|r| match r {
-                Removal::Pin { part, device } if part == "split" => Some(device.member.clone()),
-                _ => None,
-            })
-            .collect();
-        if !pinned.is_empty() || Instant::now() > limit {
-            break pinned;
+        let left = (ledger.entries.iter())
+            .any(|e| matches!(&e.change, Change::Leave { device } if device.member == "laptop"));
+        if left {
+            break ledger;
         }
+        assert!(
+            Instant::now() < limit,
+            "no leave of the laptop in the ledger"
+        );
         thread::sleep(Duration::from_millis(20));
     };
+    let pinned: Vec<String> = (ledger.kept_off("serve").iter())
+        .filter_map(|r| match r {
+            Removal::Pin { part, device } if part == "split" => Some(device.member.clone()),
+            _ => None,
+        })
+        .collect();
     assert_eq!(pinned, ["server", "server", "workstation"]);
     // Its program started again, and its steps no longer held: answered once.
     std::fs::remove_file(&hold).unwrap();
