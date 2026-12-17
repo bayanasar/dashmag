@@ -1548,6 +1548,10 @@ struct Run {
     queues: BTreeMap<String, Queue>,
     /// Why it ended before its results were all in: a part failed.
     failed: Option<Failure>,
+    /// The ledger's length once its `Done` or `Failed` was taken: the door gives its results, or
+    /// says why it failed, only once the ledger is synced that far, its last results' lines with
+    /// it. 0 for a job ended in a ledger taken up, which is on the disk already.
+    ended_at: usize,
 }
 
 /// A result as the coordinator keeps it: its hash in the store, and the tensor it is.
@@ -2556,6 +2560,7 @@ impl Keeper {
 
     /// Writes the results of `job`, which is done, as files in `directory`, made if it is not
     /// there: each `<part>-<item>`, its bytes from the store, never over a file there already.
+    /// A job whose end is not yet synced is not done here: refused as [`DoorRefusal::NotDone`].
     fn write_results(&self, job: &str, directory: &str) -> Result<Vec<ResultFile>, DoorRefusal> {
         if let Some(run) = self.runs.get(job) {
             return Err(DoorRefusal::NotDone {
@@ -2567,6 +2572,15 @@ impl Keeper {
         let Some(run) = self.done.get(job) else {
             return Err(DoorRefusal::NoJob { job: job.into() });
         };
+        // Its end handed to the ledger's writer and not yet synced: not done to anyone outside,
+        // who could read the ledger without it, or lose it to a crash after being answered.
+        if self.synced < run.ended_at {
+            return Err(DoorRefusal::NotDone {
+                job: job.into(),
+                results: run.results.len() as u64,
+                of: run.of,
+            });
+        }
         if let Some(failure) = &run.failed {
             return Err(DoorRefusal::Failed {
                 job: job.into(),
@@ -2909,6 +2923,7 @@ impl Keeper {
         }
         if let Some(mut run) = self.runs.remove(job) {
             run.failed = Some(failure);
+            run.ended_at = self.len();
             self.done.insert(job.into(), run);
         }
         self.finished += 1;
@@ -3077,7 +3092,8 @@ impl Keeper {
                 format_args!("`{job}` is done, and the pool refused its end ({e})"),
             ),
         }
-        if let Some(run) = self.runs.remove(&job) {
+        if let Some(mut run) = self.runs.remove(&job) {
+            run.ended_at = self.len();
             self.done.insert(job.clone(), run);
         }
         self.finished += 1;
@@ -5589,6 +5605,91 @@ mod tests {
         assert!(!written.iter().any(due));
         keeper.sync().unwrap();
         assert!(written.iter().all(due));
+    }
+
+    #[test]
+    fn a_job_is_done_at_the_door_only_once_its_end_is_synced() {
+        let temp = Temp::new("done-synced");
+        let pool = Pool::new(vec![], vec![]);
+        // The lines go to a writer that has synced nothing yet: this test holds its other end.
+        let (to, lines) = mpsc::channel();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            handed: 0,
+            synced: 0,
+            decided: 0,
+            ledger: Writing::Away {
+                path: temp.0.join("ledger.jsonl").to_str().unwrap().into(),
+                lines: to,
+            },
+            idle_seconds: 900.0,
+            trust: Trust::Site,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            moved: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
+            written: Vec::new(),
+            said: Vec::new(),
+        };
+        let submit = Change::Submit {
+            graph: graph(Trust::Site, None, None),
+            stamp: Default::default(),
+            items: vec![],
+        };
+        assert!(keeper.take(submit).unwrap().is_ok());
+        keeper.submissions.insert("tally".into(), 0);
+        keeper.runs.insert(
+            "tally".into(),
+            Run {
+                of: 1,
+                ..Run::default()
+            },
+        );
+        let arrived = Arrived {
+            job: "tally".into(),
+            submission: 0,
+            arrangement: 0,
+            first_pending: 0,
+            peer: "laptop".into(),
+            tensor: mag_by::Tensor {
+                from: "sum".into(),
+                to: None,
+                step: 0,
+                arrangement: 0,
+                dtype: Dtype::F32,
+                shape: vec![],
+                bytes: 4,
+            },
+            bytes: vec![0; 4],
+        };
+        // Its one result in: it is done, its result and its end handed to the writer.
+        keeper.result(arrived, Arc::default()).unwrap();
+        assert!(keeper.done.contains_key("tally"));
+        let handed: usize = lines.try_iter().map(|l: Lines| l.entries).max().unwrap();
+        assert_eq!(handed, keeper.len());
+        let out = temp.0.join("results");
+        let out = out.to_str().unwrap();
+        // Synced short of its end: not done at the door, and nothing written out.
+        keeper.synced(handed - 1);
+        assert!(matches!(
+            keeper.write_results("tally", out),
+            Err(DoorRefusal::NotDone {
+                results: 1,
+                of: 1,
+                ..
+            })
+        ));
+        assert!(!temp.0.join("results").exists());
+        // Synced through its end: done.
+        keeper.synced(handed);
+        assert_eq!(keeper.write_results("tally", out).unwrap().len(), 1);
     }
 
     #[test]
