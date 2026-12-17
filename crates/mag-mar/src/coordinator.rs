@@ -2954,7 +2954,7 @@ impl Keeper {
                 ))));
             }
         }
-        if let Some((first, before, _)) = self.pool.asked(job, key) {
+        if let Some((first, before, was_interactive)) = self.pool.asked(job, key) {
             let count = before.first().map_or(0, |i| i.items.len() as u64);
             let same = graph.inputs.iter().all(|g| {
                 let of = |list: &[InputItems]| {
@@ -2963,7 +2963,7 @@ impl Keeper {
                         .map(|i| i.items.clone())
                 };
                 of(before) == of(&asked)
-            });
+            }) && was_interactive == interactive;
             return Ok(if same {
                 Ok(DoorAnswer::Asked {
                     job: job.into(),

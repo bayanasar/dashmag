@@ -610,27 +610,26 @@ machine, with the coordinator's start file, asks the pool there:
     hands in, which runs until it is ended and takes items while it runs (`Change::Submit`'s
     `service`, ledger version 4). It may hand in items, or none. It is never done: its results
     all in, it waits for more, and `status` says so (`progress`'s `service`).
-  - **`ask`** asks a service the items given with `--item`, as `submit` gives them, under KEY,
-    which the asker chooses: read into the store, checked against the graph and against the
-    items it holds (one dtype and shape an input), written and synced (`Change::Ask`, ledger
-    version 4), then answered with the number of the first item and how many (`asked`). An
-    item's number is the count of the job's items before it. Asked again under the same key, the
-    same items are answered with the same numbers and nothing is written, so a request whose
-    answer was lost is asked again as it was; other items under a key held are refused
-    (`key_reused`). An ask of a job that is not a service is refused (`not_service`). Each member
-    holding the job's parts is told the items (`Control::Asked`, wire version 3) before the word
-    that gives them pending; a part whose copies share the items gives them to its copies' pulls,
-    one held for want of items answered at once. `--interactive` is written with the ask; its
-    items, while pending, are told to members as such (`Work::interactive`), and are taken
-    ahead of the rest: by a member whose parts read only the job's inputs, at its next item; by
-    a copies' queue, in the next batch it gives. A member whose parts take from other members
-    runs a service's items in the order what it takes for them comes, so an item asked
-    interactively waits there only behind what was sent before it: at most an outbox's window
-    (128) on each channel between members, and as many results on the channel to the
-    coordinator. Interactive is absolute over the rest: a flood of interactive asks holds a batch
-    back for as long as it lasts. Who may ask interactively is the job's stamp's to bound, and
-    nothing else bounds it. The coordinator reads an ask's files on its own loop, not on the
-    door's thread as a submission's.
+  - **`ask`** asks a service the items given with `--item`, as `submit` gives them, under KEY, which
+    the asker chooses: read into the store, checked against the graph and against the items it holds
+    (one dtype and shape an input), written and synced (`Change::Ask`, ledger version 4), then
+    answered with the number of the first item and how many (`asked`). An item's number is the count
+    of the job's items before it. Asked again under the same key, the same items are answered with
+    the same numbers and nothing is written, so a request whose answer was lost is asked again as it
+    was; other items under a key held are refused (`key_reused`). An ask of a job that is not a
+    service is refused (`not_service`). Each member holding the job's parts is told the items
+    (`Control::Asked`, wire version 3) before the word that gives them pending; a part whose copies
+    share the items gives them to its copies' pulls, one held for want of items answered at once.
+    `--interactive` is written with the ask; its items, while pending, are told to members as such
+    (`Work::interactive`), and are taken ahead of the rest: by a member whose parts read only the
+    job's inputs, at its next item; by a copies' queue, in the next batch it gives. A member whose
+    parts take from other members runs an item asked interactively first among those whose values
+    have come, and a sender whose window is full sends it in the next slot a step frees, so between
+    members it waits behind a step or two, not behind the window; its result then waits behind the
+    results already on their way to the coordinator, at most an outbox's window (128). Interactive
+    is absolute over the rest: a flood of interactive asks holds a batch back for as long as it
+    lasts. Who may ask interactively is the job's stamp's to bound, and nothing else bounds it. The
+    coordinator reads an ask's files on its own loop, not on the door's thread as a submission's.
   - **`answer`** writes the results of one item of a job, a service or any other, as `result`
     writes a job's: each `<part>-<item>.safetensors` in DIRECTORY, never over a file there. Until
     every result of the item is in and its line synced, it is refused with how many are
@@ -1009,8 +1008,9 @@ sending (2026-11-25, three runs).
   run is to check.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.
 - Interactive items on more than two machines: an item asked interactively during a batch of
-  3000 on the pool test had 135 to 138 of the batch's results written ahead of it, of 2970 left,
-  under the bound of 258. On two machines (ResNet-18 in ten pieces, seven on the CUDA machine,
+  3000 on the pool test had 128 to 141 of the batch's results written ahead of it in three runs,
+  of about 2950 left, under the bound the test holds it to, 258: those are results already on
+  their way to the coordinator. On two machines (ResNet-18 in ten pieces, seven on the CUDA machine,
   three on an AMD integrated GPU), 100 items asked one at a time took a median of 96 ms by the
   ledger (p95 113, at most 138) with nothing else running, and 87 ms (p95 107, at most 228) each
   asked during a batch of 2000; the batch ran at 44.4 items a second with them and 45.0 without,

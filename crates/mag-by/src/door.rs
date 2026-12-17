@@ -333,7 +333,8 @@ pub enum DoorRefusal {
     Unwritten { reason: String },
     /// Items asked of a job that is not a service.
     NotService { job: String },
-    /// Items asked under a key the job holds an ask of already, and not the same items.
+    /// Items asked under a key the job holds an ask of already, and not the same items, or not
+    /// of the same class (interactive or not).
     KeyReused { job: String, key: String },
     /// An item whose results are not all in: `results` of `of`, one for each part with a result.
     NotAnswered {
@@ -414,7 +415,8 @@ impl core::fmt::Display for DoorRefusal {
             }
             DoorRefusal::KeyReused { job, key } => write!(
                 f,
-                "the job `{job}` holds an ask of the key `{key}` already, of other items"
+                "the job `{job}` holds an ask of the key `{key}` already, of other items or of \
+                 the other class"
             ),
             DoorRefusal::NotAnswered {
                 job,

@@ -8619,7 +8619,7 @@ fn a_service_divided_over_two_members_answers_each_item_two_clients_ask_and_none
     assert_eq!(items, (0..50).collect::<Vec<u64>>());
 
     // An ask said again, its answer lost: the same number, nothing written; under a key held,
-    // other items are refused.
+    // other items, or the same items of the other class, are refused.
     let lines = read_ledger(&pool).1.lines().count();
     let (key, first, value) = &numbered[3];
     let same = valued_item(&pool, "same", *value);
@@ -8643,6 +8643,26 @@ fn a_service_divided_over_two_members_answers_each_item_two_clients_ask_and_none
             key: key.clone(),
         }
     );
+    assert_eq!(
+        refused_at(
+            &start,
+            &[
+                "ask",
+                "serve",
+                "--key",
+                key,
+                "--interactive",
+                "--item",
+                "numbers",
+                path(&same)
+            ]
+        ),
+        DoorRefusal::KeyReused {
+            job: "serve".into(),
+            key: key.clone(),
+        }
+    );
+    assert_eq!(read_ledger(&pool).1.lines().count(), lines);
     // An item it does not have, and the ledger: each item stepped once by each part, and the
     // service not done.
     assert!(matches!(
