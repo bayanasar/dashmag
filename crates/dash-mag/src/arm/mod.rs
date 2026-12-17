@@ -103,8 +103,9 @@ pub(crate) enum RopeAt<A> {
 pub struct Memory {
     /// In live arrays.
     pub active: usize,
-    /// The most in live arrays since the peak was last reset.
-    pub peak: usize,
+    /// The most in live arrays since the peak was last reset, where the side keeps one: MLX does,
+    /// CubeCL does not.
+    pub peak: Option<usize>,
     /// Kept cached for reuse.
     pub cache: usize,
 }

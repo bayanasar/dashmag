@@ -165,6 +165,19 @@ pub fn device_memory(device: &Device) -> Option<u64> {
     client(device.as_dispatch()).and_then(|client| client.properties().memory.max_memory())
 }
 
+/// What `device`'s CubeCL runtime holds now, every stream's pools together (`MemoryScope::Device`):
+/// the bytes its live allocations asked for, and the bytes it has reserved from the device, which
+/// is at least as much (pages kept for reuse, and padding). `None` for a device that is not
+/// CubeCL's, as Flex is. Allocations of other processes, and the runtime's context itself, are not
+/// in it. CubeCL keeps no peak of the bytes in use: a reading between two kernels sees neither's
+/// intermediates.
+pub fn memory_usage(device: &Device) -> Option<(u64, u64)> {
+    client(device.as_dispatch()).map(|client| {
+        let usage = client.memory_report(cubecl::MemoryScope::Device).usage();
+        (usage.bytes_in_use, usage.bytes_reserved)
+    })
+}
+
 /// How many devices of `device`'s CubeCL runtime and kind the process sees, as the runtime counts
 /// them, with no context made on any: on CUDA and ROCm the cards `CUDA_VISIBLE_DEVICES` or
 /// `HIP_VISIBLE_DEVICES` leave it, indexed from 0. `None` for a device that is not CubeCL's, as

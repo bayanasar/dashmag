@@ -287,7 +287,7 @@ impl Arm for Mlx {
     fn memory() -> Option<Memory> {
         Some(Memory {
             active: memory::active_memory().ok()?,
-            peak: memory::peak_memory().ok()?,
+            peak: Some(memory::peak_memory().ok()?),
             cache: memory::cache_memory().ok()?,
         })
     }

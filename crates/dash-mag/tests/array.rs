@@ -581,8 +581,19 @@ fn eval_async_gives_what_eval_gives_and_memory_calls_ask_nothing_of_a_side() {
     close(&x, &[1.0, 4.0], 0.0);
     dash_mag::set_cache_limit(1 << 30);
     dash_mag::reset_peak_memory();
-    // Each side says what it knows: MLX its allocator's figures, Burn none.
-    assert_eq!(dash_mag::memory().is_some(), cfg!(target_os = "macos"));
+    // Each side says what it knows: MLX its allocator's figures with a peak, CubeCL (CUDA, ROCm)
+    // its pools' with none, Flex nothing.
+    let memory = dash_mag::memory();
+    let cube = cfg!(any(feature = "cuda", feature = "rocm")) && !cfg!(target_os = "macos");
+    assert_eq!(memory.is_some(), cfg!(target_os = "macos") || cube);
+    assert_eq!(
+        memory.is_some_and(|m| m.peak.is_some()),
+        cfg!(target_os = "macos")
+    );
+    if cube {
+        // `x`'s two floats are live.
+        assert!(memory.unwrap().active >= 8, "{memory:?}");
+    }
 }
 
 /// A read gives row order whatever the data's layout: a transposed tensor's and a slice's strides

@@ -561,6 +561,24 @@ impl Arm for Burn {
         device().memory_cleanup();
     }
 
+    /// CubeCL's figures on CUDA and ROCm, every stream of the device together: in live arrays
+    /// the bytes its allocations asked for, cached the rest of what it has reserved. CubeCL keeps
+    /// no peak. Flex has none.
+    fn memory() -> Option<super::Memory> {
+        #[cfg(any(feature = "cuda", feature = "rocm"))]
+        {
+            dash_ops::memory_usage(device()).map(|(in_use, reserved)| super::Memory {
+                active: usize::try_from(in_use).unwrap_or(usize::MAX),
+                peak: None,
+                cache: usize::try_from(reserved.saturating_sub(in_use)).unwrap_or(usize::MAX),
+            })
+        }
+        #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+        {
+            None
+        }
+    }
+
     /// CubeCL's figure on CUDA and ROCm; Flex has none.
     fn device_memory() -> Option<u64> {
         #[cfg(any(feature = "cuda", feature = "rocm"))]
