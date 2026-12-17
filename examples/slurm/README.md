@@ -100,11 +100,12 @@ jobs run at once, beside each other or sharing a device.
    are enough for it, whenever `tally-a` ends; they are not the condition.
 3. **A job with no end, stopped.** `holder`, priority 1, is submitted with no items: the door
    places it, it holds both devices and runs nothing, and the pool knows no end for it. Then
-   `tally-d`, priority 2, with 1000 items. No placement without a stop has room for it, and no
-   squeeze frees a device (its parts are atomic and `holder` has no copies to give up), so its
-   aged priority, 2, is at least `STOP_BAR` (2) times `holder`'s, and the run of its arrival
-   stops `holder` whole and places `tally-d`. When `tally-d` is done, `holder` is placed again in
-   that run, and the script ends it at the door.
+   `tally-d`, priority 2, with 1000 items. A stop takes two conditions, and both hold: `tally-d`
+   is starved, since no placement without a stop has room for it and no squeeze frees a device
+   (its parts are atomic and `holder` has no copies to give up); and its aged priority, 2, is at
+   least `STOP_BAR` (2) times `holder`'s 1. So the run of its arrival stops `holder` whole and
+   places `tally-d`. When `tally-d` is done, `holder` is placed again in that run, and the script
+   ends it at the door.
 
 The checks, in `pool.py contended`: each job's results bit for bit, and each in the ledger once;
 `tally-b` and `tally-c` answered that they wait, so the script fails if `tally-a` has already
@@ -122,7 +123,9 @@ to a tenth of a CPU, every check held:
   were answered that they wait, with 123 of `tally-a`'s 1000 results in.
 - Times from `tally-a`'s submission: `tally-b` was submitted at 2.2 s and `tally-c` at 3.1 s;
   `tally-a` was done at 22.1 s, `tally-c` at 43.1 s and `tally-b` at 66.6 s. At `tally-a`'s
-  `Done`, `2 × (60 + 19.0) = 157.9` against `1 × (60 + 19.9) = 79.9`.
+  `Done`, `tally-c` had waited 19.0 s and `tally-b` 19.9 s, both rounded to a tenth: `2 × (60 +
+  19.0)`, about 158, against `1 × (60 + 19.9)`, about 80. (`pool.py` now prints the waits and
+  the products to a hundredth.)
 - `tally-d` was submitted 0.9 s after `holder`, and the record of its arrival chose `fit` for
   `tally-d` and `stop` for `holder`. It was done 23.5 s after `holder`'s submission, `holder`
   placed again in that run, and ended at 24.1 s.

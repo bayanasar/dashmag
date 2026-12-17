@@ -421,8 +421,8 @@ def first(dir, entries):
         print(f"{job}: submitted at {at(submitted[job]):.1f} s, done at {at(done[job]):.1f} s")
     w_b, w_c = free - at(submitted["tally-b"]), free - at(submitted["tally-c"])
     b, c = CONTEND_JOBS["b"] * (60 + w_b), CONTEND_JOBS["c"] * (60 + w_c)
-    print(f"at tally-a's done: tally-c 2 x (60 + {w_c:.1f}) = {c:.1f} against tally-b "
-          f"1 x (60 + {w_b:.1f}) = {b:.1f}")
+    print(f"at tally-a's done: tally-c 2 x (60 + {w_c:.2f}) = {c:.2f} against tally-b "
+          f"1 x (60 + {w_b:.2f}) = {b:.2f}")
     assert c > b, "the run is outside the case it is meant to show: tally-b had aged past tally-c"
 
 
