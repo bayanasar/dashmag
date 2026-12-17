@@ -2408,6 +2408,16 @@ On `main`, and re-runnable by anyone who checks it out.
   chain's rate. Every logit the same bits as the whole model alone. One run of each, on one pair
   of cards, the server's an integrated GPU and not the R9700 (busy with other work that day): a
   figure of the loop's, not a bound.
+- A part's step seconds, once a step may leave its work queued on the device for the next part,
+  are measured from settled steps: a runner's first item is settled in none (it makes the
+  kernels), the next eight are, then one in 32; a settled step began with nothing of the runner's
+  queued and waited for what it kept (`mag-mar`'s README). The pool measures a part by them and
+  prices a device's parts of a job at what all their steps take, each at a share in proportion to
+  its settled seconds (the designer's two corrections on the issue on M-6). Whole on an RTX 5070
+  Ti: 115.3 items a second at one in 32, against 117.9 with none settled and 85.8 with all; the
+  trace's prediction 5.5% above what was measured, the rest the time between steps, against 22%
+  to 27% below unscaled (the recipe's README). Wire version 3 opened with `settled`; ledger
+  version 4 took it, a step without it settled. One pair of cards, two runs each.
 - The chain's parts' memory, predicted from shapes, is low on MLX: the blocks' peaks 2.0 to 2.8
   times the prediction and the stem's 2.76, as `dash-mlx`'s convolution copies its weight and
   activations to channels-last at every call (about one copy of the weights in the last two blocks,

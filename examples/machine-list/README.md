@@ -746,18 +746,31 @@ server gives the same bits too (20 items checked) is a separate observation, and
 pair of cards does not exercise the cross-backend bound above.
 
 **Kept on the device, queued or waited for.** A part that keeps its output on the device returns
-once its work is queued; the part that next waits for the device pays for it. The other way is to
+once its work is queued; the part that next waits for the device pays for it. So one part's
+seconds are not its own, though the sum of the member's are its time an item. The other way is to
 wait for the device at the end of each step that keeps a value there, so that each step's seconds
-are its own. Measured the same day, the same cards and items, each configuration twice in a row,
-with a build of this branch in which the runner waits so (it is not the runner on this branch):
+are its own; the runner does that in some items only, its settled ones (`mag-mar`'s README, "a
+runner settles some items"), and the pool measures a part by its settled steps and prices the parts
+on a device together at what all their steps take. Measured the same day, the same cards and items,
+each configuration twice in a row; the second and third columns with builds that settle no item
+and every item, for the comparison, and the last two with the runner as it is on this branch, one
+in 16 settled and then one in 32:
 
-| | items a second, queued | waited for at each step's end |
-|---|---|---|
-| The chain whole on the workstation | 118.4, 117.4 | 86.1, 85.4 |
-| Divided, as above | 43.3, 43.1 | 42.3, 42.5 |
+| | items a second, none settled | every item | one in 16 | one in 32 |
+|---|---|---|---|---|
+| The chain whole on the workstation | 118.4, 117.4 | 86.1, 85.4 | 114.2, 114.1 | 115.5, 115.2 |
+| Divided, as above | 43.3, 43.1 | 42.3, 42.5 | | |
 
-Whole, the wait costs 27%, about 0.33 ms for each of the ten parts an item; divided, the server's
-three parts set the rate either way. Every logit in the eight runs has the whole model's bits.
+Whole, waiting at every step costs 27%, about 0.33 ms for each of the ten parts an item; one item
+in 16 cost 3.4%, and one in 32 costs 2.2%, which the runner takes. Divided, the server's three parts
+set the rate either way. Every logit in the twelve runs has the whole model's bits.
+
+What the pool predicts from the trace of the whole chain on the workstation, against the 115.3 items
+a second measured, in the two runs at one in 32: from the parts' settled seconds summed, 11.9 and
+11.1 ms an item, 83.8 and 90.0 items a second, 27% and 22% low; scaled to what all the steps take,
+8.2 ms an item, 121.8 and 121.4 items a second, 5.5% and 5.4% high. What is left is the time between
+steps, outside them: the 20000 steps took 16.7 and 16.8 s of the runs' 17.3 and 17.4 s from the
+first step to the last result.
 
 **Each part's memory, predicted and measured.** `machine-list-infer memory resnet18-f37072fd.pth`
 runs each piece alone, in a process of its own that has held nothing on the device before, one
