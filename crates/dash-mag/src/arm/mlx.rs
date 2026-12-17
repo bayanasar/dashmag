@@ -284,6 +284,10 @@ impl Arm for Mlx {
         Ok(transforms::async_eval(arrays.iter().copied())?)
     }
 
+    fn sync() -> Result<()> {
+        Ok(dash_mlx::mlx::synchronize()?)
+    }
+
     fn memory() -> Option<Memory> {
         Some(Memory {
             active: memory::active_memory().ok()?,
