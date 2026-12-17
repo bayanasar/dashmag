@@ -5722,6 +5722,15 @@ mod tests {
                 ..Run::default()
             },
         );
+        // And a job ended in a ledger taken up, on the disk already: the status waits for the
+        // latest end among those it lists, not for any.
+        keeper.done.insert(
+            "before".into(),
+            Run {
+                ended_at: 0,
+                ..Run::default()
+            },
+        );
         let out = temp.0.join("results");
         let out = out.to_str().unwrap().to_string();
         let result = |job: &str| DoorRequest::Result {
