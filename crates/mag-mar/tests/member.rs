@@ -9112,3 +9112,109 @@ fn a_service_whose_pinned_member_is_killed_pauses_with_its_reason_and_answers_on
     assert_eq!(results_in(&pool), every_result(&["sum"], 1));
     assert!(!coordinating.said("already"), "{:#?}", coordinating.said);
 }
+
+/// Step e: a service running, an item asked in flight on its step held, stopped whole for a job of
+/// twice its priority that needs its device. The job runs and ends; the service is placed again,
+/// and each item asked, before the stop and while stopped, is answered once.
+#[test]
+fn a_service_stopped_for_a_job_answers_each_item_asked_once_when_placed_again() {
+    let pool = Pool::new("stopped-service");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &server_start);
+    let mut server = Program::start(Some(&server_start));
+    server.says("joined the pool");
+    let laptop_start = pool.start_in("laptop", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let hold = pool.dir.join("hold-step");
+    let mut command = Program::command(Some(&laptop_start));
+    command.env(mag_mar::member::HOLD_STEP, &hold);
+    let mut laptop = Program::spawn(command);
+    laptop.says("joined the pool");
+    let graph = two_parts_on(&pool, "serve", ["laptop", "server"]);
+    let taken = door(&start, &["submit", path(&graph), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    laptop.says("runs `split` of the job `serve` on 0 items");
+    let answers = pool.dir.join("answers");
+    let k0 = valued_item(&pool, "k0", 1.0);
+    assert_eq!(ask_one(&start, "serve", "k0", &k0), (0, false));
+    assert_eq!(
+        answered_sum(&start, "serve", 0, &answers.join("k0")),
+        1024.0
+    );
+    // Item 1's step held on the laptop as the job arrives: of priority 2, its one part pinned to
+    // the laptop and needing all its device's memory, which the service holds a part of.
+    std::fs::write(&hold, b"").unwrap();
+    let k1 = valued_item(&pool, "k1", 2.0);
+    assert_eq!(ask_one(&start, "serve", "k1", &k1), (1, false));
+    thread::sleep(Duration::from_millis(300));
+    let urgent = pool.dir.join("urgent.json");
+    let text = serde_json::to_string_pretty(&serde_json::json!({
+        "format": "mag-graph",
+        "version": 2,
+        "job": { "name": "urgent", "priority": 2 },
+        "inputs": [{ "name": "numbers", "bytes": 4096, "keep": "site" }],
+        "parts": [{
+            "name": "sum",
+            "unit": { "name": "sum", "version": 1 },
+            "mark": "atomic",
+            "step": "item",
+            "memory_bytes": 4u64 << 30,
+            "weights": [],
+            "tolerance": "exact",
+            "pin": { "member": "laptop" }
+        }],
+        "chains": [],
+        "edges": [
+            { "from": "numbers", "to": "sum", "dtype": "f32", "bytes": 4096 },
+            { "from": "sum", "dtype": "f32", "bytes": 4 }
+        ]
+    }))
+    .unwrap();
+    mag_by::Graph::from_json(&text).unwrap();
+    std::fs::write(&urgent, text).unwrap();
+    let taken = submit_with(&start, &urgent, &numbered_items(&pool, 3));
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    let (ledger, _) = read_ledger(&pool);
+    let record = &ledger.entries.last().unwrap().record;
+    let chosen = &record.candidates[record.chosen.unwrap()];
+    assert!(chosen.moves.contains(&mag_by::Move::Stop), "{chosen:?}");
+    assert_eq!(
+        status_at(&start).jobs[0].arrangement.places,
+        [Place::Waiting, Place::Waiting]
+    );
+    // Asked while stopped: written, and waits.
+    let k2 = valued_item(&pool, "k2", 3.0);
+    assert_eq!(ask_one(&start, "serve", "k2", &k2), (2, false));
+    // The held step ends; the laptop's runner of `split` stops there, and the job runs.
+    std::fs::remove_file(&hold).unwrap();
+    coordinating.says("`urgent` is done, its 3 results in");
+    // Placed again: each item answered once, the one in flight at the stop with the rest.
+    for (item, (key, value)) in [(1, ("k1", 2.0)), (2, ("k2", 3.0))] {
+        let sum = answered_sum(&start, "serve", item, &answers.join(key));
+        assert_eq!(sum, value * 1024.0);
+    }
+    let (ledger, _) = read_ledger(&pool);
+    let serve_results: Vec<u64> = ledger
+        .entries
+        .iter()
+        .filter_map(|e| match &e.change {
+            Change::Result { job, item, .. } if job == "serve" => Some(*item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(serve_results, [0, 1, 2]);
+    assert!(!coordinating.said("already"), "{:#?}", coordinating.said);
+    // The step held at the stop is the one run twice: under the arrangement before, and again.
+    let steps = ledger
+        .entries
+        .iter()
+        .filter(|e| {
+            matches!(&e.change,
+                Change::Step { job, part, item: 1, .. } if job == "serve" && part == "split")
+        })
+        .count();
+    assert!((1..=2).contains(&steps), "{steps}");
+}

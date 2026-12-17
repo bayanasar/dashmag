@@ -1012,8 +1012,11 @@ sending (2026-11-25, three runs).
   two members each running in an order of its own could wait on one for an item the other's
   window holds back: a service's members run in the first member's order, which keeps them
   together, and two first members could part.
-- A stopped or squeezed service: what it loses (its steps in flight, its runners started again)
-  is priced in `mag-mortar` and not yet measured against a service that runs.
+- A stopped or squeezed service measured: what it loses (its steps in flight, its runners
+  started again) is priced in `mag-mortar` and not yet measured against a service that runs on
+  the machines. On the pool test, a service stopped whole for a job of twice its priority keeps
+  each item asked, before the stop and while it is stopped, and answers each once when it is
+  placed again; the step in flight at the stop is the one that may run twice.
 - A runner of a service waiting for items asked looks for them every 50 ms (`work::LOOK`): the
   most an ask waits beyond its steps. An item asked with nothing running took 9 ms more at the
   median than one asked during a batch, which this may account for; not measured on its own.
