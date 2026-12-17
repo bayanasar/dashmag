@@ -9088,21 +9088,24 @@ fn a_service_whose_pinned_member_is_killed_pauses_with_its_reason_and_answers_on
         status_at(&start).jobs[0].arrangement.places,
         [Place::Waiting, Place::Waiting]
     );
-    let (ledger, _) = read_ledger(&pool);
-    let pinned: Vec<_> = ledger
-        .kept_off("serve")
-        .iter()
-        .filter_map(|r| match r {
-            Removal::Pin { part, device } if part == "split" => Some(device.member.clone()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        pinned,
-        ["server", "server", "workstation"],
-        "{:?}",
-        ledger.kept_off("serve")
-    );
+    // The leave's line is written on a thread of its own: read once it is in.
+    let limit = Instant::now() + Duration::from_secs(10);
+    let pinned = loop {
+        let (ledger, _) = read_ledger(&pool);
+        let pinned: Vec<String> = ledger
+            .kept_off("serve")
+            .iter()
+            .filter_map(|r| match r {
+                Removal::Pin { part, device } if part == "split" => Some(device.member.clone()),
+                _ => None,
+            })
+            .collect();
+        if !pinned.is_empty() || Instant::now() > limit {
+            break pinned;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(pinned, ["server", "server", "workstation"]);
     // Its program started again, and its steps no longer held: answered once.
     std::fs::remove_file(&hold).unwrap();
     let mut laptop = Program::spawn(laptop_command());

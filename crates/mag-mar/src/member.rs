@@ -1001,6 +1001,8 @@ pub fn run(
                 // program's first join, its probe's. It becomes the rate said only once the join
                 // is sent.
                 let rate = joins_at(said_rate, fetched.rate());
+                // Open from now: the watch no longer stops a runner the join says runs.
+                heard.open(true);
                 // What its runners run: none for a program just started, whose runners are all
                 // new. Where the ledger places a part on it that none runs, the coordinator
                 // begins the job's runners again.
@@ -1037,6 +1039,7 @@ pub fn run(
                         joined = false;
                     }
                     Err(e) => {
+                        heard.open(false);
                         say(&name, format_args!("the join was not sent ({e})"));
                         redial(REDIAL_FIRST, None);
                     }

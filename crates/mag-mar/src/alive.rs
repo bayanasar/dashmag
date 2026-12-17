@@ -182,8 +182,11 @@ impl Heard {
     }
 
     /// A control channel opened, or ended: while one is open, its hearing thread alone judges
-    /// whether the coordinator is silent.
+    /// whether the coordinator is silent. Set under the lock the watch raises the stops under, so
+    /// that once a channel is open, no stop is raised by the watch: a member that says what its
+    /// runners run as it joins says it of runners that run on.
     pub(crate) fn open(&self, open: bool) {
+        let _stops = self.stops.lock().unwrap_or_else(|e| e.into_inner());
         self.open.store(open, Ordering::SeqCst);
     }
 
@@ -201,12 +204,19 @@ impl Heard {
     /// The open channel received nothing for its silence, and ended: every runner's stop is
     /// raised. Whether this is the first time since it last heard a word.
     pub(crate) fn silent(&self) -> bool {
-        self.raise()
+        self.raise(false)
     }
 
-    fn raise(&self) -> bool {
+    /// Raises every runner's stop; `unheard`, only if, with no channel open, it has heard
+    /// nothing for its silence ([`Heard::unheard`]), which it looks at again under the lock.
+    /// Whether this is the first time since it last heard a word.
+    fn raise(&self, unheard: bool) -> bool {
+        let stops = self.stops.lock().unwrap_or_else(|e| e.into_inner());
+        if unheard && !self.unheard() {
+            return false;
+        }
         let first = !self.raised.swap(true, Ordering::SeqCst);
-        for stop in self.stops.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for stop in stops.iter() {
             if let Some(stop) = stop.upgrade() {
                 stop.store(true, Ordering::SeqCst);
             }
@@ -237,7 +247,7 @@ impl Heard {
                 let Some(heard) = heard.upgrade() else {
                     return;
                 };
-                if heard.unheard() && heard.raise() {
+                if heard.unheard() && heard.raise(true) {
                     cut();
                 }
             }
