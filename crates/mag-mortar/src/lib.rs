@@ -3123,16 +3123,10 @@ impl Pool {
             let Some(s) = candidate.score.filter(|_| candidate.removed.is_none()) else {
                 continue;
             };
-            let Some(m) = (candidate.moved.first()).filter(|m| m.trial_seconds.is_some()) else {
-                continue;
-            };
-            let Some(j) = self.jobs.iter().find(|j| j.graph.job.name == m.job) else {
-                continue;
-            };
-            if j.best_alone <= 0.0 || best.is_some_and(|(_, top)| s <= top) {
-                continue;
+            let tried = (candidate.moved.first()).is_some_and(|m| m.trial_seconds.is_some());
+            if tried && best.is_none_or(|(_, top)| s > top) {
+                best = Some((c, s));
             }
-            best = Some((c, s));
         }
         best.map(|(c, _)| c)
     }
