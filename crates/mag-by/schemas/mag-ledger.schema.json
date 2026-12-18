@@ -569,6 +569,35 @@
         },
         {
           "additionalProperties": false,
+          "description": "The member of `device` fetched `blobs` ahead of a move onto it ([`FetchAhead`]), and holds\nthem: the pool counts them held, so that a move onto the member fetches them no more, the\nfetch ahead asked of the device is done, and the loop runs (version 4). Blobs it could not\nfetch are not among them, and are priced as before; that run asks no fetch ahead of\n`device`, which would ask again at once what it could not fetch.",
+          "properties": {
+            "fetched": {
+              "additionalProperties": false,
+              "properties": {
+                "blobs": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "device": {
+                  "$ref": "#/$defs/DeviceId"
+                }
+              },
+              "required": [
+                "device",
+                "blobs"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "fetched"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "What `member` said it runs at its join differs from where the ledger places the jobs'\nparts on it, as the ledger stood when it joined (version 3): `placed` is, for each job\nthat differs, what the ledger places of it on the member, if anything, and `said` what the\nmember said it runs of it, if anything ([`crate::Runs`]). The coordinator writes one for\nits own member when it starts, saying nothing, as its runners there are all new.\n\nThe ledger wins on where parts are, and no part moves. A job that `placed` names and `said`\ndoes not, still under the arrangement `placed` gives, begins its runners again: what the\nmember's runners held of it is gone, so its arrangement number becomes this entry's place,\nevery member's runner of it is replaced, and each item without a result runs again from its\nfirst part ([`Event::Differs`]). Any other difference changes nothing: a member running an\nearlier arrangement missed a word, and is told the ledger's, and one running a job the\nledger does not place on it is told so, and stops it.",
           "properties": {
             "differs": {
@@ -1173,6 +1202,28 @@
         },
         {
           "additionalProperties": false,
+          "description": "The member of `device` fetched blobs ahead of a move ([`Change::Fetched`]): the loop runs,\nweighing the running jobs' moves onto `device` as at its join (version 4).",
+          "properties": {
+            "fetched": {
+              "additionalProperties": false,
+              "properties": {
+                "device": {
+                  "$ref": "#/$defs/DeviceId"
+                }
+              },
+              "required": [
+                "device"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "fetched"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "What a member said it runs at its join differs from the ledger ([`Change::Differs`]): the\nloop does not run on it, and no part moves. `began` is the jobs whose runners begin again,\nunder this entry's place as their arrangement number, in the order the change names them\n(version 3).",
           "properties": {
             "differs": {
@@ -1225,6 +1276,30 @@
         "part",
         "member",
         "reason"
+      ],
+      "type": "object"
+    },
+    "FetchAhead": {
+      "additionalProperties": false,
+      "description": "A fetch ahead of a move, asked of the member of `device` (version 4): the move of `job` onto\n`device` in the candidate the run would have chosen with every fetch priced at no seconds,\nwhich it did not choose, would have the member fetch `blobs`, the weights it does not hold.\nThe member fetches them into its store while the job runs where it is, and says so\n([`Change::Fetched`]); the move is then weighed again with them held. A job has one fetch ahead\nat a time: a run asks none of a job one is asked of until its member says it fetched them, the\njob ends, or the device leaves. Blobs fetched for a move no run chooses stay in the member's\nstore, as any it holds.\n\nThe fetches not yet said fetched are the pool's, from the ledger alone\n([`Record::fetch_ahead`] and [`Change::Fetched`]): a coordinator begun again from its ledger\nholds them as the one before it did, and asks each again of its member when it joins.",
+      "properties": {
+        "blobs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "job": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job",
+        "device",
+        "blobs"
       ],
       "type": "object"
     },
@@ -1925,6 +2000,13 @@
         },
         "event": {
           "$ref": "#/$defs/Event"
+        },
+        "fetch_ahead": {
+          "description": "The fetches ahead of a move this run asks, after its choice ([`FetchAhead`]): none where\nthe candidate it chose is the one it would choose with every fetch priced at no seconds\n(version 4; none before).",
+          "items": {
+            "$ref": "#/$defs/FetchAhead"
+          },
+          "type": "array"
         },
         "greedy": {
           "description": "Whether the candidates were too many to list and were generated greedily instead.",

@@ -52,6 +52,18 @@ on a single device, which holds it whole, is no longer divided and is not spread
 chain is divided only where no device holds it whole. A member is taken to hold a part's weights
 once it has run a step of that part, and not once it says it dropped them.
 
+A move that its fetch alone keeps from paying has its fetch asked ahead (D). Where the candidate a
+run would commit with every fetch priced at no seconds, scoring above leaving things as they are,
+is not the one it commits, the record asks each member that candidate moves a running job to for
+the weights it does not hold (`Record::fetch_ahead`), while the job runs where it is. The member
+fetches them and says so (`Change::Fetched`); the pool counts them held, and the loop weighs the
+moves onto that device again, as at its join, now at no fetch. A job has one fetch ahead at a time,
+until its member says it fetched, the job ends or the device leaves; the run on a member's word
+asks nothing more of that device, so blobs it could not fetch are not asked again at once. What a
+member fetched for a move no run then chooses stays held, as anything it holds. The fetches not
+yet said fetched are kept from the ledger alone (`Pool::fetching_ahead`), so a coordinator begun
+again from its ledger asks each again of its member when it joins.
+
 Where a move's gain and stop overlap in their bands, the prediction cannot say that it pays, and the
 move is made on trial (`Moved::trial_seconds`). The trial may take 5% of the job's remaining time at
 the rate measured where it runs (the rate model on its runners' steps, a part's cost on a device the

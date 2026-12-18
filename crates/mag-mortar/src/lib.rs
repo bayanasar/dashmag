@@ -269,6 +269,15 @@
 //!    share's trial may be stopped or squeezed as any running job, which ends the trial.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
+//! 5. **Fetch ahead** (D): where the candidate the run would commit with every fetch priced at no
+//!    seconds, scoring above leaving things as they are, is not the one it committed, the run asks
+//!    each member that candidate moves a running job to for the weights it does not hold
+//!    ([`mag_by::FetchAhead`], [`Record::fetch_ahead`]). The job stays where it is meanwhile. The
+//!    member says what it fetched ([`Change::Fetched`]), and the loop weighs the moves onto its
+//!    device again, as at its join, with those held. A job has one fetch ahead at a time, until
+//!    its member says so, the job ends or the device leaves; the run on a device's own word asks
+//!    nothing of it, so what it could not fetch is not asked again at once. What a member fetched
+//!    for a move no run chooses stays held, as anything it holds ([`Pool::fetching_ahead`]).
 //!
 //! The rate model is this step's, and simple. A device runs a step of each part placed on it in
 //! turn: its time is the sum of what every part on it, of any job, takes per step, and each part
@@ -347,10 +356,10 @@ use std::fmt;
 
 use mag_by::{
     Arrangement, Asks, Backend, Candidate, Change, Cost, Description, DeviceId, DeviceKind, Dtype,
-    Entry, Event, FetchRate, Figure, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held, InputItems,
-    Keeps, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark, Measured, Member, Move, Moved, Offer,
-    POOL_FORMAT, POOL_VERSION, Pin, Place, Record, Refusal, Removal, Share, Slowed, Stamp, Trial,
-    Trust, Unit, Weighed,
+    Entry, Event, FetchAhead, FetchRate, Figure, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held,
+    InputItems, Keeps, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark, Measured, Member, Move, Moved,
+    Offer, POOL_FORMAT, POOL_VERSION, Pin, Place, Record, Refusal, Removal, Share, Slowed, Stamp,
+    Trial, Trust, Unit, Weighed,
 };
 
 /// Which loop wrote a ledger, as a ledger it begins records it in `written_by`: this crate's
@@ -606,6 +615,7 @@ fn quiet(event: Event) -> Record {
         lowered: vec![],
         trials: vec![],
         kept_off: Default::default(),
+        fetch_ahead: Vec::new(),
     }
 }
 
@@ -1085,6 +1095,9 @@ pub struct Pool {
     beside: Beside,
     /// The sets a share's trial was judged on. Kept from the changes alone.
     tried: Tried,
+    /// The fetches ahead of a move asked of members and not yet said fetched, by job
+    /// ([`FetchAhead`]). Kept from the changes alone.
+    ahead: BTreeMap<String, Vec<FetchAhead>>,
     /// The parts of running jobs each device held after the loop last ran, each a job's name and
     /// the part's index: a device that held one it no longer holds has been freed since. Kept
     /// from the changes alone.
@@ -1156,6 +1169,7 @@ impl Pool {
             turns: BTreeMap::new(),
             beside: BTreeMap::new(),
             tried: BTreeMap::new(),
+            ahead: BTreeMap::new(),
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
             kept: BTreeMap::new(),
@@ -1261,6 +1275,7 @@ impl Pool {
                 Change::Step { .. }
                 | Change::Result { .. }
                 | Change::Dropped { .. }
+                | Change::Fetched { .. }
                 | Change::Differs { .. } => {}
                 // A run on the timer changes nothing but the time, which the new pool begins at.
                 Change::Tick => {}
@@ -1326,6 +1341,14 @@ impl Pool {
             .iter()
             .find(|j| j.graph.job.name == job)
             .map(|j| &j.arrangement)
+    }
+
+    /// The fetches ahead of a move asked of members and not yet said fetched
+    /// ([`Record::fetch_ahead`], [`Change::Fetched`]), in the order of the jobs' names: kept from
+    /// the changes alone, so that a coordinator begun again from its ledger asks each again of
+    /// its member when it joins.
+    pub fn fetching_ahead(&self) -> impl Iterator<Item = &FetchAhead> {
+        self.ahead.values().flatten()
     }
 
     /// The place in the ledger of the entry that last changed where a job's parts are, or that
@@ -1395,6 +1418,7 @@ impl Pool {
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
+            ahead: self.ahead.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
@@ -1710,6 +1734,7 @@ impl Pool {
                     lowered: vec![],
                     trials: vec![],
                     kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
                 }
             }
             Change::Done { job } => {
@@ -1739,7 +1764,25 @@ impl Pool {
                     lowered: vec![],
                     trials: vec![],
                     kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
                 }
+            }
+            Change::Fetched { device, blobs } => {
+                self.advance(at);
+                (self.holds.entry(device.member.clone()))
+                    .or_default()
+                    .extend(blobs.iter().cloned());
+                self.forget_ahead(device);
+                // The moves onto the device are weighed again, as at its join, with what it holds
+                // now; where it has left, the loop runs as on a report.
+                let offered = self.offers.iter().any(|o| &o.device == device);
+                self.run(
+                    Event::Fetched {
+                        device: device.clone(),
+                    },
+                    Vec::new(),
+                    offered.then(|| device.clone()),
+                )
             }
             Change::Step {
                 job,
@@ -1793,6 +1836,7 @@ impl Pool {
                     lowered: vec![],
                     trials: vec![],
                     kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
                 }
             }
             Change::Differs {
@@ -1812,6 +1856,7 @@ impl Pool {
                     lowered: vec![],
                     trials: vec![],
                     kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
                 }
             }
             Change::Result {
@@ -1833,6 +1878,7 @@ impl Pool {
                     lowered: vec![],
                     trials: vec![],
                     kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
                 }
             }
         };
@@ -2065,6 +2111,7 @@ impl Pool {
     fn finish(&mut self, job: &str, at: f64) -> Record {
         self.advance(at);
         self.jobs.retain(|j| j.graph.job.name != job);
+        self.ahead.remove(job);
         // Its steps share no device from now on; one submitted again under its name begins anew.
         for turns in self.turns.values_mut() {
             turns.last.retain(|(other, _), _| other != job);
@@ -2106,6 +2153,7 @@ impl Pool {
     fn remove_device(&mut self, device: &DeviceId, at: f64) -> Record {
         self.advance(at);
         self.offers.retain(|o| &o.device != device);
+        self.forget_ahead(device);
         for j in &mut self.jobs {
             let on_it = j.arrangement.places.iter().any(|p| match p {
                 Place::On(d) => d == device,
@@ -2271,6 +2319,7 @@ impl Pool {
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
+            ahead: self.ahead.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
@@ -2486,6 +2535,8 @@ impl Pool {
                 .collect();
             let mut moves = b.moves;
             let mut moved: Vec<Moved> = Vec::new();
+            // The same, every fetch priced at no seconds (D).
+            let mut unfetched: Vec<Moved> = Vec::new();
             let mut rates: Vec<(f64, f64)> = Vec::new();
             for (i, m) in &b.migrated {
                 let i = *i;
@@ -2499,16 +2550,25 @@ impl Pool {
                     figures.gain_band_seconds = 0.0;
                 }
                 // Where its bands overlap the move is tried, for a share of its remaining time.
-                if figures.overlaps() && self.jobs[i].items_left().is_some() {
-                    let measured = measured_now.get(&i).map_or(0.0, |&(rate, _)| rate);
-                    figures.trial_seconds = Some(if measured > 0.0 {
-                        TRIAL_SHARE * figures.items_left as f64 / measured
-                    } else {
-                        0.0
-                    });
-                }
+                let tried = |figures: &mut Moved| {
+                    if figures.overlaps() && self.jobs[i].items_left().is_some() {
+                        let measured = measured_now.get(&i).map_or(0.0, |&(rate, _)| rate);
+                        figures.trial_seconds = Some(if measured > 0.0 {
+                            TRIAL_SHARE * figures.items_left as f64 / measured
+                        } else {
+                            0.0
+                        });
+                    }
+                };
+                let mut free = figures.clone();
+                free.fetch_seconds = 0.0;
+                free.stop_seconds = free.rerun_seconds + free.in_flight_seconds;
+                free.stop_band_seconds = free.in_flight_seconds;
+                tried(&mut figures);
+                tried(&mut free);
                 rates.push((figures.rate, band));
                 moved.push(figures);
+                unfetched.push(free);
             }
             // A job a candidate would stop altogether is no way to move it, but for a stop.
             if (moved.iter().zip(&b.migrated))
@@ -2534,6 +2594,18 @@ impl Pool {
                     (Some(s), Some(band), self.shares(&b.jobs))
                 }
             };
+            // Its score with every fetch priced at no seconds, as the run would weigh it once the
+            // members held what it fetches.
+            let free = match moved.iter().any(|m| m.fetch_seconds > 0.0) {
+                false => score,
+                true => {
+                    let too_dear = (unfetched.iter())
+                        .any(|m| m.trial_seconds.is_some_and(|s| 2.0 * m.stop_seconds > s));
+                    let removed =
+                        b.no_copy.is_some() || self.removal(&b.jobs).is_some() || too_dear;
+                    (!removed).then(|| self.score_moved(&b.jobs, &unfetched).0)
+                }
+            };
             let candidate = Candidate {
                 arrangements,
                 moves,
@@ -2548,16 +2620,19 @@ impl Pool {
                 candidate,
                 b.migrated.iter().map(|&(i, _)| i).collect(),
                 rates,
+                free,
             ))
         };
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut migrated: Vec<Vec<usize>> = Vec::new();
         let mut predicted: Vec<Vec<(f64, f64)>> = Vec::new();
+        let mut frees: Vec<Option<f64>> = Vec::new();
         let mut best: Option<(usize, f64)> = None;
         let mut take = |weighed: Option<Listed>, candidates: &mut Vec<Candidate>| {
-            let Some((candidate, moves, rates)) = weighed else {
+            let Some((candidate, moves, rates, free)) = weighed else {
                 return;
             };
+            frees.push(free);
             if let Some(s) = candidate.score
                 && best.is_none_or(|(_, top)| s > top)
             {
@@ -2596,6 +2671,36 @@ impl Pool {
         // figure of that is tried.
         let chosen = (best.filter(|&(_, s)| s > current).map(|(i, _)| i))
             .or_else(|| self.share_to_try(&candidates, &touched, current));
+        // The candidate it would choose with every fetch priced at no seconds (D): where that is
+        // not the one chosen, the fetches of its moves are asked ahead.
+        let unfetched = (frees.iter().enumerate())
+            .filter_map(|(c, free)| free.map(|s| (c, s)))
+            .fold(None, |best: Option<(usize, f64)>, (c, s)| {
+                if best.is_none_or(|(_, top)| s > top) {
+                    Some((c, s))
+                } else {
+                    best
+                }
+            })
+            .filter(|&(_, s)| s > current)
+            .map(|(c, _)| c);
+        // None is asked of a device on its own word that it fetched: what it could not fetch it
+        // would be asked again at once, and again.
+        let fetched = match &event {
+            Event::Fetched { device } => Some(device),
+            _ => None,
+        };
+        let fetch_ahead = match unfetched {
+            Some(c) if Some(c) != chosen => {
+                let mut asked = self.fetches_ahead(&candidates[c], &migrated[c], touched.len());
+                asked.retain(|f| Some(&f.device) != fetched);
+                asked
+            }
+            _ => Vec::new(),
+        };
+        for f in &fetch_ahead {
+            self.ahead.entry(f.job.clone()).or_default().push(f.clone());
+        }
         // A job placed from waiting beside running jobs at a figure summed is placed on trial:
         // each running job there is measured alone first, before anything is placed.
         let sharing_trials: Vec<ShareToTry> = match chosen {
@@ -2735,6 +2840,7 @@ impl Pool {
             lowered,
             trials: vec![],
             kept_off,
+            fetch_ahead,
         }
     }
 
@@ -3916,6 +4022,64 @@ impl Pool {
         bytes
     }
 
+    /// The fetches ahead of `candidate`'s moves of running jobs (`migrated`, after the `touched`
+    /// jobs' arrangements): for each job it moves to a member that does not hold the weights its
+    /// parts would there, and of which no fetch ahead is asked yet, the blobs that member lacks,
+    /// asked of the first device of it the job would take.
+    fn fetches_ahead(
+        &self,
+        candidate: &Candidate,
+        migrated: &[usize],
+        touched: usize,
+    ) -> Vec<FetchAhead> {
+        let mut asked = Vec::new();
+        for (k, &i) in migrated.iter().enumerate() {
+            let j = &self.jobs[i];
+            let name = &j.graph.job.name;
+            if candidate.moved[k].fetch_seconds <= 0.0 || self.ahead.contains_key(name) {
+                continue;
+            }
+            let places = &candidate.arrangements[touched + k].places;
+            for (device, blobs) in self.fetch_blobs(j, places) {
+                asked.push(FetchAhead {
+                    job: name.clone(),
+                    device,
+                    blobs: blobs.into_iter().collect(),
+                });
+            }
+        }
+        asked
+    }
+
+    /// [`Pool::fetch_bytes`]'s blobs: by member, the first device of it a part moves to, and the
+    /// hashes of the weights it does not hold.
+    fn fetch_blobs(&self, j: &Live, places: &[Place]) -> BTreeMap<DeviceId, BTreeSet<String>> {
+        let mut by_member: BTreeMap<&str, (DeviceId, BTreeSet<String>)> = BTreeMap::new();
+        for (p, (was, will)) in j.arrangement.places.iter().zip(places).enumerate() {
+            let before = devices_of(was);
+            for d in devices_of(will).into_iter().filter(|d| !before.contains(d)) {
+                let held = self.holds.get(&d.member);
+                for w in &j.graph.parts[p].weights {
+                    if !held.is_some_and(|h| h.contains(&w.hash)) {
+                        (by_member.entry(d.member.as_str()))
+                            .or_insert_with(|| (d.clone(), BTreeSet::new()))
+                            .1
+                            .insert(w.hash.clone());
+                    }
+                }
+            }
+        }
+        by_member.into_values().collect()
+    }
+
+    /// The fetches ahead asked of `device` are done with: it fetched them, or left.
+    fn forget_ahead(&mut self, device: &DeviceId) {
+        for asked in self.ahead.values_mut() {
+            asked.retain(|f| &f.device != device);
+        }
+        self.ahead.retain(|_, asked| !asked.is_empty());
+    }
+
     /// The rate `member` fetches at, in bytes a second, and whether it stated it: the rate it
     /// said when it joined ([`Member::fetch_bytes_per_second`]), or [`FETCH_BYTES_PER_SECOND`]
     /// where it said none, or one not above 0 or not finite.
@@ -4300,6 +4464,7 @@ impl Pool {
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
+            ahead: self.ahead.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
@@ -4802,6 +4967,7 @@ impl Pool {
             turns: BTreeMap::new(),
             beside: BTreeMap::new(),
             tried: BTreeMap::new(),
+            ahead: BTreeMap::new(),
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
             kept: BTreeMap::new(),
@@ -5021,7 +5187,7 @@ fn how(j: &Live, places: &[Place]) -> Move {
 
 /// A candidate as the record lists it, with the jobs it moves and their rates and bands as
 /// predicted.
-type Listed = (Candidate, Vec<usize>, Vec<(f64, f64)>);
+type Listed = (Candidate, Vec<usize>, Vec<(f64, f64)>, Option<f64>);
 
 /// When the floor of a job placed by `chosen`, a candidate with a stop chosen at `at`, ends: `at`
 /// plus the longer of [`AGING_SECONDS`] and [`STOP_FLOOR_TIMES`] the summed `stop_seconds` of the

@@ -297,6 +297,9 @@ pub enum Event {
     /// A member held blobs above its trust, and drops them: the loop does not run on it
     /// (version 3).
     Dropped { member: String },
+    /// The member of `device` fetched blobs ahead of a move ([`Change::Fetched`]): the loop runs,
+    /// weighing the running jobs' moves onto `device` as at its join (version 4).
+    Fetched { device: DeviceId },
     /// What a member said it runs at its join differs from the ledger ([`Change::Differs`]): the
     /// loop does not run on it, and no part moves. `began` is the jobs whose runners begin again,
     /// under this entry's place as their arrangement number, in the order the change names them
@@ -743,6 +746,30 @@ pub struct Trial {
     pub slowed: Vec<Slowed>,
 }
 
+/// A fetch ahead of a move, asked of the member of `device` (version 4): the move of `job` onto
+/// `device` in the candidate the run would have chosen with every fetch priced at no seconds,
+/// which it did not choose, would have the member fetch `blobs`, the weights it does not hold.
+/// The member fetches them into its store while the job runs where it is, and says so
+/// ([`Change::Fetched`]); the move is then weighed again with them held. A job has one fetch ahead
+/// at a time: a run asks none of a job one is asked of until its member says it fetched them, the
+/// job ends, or the device leaves. Blobs fetched for a move no run chooses stay in the member's
+/// store, as any it holds.
+///
+/// The fetches not yet said fetched are the pool's, from the ledger alone
+/// ([`Record::fetch_ahead`] and [`Change::Fetched`]): a coordinator begun again from its ledger
+/// holds them as the one before it did, and asks each again of its member when it joins.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct FetchAhead {
+    pub job: String,
+    pub device: DeviceId,
+    pub blobs: Vec<String>,
+}
+
 /// A running job a share's trial slowed ([`Trial::slowed`]): its rates, in items a second, alone
 /// before the job beside it was placed, and beside it at the trial's end, each as the rate model
 /// gives it from the steps measured.
@@ -820,6 +847,14 @@ pub struct Record {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub kept_off: BTreeMap<String, Vec<Removal>>,
+    /// The fetches ahead of a move this run asks, after its choice ([`FetchAhead`]): none where
+    /// the candidate it chose is the one it would choose with every fetch priced at no seconds
+    /// (version 4; none before).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub fetch_ahead: Vec<FetchAhead>,
 }
 
 /// A job's reasons for parts kept off devices before listing, as a ledger's entries say them:
@@ -1038,6 +1073,15 @@ pub enum Change {
     Dropped {
         member: String,
         trust: Trust,
+        blobs: Vec<String>,
+    },
+    /// The member of `device` fetched `blobs` ahead of a move onto it ([`FetchAhead`]), and holds
+    /// them: the pool counts them held, so that a move onto the member fetches them no more, the
+    /// fetch ahead asked of the device is done, and the loop runs (version 4). Blobs it could not
+    /// fetch are not among them, and are priced as before; that run asks no fetch ahead of
+    /// `device`, which would ask again at once what it could not fetch.
+    Fetched {
+        device: DeviceId,
         blobs: Vec<String>,
     },
     /// What `member` said it runs at its join differs from where the ledger places the jobs'

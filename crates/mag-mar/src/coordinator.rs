@@ -911,6 +911,7 @@ fn runs_loop(change: &Change) -> bool {
         | Change::GiveUp { .. }
         | Change::Report { .. }
         | Change::Tick
+        | Change::Fetched { .. }
         | Change::Done { .. }
         | Change::Failed { .. } => true,
     }
@@ -3816,6 +3817,12 @@ fn describe(change: &Change) -> String {
         Change::Differs { member, .. } => {
             format!("what `{member}` runs, against the ledger")
         }
+        Change::Fetched { device, blobs } => {
+            format!(
+                "{} blobs fetched ahead of a move onto {device}",
+                blobs.len()
+            )
+        }
     }
 }
 
@@ -5042,6 +5049,7 @@ mod tests {
                 lowered: vec![],
                 trials: vec![],
                 kept_off: Default::default(),
+                fetch_ahead: Vec::new(),
             },
         };
         let submit = |name: &str, items: Vec<InputItems>| {
@@ -6473,6 +6481,7 @@ mod tests {
                     lowered: vec![],
                     trials: vec![],
                     kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
                 },
             }
         };
@@ -6525,6 +6534,7 @@ mod tests {
                 lowered: vec![],
                 trials: vec![],
                 kept_off: Default::default(),
+                fetch_ahead: Vec::new(),
             },
         };
         let mut ledger = Ledger {
@@ -6564,6 +6574,7 @@ mod tests {
                 lowered: vec![],
                 trials: vec![],
                 kept_off: Default::default(),
+                fetch_ahead: Vec::new(),
             },
         };
         Ledger {

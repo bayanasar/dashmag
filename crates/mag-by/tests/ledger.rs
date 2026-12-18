@@ -5,8 +5,9 @@ use std::path::Path;
 
 use mag_by::{
     Arrangement, Backend, Candidate, Change, Cost, DeviceId, DeviceKind, Dtype, Entry, Event,
-    Figure, Graph, InputItems, Ledger, LedgerError, Measured, Member, Move, Moved, Offer, Place,
-    Record, Removal, Share, Slowed, Stamp, Tolerance, Trial, Trust, Unit, Weighed, ledger_schema,
+    FetchAhead, Figure, Graph, InputItems, Ledger, LedgerError, Measured, Member, Move, Moved,
+    Offer, Place, Record, Removal, Share, Slowed, Stamp, Tolerance, Trial, Trust, Unit, Weighed,
+    ledger_schema,
 };
 use serde_json::Value;
 
@@ -57,6 +58,7 @@ fn record(event: Event, candidates: Vec<Candidate>, chosen: Option<usize>) -> Re
         lowered: vec![],
         trials: vec![],
         kept_off: Default::default(),
+        fetch_ahead: Vec::new(),
     }
 }
 
@@ -289,6 +291,7 @@ fn the_end_of_a_lease_is_written_and_read_back() {
             lowered: vec![],
             trials: vec![],
             kept_off: Default::default(),
+            fetch_ahead: Vec::new(),
         },
     });
     let text = ledger.to_lines();
@@ -951,6 +954,96 @@ fn a_run_on_the_timer_is_written_and_read_back_and_is_version_4s() {
     assert_eq!((read.ledger, read.version), (sample(), 3));
 }
 
+/// A fetch ahead of a move, asked in a record and said done by a member, is version 4's: each is
+/// written and read back, the schema takes it, and under a header of version 3 each is refused
+/// at its line.
+#[test]
+fn a_fetch_ahead_and_its_end_are_written_and_read_back_and_are_version_4s() {
+    let mut ledger = sample();
+    let mut asked = record(
+        Event::Join {
+            device: device("b", 0),
+        },
+        vec![],
+        None,
+    );
+    asked.fetch_ahead = vec![FetchAhead {
+        job: "j".into(),
+        device: device("b", 0),
+        blobs: vec!["sha256:w".into()],
+    }];
+    ledger.entries.push(Entry {
+        at: 13.0,
+        change: Change::Leave {
+            device: device("c", 0),
+        },
+        record: asked,
+    });
+    ledger.entries.push(Entry {
+        at: 14.0,
+        change: Change::Fetched {
+            device: device("b", 0),
+            blobs: vec!["sha256:w".into()],
+        },
+        record: record(
+            Event::Fetched {
+                device: device("b", 0),
+            },
+            vec![],
+            None,
+        ),
+    });
+    let text = ledger.to_lines();
+    let lines: Vec<&str> = text.lines().collect();
+    let (asked, fetched) = (lines[lines.len() - 2], lines[lines.len() - 1]);
+    assert!(
+        asked.contains(
+            r#""fetch_ahead":[{"job":"j","device":{"member":"b","index":0},"blobs":["sha256:w"]}]"#
+        ),
+        "{asked}"
+    );
+    assert!(
+        fetched.starts_with(
+            r#"{"at":14.0,"change":{"fetched":{"device":{"member":"b","index":0},"blobs":["sha256:w"]}},"record":{"event":{"fetched":{"device":{"member":"b","index":0}}}"#
+        ),
+        "{fetched}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    for line in [asked, fetched] {
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert!(validator().is_valid(&value), "{line}");
+    }
+    let n = ledger.entries.len();
+    let fetched = ledger.entries[n - 1].clone();
+    let mut as_leave = fetched.clone();
+    as_leave.change = Change::Leave {
+        device: device("b", 0),
+    };
+    for (entry, what) in [
+        (
+            ledger.entries[n - 2].clone(),
+            "a fetch ahead of a move (`fetch_ahead`)",
+        ),
+        (fetched, "blobs fetched ahead of a move (`fetched`)"),
+        (
+            as_leave,
+            "a record of blobs fetched ahead of a move (`fetched`)",
+        ),
+    ] {
+        let mut three = sample();
+        three.entries.push(entry);
+        let lines = three
+            .to_lines()
+            .replacen(r#""version":4"#, r#""version":3"#, 1);
+        let err = Ledger::from_lines(&lines).unwrap_err();
+        let line = 1 + three.entries.len();
+        assert!(
+            matches!(err, LedgerError::Later { line: l, what: w, version: 4 } if l == line && w == what),
+            "{err:?}"
+        );
+    }
+}
+
 #[test]
 fn what_version_3_adds_is_refused_under_an_earlier_header() {
     let two = sample()
@@ -1095,6 +1188,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
         lowered: vec![],
         trials: vec![],
         kept_off: Default::default(),
+        fetch_ahead: Vec::new(),
     };
     let added = [
         (
@@ -1215,6 +1309,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
         lowered: vec![],
         trials: vec![],
         kept_off: Default::default(),
+        fetch_ahead: Vec::new(),
     };
     // A join whose member says its units: only they are version 3's here.
     let join = Entry {
@@ -1400,6 +1495,7 @@ fn a_header_member_carrying_units_and_a_version_3_record_are_refused_under_versi
                 lowered: vec![],
                 trials: vec![],
                 kept_off: Default::default(),
+                fetch_ahead: Vec::new(),
             },
         });
         let err = Ledger::from_lines(&at_2(&recorded)).unwrap_err();

@@ -1100,3 +1100,129 @@ fn each_copy_s_step_in_flight_is_charged_on_its_device() {
     assert_eq!(r.chosen, None);
     assert_eq!(run.places("map"), both);
 }
+
+fn fetched(run: &mut Run, member: &str) -> Record {
+    run.apply(Change::Fetched {
+        device: device(member, 0),
+        blobs: vec!["sha256:weights".into()],
+    })
+}
+
+#[test]
+fn d_a_move_its_fetch_alone_keeps_from_paying_has_its_fetch_asked_ahead() {
+    // Fifty items left save 4.5 s on `b`; the weights take 8 s to fetch there. With the fetch at
+    // no seconds the move would pay: its fetch is asked of `b` ahead, and the job stays.
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(8.0))), Some(50));
+    let r = run.join("b", &[("u", 0.01)]);
+    assert_eq!(r.chosen, None, "{r:#?}");
+    assert_eq!(run.places("map"), [on("a")]);
+    let asked = [mag_by::FetchAhead {
+        job: "map".into(),
+        device: device("b", 0),
+        blobs: vec!["sha256:weights".into()],
+    }];
+    assert_eq!(r.fetch_ahead, asked);
+    assert_eq!(
+        run.pool.fetching_ahead().cloned().collect::<Vec<_>>(),
+        asked
+    );
+
+    // The loop runs again, and a second device of `b`'s joins, whose move would fetch the same:
+    // one fetch ahead is asked of a job at a time, and nothing more is asked.
+    let r = run.apply(Change::Tick);
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+    let r = run.apply(Change::Join {
+        member: None,
+        offer: offer(device("b", 1), Backend::Cuda, 16, &[("u", 0.01)]),
+    });
+    assert!(moving(&r, "map").iter().any(|(_, m)| m.fetch_seconds > 0.0));
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+    assert_eq!(run.pool.fetching_ahead().count(), 1);
+
+    // Fetched, `b` holds the weights, and the move is weighed again at no fetch: it pays.
+    let r = fetched(&mut run, "b");
+    assert_eq!(
+        r.event,
+        mag_by::Event::Fetched {
+            device: device("b", 0)
+        }
+    );
+    let c = &r.candidates[r.chosen.expect("the move is made")];
+    assert_eq!(c.moves, [Move::Migrate]);
+    assert!(close(c.moved[0].fetch_seconds, 0.0), "{c:?}");
+    assert_eq!(run.places("map"), [on("b")]);
+    assert_eq!(run.pool.fetching_ahead().count(), 0);
+    // And the ledger replays, the fetch asked and said fetched.
+    let replayed = Pool::replay(run.pool.ledger()).unwrap();
+    assert_eq!(replayed.arrangement("map"), run.pool.arrangement("map"));
+}
+
+#[test]
+fn d_a_move_that_pays_with_its_fetch_is_made_with_nothing_asked_ahead() {
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(1.0))), Some(1000));
+    let r = run.join("b", &[("u", 0.01)]);
+    assert!(r.chosen.is_some());
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+}
+
+#[test]
+fn d_a_move_that_would_not_pay_with_no_fetch_is_not_asked_ahead() {
+    // Five items left: 0.45 s saved against the step in flight alone, half of 0.1 s, would pay;
+    // against the step that runs again, 1 s, it would not.
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(8.0))), Some(20));
+    run.steps("map", "f", "a", 0..20, 0.1);
+    run.results("map", "f", 0..15);
+    let r = run.join("b", &[("u", 0.01)]);
+    assert_eq!(r.chosen, None);
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+}
+
+#[test]
+fn d_a_fetch_ahead_is_dropped_when_its_device_leaves_or_its_job_ends() {
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(8.0))), Some(50));
+    run.join("b", &[("u", 0.01)]);
+    assert_eq!(run.pool.fetching_ahead().count(), 1);
+    run.apply(Change::Leave {
+        device: device("b", 0),
+    });
+    assert_eq!(run.pool.fetching_ahead().count(), 0);
+    // Joined again, it is asked again.
+    let r = run.join("b", &[("u", 0.01)]);
+    assert_eq!(r.fetch_ahead.len(), 1, "{r:#?}");
+    run.apply(Change::End { job: "map".into() });
+    assert_eq!(run.pool.fetching_ahead().count(), 0);
+    // What it fetched for a job gone stays: held, as a cache. A job with the same weights, placed
+    // on `a` while `b` is away, moves to `b` when it joins again, at no fetch.
+    let r = fetched(&mut run, "b");
+    assert_eq!(r.chosen, None);
+    run.apply(Change::Leave {
+        device: device("b", 0),
+    });
+    run.submit(map(Some(fetched_in(8.0))), Some(50));
+    assert_eq!(run.places("map"), [on("a")]);
+    let r = run.join("b", &[("u", 0.01)]);
+    let (_, m) = moving(&r, "map")[0];
+    assert!(close(m.fetch_seconds, 0.0), "{m:?}");
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+    assert_eq!(run.places("map"), [on("b")]);
+}
+
+#[test]
+fn d_a_member_that_could_not_fetch_is_not_asked_again_on_its_word() {
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(8.0))), Some(50));
+    run.join("b", &[("u", 0.01)]);
+    // `b` fetched none of it: the move is weighed again at the fetch, and not asked again.
+    let r = run.apply(Change::Fetched {
+        device: device("b", 0),
+        blobs: vec![],
+    });
+    assert_eq!(r.chosen, None);
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+    assert_eq!(run.pool.fetching_ahead().count(), 0);
+    assert_eq!(run.places("map"), [on("a")]);
+}

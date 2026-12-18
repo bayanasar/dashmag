@@ -92,6 +92,7 @@ fn a_record_of_one_run() {
         lowered: vec!["member-b".into()],
         trials: vec![],
         kept_off: Default::default(),
+        fetch_ahead: Vec::new(),
     };
     assert_eq!(r.candidates.len(), 2);
     for e in [

@@ -381,6 +381,15 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     if entry.record.trials.iter().any(|t| !t.slowed.is_empty()) {
         return Some("the end of a share's trial (`slowed`)");
     }
+    if !entry.record.fetch_ahead.is_empty() {
+        return Some("a fetch ahead of a move (`fetch_ahead`)");
+    }
+    if matches!(entry.change, crate::Change::Fetched { .. }) {
+        return Some("blobs fetched ahead of a move (`fetched`)");
+    }
+    if matches!(entry.record.event, crate::Event::Fetched { .. }) {
+        return Some("a record of blobs fetched ahead of a move (`fetched`)");
+    }
     None
 }
 
