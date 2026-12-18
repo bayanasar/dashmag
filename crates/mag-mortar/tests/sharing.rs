@@ -272,3 +272,25 @@ fn a_device_shared_by_the_same_parts_as_measured_rates_them_at_what_was_measured
         "{shares:?}"
     );
 }
+
+#[test]
+fn a_job_rated_at_seconds_measured_takes_their_spread_for_its_band_not_its_cost_s() {
+    let mut run = pair();
+    // Both step steadily beside each other, `two` through its window and as many past it.
+    for k in 0..2 * TRIAL_STEPS {
+        run.step("two", "f", k, 0.016);
+        run.step("one", "f", 100 + k, 0.014);
+    }
+    let (score, band, shares) = kept(&mut run, "t");
+    assert!(close(score, (1.0 / 0.014 + 2.0 / 0.016) / 100.0), "{score}");
+    assert!(
+        is(&shares[0], "one", Figure::Measured, 0.014, 0.0),
+        "{shares:?}"
+    );
+    assert!(
+        is(&shares[1], "two", Figure::Measured, 0.016, 0.0),
+        "{shares:?}"
+    );
+    // The costs stated, 0.05 wide, rate neither job here.
+    assert!(close(band, 0.0), "{band}");
+}

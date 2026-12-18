@@ -3981,40 +3981,27 @@ impl Pool {
         None
     }
 
-    /// Each device's time per step, over every placed part of every job on it, and each job's
-    /// widest band among the costs it used.
+    /// Each device's time per step, over every placed part of every job on it.
     fn loads(&self, jobs: &[Live]) -> BTreeMap<DeviceId, f64> {
-        self.loads_and_bands(jobs).0
+        self.loads_by(jobs, None)
     }
 
-    fn loads_and_bands<'a>(
+    /// [`Pool::loads`], the costs of the parts of job `k` of `over` as its function gives them for
+    /// a part and device from the cost stated or estimated.
+    fn loads_by(
         &self,
-        jobs: &'a [Live],
-    ) -> (BTreeMap<DeviceId, f64>, BTreeMap<&'a str, f64>) {
-        self.loads_and_bands_by(jobs, None)
-    }
-
-    /// [`Pool::loads_and_bands`], the costs of the parts of job `k` of `over` as its function
-    /// gives them for a part and device from the cost stated or estimated.
-    fn loads_and_bands_by<'a>(
-        &self,
-        jobs: &'a [Live],
+        jobs: &[Live],
         over: Option<(usize, &CostBy<'_>)>,
-    ) -> (BTreeMap<DeviceId, f64>, BTreeMap<&'a str, f64>) {
+    ) -> BTreeMap<DeviceId, f64> {
         let mut load: BTreeMap<DeviceId, f64> = BTreeMap::new();
-        let mut band: BTreeMap<&str, f64> = BTreeMap::new();
         for (k, j) in jobs.iter().enumerate() {
-            let name = j.graph.job.name.as_str();
-            band.insert(name, 0.0);
             for (i, place) in j.arrangement.places.iter().enumerate() {
                 for (d, c) in self.part_costs(j, k, i, place, over) {
                     *load.entry(d.clone()).or_insert(0.0) += c.seconds_per_step;
-                    let b = band.get_mut(name).expect("inserted above");
-                    *b = b.max(c.band);
                 }
             }
         }
-        (load, band)
+        load
     }
 
     /// The devices part `i` of job `jobs[k]`, placed at `place`, runs on, with its cost on each:
@@ -4045,7 +4032,7 @@ impl Pool {
         self.rates_by(jobs, None)
     }
 
-    /// [`Pool::rates`], with the costs of job `k` of `over` as in [`Pool::loads_and_bands_by`].
+    /// [`Pool::rates`], with the costs of job `k` of `over` as in [`Pool::loads_by`].
     /// Each device gives what runs on it a step each in turn, so a part runs one step in the
     /// device's load; copies that share the items run at the sum of their copies' rates; a job
     /// at its slowest part's rate.
@@ -4054,7 +4041,7 @@ impl Pool {
         jobs: &'a [Live],
         over: Option<(usize, &CostBy<'_>)>,
     ) -> BTreeMap<&'a str, (f64, f64)> {
-        let (load, band) = self.loads_and_bands_by(jobs, over);
+        let load = self.loads_by(jobs, over);
         jobs.iter()
             .enumerate()
             .map(|(k, j)| {
@@ -4062,7 +4049,9 @@ impl Pool {
                 if j.waiting() {
                     return (name, (0.0, 0.0));
                 }
-                let mut band = band[name];
+                // The widest band among the figures it is rated by: a part's cost where it is, or
+                // the spread measured where that stands for the device's load.
+                let mut band: f64 = 0.0;
                 let rate = j
                     .arrangement
                     .places
@@ -4071,7 +4060,7 @@ impl Pool {
                     .map(|(i, place)| {
                         self.part_costs(j, k, i, place, over)
                             .iter()
-                            .map(|(d, _)| {
+                            .map(|(d, c)| {
                                 // Measured beside the same parts of other jobs, the device's time
                                 // an item of the job takes there is what it was; else its load.
                                 let seconds = match self.shared_seconds(jobs, k, d) {
@@ -4079,7 +4068,10 @@ impl Pool {
                                         band = band.max(b);
                                         seconds
                                     }
-                                    None => load.get(*d).copied().unwrap_or(0.0),
+                                    None => {
+                                        band = band.max(c.band);
+                                        load.get(*d).copied().unwrap_or(0.0)
+                                    }
                                 };
                                 if seconds > 0.0 { 1.0 / seconds } else { 0.0 }
                             })
