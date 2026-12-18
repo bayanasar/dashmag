@@ -33,6 +33,7 @@ const USAGE: &str = "usage: machine-list-infer, with MAG_START naming the member
        machine-list-infer graph WEIGHT ITEM [JOB]
        machine-list-infer chain WEIGHT OUT [JOB]
        machine-list-infer memory WEIGHT [N H W]
+       machine-list-infer memory-copies WEIGHT K
        machine-list-infer standalone (WEIGHT | --pieces DIR) ITEM... [--device N] [--seconds S]
        machine-list-infer reference WEIGHT OUT ITEM... [--device N]
        machine-list-infer throughput LEDGER JOB [MEMBER=RATE]...";
@@ -48,6 +49,7 @@ fn main() -> ExitCode {
         Some((first, rest)) if first == "chain" => write_chain(rest),
         Some((first, rest)) if first == "memory" => read_memory(rest),
         Some((first, rest)) if first == "memory-piece" => read_piece_memory(rest),
+        Some((first, rest)) if first == "memory-copies" => read_copies_memory(rest),
         Some((first, rest)) if first == "standalone" => run_standalone(rest),
         Some((first, rest)) if first == "reference" => write_reference(rest),
         Some((first, rest)) if first == "throughput" => read_throughput(rest),
@@ -234,6 +236,78 @@ fn read_piece_memory(args: &[String]) -> Result<(), String> {
         mib(m.measured),
         m.measured as f64 / m.predicted as f64
     );
+    Ok(())
+}
+
+/// `memory-copies WEIGHT K`: the memory of 1 to K copies of the whole model on one device in this
+/// process, as a member's runners hold them: each copy on a thread of its own, made from the
+/// weight and run one step on a `[1, 3, 224, 224]` item, and held while the next is made. After
+/// each, what the device holds above what it held before the first, and the peak, as the side
+/// reports them, one line a count.
+fn read_copies_memory(args: &[String]) -> Result<(), String> {
+    use std::sync::mpsc;
+    if !BACKEND {
+        return Err(NO_BACKEND.trim_start_matches("machine-list-infer: ").into());
+    }
+    let [weight, k] = args else {
+        return usage();
+    };
+    let k: usize = k
+        .parse()
+        .ok()
+        .filter(|&k| k > 0)
+        .ok_or("K is a count above 0")?;
+    let weight = PathBuf::from(weight);
+    dash_mag::synchronize().map_err(|e| e.0)?;
+    let before = dash_mag::memory()
+        .ok_or_else(|| format!("the device, {}, reports no memory", dash_mag::describe()))?;
+    dash_mag::reset_peak_memory();
+    let mib = |b: usize| b as f64 / f64::from(1 << 20);
+    println!(
+        "copies of the whole model on {}, each on a thread of its own, one step of [1, 3, 224, 224] \
+         each; MiB above {:.1} held before the first:",
+        dash_mag::describe(),
+        mib(before.active)
+    );
+    // Each copy's thread holds its model until told to end, as a runner holds its unit.
+    let mut ends = Vec::new();
+    let mut threads = Vec::new();
+    for copy in 1..=k {
+        let (made, told) = mpsc::channel::<Result<(), String>>();
+        let (end, ended) = mpsc::channel::<()>();
+        let weight = weight.clone();
+        threads.push(std::thread::spawn(move || {
+            let run = || -> Result<dash_models::resnet::ResNet, String> {
+                let model = machine_list_infer::model(&weight)?;
+                let x = (dash_mag::random::Rng::new(copy as u64))
+                    .uniform_tensor(&[1, 3, 224, 224], -2.0, 2.0)
+                    .map_err(|e| e.0)?;
+                let y = model.forward(&x).map_err(|e| e.0)?;
+                dash_mag::eval(&y.iter().collect::<Vec<_>>()).map_err(|e| e.0)?;
+                dash_mag::synchronize().map_err(|e| e.0)?;
+                Ok(model)
+            };
+            let model = run();
+            let _ = made.send(model.as_ref().map(|_| ()).map_err(Clone::clone));
+            let _ = ended.recv();
+            drop(model);
+        }));
+        ends.push(end);
+        told.recv().map_err(|_| "a copy's thread ended")??;
+        let now = dash_mag::memory().ok_or("the backend stopped reporting memory")?;
+        println!(
+            "{copy} copies: held {:8.1}, peak {}",
+            mib(now.active.saturating_sub(before.active)),
+            now.peak.map_or("not reported".into(), |p| format!(
+                "{:8.1}",
+                mib(p.saturating_sub(before.active))
+            ))
+        );
+    }
+    drop(ends);
+    for t in threads {
+        let _ = t.join();
+    }
     Ok(())
 }
 
