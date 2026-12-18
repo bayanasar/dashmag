@@ -43,7 +43,8 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// waits ([`Change::Tick`], [`Event::Tick`]); the parts kept off devices before listing
 /// ([`Record::kept_off`]) and a group too large for a device alone ([`Removal::Alone`]); the
 /// copies a candidate takes off a running job ([`Move::Squeeze`]); and a running job stopped
-/// ([`Move::Stop`]). It is open.
+/// ([`Move::Stop`]); and the figure a candidate priced a job's parts at where other jobs' parts
+/// share their device ([`Candidate::shares`]). It is open.
 pub const LEDGER_VERSION: u64 = 4;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -508,6 +509,49 @@ pub struct Candidate {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub moved: Vec<Moved>,
+    /// Each job with parts on a device that parts of another job are on too, under the
+    /// candidate, and the figure its parts there were priced at: in the order of the devices,
+    /// then of the jobs' names (version 4; none before).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub shares: Vec<Share>,
+}
+
+/// A job's parts on a device that parts of other jobs share under a candidate, and what the rate
+/// model took for them: the seconds an item of the job takes on the device, with their band.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Share {
+    pub job: String,
+    pub device: DeviceId,
+    pub figure: Figure,
+    /// The seconds an item of the job takes on the device: measured, the mean of its parts'
+    /// steps there while the same parts of the other jobs stepped beside them, summed over its
+    /// parts there; summed, the device's load, every part placed on it at its cost.
+    pub seconds: f64,
+    /// Their band, relative: measured, the widest spread of the steps; summed, the widest band
+    /// of the costs summed.
+    pub band: f64,
+}
+
+/// Where the seconds of a [`Share`] came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(rename_all = "snake_case"))]
+pub enum Figure {
+    /// Measured while the same parts of the other jobs shared the device.
+    Measured,
+    /// Not measured: the device's load summed from each part's cost.
+    Summed,
 }
 
 /// A running job a candidate moves on a join (J6), and the two figures the move is weighed by,

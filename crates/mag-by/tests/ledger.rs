@@ -5,8 +5,8 @@ use std::path::Path;
 
 use mag_by::{
     Arrangement, Backend, Candidate, Change, Cost, DeviceId, DeviceKind, Dtype, Entry, Event,
-    Graph, InputItems, Ledger, LedgerError, Measured, Member, Move, Moved, Offer, Place, Record,
-    Removal, Stamp, Tolerance, Trial, Trust, Unit, Weighed, ledger_schema,
+    Figure, Graph, InputItems, Ledger, LedgerError, Measured, Member, Move, Moved, Offer, Place,
+    Record, Removal, Share, Stamp, Tolerance, Trial, Trust, Unit, Weighed, ledger_schema,
 };
 use serde_json::Value;
 
@@ -115,6 +115,7 @@ fn sample() -> Ledger {
                             score: None,
                             band: None,
                             moved: vec![],
+                            shares: vec![],
                         },
                         Candidate {
                             arrangements: vec![placed],
@@ -138,6 +139,7 @@ fn sample() -> Ledger {
                             score: Some(1.0 / 3.0),
                             band: Some(0.05),
                             moved: vec![],
+                            shares: vec![],
                         },
                     ],
                     Some(1),
@@ -591,6 +593,70 @@ fn a_squeeze_is_written_with_the_copies_it_takes_and_is_version_4s() {
             LedgerError::Later {
                 line: l,
                 what: "a candidate that takes copies off a running job (`squeeze`)",
+                version: 4
+            } if l == line
+        ),
+        "{err:?}"
+    );
+}
+
+/// A candidate's figures where jobs share a device, version 4's: written with each job, device,
+/// figure, seconds and band, read back, and the schema takes them. Under a header of version 3 a
+/// record with a candidate that has any is refused at its line.
+#[test]
+fn a_candidate_s_shares_are_written_with_their_figures_and_are_version_4s() {
+    let mut ledger = sample();
+    let mut shared = record(Event::Arrival { job: "j".into() }, vec![], None);
+    let mut c = sample().entries[0].record.candidates[0].clone();
+    c.shares = vec![
+        Share {
+            job: "j".into(),
+            device: device("a", 0),
+            figure: Figure::Measured,
+            seconds: 0.0116,
+            band: 0.34,
+        },
+        Share {
+            job: "k".into(),
+            device: device("a", 0),
+            figure: Figure::Summed,
+            seconds: 0.02,
+            band: 0.05,
+        },
+    ];
+    shared.candidates = vec![c];
+    ledger.entries.push(Entry {
+        at: 13.0,
+        change: Change::End { job: "x".into() },
+        record: shared,
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.contains(
+            r#""shares":[{"job":"j","device":{"member":"a","index":0},"figure":"measured","seconds":0.0116,"band":0.34},"#
+        ) && last.contains(r#""figure":"summed""#),
+        "{last}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let line: Value = serde_json::from_str(last).unwrap();
+    assert!(validator().is_valid(&line), "{last}");
+    // A figure it does not know is refused.
+    let unknown = last.replacen(r#""summed""#, r#""guessed""#, 1);
+    let line: Value = serde_json::from_str(&unknown).unwrap();
+    assert!(!validator().is_valid(&line), "{unknown}");
+    let lines = text.replacen(last, &unknown, 1);
+    assert!(Ledger::from_lines(&lines).is_err());
+
+    let lines = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let err = Ledger::from_lines(&lines).unwrap_err();
+    let line = ledger.entries.len() + 1;
+    assert!(
+        matches!(
+            err,
+            LedgerError::Later {
+                line: l,
+                what: "a candidate's figures where jobs share a device (`shares`)",
                 version: 4
             } if l == line
         ),
@@ -1112,6 +1178,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
         score: None,
         band: None,
         moved: vec![],
+        shares: vec![],
     }];
     // A join whose record moves a running job (J6): only that is.
     let mut moving = Entry {
@@ -1151,6 +1218,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
             gain_band_seconds: 0.5,
             trial_seconds: Some(5.0),
         }],
+        shares: vec![],
     }];
     // A join whose candidate is removed for a trial too dear, moving nothing: only that is.
     let mut dear = moving.clone();

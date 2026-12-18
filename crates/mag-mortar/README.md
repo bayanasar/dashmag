@@ -73,6 +73,14 @@ run them, the others holding the part's memory. A job runs at its slowest part's
 that arrives may share a device a running job holds: the score weighs the running job's slowing
 at its priority against what the new job gains.
 
+That sum is not what a shared device does: two whole ResNet-18 jobs on one CUDA card overlap their
+steps, each at about 0.7 of its rate alone where the sum gives each 0.5. So the pool keeps each
+part's steps by the other jobs' parts that stepped on its device since its step before
+(`Pool::shared`), and where a job's parts on a device share it with the same parts of other jobs as
+it was measured beside, at least eight steps each, the rate model takes the seconds measured there
+in place of the device's summed load, their spread as the band (loop 16). A record says, for each
+job on a shared device in each candidate, which figure it took (`Candidate::shares`).
+
 A replicable part's copies go on every device that may take it and has room for it. For a job
 whose end the pool knows, the loop also lists copies that leave out a device another job holds or
 wants, each alone and all of them at once, so the job may take the devices no one else contends

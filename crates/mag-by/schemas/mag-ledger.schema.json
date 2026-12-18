@@ -115,6 +115,13 @@
           "description": "Its predicted score, if it was not removed.",
           "format": "double",
           "type": "number"
+        },
+        "shares": {
+          "description": "Each job with parts on a device that parts of another job are on too, under the\ncandidate, and the figure its parts there were priced at: in the order of the devices,\nthen of the jobs' names (version 4; none before).",
+          "items": {
+            "$ref": "#/$defs/Share"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -1245,6 +1252,21 @@
       ],
       "type": "object"
     },
+    "Figure": {
+      "description": "Where the seconds of a [`Share`] came from.",
+      "oneOf": [
+        {
+          "const": "measured",
+          "description": "Measured while the same parts of the other jobs shared the device.",
+          "type": "string"
+        },
+        {
+          "const": "summed",
+          "description": "Not measured: the device's load summed from each part's cost.",
+          "type": "string"
+        }
+      ]
+    },
     "Graph": {
       "additionalProperties": false,
       "description": "One submitted job.\n\nEvery name in a graph (inputs, parts and chains together) is unique, and edges and chains\nrefer to inputs and parts by name. [`Graph::check`] says whether a graph is well formed.",
@@ -2256,6 +2278,39 @@
         "submission",
         "arrangement",
         "parts"
+      ],
+      "type": "object"
+    },
+    "Share": {
+      "additionalProperties": false,
+      "description": "A job's parts on a device that parts of other jobs share under a candidate, and what the rate\nmodel took for them: the seconds an item of the job takes on the device, with their band.",
+      "properties": {
+        "band": {
+          "description": "Their band, relative: measured, the widest spread of the steps; summed, the widest band\nof the costs summed.",
+          "format": "double",
+          "type": "number"
+        },
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "figure": {
+          "$ref": "#/$defs/Figure"
+        },
+        "job": {
+          "type": "string"
+        },
+        "seconds": {
+          "description": "The seconds an item of the job takes on the device: measured, the mean of its parts'\nsteps there while the same parts of the other jobs stepped beside them, summed over its\nparts there; summed, the device's load, every part placed on it at its cost.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "job",
+        "device",
+        "figure",
+        "seconds",
+        "band"
       ],
       "type": "object"
     },

@@ -1,6 +1,7 @@
 //! A ledger of version 3, as loop 9 wrote it, read by the version-4 reader: no job is kept off
 //! anything in its records, which carry no `kept_off`, and the loop now makes each of its records
-//! again but for the candidates it no longer lists, those of a part on a device it may not go on.
+//! again but for the candidates it no longer lists, those of a part on a device it may not go on,
+//! and the figures it records where jobs share a device.
 //!
 //! The ledger is `tests/kept/loop-9-version-3.jsonl`: the kept ledger loop 9 wrote, up to the
 //! tick (version 4's) it gained, under a header of version 3.
@@ -55,6 +56,10 @@ fn a_ledger_loop_9_wrote_in_version_3_replays_but_for_the_candidates_no_longer_l
                 .expect("the chosen candidate is listed")
         });
         now.kept_off.clear();
+        // Nor the figures loop 16 records where jobs share a device, which version 3 has not.
+        for c in &mut now.candidates {
+            c.shares.clear();
+        }
         assert_eq!(now, was, "entry {i}");
     }
     // Every candidate it logged as removed, all for a part on a device it may not go on: 3, 2,

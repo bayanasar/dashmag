@@ -243,8 +243,10 @@
 //!    and their results count once. No clock but the changes' times: a replay sees the same steps
 //!    at the same times and decides the same.
 //!    The steps past a window are kept by what shared the device with each, too: the other jobs'
-//!    parts that told a step on it since the step before ([`Sharing`], [`Pool::shared`]). The
-//!    score does not use them yet.
+//!    parts that told a step on it since the step before ([`Sharing`], [`Pool::shared`]). Where a
+//!    job's parts on a device share it with the same parts of other jobs as they were measured
+//!    beside, [`TRIAL_STEPS`] steps each, the rate model takes the seconds measured there in place
+//!    of the device's load, and the record says which figure it took ([`Candidate::shares`]).
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //!
@@ -325,9 +327,10 @@ use std::fmt;
 
 use mag_by::{
     Arrangement, Asks, Backend, Candidate, Change, Cost, Description, DeviceId, DeviceKind, Dtype,
-    Entry, Event, FetchRate, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held, InputItems, Keeps,
-    LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark, Measured, Member, Move, Moved, Offer, POOL_FORMAT,
-    POOL_VERSION, Pin, Place, Record, Refusal, Removal, Stamp, Trial, Trust, Unit, Weighed,
+    Entry, Event, FetchRate, Figure, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held, InputItems,
+    Keeps, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark, Measured, Member, Move, Moved, Offer,
+    POOL_FORMAT, POOL_VERSION, Pin, Place, Record, Refusal, Removal, Share, Stamp, Trial, Trust,
+    Unit, Weighed,
 };
 
 /// Which loop wrote a ledger, as a ledger it begins records it in `written_by`: this crate's
@@ -364,8 +367,11 @@ use mag_by::{
 /// placed; loop 14 divides a chain no device holds whole, fastest filled first, and times the
 /// edges between a chain's parts that cross between members in the rate model, J6's comparison
 /// leaving them out (M-6); loop 15 squeezes a divided chain of a running job with no end off one
-/// of its devices, divided again over its others, and spreads it back onto a device freed (M-6).
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.15");
+/// of its devices, divided again over its others, and spreads it back onto a device freed (M-6);
+/// loop 16 rates a job's parts on a device shared with other jobs' parts at the seconds measured
+/// beside those same parts, where it has them, and records the figure each such job took
+/// (`Candidate::shares`, M-6).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.16");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -2398,11 +2404,11 @@ impl Pool {
                 .clone()
                 .or_else(|| self.removal(&b.jobs))
                 .or(too_dear);
-            let (score, band) = match removed {
-                Some(_) => (None, None),
+            let (score, band, shares) = match removed {
+                Some(_) => (None, None, Vec::new()),
                 None => {
                     let (s, band) = self.score_moved(&b.jobs, &moved);
-                    (Some(s), Some(band))
+                    (Some(s), Some(band), self.shares(&b.jobs))
                 }
             };
             let candidate = Candidate {
@@ -2413,6 +2419,7 @@ impl Pool {
                 score,
                 band,
                 moved,
+                shares,
             };
             Some((
                 candidate,
@@ -3989,11 +3996,8 @@ impl Pool {
         over: Option<(usize, &CostBy<'_>)>,
     ) -> Vec<(&'d DeviceId, Cost)> {
         let unit = &j.graph.parts[i].unit;
-        let mut on = devices_of(place);
-        if !j.graph.shares(i, place) {
-            on.truncate(1);
-        }
-        on.into_iter()
+        runs_on(j, i, place)
+            .into_iter()
             .filter_map(|d| {
                 let stated = self.cost(self.offer(d)?, unit);
                 Some(match over {
@@ -4026,6 +4030,7 @@ impl Pool {
                 if j.waiting() {
                     return (name, (0.0, 0.0));
                 }
+                let mut band = band[name];
                 let rate = j
                     .arrangement
                     .places
@@ -4034,9 +4039,17 @@ impl Pool {
                     .map(|(i, place)| {
                         self.part_costs(j, k, i, place, over)
                             .iter()
-                            .map(|(d, _)| match load.get(*d).copied().unwrap_or(0.0) {
-                                l if l > 0.0 => 1.0 / l,
-                                _ => 0.0,
+                            .map(|(d, _)| {
+                                // Measured beside the same parts of other jobs, the device's time
+                                // an item of the job takes there is what it was; else its load.
+                                let seconds = match Pool::shared_seconds(jobs, k, d) {
+                                    Some((seconds, b)) => {
+                                        band = band.max(b);
+                                        seconds
+                                    }
+                                    None => load.get(*d).copied().unwrap_or(0.0),
+                                };
+                                if seconds > 0.0 { 1.0 / seconds } else { 0.0 }
                             })
                             .sum::<f64>()
                     })
@@ -4050,9 +4063,86 @@ impl Pool {
                     rate
                 };
                 let rate = if rate.is_finite() { rate } else { 0.0 };
-                (name, (rate, band[name]))
+                (name, (rate, band))
             })
             .collect()
+    }
+
+    /// The seconds an item of job `jobs[k]` takes on device `d` beside the parts of other jobs
+    /// that run there under `jobs`, with their band, as measured while those same parts stepped
+    /// beside its own ([`Sharing`]): each of its parts' steps there past its runner's settled
+    /// window under that set, their mean summed over its parts on the device, and their widest
+    /// spread. A part whose step leaves its work queued for the next is timed as the member runs
+    /// it, so the sum is the device's time an item as `Traced::after` gives it alone.
+    ///
+    /// None where no other job's part runs on `d`, or where a part of it there has fewer than
+    /// [`TRIAL_STEPS`] such steps, as one a candidate moves onto `d` has none: the device's load,
+    /// summed, stands for it.
+    fn shared_seconds(jobs: &[Live], k: usize, d: &DeviceId) -> Option<(f64, f64)> {
+        let j = &jobs[k];
+        let sharing: Sharing = jobs
+            .iter()
+            .enumerate()
+            .filter(|&(o, _)| o != k)
+            .flat_map(|(_, o)| {
+                (o.arrangement.places.iter().enumerate())
+                    .filter(|(i, place)| runs_on(o, *i, place).contains(&d))
+                    .map(|(i, _)| (o.graph.job.name.clone(), o.graph.parts[i].name.clone()))
+            })
+            .collect();
+        if sharing.is_empty() {
+            return None;
+        }
+        let (mut seconds, mut band) = (0.0, 0.0_f64);
+        for (i, place) in j.arrangement.places.iter().enumerate() {
+            if !runs_on(j, i, place).contains(&d) {
+                continue;
+            }
+            let tally = j.trace.get(&(i, d.clone()))?.shared.get(&sharing)?;
+            if tally.count < TRIAL_STEPS {
+                return None;
+            }
+            seconds += tally.mean();
+            band = band.max(tally.band());
+        }
+        (seconds > 0.0).then_some((seconds, band))
+    }
+
+    /// Under `jobs`, each job with parts on a device that parts of another job run on too, and
+    /// the figure the rate model took for its parts there ([`Candidate::shares`]): in the order of
+    /// the devices, then of the jobs' names.
+    fn shares(&self, jobs: &[Live]) -> Vec<Share> {
+        let mut on: BTreeMap<&DeviceId, BTreeMap<&str, usize>> = BTreeMap::new();
+        let mut load: BTreeMap<&DeviceId, (f64, f64)> = BTreeMap::new();
+        for (k, j) in jobs.iter().enumerate() {
+            for (i, place) in j.arrangement.places.iter().enumerate() {
+                for (d, c) in self.part_costs(j, k, i, place, None) {
+                    on.entry(d)
+                        .or_default()
+                        .insert(j.graph.job.name.as_str(), k);
+                    let (seconds, band) = load.entry(d).or_insert((0.0, 0.0));
+                    *seconds += c.seconds_per_step;
+                    *band = band.max(c.band);
+                }
+            }
+        }
+        let mut shares = Vec::new();
+        for (d, here) in on.into_iter().filter(|(_, here)| here.len() > 1) {
+            for (job, k) in here {
+                let (figure, (seconds, band)) = match Pool::shared_seconds(jobs, k, d) {
+                    Some(measured) => (Figure::Measured, measured),
+                    None => (Figure::Summed, load[d]),
+                };
+                shares.push(Share {
+                    job: job.into(),
+                    device: d.clone(),
+                    figure,
+                    seconds,
+                    band,
+                });
+            }
+        }
+        shares
     }
 
     fn priority(&self, j: &Live) -> f64 {
@@ -4367,6 +4457,16 @@ fn kind_order(k: &DeviceKind) -> KindKey {
 /// Whether a spread of running job `j` may add a copy of its part `p`: any part in copies for a
 /// job with an end; for one with no end (loop 11), only a part whose copies share the items
 /// ([`Graph::shares`]), since a part in copies that do not share runs on its first copy alone.
+/// The devices part `i` of `j`, placed at `place`, runs on: every copy where its copies share the
+/// job's items, else its device or first copy alone.
+fn runs_on<'d>(j: &Live, i: usize, place: &'d Place) -> Vec<&'d DeviceId> {
+    let mut on = devices_of(place);
+    if !j.graph.shares(i, place) {
+        on.truncate(1);
+    }
+    on
+}
+
 fn spreadable(j: &Live, p: usize) -> bool {
     j.items_left().is_some() || j.graph.shares(p, &j.arrangement.places[p])
 }

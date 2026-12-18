@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Change, Mark, Place};
+use mag_by::{Backend, Change, Figure, Mark, Place, Share};
 use mag_mortar::{Pool, Shared, Sharing, TRIAL_STEPS};
 
 /// A pool told its changes a millisecond apart.
@@ -157,4 +157,118 @@ fn the_parts_of_the_same_job_on_a_device_do_not_share_it() {
         assert_eq!((traced[0].sharing.len(), traced[0].count), (0, 3), "{part}");
         assert!(close(traced[0].mean_seconds, seconds), "{part}");
     }
+}
+
+/// `one` and `two` on `a/0`, 0.01 s a step of `u` stated, `two` placed beside `one` at twice its
+/// priority; `one` stepped past its settled window alone.
+fn pair() -> Run {
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner)],
+            vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)])],
+        ),
+        t: 0.0,
+    };
+    run.apply(single("one", 1));
+    for item in 0..TRIAL_STEPS + 4 {
+        run.step("one", "f", item, 0.010);
+    }
+    run.apply(single("two", 2));
+    let on_a = Place::Copies(vec![device("a", 0)]);
+    for job in ["one", "two"] {
+        assert_eq!(
+            run.pool.arrangement(job).unwrap().places,
+            std::slice::from_ref(&on_a)
+        );
+    }
+    run
+}
+
+/// The one candidate of a run that leaves `one` and `two` where they are, as a job that can go
+/// nowhere arrives and waits: its score and band, and its figures for the shared device.
+fn kept(run: &mut Run, name: &str) -> (f64, f64, Vec<Share>) {
+    run.t += 0.001;
+    let record = run.pool.apply(tick(name), run.t).unwrap().clone();
+    assert_eq!(record.candidates.len(), 1);
+    let c = &record.candidates[0];
+    (c.score.unwrap(), c.band.unwrap(), c.shares.clone())
+}
+
+/// Whether `share` is `job`'s on `a/0`, `figure`, at `seconds` and the spread of `steps`.
+fn is(share: &Share, job: &str, figure: Figure, seconds: f64, band: f64) -> bool {
+    share.job == job
+        && share.device == device("a", 0)
+        && share.figure == figure
+        && close(share.seconds, seconds)
+        && close(share.band, band)
+}
+
+/// The steps' standard deviation over their mean.
+fn spread(steps: &[f64]) -> f64 {
+    let mean = steps.iter().sum::<f64>() / steps.len() as f64;
+    let var = steps.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (steps.len() - 1) as f64;
+    var.sqrt() / mean
+}
+
+#[test]
+fn a_device_shared_by_the_same_parts_as_measured_rates_them_at_what_was_measured() {
+    let mut run = pair();
+    // `two` steps through its settled window beside `one`, which has one step fewer than
+    // `TRIAL_STEPS` beside it: both are rated at the device's load, the sum of their stated
+    // costs, 50 items a second each, each at its priority over its best alone of 100.
+    for k in 0..TRIAL_STEPS - 1 {
+        run.step("two", "f", k, 0.016);
+        run.step("one", "f", 100 + k, 0.014);
+    }
+    let (score, band, shares) = kept(&mut run, "t1");
+    assert!(close(band, 0.05), "{band}");
+    assert!(close(score, (1.0 * 50.0 + 2.0 * 50.0) / 100.0), "{score}");
+    assert_eq!(shares.len(), 2);
+    assert!(
+        is(&shares[0], "one", Figure::Summed, 0.02, 0.05),
+        "{shares:?}"
+    );
+    assert!(
+        is(&shares[1], "two", Figure::Summed, 0.02, 0.05),
+        "{shares:?}"
+    );
+
+    // One more each: `one` has `TRIAL_STEPS` beside `two` and is rated at their 14 ms; `two`,
+    // its window just past, at the load still.
+    run.step("two", "f", TRIAL_STEPS - 1, 0.016);
+    run.step("one", "f", 100 + TRIAL_STEPS - 1, 0.014);
+    let (score, _, shares) = kept(&mut run, "t2");
+    assert!(close(score, (1.0 / 0.014 + 2.0 * 50.0) / 100.0), "{score}");
+    assert!(
+        is(&shares[0], "one", Figure::Measured, 0.014, 0.0),
+        "{shares:?}"
+    );
+    assert!(
+        is(&shares[1], "two", Figure::Summed, 0.02, 0.05),
+        "{shares:?}"
+    );
+
+    // `TRIAL_STEPS` more each, 4 ms over and under in turn: `two` is rated at its 16 ms too, and
+    // each band is its steps' spread.
+    let (mut one, mut two) = (vec![0.014; TRIAL_STEPS as usize], Vec::new());
+    for k in 0..TRIAL_STEPS {
+        let wide = if k % 2 == 0 { 0.004 } else { -0.004 };
+        run.step("two", "f", 100 + k, 0.016 + wide);
+        run.step("one", "f", 200 + k, 0.014 + wide);
+        two.push(0.016 + wide);
+        one.push(0.014 + wide);
+    }
+    let (score, band, shares) = kept(&mut run, "t3");
+    assert!(close(score, (1.0 / 0.014 + 2.0 / 0.016) / 100.0), "{score}");
+    // The candidate's band is its jobs' widest: `two`'s spread, wider than the costs stated.
+    assert!(spread(&two) > spread(&one) && spread(&one) > 0.05);
+    assert!(close(band, spread(&two)), "{band}");
+    assert!(
+        is(&shares[0], "one", Figure::Measured, 0.014, spread(&one)),
+        "{shares:?}"
+    );
+    assert!(
+        is(&shares[1], "two", Figure::Measured, 0.016, spread(&two)),
+        "{shares:?}"
+    );
 }
