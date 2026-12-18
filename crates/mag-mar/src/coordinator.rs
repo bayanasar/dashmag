@@ -4387,6 +4387,13 @@ pub(crate) fn run(
                     .collect()
             };
             let before = placed(&keeper.pool);
+            // The counts of copies each job holds on its devices: a raise changes them alone.
+            let counts = |pool: &Pool| -> Vec<Vec<mag_by::CopyCount>> {
+                (pool.describe().jobs.iter())
+                    .map(|held| held.arrangement.counts.clone())
+                    .collect()
+            };
+            let counts_before = counts(&keeper.pool);
             if let Ok(record) = keeper.take(Change::Tick)?
                 && record.chosen.is_some()
             {
@@ -4402,6 +4409,8 @@ pub(crate) fn run(
                     .is_some_and(|c| record.candidates[c].moves.contains(&mag_by::Move::Spread));
                 let what = if !now_placed.is_empty() {
                     format!("`{}` placed", now_placed.join("`, `"))
+                } else if counts(&keeper.pool) != counts_before {
+                    "a count of a running job's copies on a device raised, on trial".to_string()
                 } else if spread {
                     "a running job spread onto a device freed and not yet weighed".to_string()
                 } else {

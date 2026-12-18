@@ -278,17 +278,19 @@
 //!    are kept as a share's, by the other jobs' parts beside them, under the count, and price the
 //!    copies at a copy's item in their mean each. On a tick where nothing else is chosen, a job
 //!    with an end, not on trial, holding a device alone with copies there of one part that share
-//!    its items, its figure there measured, has its count there weighed raised to the next of 2
-//!    and 4, where the memory holds it and that count was not tried there. Within the band, it is
-//!    tried as a share is, the part beside its own copies, for a share's seconds, and judged by
-//!    the same rule, on what the copies raised run there alone: their items a second at the top
-//!    of their mean's band against what they ran at the count before, measured. It goes back to
-//!    the count before where that is less, or the job's need breaks, and its steps at the count
-//!    raised go with it. Where another job's part comes beside them, or they tell fewer than two
-//!    steps by its deadline, it is not judged and the count stays. A count judged is not raised
-//!    to again. A count not measured is priced from a count of more than one measured there, at
-//!    no gain over it; from one copy, at the part's cost. A job that leaves its devices leaves its
-//!    counts, and a squeeze takes a device with all its copies there.
+//!    its items, its figure there measured, has its count there weighed raised to the next of 2 and
+//!    4, where the memory holds it and that count was not tried there. Within the band, it is tried
+//!    as a share is, the part beside its own copies, for a share's seconds, and judged by the same
+//!    rule, on what the copies raised run there alone: their items a second at the top of their
+//!    mean's band against what they ran at the count before, measured. It goes back to the count
+//!    before where that is less, or the job's need breaks, and its steps at the count raised go
+//!    with it. Where another job's part comes beside them, or they tell fewer than two steps each
+//!    by its deadline, it is not judged and the count stays. A count judged is not raised to again.
+//!    A count's figure, as its trial, takes [`SHARE_STEPS`] of each copy: on one CUDA card, four
+//!    copies judged on 32 steps of all four went back in three runs of five from a count that ran
+//!    22% faster; on 32 of each, in one. A count not measured is priced from a count of more than
+//!    one measured there, at no gain over it; from one copy, at the part's cost. A job that leaves
+//!    its devices leaves its counts, and a squeeze takes a device with all its copies there.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //! 5. **Fetch ahead** (D): on a device's join, where the candidate the run would commit with every
@@ -2993,11 +2995,11 @@ impl Pool {
     /// `touched` jobs waiting: for a job not on trial, with an end, on each device it holds alone
     /// with copies there of one part, which share the job's items, the count there raised to the
     /// next of 2 and 4 above it, where its figure at its count there is measured, [`SHARE_STEPS`]
-    /// steps past its window, the count raised has not been tried there ([`Tried`]), and the
-    /// device's memory holds it. A raise predicts no gain, k copies taking k turns of the device
-    /// a round, with [`ESTIMATE_BAND`], so it is tried as a share is ([`Pool::raise_to_try`]), for
-    /// a share's seconds: its window and [`SHARE_STEPS`] past it at the slower of a step of the
-    /// device and an item of the job, as the sum predicts them.
+    /// steps of each copy past its window, the count raised has not been tried there ([`Tried`]),
+    /// and the device's memory holds it. A raise predicts no gain, k copies taking k turns of the
+    /// device a round, with [`ESTIMATE_BAND`], so it is tried as a share is
+    /// ([`Pool::raise_to_try`]), for a share's seconds: its window and [`SHARE_STEPS`] past it at
+    /// the slower of a step of the device and an item of the job, as the sum predicts them.
     fn raises(&self, i: usize, touched: usize) -> Vec<Built> {
         let name = &self.jobs[i].graph.job.name;
         let mut out = Vec::new();
@@ -3040,10 +3042,10 @@ impl Pool {
                 }
                 let key = |own| (d.clone(), name.clone(), part.clone(), own);
                 // Alone, its copies share the device with each other only.
+                let now = copies_on(j, p, d);
                 let measured = (self.beside.get(&key(own)))
                     .and_then(|by| by.get(&sharing_on(&self.jobs, i, d)))
-                    .is_some_and(|t| t.count >= SHARE_STEPS);
-                let now = copies_on(j, p, d);
+                    .is_some_and(|t| t.count >= SHARE_STEPS * u64::from(now));
                 let Some(next) = RAISED.into_iter().find(|&n| n > now) else {
                     continue;
                 };
@@ -4038,13 +4040,13 @@ impl Pool {
         trial
     }
 
-    /// The items a second the copies of job `jobs[i]`'s parts on each device of `on` run, each
-    /// part alone on its device, summed, and the widest band of their means (a step's spread over
-    /// the root of their count), from the steps kept of each at its count there, alone
-    /// ([`Beside`]), once each has `least`; with the fewest steps among them. None where another
+    /// The items a second the copies of job `jobs[i]`'s parts on each device of `on` run, each part
+    /// alone on its device, summed, and the widest band of their means (a step's spread over the
+    /// root of their count), from the steps kept of each at its count there, alone ([`Beside`]),
+    /// once each has `least` of each copy; with the fewest steps among them. None where another
     /// job's part runs on a device of `on`, or a part has fewer steps there: a raise is judged by
-    /// what the copies raised run, not by the job's rate, whose other parts and devices it does
-    /// not change.
+    /// what the copies raised run, not by the job's rate, whose other parts and devices it does not
+    /// change.
     fn copies_rate(
         &self,
         i: usize,
@@ -4064,10 +4066,11 @@ impl Pool {
                 own_on(j, d),
             );
             let tally = self.beside.get(&key)?.get(&sharing_on(&self.jobs, i, d))?;
-            if tally.count < least.max(1) || tally.mean() <= 0.0 {
+            let copies = copies_on(j, *p, d);
+            if tally.count < least.max(1) * u64::from(copies) || tally.mean() <= 0.0 {
                 return None;
             }
-            rate += f64::from(copies_on(j, *p, d)) / tally.mean();
+            rate += f64::from(copies) / tally.mean();
             band = band.max(tally.band() / (tally.count as f64).sqrt());
             fewest = fewest.min(tally.count);
         }
@@ -5124,10 +5127,10 @@ impl Pool {
     /// copy of a part there, the set of other jobs' parts may be empty, and the seconds are a
     /// copy's, each copy running an item in them.
     ///
-    /// None where no other job's part runs on `d` and the job holds one copy of each part there,
-    /// or where a part of it there has fewer than `least` such steps told with the job's own
-    /// parts on `d` as the candidate has them, their counts among them ([`Beside`]): the device's
-    /// load, summed, stands for it.
+    /// None where no other job's part runs on `d` and the job holds one copy of each part there, or
+    /// where a part of it there has fewer than `least` such steps of each of its copies there, told
+    /// with the job's own parts on `d` as the candidate has them, their counts among them
+    /// ([`Beside`]): the device's load, summed, stands for it.
     fn shared_seconds(
         &self,
         jobs: &[Live],
@@ -5142,16 +5145,20 @@ impl Pool {
         }
         let own = own_on(j, d);
         let (mut seconds, mut band, mut count) = (0.0, 0.0_f64, u64::MAX);
-        for part in parts_on(j, d) {
+        let on = (j.arrangement.places.iter().enumerate())
+            .filter(|(i, place)| runs_on(j, *i, place).contains(&d));
+        for (p, _) in on {
             let key = (
                 d.clone(),
                 j.graph.job.name.clone(),
-                part.clone(),
+                j.graph.parts[p].name.clone(),
                 own.clone(),
             );
             let tally = self.beside.get(&key)?.get(&sharing)?;
             let tried = self.tried.get(&key).is_some_and(|by| by.contains(&sharing));
-            if tally.count < if tried { 1 } else { least.max(1) } {
+            // `least` steps of each copy there: its copies' steps are kept together.
+            let least = least.max(1) * u64::from(copies_on(j, p, d));
+            if tally.count < if tried { 1 } else { least } {
                 return None;
             }
             seconds += tally.mean();
@@ -5161,12 +5168,12 @@ impl Pool {
         (seconds > 0.0).then_some((seconds, band, count))
     }
 
-    /// The seconds of an item of a copy of job `jobs[k]`'s one part on `d`, alone there, at a
-    /// count of copies not measured, that the sum gives from a count of more than one measured
-    /// there alone, with `least` steps (the one with the most steps): k copies take k turns of
-    /// the device a round, so each copy's item takes the seconds measured times the ratio of the
-    /// counts, and they run what the count measured ran, with [`ESTIMATE_BAND`]. One copy alone
-    /// is priced at its cost, as any part alone is, so a raise from one is not priced from it.
+    /// The seconds of an item of a copy of job `jobs[k]`'s one part on `d`, alone there, at a count
+    /// of copies not measured, that the sum gives from a count of more than one measured there
+    /// alone, with `least` steps of each copy (the one with the most steps): k copies take k turns
+    /// of the device a round, so each copy's item takes the seconds measured times the ratio of the
+    /// counts, and they run what the count measured ran, with [`ESTIMATE_BAND`]. One copy alone is
+    /// priced at its cost, as any part alone is, so a raise from one is not priced from it.
     fn copies_summed(
         &self,
         jobs: &[Live],
@@ -5191,7 +5198,7 @@ impl Pool {
             let own = BTreeSet::from([format!("{name}×{m}")]);
             let key = (d.clone(), j.graph.job.name.clone(), name.clone(), own);
             (self.beside.get(&key)?.get(&copies))
-                .filter(|t| t.count >= least.max(1) && t.mean() > 0.0)
+                .filter(|t| t.count >= least.max(1) * u64::from(m) && t.mean() > 0.0)
                 .map(|t| (m, t))
         };
         let (m, tally) = (RAISED.into_iter())

@@ -436,6 +436,7 @@ mod test {
         let job = graph(&files, "raised");
         let (code, said, _) = submit(&files, &start, &job, &items(n));
         assert_eq!(code, Some(0), "{said}");
+        workstation.says("on its timer: a count of a running job's copies on a device raised");
         laptop.says("runs copy 1 of `slow` of the job `raised` on laptop/0");
         done(&files, &start, "raised", n);
         // The second copy's steps are written as its, and its batches given to it.

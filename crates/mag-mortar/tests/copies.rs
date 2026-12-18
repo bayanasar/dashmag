@@ -214,8 +214,8 @@ fn a_job_alone_on_a_device_is_raised_to_two_copies_on_a_tick_once_its_figure_is_
     assert!(close(m.rate_now, 100.0) && close(m.rate, 100.0));
     assert!(m.gain_seconds.abs() < 1e-6);
     assert!(raise.band.unwrap() >= ESTIMATE_BAND);
-    // Its trial is a share's: the window and SHARE_STEPS past it at the device's step, two
-    // copies' 0.01 s.
+    // Its trial is a share's: the window and SHARE_STEPS past it, of each copy, at the device's
+    // step, a round of two copies' 0.01 s.
     let seconds = (TRIAL_STEPS + SHARE_STEPS + 1) as f64 * 0.02;
     assert!(close(m.trial_seconds.unwrap(), seconds));
     assert_eq!(run.counts("one"), count(2));
@@ -227,8 +227,8 @@ fn a_raise_whose_copies_run_more_items_a_second_stays_and_the_next_count_is_weig
     run.tick();
     assert_eq!(run.counts("one"), count(2));
     // Each copy runs an item in 0.012 s beside the other: 2 / 0.012 items a second, against 100
-    // before. Judged once SHARE_STEPS are told past the windows, each copy its own.
-    let records = run.steps("one", 100, 2 * TRIAL_STEPS + SHARE_STEPS, 0.012);
+    // before. Judged once each copy has told its window and SHARE_STEPS past it.
+    let records = run.steps("one", 100, 2 * (TRIAL_STEPS + SHARE_STEPS), 0.012);
     // Not before: its last step is the one that ends it.
     assert!(
         records[..records.len() - 1]
@@ -261,7 +261,7 @@ fn a_raise_whose_copies_run_fewer_items_a_second_goes_back_and_is_not_tried_agai
     let mut run = measured_alone();
     run.tick();
     // Each copy runs an item in 0.025 s beside the other: 80 items a second, against 100.
-    let records = run.steps("one", 100, 2 * TRIAL_STEPS + SHARE_STEPS, 0.025);
+    let records = run.steps("one", 100, 2 * (TRIAL_STEPS + SHARE_STEPS), 0.025);
     let ended: Vec<_> = records.iter().flat_map(|r| &r.trials).collect();
     assert_eq!(ended.len(), 1);
     assert!(ended[0].went_back);
@@ -313,11 +313,30 @@ fn a_raise_not_measured_by_its_deadline_is_not_judged_keeps_its_count_and_is_not
     assert_eq!(r.trials.len(), 1);
     assert!(!r.trials[0].went_back);
     assert_eq!(run.counts("one"), count(2));
-    // At two copies, unmeasured, a tick weighs no raise to four; measured, it does.
+    // At two copies, unmeasured, a tick weighs no raise to four; nor with SHARE_STEPS past their
+    // windows of both together, short of SHARE_STEPS of each; measured, it does.
     assert!(no_raise(&r));
     run.steps("one", 200, 2 * TRIAL_STEPS + SHARE_STEPS, 0.012);
+    assert!(no_raise(&run.tick()));
+    run.steps("one", 400, SHARE_STEPS, 0.012);
     let r = run.tick();
     assert_eq!(r.candidates[1].arrangements[0].counts, count(4));
+}
+
+#[test]
+fn a_raise_whose_copies_have_fewer_than_two_steps_each_at_its_deadline_is_not_judged() {
+    let mut run = measured_alone();
+    let r = run.tick();
+    let seconds = r.candidates[1].moved[0].trial_seconds.unwrap();
+    // Its copies' windows and three steps past them, at 80 items a second, below the 100 before:
+    // two of one copy and one of the other. Then nothing until past its deadline.
+    run.steps("one", 100, 2 * TRIAL_STEPS + 3, 0.025);
+    run.t += 3.0 * seconds;
+    let r = run.tick();
+    assert_eq!(r.trials.len(), 1);
+    assert!(!r.trials[0].went_back);
+    assert_eq!(r.trials[0].rate_measured, 0.0);
+    assert_eq!(run.counts("one"), count(2));
 }
 
 #[test]
@@ -338,7 +357,7 @@ fn a_raise_measured_less_within_the_band_of_its_mean_stays() {
     run.tick();
     // Each copy's item in 0.018 s and 0.0224 s by turns: a mean of 0.0202 s, 99.0 items a
     // second against 100, its spread over the root of its 32 steps above that 1 %.
-    let records: Vec<Record> = (0..2 * TRIAL_STEPS + SHARE_STEPS)
+    let records: Vec<Record> = (0..2 * (TRIAL_STEPS + SHARE_STEPS))
         .map(|k| run.step("one", 100 + k, if k % 2 == 0 { 0.018 } else { 0.0224 }))
         .collect();
     let ended: Vec<_> = records.iter().flat_map(|r| &r.trials).collect();
@@ -375,7 +394,7 @@ fn a_raise_is_due_while_one_may_be_weighed() {
     assert_eq!(run.counts("one"), count(2));
     assert!(!run.pool.raise_due());
     // Two copies that take twice as long each go back: then nothing is due, 2 tried.
-    run.steps("one", 100, 2 * TRIAL_STEPS + SHARE_STEPS, 0.025);
+    run.steps("one", 100, 2 * (TRIAL_STEPS + SHARE_STEPS), 0.025);
     assert!(run.counts("one").is_empty());
     assert!(!run.pool.raise_due());
     // Nor beside another job on the device.
@@ -389,7 +408,7 @@ fn two_copies_that_run_twice_the_items_are_raised_to_four_at_what_they_measured(
     let mut run = measured_alone();
     run.tick();
     // Each copy's item in 0.009 s: above twice its rate alone, and above its stated cost.
-    run.steps("one", 100, 2 * TRIAL_STEPS + SHARE_STEPS, 0.009);
+    run.steps("one", 100, 2 * (TRIAL_STEPS + SHARE_STEPS), 0.009);
     assert_eq!(run.counts("one"), count(2));
     let r = run.tick();
     assert_eq!(r.chosen, Some(1));
@@ -517,7 +536,7 @@ fn a_raise_on_one_device_is_judged_by_what_its_copies_run_there() {
     // Its two copies on `a/0` run 2 / 0.012 items a second against 100; `b/0`, its trace begun
     // again, tells too few steps to be measured, and is priced at its stated cost meanwhile.
     let mut ended = Vec::new();
-    for k in 0..2 * TRIAL_STEPS + SHARE_STEPS {
+    for k in 0..2 * (TRIAL_STEPS + SHARE_STEPS) {
         ended.extend(run.step_on("one", device("a", 0), 100 + k, 0.012).trials);
         if k < TRIAL_STEPS {
             ended.extend(run.step_on("one", device("b", 0), 200 + k, 0.010).trials);
