@@ -575,6 +575,8 @@ struct Ask {
     first: u64,
     items: Vec<InputItems>,
     interactive: bool,
+    /// The place of its `Ask` entry in the ledger.
+    entry: usize,
 }
 
 /// How many items `items` asks of a job of `graph`: one or more of each of its inputs, by name,
@@ -1848,6 +1850,7 @@ impl Pool {
                 first,
                 items: items.to_vec(),
                 interactive,
+                entry: self.ledger.entries.len(),
             },
         );
         Ok(quiet(Event::Asked {
@@ -1858,12 +1861,13 @@ impl Pool {
         }))
     }
 
-    /// The ask of `key` that the service `job` holds: the first item's number, the items, and
-    /// whether they are interactive. What the door answers an ask asked again with.
-    pub fn asked(&self, job: &str, key: &str) -> Option<(u64, &[InputItems], bool)> {
+    /// The ask of `key` that the service `job` holds: the first item's number, the items,
+    /// whether they are interactive, and the place of its `Ask` entry among the ledger's. What
+    /// the door answers an ask asked again with, once that entry is synced.
+    pub fn asked(&self, job: &str, key: &str) -> Option<(u64, &[InputItems], bool, usize)> {
         let j = self.jobs.iter().find(|j| j.graph.job.name == job)?;
         let a = j.asks.get(key)?;
-        Some((a.first, &a.items, a.interactive))
+        Some((a.first, &a.items, a.interactive, a.entry))
     }
 
     /// Whether the pool holds `job` as a service.

@@ -68,6 +68,7 @@ fn pool(handed: usize) -> Pool {
 fn items_asked_of_a_service_are_numbered_on_from_its_items_and_held_by_key() {
     let mut pool = pool(3);
     assert!(pool.is_service("serve"));
+    let first_entry = pool.ledger().entries.len();
     let record = pool.apply(ask("first", items("a", 2), false), 2.0).unwrap();
     assert_eq!(
         record.event,
@@ -88,10 +89,20 @@ fn items_asked_of_a_service_are_numbered_on_from_its_items_and_held_by_key() {
             ..
         }
     ));
-    // Each key gives its ask back: what the door answers the same ask asked again with.
-    let (first, held, interactive) = pool.asked("serve", "first").unwrap();
-    assert_eq!((first, held, interactive), (3, &items("a", 2)[..], false));
-    assert!(pool.asked("serve", "second").unwrap().2);
+    // Each key gives its ask back: what the door answers the same ask asked again with, once
+    // the ask's entry, at the place given, is synced.
+    let (first, held, interactive, entry) = pool.asked("serve", "first").unwrap();
+    assert_eq!(
+        (first, held, interactive, entry),
+        (3, &items("a", 2)[..], false, first_entry)
+    );
+    assert!(matches!(
+        pool.ledger().entries[entry].change,
+        Change::Ask { ref key, .. } if key == "first"
+    ));
+    let (.., interactive, entry) = pool.asked("serve", "second").unwrap();
+    assert!(interactive);
+    assert_eq!(entry, first_entry + 1);
     assert_eq!(pool.asked("serve", "third"), None);
     // A key held is refused, whatever it asks, and the pool is unchanged.
     let entries = pool.ledger().entries.len();
@@ -190,10 +201,13 @@ fn a_pool_following_an_older_ledger_takes_a_services_asks_again_in_order() {
     assert!(refused.is_empty());
     assert!(follower.is_service("serve"));
     assert_eq!(follower.asked("serve", "one").unwrap().0, 2);
-    assert_eq!(
-        follower.asked("serve", "two").unwrap(),
-        (5, &items("b", 1)[..], true)
-    );
+    let (first, held, interactive, entry) = follower.asked("serve", "two").unwrap();
+    assert_eq!((first, held, interactive), (5, &items("b", 1)[..], true));
+    // Its place is in the follower's own ledger, which wrote it again.
+    assert!(matches!(
+        follower.ledger().entries[entry].change,
+        Change::Ask { ref key, .. } if key == "two"
+    ));
     // An ended service's asks are not carried.
     pool.apply(
         Change::End {

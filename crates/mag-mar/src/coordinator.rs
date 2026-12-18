@@ -2770,9 +2770,12 @@ impl Keeper {
     }
 
     /// The answer to `request` at the door ([`Keeper::door`]), and how far the ledger must be
-    /// synced before it goes: through what it wrote, and through the end of each job it says
-    /// ended ([`Keeper::ended_reported`]). An answer that wrote nothing and says no job ended,
-    /// a refusal or the status of jobs still running, goes at once (0).
+    /// synced before it goes: through what it wrote, through the end of each job it says ended
+    /// ([`Keeper::ended_reported`]), and, for an ask under a key the job holds, through that
+    /// key's `Ask`, which the answer repeats: told sooner, a client asking again because its
+    /// answer was slow could be given numbers a crash then loses, and the next ask takes. An
+    /// answer that wrote nothing, says no job ended and repeats no ask, a refusal or the status
+    /// of jobs still running, goes at once (0).
     fn answer(
         &mut self,
         request: DoorRequest,
@@ -2780,9 +2783,15 @@ impl Keeper {
     ) -> Result<(usize, Answering), MemberError> {
         let before = self.len();
         let ended = self.ended_reported(&request);
+        let repeated = match &request {
+            DoorRequest::Ask { job, key, .. } => {
+                self.pool.asked(job, key).map_or(0, |(.., entry)| entry + 1)
+            }
+            _ => 0,
+        };
         let answering = self.door(request, handed)?;
         let wrote = if self.len() > before { self.len() } else { 0 };
-        Ok((wrote.max(ended), answering))
+        Ok((wrote.max(ended).max(repeated), answering))
     }
 
     /// How far the ledger must be synced before the answer to `request` goes: the end of each
@@ -2954,7 +2963,7 @@ impl Keeper {
                 ))));
             }
         }
-        if let Some((first, before, was_interactive)) = self.pool.asked(job, key) {
+        if let Some((first, before, was_interactive, _)) = self.pool.asked(job, key) {
             let count = before.first().map_or(0, |i| i.items.len() as u64);
             let same = graph.inputs.iter().all(|g| {
                 let of = |list: &[InputItems]| {

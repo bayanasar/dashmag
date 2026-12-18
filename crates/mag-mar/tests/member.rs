@@ -8755,6 +8755,63 @@ fn a_service_whose_first_part_is_the_coordinators_own_hands_its_next_part_each_i
     }
 }
 
+#[test]
+fn an_ask_asked_again_under_its_key_is_answered_once_the_first_ask_s_line_is_synced() {
+    // A client whose answer is slow asks again as it was: the answer repeats the first ask's
+    // numbers, which a crash before that ask's line is synced would lose, and the next ask take.
+    let pool = Pool::new("asked-again-held");
+    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    with_state(&pool, &start);
+    let hold = Hold(pool.dir.join("hold"));
+    let mut command = Program::command(Some(&start));
+    command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
+    let (mut coordinating, at) = coordinator_from(command);
+    let laptop_start = pool.start_in("laptop", Some("127.0.0.1:0"), Some(&at), description());
+    with_state(&pool, &laptop_start);
+    let mut laptop = Program::start(Some(&laptop_start));
+    laptop.says("joined the pool");
+    let graph = two_parts_on(&pool, "near", ["workstation", "laptop"]);
+    let taken = door(&start, &["submit", path(&graph), "--service"]);
+    assert_eq!(taken.code, Some(0), "{}", taken.said);
+    coordinating.says("runs `split` of the job `near` on 0 items");
+    laptop.says("runs `sum` of the job `near` on 0 items");
+    let entries = read_ledger(&pool).0.entries.len();
+
+    hold.on();
+    let item = valued_item(&pool, "k", 3.0);
+    let asking = |item: PathBuf| {
+        let start = start.clone();
+        thread::spawn(move || ask_one(&start, "near", "k", &item))
+    };
+    let first = asking(item.clone());
+    coordinating.says("takes 1 items asked of `near` under `k`, from item 0");
+    let again = asking(item);
+    // Longer than a door's answer takes when nothing is held, its program's start included.
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        !first.is_finished(),
+        "the first ask answered before its line"
+    );
+    assert!(
+        !again.is_finished(),
+        "the ask asked again answered before the first's line"
+    );
+    assert_eq!(read_ledger(&pool).0.entries.len(), entries);
+
+    hold.off();
+    assert_eq!(first.join().unwrap(), (0, false));
+    assert_eq!(again.join().unwrap(), (0, true));
+    let (ledger, _) = read_ledger(&pool);
+    let asks = ledger
+        .entries
+        .iter()
+        .filter(|e| matches!(&e.change, Change::Ask { key, .. } if key == "k"))
+        .count();
+    assert_eq!(asks, 1);
+    let answers = pool.dir.join("answers");
+    assert_eq!(answered_sum(&start, "near", 0, &answers), 1024.0 * 3.0);
+}
+
 /// How many results of a divided service's batch may be written after an item asked
 /// interactively was asked and before its own: the item the first member is on, those already
 /// sent on to the next, at most an outbox's window, the item the next is on, and its results on
