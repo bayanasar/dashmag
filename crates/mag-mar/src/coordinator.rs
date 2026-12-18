@@ -3349,6 +3349,23 @@ impl Keeper {
         Ok(())
     }
 
+    /// Answers the fetches ahead asked of its own devices, done since it holds every job's data,
+    /// and then reads the jobs' runs from the pool ([`Keeper::refresh`]): what the members are
+    /// told after is read from the pool as those answers left it. Gives the count of entries
+    /// the ledger then has, which what is told waits to be synced.
+    fn answer_own_and_refresh(&mut self) -> Result<usize, MemberError> {
+        let name = self.name.clone();
+        let own: Vec<FetchAhead> = (self.pool.fetching_ahead())
+            .filter(|f| f.device.member == name)
+            .cloned()
+            .collect();
+        for f in own {
+            self.fetched(&name, f.device, f.blobs)?;
+        }
+        self.refresh();
+        Ok(self.len())
+    }
+
     /// Takes `who`'s word that its fetches keep blobs at `bytes_per_second`
     /// ([`Control::FetchRate`]): written, as `Change::Report` of the member as the pool holds it
     /// with that rate, and synced, unless the pool holds that rate already. A report weighs no
@@ -4359,16 +4376,7 @@ pub(crate) fn run(
             quiet = false;
         }
         if !quiet {
-            keeper.refresh();
-            let need = keeper.len();
-            // A fetch ahead asked of its own devices it has done: it holds every job's data.
-            let own: Vec<FetchAhead> = (keeper.pool.fetching_ahead())
-                .filter(|f| f.device.member == name)
-                .cloned()
-                .collect();
-            for f in own {
-                keeper.fetched(&name, f.device, f.blobs)?;
-            }
+            let need = keeper.answer_own_and_refresh()?;
             let ahead: Vec<FetchAhead> = keeper.pool.fetching_ahead().cloned().collect();
             tell(
                 &mut members,
@@ -7238,5 +7246,155 @@ mod tests {
                 certificate: "server".into()
             })
         );
+    }
+
+    /// A keeper named `workstation` over a new ledger in `temp`, holding `pool`.
+    fn keeper_over(temp: &Temp, pool: Pool) -> Keeper {
+        let path = temp.0.join("ledger.jsonl");
+        let ledger = LedgerFile::create(path.to_str().unwrap(), pool.ledger()).unwrap();
+        Keeper {
+            name: "workstation".into(),
+            pool,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
+            idle_seconds: 900.0,
+            trust: Trust::Owner,
+            store: Some(Arc::new(temp.store())),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            moved: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
+            written: Vec::new(),
+            said: Vec::new(),
+        }
+    }
+
+    /// `tally`'s 50 items run on `laptop/0`, at a second a step; then `joins` offers `split`, the
+    /// part that reads the weight of 100 GB, at 0.01 s, and `sum` at 10 s: the move of `split`
+    /// would pay but for the fetch, and its fetch is asked ahead.
+    fn tally_asked_ahead_of(temp: &Temp, joins: &str) -> Keeper {
+        let member = |name: &str| Member {
+            name: name.into(),
+            trust: Trust::Owner,
+            give_back_seconds: 5.0,
+            units: None,
+            fetch_bytes_per_second: None,
+        };
+        let offer = |member: &str, costs: &[(&str, f64)]| Offer {
+            device: DeviceId {
+                member: member.into(),
+                index: 0,
+            },
+            backend: Backend::Cuda,
+            memory_bytes: 16 << 30,
+            tolerances: vec![mag_by::Tolerance::Exact, mag_by::Tolerance::F32],
+            dtypes: vec![Dtype::F32],
+            costs: (costs.iter())
+                .map(|&(unit, seconds)| mag_by::Cost {
+                    unit: mag_by::Unit {
+                        name: unit.into(),
+                        version: 1,
+                    },
+                    seconds_per_step: seconds,
+                    band: 0.05,
+                    estimate: false,
+                })
+                .collect(),
+        };
+        let pool = Pool::new(
+            ["workstation", "laptop", "laptop2"].map(member).to_vec(),
+            vec![offer("laptop", &[("split", 1.0), ("sum", 1.0)])],
+        );
+        let mut keeper = keeper_over(temp, pool);
+        let submit = Change::Submit {
+            service: false,
+            graph: graph(
+                Trust::Site,
+                Some((b"w", 100_000_000_000, Trust::Site)),
+                None,
+            ),
+            stamp: Default::default(),
+            items: vec![InputItems {
+                input: "numbers".into(),
+                dtype: Dtype::F32,
+                shape: vec![2],
+                items: (0..50).map(|i| format!("sha256:{i:04}")).collect(),
+            }],
+        };
+        assert!(keeper.take(submit).unwrap().is_ok());
+        let join = Change::Join {
+            member: None,
+            offer: offer(joins, &[("split", 0.01), ("sum", 10.0)]),
+        };
+        assert!(keeper.take(join).unwrap().is_ok());
+        let asked: Vec<&FetchAhead> = keeper.pool.fetching_ahead().collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].device.member, joins);
+        keeper
+    }
+
+    #[test]
+    fn a_fetch_ahead_of_its_own_device_is_answered_and_written_before_what_is_told_is_read() {
+        let temp = Temp::new("own-ahead");
+        let mut keeper = tally_asked_ahead_of(&temp, "workstation");
+        let before = keeper.len();
+        let need = keeper.answer_own_and_refresh().unwrap();
+        // The answer is written, and the loop run on it moved `split` onto its device: what is
+        // told waits for that entry.
+        assert_eq!(keeper.pool.fetching_ahead().count(), 0);
+        assert_eq!(need, keeper.len());
+        assert!(need > before);
+        let entries = &keeper.pool.ledger().entries;
+        assert!(
+            matches!(&entries[before].change, Change::Fetched { device, .. }
+                if device.member == "workstation"),
+            "{:?}",
+            entries[before]
+        );
+        let place = &keeper.pool.arrangement("tally").unwrap().places[0];
+        assert!(
+            matches!(place, Place::On(d) if d.member == "workstation"),
+            "{place:?}"
+        );
+    }
+
+    #[test]
+    fn a_word_that_it_fetched_ahead_is_taken_of_its_member_alone_and_only_for_the_blobs_asked() {
+        let temp = Temp::new("said-ahead");
+        let mut keeper = tally_asked_ahead_of(&temp, "laptop2");
+        let device = DeviceId {
+            member: "laptop2".into(),
+            index: 0,
+        };
+        let w = crate::store::hash_of(b"w");
+        let other = || "sha256:other".to_string();
+        let before = keeper.len();
+        // Another member's word of the device, and a word naming no blob asked: not taken.
+        keeper
+            .fetched("laptop", device.clone(), vec![w.clone()])
+            .unwrap();
+        keeper
+            .fetched("laptop2", device.clone(), vec![other()])
+            .unwrap();
+        assert_eq!(keeper.len(), before);
+        assert_eq!(keeper.pool.fetching_ahead().count(), 1);
+        // Its own word: taken, of the blobs asked alone.
+        (keeper.fetched("laptop2", device.clone(), vec![other(), w.clone()])).unwrap();
+        let entries = &keeper.pool.ledger().entries;
+        assert_eq!(
+            entries[before].change,
+            Change::Fetched {
+                device,
+                blobs: vec![w]
+            }
+        );
+        assert_eq!(keeper.pool.fetching_ahead().count(), 0);
     }
 }

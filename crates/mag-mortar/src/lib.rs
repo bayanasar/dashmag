@@ -1782,15 +1782,13 @@ impl Pool {
                 (self.holds.entry(device.member.clone()))
                     .or_default()
                     .extend(blobs.iter().cloned());
-                // The fetches ahead it answers: those of the device that name a blob it fetched,
-                // or whose blobs it now holds every one of. Another job's, asked of the device
-                // too, stays asked.
+                // The fetches ahead it answers: those of the device whose blobs its member now
+                // holds every one of. Another job's, asked of the device too, stays asked until it
+                // does, though the two share a blob.
                 let held = &self.holds[&device.member];
                 for asked in self.ahead.values_mut() {
                     asked.retain(|f| {
-                        &f.device != device
-                            || !(f.blobs.iter().any(|b| blobs.contains(b))
-                                || f.blobs.iter().all(|b| held.contains(b)))
+                        &f.device != device || !f.blobs.iter().all(|b| held.contains(b))
                     });
                 }
                 self.ahead.retain(|_, asked| !asked.is_empty());
@@ -4124,8 +4122,9 @@ impl Pool {
     }
 
     /// The fetches ahead of moves the job could no longer make are done with: of a job the pool
-    /// no longer holds, or onto a device gone, or on which no part of the job may now go, as
-    /// when its member's trust is lowered below the weights' keep ([`Pool::eligibility`]).
+    /// no longer holds, or onto a device on which a blob asked is read by no part that may now go
+    /// there, as when its member's trust is lowered below the weights' keep
+    /// ([`Pool::eligibility`]).
     fn prune_ahead(&mut self) {
         let mut ahead = std::mem::take(&mut self.ahead);
         for (job, asked) in &mut ahead {
@@ -4134,7 +4133,12 @@ impl Pool {
                 continue;
             };
             asked.retain(|f| {
-                (0..j.graph.parts.len()).any(|p| self.eligibility(j, p, &f.device).is_none())
+                let may: Vec<usize> = (0..j.graph.parts.len())
+                    .filter(|&p| self.eligibility(j, p, &f.device).is_none())
+                    .collect();
+                f.blobs.iter().all(|b| {
+                    (may.iter()).any(|&p| j.graph.parts[p].weights.iter().any(|w| &w.hash == b))
+                })
             });
         }
         ahead.retain(|_, asked| !asked.is_empty());

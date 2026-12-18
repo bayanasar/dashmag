@@ -1237,6 +1237,16 @@ fn d_a_word_that_names_none_of_the_blobs_asked_answers_nothing_and_asks_nothing(
 /// A pool of `a/0` and `c/0`, each running a job of 20 items and 10 GiB at a second a step,
 /// `j1` with weights `w1` that take `fetch_1` seconds to fetch, `j2` with `w2` of `fetch_2`.
 fn two_slow_jobs(fetch_1: f64, fetch_2: f64) -> Run {
+    let blob = |hash: &str, seconds| Blob {
+        hash: hash.into(),
+        bytes: fetched_in(seconds),
+        keep: Outside,
+    };
+    two_slow_jobs_reading(vec![blob("w1", fetch_1)], vec![blob("w2", fetch_2)])
+}
+
+/// [`two_slow_jobs`], `j1` reading the weights `w1` and `j2` the weights `w2`.
+fn two_slow_jobs_reading(w1: Vec<Blob>, w2: Vec<Blob>) -> Run {
     let slow = |m: &str| offer(device(m, 0), Backend::Cuda, 16, &[("u", 1.0)]);
     let mut run = Run {
         pool: Pool::new(
@@ -1245,15 +1255,11 @@ fn two_slow_jobs(fetch_1: f64, fetch_2: f64) -> Run {
         ),
         t: 0.0,
     };
-    for (name, hash, seconds) in [("j1", "w1", fetch_1), ("j2", "w2", fetch_2)] {
+    for (name, weights) in [("j1", w1), ("j2", w2)] {
         let mut g = map(None);
         g.job.name = name.into();
         g.parts[0].memory_bytes = 10 << 30;
-        g.parts[0].weights = vec![Blob {
-            hash: hash.into(),
-            bytes: fetched_in(seconds),
-            keep: Outside,
-        }];
+        g.parts[0].weights = weights;
         run.submit(g, Some(20));
     }
     assert_eq!(run.places("j1"), [on("a")]);
@@ -1294,6 +1300,66 @@ fn d_a_word_that_answers_one_job_s_fetch_ahead_leaves_another_s_asked_of_the_dev
     });
     let left: Vec<String> = run.pool.fetching_ahead().map(|f| f.job.clone()).collect();
     assert_eq!(left, ["j2"]);
+}
+
+#[test]
+fn d_a_word_for_a_blob_two_asks_share_answers_only_the_ask_it_completes() {
+    // `j2` reads `w1`, as `j1` does, and `w2` besides. `b`'s word that it fetched `w1` answers
+    // `j1`'s ask; `j2`'s stays asked until `b` holds `w2` too.
+    let w = |hash: &str| weights(hash, fetched_in(20.0));
+    let mut run = two_slow_jobs_reading(vec![w("w1")], vec![w("w1"), w("w2")]);
+    let r = joins_b(&mut run);
+    assert_eq!(asked_of(&r), ["j1", "j2"], "{r:#?}");
+    run.apply(Change::Fetched {
+        device: device("b", 0),
+        blobs: vec!["w1".into()],
+    });
+    let left: Vec<String> = run.pool.fetching_ahead().map(|f| f.job.clone()).collect();
+    assert_eq!(left, ["j2"]);
+    run.apply(Change::Fetched {
+        device: device("b", 0),
+        blobs: vec!["w2".into()],
+    });
+    assert_eq!(run.pool.fetching_ahead().count(), 0);
+}
+
+#[test]
+fn d_a_fetch_ahead_of_weights_no_part_that_reads_them_may_now_take_is_dropped() {
+    // `pair`'s `f` reads no weights and goes anywhere; `g` reads `w`, kept by the owner, and runs
+    // ten times faster on `b`, `f` ten times slower: `g` would move there, but for the fetch of
+    // `w`. Once `b` is trusted with no more than the site, `f` may still go there and `g` may not:
+    // the fetch of `w` ahead is dropped.
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner)],
+        vec![offer(
+            device("a", 0),
+            Backend::Cuda,
+            16,
+            &[("u", 0.1), ("v", 0.1)],
+        )],
+    );
+    let f = part("f", "u", Mark::Atomic, 1);
+    let mut g = part("g", "v", Mark::Atomic, 1);
+    g.weights = vec![Blob {
+        keep: Owner,
+        ..weights("w", fetched_in(20.0))
+    }];
+    let pair = job(
+        "pair",
+        1,
+        vec![input("x", Outside)],
+        vec![f, g],
+        vec![edge("x", Some("f")), edge("f", Some("g")), edge("g", None)],
+    );
+    run.submit(pair, Some(50));
+    let r = run.join("b", &[("u", 1.0), ("v", 0.01)]);
+    assert_eq!(r.chosen, None, "{r:#?}");
+    assert_eq!(asked_of(&r), ["pair"], "{r:#?}");
+    run.apply(Change::Report {
+        member: member("b", Site),
+    });
+    assert_eq!(run.pool.fetching_ahead().count(), 0);
 }
 
 #[test]

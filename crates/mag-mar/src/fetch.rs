@@ -74,7 +74,8 @@ pub(crate) type Taking = Arc<Mutex<BTreeSet<String>>>;
 pub(crate) struct Fetched {
     tally: Arc<Mutex<Tally>>,
     /// Called after each round that kept blobs, its bytes and seconds added: the member program
-    /// looks then whether its rate has moved enough to say it.
+    /// looks then whether its rate has moved enough to say it, and what it was asked to fetch
+    /// ahead it now holds. A round that kept only blobs of no bytes, or in no time, calls it too.
     kept: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -95,15 +96,16 @@ impl Fetched {
         }
     }
 
-    /// Adds a round's bytes kept and seconds.
-    pub(crate) fn add(&self, bytes: u64, seconds: f64) {
-        if bytes == 0 || !seconds.is_finite() || seconds <= 0.0 {
-            return;
-        }
-        {
+    /// Adds a round's bytes kept and seconds, where it kept some bytes in some time, and tells
+    /// the member program of a round that kept any blob, `blobs` the count it kept.
+    pub(crate) fn add(&self, blobs: usize, bytes: u64, seconds: f64) {
+        if bytes > 0 && seconds.is_finite() && seconds > 0.0 {
             let mut tally = self.tally.lock().unwrap_or_else(|e| e.into_inner());
             tally.bytes = tally.bytes.saturating_add(bytes);
             tally.seconds += seconds;
+        }
+        if blobs == 0 {
+            return;
         }
         if let Some(kept) = &self.kept {
             kept();
@@ -491,7 +493,7 @@ fn ask(
 ) -> bool {
     let store = &fetcher.store;
     let began = Instant::now();
-    let (mut kept, mut until) = (0u64, 0.0);
+    let (mut kept, mut until, mut blobs) = (0u64, 0.0, 0usize);
     let mut asked: VecDeque<&Holding> = VecDeque::new();
     let mut next = wanted.iter();
     let got = 'round: loop {
@@ -516,6 +518,7 @@ fn ask(
             Ok(()) => {
                 kept = kept.saturating_add(holding.bytes);
                 until = began.elapsed().as_secs_f64();
+                blobs += 1;
                 say(
                     name,
                     format_args!(
@@ -533,7 +536,7 @@ fn ask(
             }
         }
     };
-    fetcher.fetched.add(kept, until);
+    fetcher.fetched.add(blobs, kept, until);
     if got {
         let _ = channel.close();
     }
@@ -587,7 +590,8 @@ mod tests {
     #[test]
     fn the_fetch_rate_is_the_bytes_kept_over_the_rounds_seconds_and_none_before_any() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        // The member program is told of each round that kept blobs, and of no other.
+        // The member program is told of each round that kept blobs, and of no other: of one that
+        // kept only a blob of no bytes, or in no time, too, though its rate adds nothing.
         let told = Arc::new(AtomicUsize::new(0));
         let fetched = {
             let told = told.clone();
@@ -596,17 +600,20 @@ mod tests {
             })
         };
         assert_eq!(fetched.rate(), None);
-        // A round that kept nothing, or took no time, adds nothing.
-        fetched.add(0, 1.0);
-        fetched.add(1000, 0.0);
-        fetched.add(1000, f64::NAN);
-        assert_eq!(fetched.rate(), None);
+        // A round that kept no blob tells nothing; one that kept no bytes, or took no time, adds
+        // nothing to the rate.
+        fetched.add(0, 0, 1.0);
         assert_eq!(told.load(Ordering::SeqCst), 0);
+        fetched.add(1, 0, 1.0);
+        fetched.add(1, 1000, 0.0);
+        fetched.add(1, 1000, f64::NAN);
+        assert_eq!(fetched.rate(), None);
+        assert_eq!(told.load(Ordering::SeqCst), 3);
         // Two rounds: 3 MB over 2 s, whatever each round's own rate.
-        fetched.add(1_000_000, 1.5);
-        fetched.add(2_000_000, 0.5);
+        fetched.add(1, 1_000_000, 1.5);
+        fetched.add(2, 2_000_000, 0.5);
         assert_eq!(fetched.rate(), Some(1_500_000.0));
-        assert_eq!(told.load(Ordering::SeqCst), 2);
+        assert_eq!(told.load(Ordering::SeqCst), 5);
     }
 
     /// A round's rate is held from both sides: its bytes are every byte kept, and its seconds no

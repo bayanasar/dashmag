@@ -1722,8 +1722,8 @@ mod tests {
         // Rounds at 100 bytes a second, ten times slower, past the factor: 999 bytes of them, short
         // of the probe's, and the probe stands. Nothing is said, and a join again states it.
         let mut wire = Wire::new();
-        fetched.add(500, 5.0);
-        fetched.add(499, 4.99);
+        fetched.add(1, 500, 5.0);
+        fetched.add(1, 499, 4.99);
         assert_eq!(fetched.rate(), Some(1000.0));
         say_rate("laptop", &mut said, fetched.rate(), &mut wire);
         assert!(wire.sent.is_empty(), "{:?}", wire.sent);
@@ -1731,7 +1731,7 @@ mod tests {
         // One byte more, and the rounds have kept the probe's 1000: their 100 bytes a second
         // stands, the rounds' own and not the two averaged (2000 bytes in 11 s, 182). Said while
         // joined, and stated by the join after.
-        fetched.add(1, 0.01);
+        fetched.add(1, 1, 0.01);
         let now = fetched.rate().unwrap();
         assert!((now - 100.0).abs() < 1e-9, "{now}");
         say_rate("laptop", &mut said, fetched.rate(), &mut wire);
@@ -1740,14 +1740,14 @@ mod tests {
         // Not said, a rate that moved past the factor is stated by the next join as well.
         let unsaid = crate::fetch::Fetched::default();
         unsaid.probed(1000, 1.0);
-        unsaid.add(1000, 10.0);
+        unsaid.add(1, 1000, 10.0);
         assert_eq!(joins_at(Some(1000.0), unsaid.rate()), Some(100.0));
         // A probe of no bytes or no time is none: the rounds' rate stands from their first blob.
         let none = crate::fetch::Fetched::default();
         none.probed(0, 1.0);
         none.probed(1000, 0.0);
         assert_eq!(none.rate(), None);
-        none.add(10, 1.0);
+        none.add(1, 10, 1.0);
         assert_eq!(none.rate(), Some(10.0));
     }
 
