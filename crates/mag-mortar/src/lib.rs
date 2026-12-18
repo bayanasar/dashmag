@@ -248,25 +248,29 @@
 //!    beside, [`SHARE_STEPS`] steps each past their windows, the rate model takes the mean of all
 //!    of them in place of the device's load, and the record says which figure it took
 //!    ([`Candidate::shares`]). The mean is of every step kept, so a drift is averaged in, not
-//!    followed. It counts every step told past the window, settled or not: a job with fewer
-//!    than 40 items left beside the others is priced by the sum to its end. A device's time
-//!    summed over more than one job's parts is an estimate, with [`ESTIMATE_BAND`].
+//!    followed. It counts every step told past the window, settled or not: a job placed beside
+//!    the others with 41 items left or fewer, its first step, its window and 32 past it, is
+//!    priced by the sum to its end. A device's time summed over more than one job's parts is an
+//!    estimate, with [`ESTIMATE_BAND`].
 //!    Where no candidate scores above leaving things as they are, the best that places a waiting
 //!    job beside a running one at a summed figure, and moves no running job, is made if it is
-//!    within that band of it: its score, each job rated at a summed figure taken at the top of
-//!    its band, above leaving things as they are. A job placed from waiting beside running jobs
-//!    at a summed figure is placed on trial: the trial waits for every job there to have its
-//!    window and [`SHARE_STEPS`] past it beside the others, on the device shared whose step the
-//!    sum predicts slowest, and at most [`TRIAL_DEADLINE`] times that. It is judged on what it has
-//!    then by the score, each job at its rate measured at the top of the band of its mean (its
-//!    steps' spread over the root of their count), the job placed at its priority as it was
-//!    placed, against every running job it was placed beside at their rates alone before it; the
-//!    job goes back to waiting where that is less or a need breaks ([`mag_by::Trial::slowed`]).
-//!    With a job there measured beside the others in fewer than two steps by its deadline, or a
-//!    job it slowed ended or moved meanwhile, it is not judged and the job stays. A share judged
-//!    is priced at what it measured, however few its steps, and is no trial again: placed again,
-//!    as only its aging can do after it went back, it is weighed at that figure. A job on a
-//!    share's trial may be stopped or squeezed as any running job, which ends the trial.
+//!    within that band of it: its score, each job rated at a summed figure on a device it would
+//!    try taken at the top of its band, above leaving things as they are. A job placed from
+//!    waiting beside running jobs where any is rated at a summed figure is placed on trial,
+//!    unless the candidate also moves a job beside it, whose rate alone is then not where it
+//!    runs. The trial waits for every job there to have its window and [`SHARE_STEPS`] past it
+//!    beside the others on every device shared, at the slowest the sum predicts of a step there
+//!    or of an item of a job there, and at most [`TRIAL_DEADLINE`] times that. It is judged on
+//!    what it has then by the score, each job at its rate measured at the top of the band of its
+//!    mean (its steps' spread over the root of their count), the job placed at its priority as it
+//!    was placed, against every running job it was placed beside at their rates alone before it;
+//!    the job goes back to waiting where that is less or a need breaks
+//!    ([`mag_by::Trial::slowed`]). With a job there measured beside the others in fewer than two
+//!    steps by its deadline, or a job it slowed ended or moved meanwhile, it is not judged and the
+//!    job stays. A share judged is priced at what it measured, however few its steps, and is no
+//!    trial again: placed again, as only its aging can do after it went back, it is weighed at
+//!    that figure. A job on a share's trial may be stopped or squeezed as any running job, which
+//!    ends the trial.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //! 5. **Fetch ahead** (D): where the candidate the run would commit with every fetch priced at no
@@ -951,8 +955,8 @@ struct OnTrial {
     /// The pool's time then.
     began: f64,
     /// The seconds it may take: [`TRIAL_SHARE`] of the job's remaining time at `rate_before`; for a
-    /// share's trial, its window and [`SHARE_STEPS`] past it on the device shared whose step the
-    /// sum predicts slowest.
+    /// share's trial, its window and [`SHARE_STEPS`] past it at the slowest the sum predicts of a
+    /// step on a device shared or of an item of a job there.
     seconds: f64,
     /// Where the job's parts were.
     back: Vec<Place>,
@@ -2785,10 +2789,18 @@ impl Pool {
                 } = to_try;
                 let job = &self.jobs[j];
                 let predicted = rates[&job.graph.job.name];
-                // Its settled window and a share's steps past it, on the device shared whose step,
-                // a step of each part there in turn, the sum predicts slowest.
+                // Its settled window and a share's steps past it, at the slowest the sum
+                // predicts of a device shared, a step of each part there in turn, and of an
+                // item of a job there: a job waits on its slowest part, wherever it is.
                 let slowest = (moved.iter())
                     .filter_map(|(_, d)| loads.get(d).map(|l| l.0))
+                    .chain(
+                        std::iter::once(job.graph.job.name.as_str())
+                            .chain(slowed.iter().map(|(name, ..)| name.as_str()))
+                            .filter_map(|name| rates.get(name))
+                            .filter(|r| r.0 > 0.0)
+                            .map(|r| 1.0 / r.0),
+                    )
                     .fold(0.0, f64::max);
                 let seconds = (TRIAL_STEPS + SHARE_STEPS + 1) as f64 * slowest;
                 let back = vec![Place::Waiting; job.arrangement.places.len()];
@@ -2844,11 +2856,12 @@ impl Pool {
         }
     }
 
-    /// The jobs `candidate` places from waiting, of `touched`, on a device that parts of running
-    /// jobs share at a figure summed, each with its priority aged by its wait, the devices so
-    /// shared, and every running job it is placed beside, on those devices or on others whose
-    /// figures are measured: each with its rate alone where it runs now, measured
-    /// ([`Pool::rate_before`]), and its places as the candidate leaves them.
+    /// The jobs `candidate` places from waiting, of `touched`, beside parts of running jobs where
+    /// any job on a device it shares is rated at a figure summed, each with its priority aged by
+    /// its wait, every device it shares with a running job, and every running job it is placed
+    /// beside: each with its rate alone where it runs, measured ([`Pool::rate_before`]), and its
+    /// places. A job placed beside one the candidate also moves is not: that job's rate alone is
+    /// not where it then runs, and the share is made at the sum.
     fn sharing_trials(&self, candidate: &Candidate, touched: &[usize]) -> Vec<ShareToTry> {
         let running = |name: &str| {
             self.jobs
@@ -2864,6 +2877,8 @@ impl Pool {
             }
             let mut slowed: Vec<SlowedBy> = Vec::new();
             let mut shared = Vec::new();
+            let mut summed = false;
+            let mut moves_one = false;
             for share in candidate.shares.iter().filter(|s| s.job == name) {
                 let there = (candidate.shares.iter()).filter(|o| o.device == share.device);
                 let beside: Vec<usize> = there
@@ -2874,27 +2889,26 @@ impl Pool {
                 if beside.is_empty() {
                     continue;
                 }
-                // Measured on trial where any job there, it or one beside it, is rated at the sum;
-                // the jobs beside it elsewhere are weighed at their figures measured.
-                if there.clone().any(|o| o.figure == Figure::Summed) {
-                    for (p, place) in places.iter().enumerate() {
-                        if devices_of(place).contains(&&share.device) {
-                            shared.push((p, share.device.clone()));
-                        }
+                // Tried where any job there, it or one beside it, is rated at the sum; measured on
+                // every device it shares, at a figure summed or measured.
+                summed |= there.clone().any(|o| o.figure == Figure::Summed);
+                for (p, place) in places.iter().enumerate() {
+                    if devices_of(place).contains(&&share.device) {
+                        shared.push((p, share.device.clone()));
                     }
                 }
                 for i in beside {
                     let other = &self.jobs[i];
                     let other_name = &other.graph.job.name;
+                    moves_one |= (candidate.arrangements.iter())
+                        .any(|a| &a.job == other_name && a.places != other.arrangement.places);
                     if !slowed.iter().any(|(s, ..)| s == other_name) {
-                        let places = (candidate.arrangements.iter())
-                            .find(|a| &a.job == other_name)
-                            .map_or_else(|| other.arrangement.places.clone(), |a| a.places.clone());
+                        let places = other.arrangement.places.clone();
                         slowed.push((other_name.clone(), self.rate_before(i), places));
                     }
                 }
             }
-            if !shared.is_empty() && !slowed.is_empty() {
+            if summed && !moves_one && !slowed.is_empty() {
                 trials.push(ShareToTry {
                     job: j,
                     priority: self.priority(&self.jobs[j]),
@@ -2909,8 +2923,9 @@ impl Pool {
     /// Where no candidate scores above leaving things as they are, the one to try instead: the
     /// best of those that place a waiting job beside a running one at a figure summed
     /// ([`Figure::Summed`]), and move no running job, whose score at the top of its band is above
-    /// leaving things as they are: each job rated at a figure summed there at its rate times 1 +
-    /// [`ESTIMATE_BAND`], every other at its rate. A summed figure is not what a shared device
+    /// leaving things as they are: each job rated at a figure summed on a device the share would
+    /// try ([`Pool::sharing_trials`]) at its rate times 1 + [`ESTIMATE_BAND`], every other at its
+    /// rate. A summed figure is not what a shared device
     /// does (two jobs on one CUDA card each ran at 0.7 of their rate alone where the sum gave
     /// 0.5), so such a candidate is an estimate, measured on trial rather than trusted either
     /// way; what else it scores is not, and is not widened.
@@ -2928,8 +2943,12 @@ impl Pool {
             if !candidate.moved.is_empty() || best.is_some_and(|(_, top)| s <= top) {
                 continue;
             }
+            let trials = self.sharing_trials(candidate, touched);
+            let tried: BTreeSet<&DeviceId> = (trials.iter())
+                .flat_map(|t| t.shared.iter().map(|(_, d)| d))
+                .collect();
             let summed: BTreeSet<&str> = (candidate.shares.iter())
-                .filter(|share| share.figure == Figure::Summed)
+                .filter(|share| share.figure == Figure::Summed && tried.contains(&share.device))
                 .map(|share| share.job.as_str())
                 .collect();
             let mut jobs = self.jobs.clone();
@@ -2944,7 +2963,7 @@ impl Pool {
                     self.priority(j) * rate / j.best_alone * ESTIMATE_BAND
                 })
                 .sum();
-            if s + widened > current && !self.sharing_trials(candidate, touched).is_empty() {
+            if s + widened > current && !trials.is_empty() {
                 best = Some((c, s));
             }
         }

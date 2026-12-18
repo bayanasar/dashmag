@@ -1106,12 +1106,24 @@ fn a_share_s_trial_lasts_for_its_steps_on_each_device_however_many_copies_its_jo
     assert!(count >= SHARE_STEPS, "{count} {t:?}");
 }
 
-#[test]
-fn a_share_s_trial_weighs_the_jobs_beside_it_where_their_figures_are_measured_too() {
-    // `j` has `p` on `a/0` and `q` on `b/0`. Placed beside `two` on `b/0` at the sum, it was
-    // measured there, losing, and went back; `one` then took `a/0`. Aged, `j` is placed again:
-    // `p` beside `one` at the sum, `q` beside `two` at what was measured. The trial is on `a/0`,
-    // and weighs `two`, slowed on `b/0`, as well as `one`.
+/// `job`'s part `part` ran item `item` on `on/0`, settled, in `seconds`: the trials it ended.
+fn step_on(run: &mut Run, job: &str, part: &str, item: u64, on: &str, seconds: f64) -> Vec<Trial> {
+    run.apply(Change::Step {
+        job: job.into(),
+        part: part.into(),
+        item,
+        device: device(on, 0),
+        arrangement: 0,
+        seconds,
+        settled: true,
+    })
+    .trials
+}
+
+/// `j` has `p` on `a/0` and `q` on `b/0`. Placed beside `two` on `b/0` at the sum, it was
+/// measured there, losing, and went back; `one` then took `a/0`. Aged, `j` is placed again:
+/// `p` beside `one` at the sum, `q` beside `two` at what was measured: on trial.
+fn measured_beside_and_placed_again() -> Run {
     let mut run = Run {
         pool: Pool::new(
             vec![member("a", Owner), member("b", Owner)],
@@ -1122,22 +1134,10 @@ fn a_share_s_trial_weighs_the_jobs_beside_it_where_their_figures_are_measured_to
         ),
         t: 0.0,
     };
-    let step = |run: &mut Run, job: &str, part: &str, item: u64, on: &str, seconds: f64| {
-        run.apply(Change::Step {
-            job: job.into(),
-            part: part.into(),
-            item,
-            device: device(on, 0),
-            arrangement: 0,
-            seconds,
-            settled: true,
-        })
-        .trials
-    };
     run.apply(on_member("two", 1, None, "b"));
     for item in 0..TRIAL_STEPS + 4 {
         run.t += 0.01;
-        step(&mut run, "two", "f", item, "b", 0.01);
+        step_on(&mut run, "two", "f", item, "b", 0.01);
     }
     let j = job(
         "j",
@@ -1161,9 +1161,9 @@ fn a_share_s_trial_weighs_the_jobs_beside_it_where_their_figures_are_measured_to
     let mut ended = Vec::new();
     for k in 0..4 * SHARE_STEPS {
         run.t += 0.03;
-        ended.extend(step(&mut run, "j", "p", k, "a", 0.01));
-        ended.extend(step(&mut run, "j", "q", k, "b", 0.03));
-        ended.extend(step(&mut run, "two", "f", 100 + k, "b", 0.03));
+        ended.extend(step_on(&mut run, "j", "p", k, "a", 0.01));
+        ended.extend(step_on(&mut run, "j", "q", k, "b", 0.03));
+        ended.extend(step_on(&mut run, "two", "f", 100 + k, "b", 0.03));
         if !ended.is_empty() {
             break;
         }
@@ -1173,19 +1173,26 @@ fn a_share_s_trial_weighs_the_jobs_beside_it_where_their_figures_are_measured_to
     assert!(placed(&run, "one") && !placed(&run, "j"));
     for item in 0..TRIAL_STEPS + 4 {
         run.t += 0.01;
-        step(&mut run, "one", "f", item, "a", 0.01);
+        step_on(&mut run, "one", "f", item, "a", 0.01);
     }
     // Aged by a minute, `j` is placed again, on trial.
     run.t += AGING_SECONDS;
     let r = run.apply(Change::Tick);
     assert!(placed(&run, "j"), "{r:?}");
+    run
+}
+
+#[test]
+fn a_share_s_trial_weighs_the_jobs_beside_it_where_their_figures_are_measured_too() {
+    // The trial weighs `two`, slowed on `b/0`, as well as `one`.
+    let mut run = measured_beside_and_placed_again();
     let mut ended = Vec::new();
     for k in 0..4 * SHARE_STEPS {
         run.t += 0.03;
-        ended.extend(step(&mut run, "j", "p", 1000 + k, "a", 0.02));
-        ended.extend(step(&mut run, "one", "f", 1000 + k, "a", 0.02));
-        ended.extend(step(&mut run, "j", "q", 1000 + k, "b", 0.03));
-        ended.extend(step(&mut run, "two", "f", 1000 + k, "b", 0.03));
+        ended.extend(step_on(&mut run, "j", "p", 1000 + k, "a", 0.02));
+        ended.extend(step_on(&mut run, "one", "f", 1000 + k, "a", 0.02));
+        ended.extend(step_on(&mut run, "j", "q", 1000 + k, "b", 0.03));
+        ended.extend(step_on(&mut run, "two", "f", 1000 + k, "b", 0.03));
         if !ended.is_empty() {
             break;
         }
@@ -1231,4 +1238,210 @@ fn a_job_on_a_share_s_trial_may_be_stopped_and_its_trial_ends_with_it() {
     let r = run.apply(Change::Tick);
     let ended: Vec<&str> = r.trials.iter().map(|t| t.job.as_str()).collect();
     assert_eq!(ended, ["big"], "{r:?}");
+}
+
+#[test]
+fn a_share_is_tried_by_the_band_of_the_terms_on_its_own_devices_not_of_others_summed() {
+    // As above, but on `b/0` `r1` and `r2`, priority 10 each, share at the sum, `r2` on trial:
+    // 5 each. Beside `high`, `slow`'s terms, 1.09, widened by the band are 2.18: 12.18 in all,
+    // under the 20 the pool scores as it is. Widening `r1` and `r2` too, 22.18, would try it.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner), member("b", Owner)],
+            vec![
+                offer(
+                    device("a", 0),
+                    Backend::Cuda,
+                    16,
+                    &[("u", 0.001), ("v", 0.099)],
+                ),
+                offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.001)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    run.apply(on_member("r1", 10, None, "b"));
+    run.apply(on_member("r2", 10, None, "b"));
+    assert!(placed(&run, "r2"));
+    run.apply(on_member("high", 10, None, "a"));
+    let mut slow = on_member("slow", 1, None, "a");
+    if let Change::Submit { graph, .. } = &mut slow {
+        graph.parts[0].unit = unit("v");
+    }
+    let r = run.apply(slow);
+    let shares = |c: usize| -> Vec<(&str, Figure)> {
+        (r.candidates[c].shares.iter())
+            .map(|s| (s.job.as_str(), s.figure))
+            .collect()
+    };
+    assert!(
+        (0..r.candidates.len()).any(|c| shares(c).contains(&("r1", Figure::Summed))),
+        "{r:#?}"
+    );
+    assert!(!placed(&run, "slow"), "{r:#?}");
+}
+
+#[test]
+fn a_share_s_trial_weighs_the_spread_of_every_device_it_shares_measured_or_summed() {
+    // As in the test above, `j` is placed again beside `one` on `a/0` at the sum and beside `two`
+    // on `b/0` at what was measured. On `b/0` both step at 10 ms and 50 ms in turn; on `a/0`
+    // `j` and `one` take 30.5 ms each. The spread on `b/0` is weighed as well as on `a/0`: at the
+    // top of their bands the share holds, where on `a/0` alone it would lose.
+    let mut run = measured_beside_and_placed_again();
+    let mut ended = Vec::new();
+    for k in 0..4 * SHARE_STEPS {
+        run.t += 0.05;
+        let on_b = if k % 2 == 0 { 0.01 } else { 0.05 };
+        ended.extend(step_on(&mut run, "j", "p", 1000 + k, "a", 0.0305));
+        ended.extend(step_on(&mut run, "one", "f", 1000 + k, "a", 0.0305));
+        ended.extend(step_on(&mut run, "j", "q", 1000 + k, "b", on_b));
+        ended.extend(step_on(&mut run, "two", "f", 1000 + k, "b", on_b));
+        if !ended.is_empty() {
+            break;
+        }
+    }
+    let [t] = &ended[..] else { panic!("{ended:?}") };
+    assert!(!t.went_back, "{t:?}");
+    assert!(t.slowed.iter().all(|s| s.rate_shared.is_some()), "{t:?}");
+}
+
+#[test]
+fn a_share_s_trial_lasts_as_long_as_the_slowest_part_of_a_job_there_takes() {
+    // `two` is a chain: `q`, of a unit of 1 s on `b/0`, then `p` on `a/0` beside `one`, at 10 ms.
+    // Its window and the share's steps past it take 41 of its items, 41 s: the trial does not
+    // end 5 s on, as it would at `a/0`'s step of 20 ms.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner), member("b", Owner)],
+            vec![
+                offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+                offer(device("b", 0), Backend::Cuda, 16, &[("v", 1.0)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    run.apply(on_member("one", 2, None, "a"));
+    for item in 0..TRIAL_STEPS + 4 {
+        run.step("one", "f", item, 0.01);
+    }
+    let two = job(
+        "two",
+        2,
+        vec![input("x", Owner)],
+        vec![
+            pinned(
+                part("q", "v", Mark::Atomic, 1),
+                mag_by::Pin::Member("b".into()),
+            ),
+            pinned(
+                part("p", "u", Mark::Atomic, 1),
+                mag_by::Pin::Member("a".into()),
+            ),
+        ],
+        vec![edge("x", Some("q")), edge("q", Some("p")), edge("p", None)],
+    );
+    run.apply(submit_items(two, 1000));
+    assert!(placed(&run, "two"));
+    run.t += 5.0;
+    let r = run.apply(Change::Tick);
+    assert!(r.trials.is_empty(), "{r:#?}");
+    run.t += 1000.0;
+    let r = run.apply(Change::Tick);
+    assert_eq!(r.trials.len(), 1, "{r:#?}");
+}
+
+#[test]
+fn a_share_not_judged_leaves_its_jobs_priced_at_the_sum_together() {
+    // As in `pair`, with a second card: `two` beside `one` on `a/0` steps once past its window
+    // and is not judged at its deadline. Its one step is no figure: a job planned for `b/0` lists
+    // the two on `a/0` at the sum.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner), member("b", Owner)],
+            vec![
+                offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+                offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    run.apply(on_member("one", 1, None, "a"));
+    for item in 0..TRIAL_STEPS + 4 {
+        run.step("one", "f", item, 0.010);
+    }
+    run.apply(on_member("two", 2, None, "a"));
+    for k in 0..TRIAL_STEPS {
+        run.together(k, 0.02, 0.02);
+    }
+    run.together(TRIAL_STEPS, 0.05, 0.05);
+    run.t += 10.0;
+    let r = run.apply(Change::Tick);
+    assert_eq!(r.trials.len(), 1, "{r:#?}");
+    assert_eq!(r.trials[0].slowed[0].rate_shared, None);
+    let Change::Submit { graph, stamp, .. } = on_member("far", 1, None, "b") else {
+        unreachable!()
+    };
+    let plan = run.pool.plan(&graph, &stamp, run.t).unwrap();
+    let on_a: Vec<(&str, Figure)> = (plan.candidates.iter())
+        .flat_map(|c| &c.shares)
+        .filter(|s| s.device == device("a", 0))
+        .map(|s| (s.job.as_str(), s.figure))
+        .collect();
+    assert!(!on_a.is_empty(), "{plan:#?}");
+    assert!(on_a.iter().all(|(_, f)| *f == Figure::Summed), "{on_a:?}");
+}
+
+#[test]
+fn a_share_s_trial_rates_a_job_it_slowed_by_its_runners_trace_where_it_runs_alone() {
+    // `one` is a chain: `p` on `a/0`, then `q` on `b/0`, whose unit `b/0` states no cost for, so
+    // it is estimated, and is traced at 10 ms. `two` is placed beside `p` on `a/0`, and both step
+    // at 14 ms. At the trial's end `one` is rated by its trace on `b/0`, as its rate alone was:
+    // 1 / 14 ms, not the estimate's.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner), member("b", Owner)],
+            vec![
+                offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+                offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    let one = job(
+        "one",
+        1,
+        vec![input("x", Owner)],
+        vec![
+            pinned(
+                part("p", "u", Mark::Atomic, 1),
+                mag_by::Pin::Member("a".into()),
+            ),
+            pinned(
+                part("q", "w", Mark::Atomic, 1),
+                mag_by::Pin::Member("b".into()),
+            ),
+        ],
+        vec![edge("x", Some("p")), edge("p", Some("q")), edge("q", None)],
+    );
+    run.apply(submit_items(one, 1000));
+    for item in 0..TRIAL_STEPS + 4 {
+        run.t += 0.01;
+        step_on(&mut run, "one", "p", item, "a", 0.01);
+        step_on(&mut run, "one", "q", item, "b", 0.01);
+    }
+    run.apply(on_member("two", 2, None, "a"));
+    assert!(placed(&run, "two"));
+    let mut ended = Vec::new();
+    for k in 0..4 * SHARE_STEPS {
+        run.t += 0.014;
+        ended.extend(step_on(&mut run, "one", "p", 100 + k, "a", 0.014));
+        ended.extend(step_on(&mut run, "two", "f", k, "a", 0.014));
+        ended.extend(step_on(&mut run, "one", "q", 100 + k, "b", 0.01));
+        if !ended.is_empty() {
+            break;
+        }
+    }
+    let [t] = &ended[..] else { panic!("{ended:?}") };
+    let rate = t.slowed[0].rate_shared.expect("judged");
+    assert!(close(rate, 1.0 / 0.014), "{t:?}");
 }

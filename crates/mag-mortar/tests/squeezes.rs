@@ -1522,3 +1522,29 @@ fn a_squeeze_that_scores_under_leaving_things_as_they_are_is_not_tried_as_a_shar
         copies(&[("m1", 0), ("m2", 0)])
     );
 }
+
+#[test]
+fn a_job_placed_beside_one_its_candidate_squeezes_is_placed_at_the_sum_untried() {
+    // As above, `w` squeezes `h` off `m1` and is placed beside it on `m2`, at the sum. `h`'s rate
+    // alone was measured where it ran before the squeeze, not where it runs now: the share is
+    // not tried against it, and no trial of it ends, at its deadline or ever.
+    let mut pool = copies_on_every_card(2);
+    let w = job(
+        "w",
+        4,
+        vec![input("items", Owner)],
+        vec![
+            pinned(part("p", "u", Mark::Atomic, 16), Pin::Member("m1".into())),
+            pinned(part("q", "u", Mark::Atomic, 8), Pin::Member("m2".into())),
+        ],
+        vec![
+            edge("items", Some("p")),
+            edge("p", Some("q")),
+            edge("q", None),
+        ],
+    );
+    pool.apply(submit_items(w, 1000), 1.0).unwrap();
+    assert_eq!(pool.arrangement("h").unwrap().places, copies(&[("m2", 0)]));
+    let r = pool.apply(Change::Tick, 10_000.0).unwrap().clone();
+    assert!(r.trials.is_empty(), "{r:#?}");
+}
