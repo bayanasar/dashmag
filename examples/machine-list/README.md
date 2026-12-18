@@ -824,7 +824,12 @@ call, and of its output back (`dash-mlx/src/conv2d.rs`). In the last two blocks,
 dominate, the peak is the prediction and about one copy of the weights; in the earlier blocks and
 the stem, whose weights are small, the activations' copies make the rest, with the convolution's
 own work space, not broken down here. On CUDA the floor passes the prediction in the last four
-blocks by 18% to 32%, the cause not established. The parts' `memory_bytes` are the prediction as
-above, which the runs on this page were divided by; a prediction that counts the weights' copy,
-at the cost of more than the floor on CUDA, would make the chain's sum about 111 MiB instead of
-66.7.
+blocks by 18% to 32%, and the weights alone do so as soon as they are loaded, before any step
+(layer4.1's file 18.9 MB, held 25.2 MB): CubeCL holds a tensor's last dimension padded, rows of
+3, 7 and 9 `f32` (12, 28 and 36 bytes) in 16, 32 and 64 bytes, while a flat tensor of the same
+bytes is held exactly, as are rows of 1 or of 4608 (each read alone, 2026-12-18). So a 3 x 3
+convolution's weight `[O, I, 3, 3]` takes 4/3 of its bytes on CUDA, the stem's 7 x 7 8/7, and a
+1 x 1 one its bytes; the blocks' excess is a third of their 3 x 3 weights. The parts' `memory_bytes`
+are the prediction as above, which the runs on this page were divided by; a prediction that counts
+the weights' copy, at the cost of more than the floor on CUDA, would make the chain's sum about 111
+MiB instead of 66.7.
