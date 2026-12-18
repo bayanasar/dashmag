@@ -269,10 +269,11 @@ fn read_copies_memory(args: &[String]) -> Result<(), String> {
         dash_mag::describe(),
         mib(before.active)
     );
-    // Each copy's thread holds its model until told to end, as a runner holds its unit.
+    // Each copy's thread holds its model until told to end, as a runner holds its unit; told, and
+    // waited for, whether every copy was read or one failed.
     let mut ends = Vec::new();
     let mut threads = Vec::new();
-    for copy in 1..=k {
+    let read = (1..=k).try_for_each(|copy| -> Result<(), String> {
         let (made, told) = mpsc::channel::<Result<(), String>>();
         let (end, ended) = mpsc::channel::<()>();
         let weight = weight.clone();
@@ -303,12 +304,13 @@ fn read_copies_memory(args: &[String]) -> Result<(), String> {
                 mib(p.saturating_sub(before.active))
             ))
         );
-    }
+        Ok(())
+    });
     drop(ends);
     for t in threads {
         let _ = t.join();
     }
-    Ok(())
+    read
 }
 
 /// An item's `[N, H, W]`, each a count above 0.

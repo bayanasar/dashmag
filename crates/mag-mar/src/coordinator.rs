@@ -3350,17 +3350,24 @@ impl Keeper {
     }
 
     /// Answers the fetches ahead asked of its own devices, done since it holds every job's data,
-    /// and then reads the jobs' runs from the pool ([`Keeper::refresh`]): what the members are
-    /// told after is read from the pool as those answers left it. Gives the count of entries
-    /// the ledger then has, which what is told waits to be synced.
+    /// one word a device, and then reads the jobs' runs from the pool ([`Keeper::refresh`]):
+    /// what the members are told after is read from the pool as those answers left it. Gives
+    /// the count of entries the ledger then has, which what is told waits to be synced.
     fn answer_own_and_refresh(&mut self) -> Result<usize, MemberError> {
         let name = self.name.clone();
-        let own: Vec<FetchAhead> = (self.pool.fetching_ahead())
+        // One word a device, of every blob asked of it: the moves onto it weighed together.
+        let mut own: BTreeMap<DeviceId, BTreeSet<String>> = BTreeMap::new();
+        for f in self
+            .pool
+            .fetching_ahead()
             .filter(|f| f.device.member == name)
-            .cloned()
-            .collect();
-        for f in own {
-            self.fetched(&name, f.device, f.blobs)?;
+        {
+            own.entry(f.device.clone())
+                .or_default()
+                .extend(f.blobs.iter().cloned());
+        }
+        for (device, blobs) in own {
+            self.fetched(&name, device, blobs.into_iter().collect())?;
         }
         self.refresh();
         Ok(self.len())
@@ -7344,10 +7351,34 @@ mod tests {
     fn a_fetch_ahead_of_its_own_device_is_answered_and_written_before_what_is_told_is_read() {
         let temp = Temp::new("own-ahead");
         let mut keeper = tally_asked_ahead_of(&temp, "workstation");
+        let graph = keeper
+            .pool
+            .ledger()
+            .entries
+            .iter()
+            .find_map(|e| match &e.change {
+                Change::Submit { graph, .. } => Some(graph.clone()),
+                _ => None,
+            });
+        keeper.data.insert(
+            "tally".into(),
+            Data {
+                inputs: vec![],
+                weights: vec![],
+                reads: vec![],
+                graph,
+                asks: vec![],
+            },
+        );
+        keeper.refresh();
+        let was = keeper.pool.arranged("tally");
+        assert_eq!(keeper.runs["tally"].arranged, was);
         let before = keeper.len();
         let need = keeper.answer_own_and_refresh().unwrap();
         // The answer is written, and the loop run on it moved `split` onto its device: what is
-        // told waits for that entry.
+        // told waits for that entry, and the runs are read at the arrangement it made.
+        assert_ne!(keeper.pool.arranged("tally"), was);
+        assert_eq!(keeper.runs["tally"].arranged, keeper.pool.arranged("tally"));
         assert_eq!(keeper.pool.fetching_ahead().count(), 0);
         assert_eq!(need, keeper.len());
         assert!(need > before);
