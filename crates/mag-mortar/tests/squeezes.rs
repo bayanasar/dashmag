@@ -1493,3 +1493,32 @@ fn a_part_in_copies_a_candidate_put_on_free_memory_may_go_elsewhere_for_a_squeez
         "{placed:?}"
     );
 }
+
+#[test]
+fn a_squeeze_that_scores_under_leaving_things_as_they_are_is_not_tried_as_a_share() {
+    // As above, `w` at `h`'s priority, 1: taking `h` off `m1` and placing `q` beside it on `m2`
+    // scores 0.75 against `h`'s 1 in copies, at the sum. Widened by the estimate's band, the
+    // terms there make 1.5: a share within its band, but one that moves a running job, which no
+    // trial undoes, and it is not tried.
+    let mut pool = copies_on_every_card(2);
+    let w = job(
+        "w",
+        1,
+        vec![input("items", Owner)],
+        vec![
+            pinned(part("p", "u", Mark::Atomic, 16), Pin::Member("m1".into())),
+            pinned(part("q", "u", Mark::Atomic, 8), Pin::Member("m2".into())),
+        ],
+        vec![
+            edge("items", Some("p")),
+            edge("p", Some("q")),
+            edge("q", None),
+        ],
+    );
+    let r = pool.apply(submit_items(w, 1000), 1.0).unwrap().clone();
+    assert_eq!(r.chosen, None, "{r:#?}");
+    assert_eq!(
+        pool.arrangement("h").unwrap().places,
+        copies(&[("m1", 0), ("m2", 0)])
+    );
+}
