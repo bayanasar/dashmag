@@ -868,6 +868,7 @@ fn a_step_not_settled_is_written_so_and_is_version_4s() {
             arrangement: 0,
             seconds: 0.25,
             settled,
+            copy: 0,
         },
         record: record(
             Event::Step {
@@ -1042,6 +1043,67 @@ fn a_fetch_ahead_and_its_end_are_written_and_read_back_and_are_version_4s() {
             matches!(err, LedgerError::Later { line: l, what: w, version: 4 } if l == line && w == what),
             "{err:?}"
         );
+    }
+}
+
+/// A step of a copy after the first on its device names its copy, and is version 4's; the first
+/// copy's says nothing, as every step before version 4, and reads back as the first under any
+/// header.
+#[test]
+fn a_step_of_a_copy_after_the_first_names_it_and_is_version_4s() {
+    let step = |copy: u32| Entry {
+        at: 13.0,
+        change: Change::Step {
+            job: "label".into(),
+            part: "b0".into(),
+            item: 2,
+            device: device("b", 0),
+            arrangement: 0,
+            seconds: 0.25,
+            settled: true,
+            copy,
+        },
+        record: record(
+            Event::Step {
+                job: "label".into(),
+                part: "b0".into(),
+                item: 2,
+            },
+            vec![],
+            None,
+        ),
+    };
+    for copy in [0, 1, 3] {
+        let mut ledger = sample();
+        ledger.entries.push(step(copy));
+        let text = ledger.to_lines();
+        let last = text.lines().last().unwrap();
+        assert_eq!(
+            last.contains(&format!(r#""copy":{copy}"#)),
+            copy > 0,
+            "{last}"
+        );
+        assert!(!last.contains(r#""copy":0"#), "{last}");
+        assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+        let line: Value = serde_json::from_str(last).unwrap();
+        assert!(validator().is_valid(&line), "{last}");
+        let three = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+        let read = Ledger::from_lines(&three);
+        if copy == 0 {
+            assert_eq!(read.unwrap().ledger, ledger);
+        } else {
+            let err = read.unwrap_err();
+            let line = 1 + ledger.entries.len();
+            let what = "a step of a copy after the first on its device (`copy`)";
+            match err {
+                LedgerError::Later {
+                    line: l,
+                    what: w,
+                    version: 4,
+                } => assert!(l == line && w == what, "{l} {w}"),
+                e => panic!("{e:?}"),
+            }
+        }
     }
 }
 
@@ -1293,6 +1355,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
                 arrangement: 0,
                 seconds: 0.25,
                 settled: true,
+                copy: 0,
             },
             quiet(Event::Step {
                 job: "label".into(),

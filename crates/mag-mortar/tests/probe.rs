@@ -81,6 +81,7 @@ impl Run {
                     arrangement: 0,
                     seconds,
                     settled,
+                    copy: 0,
                 })
             })
             .collect()
@@ -615,6 +616,7 @@ fn pair_step_on(
         arrangement: 0,
         seconds,
         settled,
+        copy: 0,
     });
 }
 
@@ -752,6 +754,7 @@ fn pair_runs(
                 arrangement: 0,
                 seconds,
                 settled: s,
+                copy: 0,
             }));
         }
     }

@@ -394,6 +394,9 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     {
         return Some("more than one copy of a part on a device (`counts`)");
     }
+    if matches!(entry.change, crate::Change::Step { copy: 1.., .. }) {
+        return Some("a step of a copy after the first on its device (`copy`)");
+    }
     None
 }
 

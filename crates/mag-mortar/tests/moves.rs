@@ -70,6 +70,7 @@ impl Run {
                 arrangement: 0,
                 seconds: s,
                 settled: true,
+                copy: 0,
             });
         }
     }

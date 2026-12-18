@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use mag_by::{Backend, Change, CopyCount, DeviceId, Dtype, Ledger, Mark, Move, Pin, Place, Record};
-use mag_mortar::{ESTIMATE_BAND, Pool, SHARE_STEPS, TRIAL_STEPS};
+use mag_mortar::{ESTIMATE_BAND, Pool, SHARE_STEPS, Sharing, TRIAL_STEPS};
 
 /// A pool told its changes a millisecond apart.
 struct Run {
@@ -56,10 +56,16 @@ impl Run {
     }
 
     /// The same, on `device`, and its result counted: the step's record, with any trial the
-    /// result ended.
+    /// result ended. Told by the copy there that `item` falls to, its copies taking the items in
+    /// turn.
     fn step_on(&mut self, job: &str, device: DeviceId, item: u64, seconds: f64) -> Record {
         self.t += seconds;
         let member = device.member.clone();
+        let copies = self
+            .pool
+            .arrangement(job)
+            .map_or(1, |a| a.copies(0, &device));
+        let copy = (item % u64::from(copies.max(1))) as u32;
         let mut r = self.apply(Change::Step {
             job: job.into(),
             part: "f".into(),
@@ -68,6 +74,7 @@ impl Run {
             arrangement: 0,
             seconds,
             settled: true,
+            copy,
         });
         let result = self.apply(Change::Result {
             job: job.into(),
@@ -220,8 +227,8 @@ fn a_raise_whose_copies_run_more_items_a_second_stays_and_the_next_count_is_weig
     run.tick();
     assert_eq!(run.counts("one"), count(2));
     // Each copy runs an item in 0.012 s beside the other: 2 / 0.012 items a second, against 100
-    // before. Judged once SHARE_STEPS are told past the window.
-    let records = run.steps("one", 100, TRIAL_STEPS + SHARE_STEPS, 0.012);
+    // before. Judged once SHARE_STEPS are told past the windows, each copy its own.
+    let records = run.steps("one", 100, 2 * TRIAL_STEPS + SHARE_STEPS, 0.012);
     // Not before: its last step is the one that ends it.
     assert!(
         records[..records.len() - 1]
@@ -254,7 +261,7 @@ fn a_raise_whose_copies_run_fewer_items_a_second_goes_back_and_is_not_tried_agai
     let mut run = measured_alone();
     run.tick();
     // Each copy runs an item in 0.025 s beside the other: 80 items a second, against 100.
-    let records = run.steps("one", 100, TRIAL_STEPS + SHARE_STEPS, 0.025);
+    let records = run.steps("one", 100, 2 * TRIAL_STEPS + SHARE_STEPS, 0.025);
     let ended: Vec<_> = records.iter().flat_map(|r| &r.trials).collect();
     assert_eq!(ended.len(), 1);
     assert!(ended[0].went_back);
@@ -308,7 +315,7 @@ fn a_raise_not_measured_by_its_deadline_is_not_judged_keeps_its_count_and_is_not
     assert_eq!(run.counts("one"), count(2));
     // At two copies, unmeasured, a tick weighs no raise to four; measured, it does.
     assert!(no_raise(&r));
-    run.steps("one", 200, TRIAL_STEPS + SHARE_STEPS, 0.012);
+    run.steps("one", 200, 2 * TRIAL_STEPS + SHARE_STEPS, 0.012);
     let r = run.tick();
     assert_eq!(r.candidates[1].arrangements[0].counts, count(4));
 }
@@ -331,7 +338,7 @@ fn a_raise_measured_less_within_the_band_of_its_mean_stays() {
     run.tick();
     // Each copy's item in 0.018 s and 0.0224 s by turns: a mean of 0.0202 s, 99.0 items a
     // second against 100, its spread over the root of its 32 steps above that 1 %.
-    let records: Vec<Record> = (0..TRIAL_STEPS + SHARE_STEPS)
+    let records: Vec<Record> = (0..2 * TRIAL_STEPS + SHARE_STEPS)
         .map(|k| run.step("one", 100 + k, if k % 2 == 0 { 0.018 } else { 0.0224 }))
         .collect();
     let ended: Vec<_> = records.iter().flat_map(|r| &r.trials).collect();
@@ -353,12 +360,36 @@ fn a_raise_is_weighed_on_a_tick_only() {
     assert_eq!(run.counts("one"), count(2));
 }
 
+/// A raise is due, so that a coordinator's timer ticks with no job waiting, while one may be
+/// weighed: not before the figure is measured, nor on trial, nor once every count is tried.
+#[test]
+fn a_raise_is_due_while_one_may_be_weighed() {
+    let mut run = Run::new();
+    run.apply(single("one", 1, 1));
+    assert!(!run.pool.raise_due());
+    run.steps("one", 0, TRIAL_STEPS + SHARE_STEPS - 1, 0.010);
+    assert!(!run.pool.raise_due());
+    run.step("one", TRIAL_STEPS + SHARE_STEPS - 1, 0.010);
+    assert!(run.pool.raise_due() && !run.pool.waits_with_members());
+    run.tick();
+    assert_eq!(run.counts("one"), count(2));
+    assert!(!run.pool.raise_due());
+    // Two copies that take twice as long each go back: then nothing is due, 2 tried.
+    run.steps("one", 100, 2 * TRIAL_STEPS + SHARE_STEPS, 0.025);
+    assert!(run.counts("one").is_empty());
+    assert!(!run.pool.raise_due());
+    // Nor beside another job on the device.
+    let mut run = measured_alone();
+    run.apply(single("two", 1, 1));
+    assert!(!run.pool.raise_due());
+}
+
 #[test]
 fn two_copies_that_run_twice_the_items_are_raised_to_four_at_what_they_measured() {
     let mut run = measured_alone();
     run.tick();
     // Each copy's item in 0.009 s: above twice its rate alone, and above its stated cost.
-    run.steps("one", 100, TRIAL_STEPS + SHARE_STEPS, 0.009);
+    run.steps("one", 100, 2 * TRIAL_STEPS + SHARE_STEPS, 0.009);
     assert_eq!(run.counts("one"), count(2));
     let r = run.tick();
     assert_eq!(r.chosen, Some(1));
@@ -396,8 +427,8 @@ fn a_device_that_leaves_takes_its_counts_and_a_job_placed_again_holds_one_copy()
 fn a_raise_another_job_is_placed_beside_is_not_judged_and_keeps_its_count() {
     let mut run = measured_alone();
     run.tick();
-    // Its copies' window and four steps past it alone, at 80 items a second: then `two` comes.
-    run.steps("one", 100, TRIAL_STEPS + 4, 0.025);
+    // Its copies' windows and four steps past them alone, at 80 items a second: then `two` comes.
+    run.steps("one", 100, 2 * TRIAL_STEPS + 4, 0.025);
     run.apply(single("two", 1, 1));
     assert_eq!(
         run.pool.arrangement("two").unwrap().places,
@@ -426,8 +457,9 @@ fn a_raise_left_unjudged_at_its_deadline_is_not_priced_by_its_few_steps() {
     run.steps("one", 0, TRIAL_STEPS + SHARE_STEPS, 0.010);
     let r = run.tick();
     assert_eq!(run.counts("one"), count(2), "{r:#?}");
-    // Its window, then one step past it at 80 items a second, below its need; then its deadline.
-    run.steps("one", 100, TRIAL_STEPS, 0.010);
+    // Its copies' windows, then one step past them at 80 items a second, below its need; then
+    // its deadline.
+    run.steps("one", 100, 2 * TRIAL_STEPS, 0.010);
     run.step("one", 200, 0.025);
     run.t += 10.0;
     let r = run.tick();
@@ -445,8 +477,9 @@ fn a_raise_left_unjudged_at_its_deadline_is_not_priced_by_its_few_steps() {
 fn a_raise_that_goes_back_leaves_no_steps_of_its_copies_to_price_the_count_before() {
     let mut run = measured_alone();
     run.tick();
-    // Its window and five steps past it at 80 items a second: then nothing until its deadline.
-    run.steps("one", 100, TRIAL_STEPS + 5, 0.025);
+    // Its copies' windows and five steps past them at 80 items a second: then nothing until its
+    // deadline.
+    run.steps("one", 100, 2 * TRIAL_STEPS + 5, 0.025);
     run.t += 10.0;
     // `two` arrives past the deadline: the raise goes back first, then `two` is placed beside.
     let r = run.apply(single("two", 1, 1));
@@ -484,7 +517,7 @@ fn a_raise_on_one_device_is_judged_by_what_its_copies_run_there() {
     // Its two copies on `a/0` run 2 / 0.012 items a second against 100; `b/0`, its trace begun
     // again, tells too few steps to be measured, and is priced at its stated cost meanwhile.
     let mut ended = Vec::new();
-    for k in 0..TRIAL_STEPS + SHARE_STEPS {
+    for k in 0..2 * TRIAL_STEPS + SHARE_STEPS {
         ended.extend(run.step_on("one", device("a", 0), 100 + k, 0.012).trials);
         if k < TRIAL_STEPS {
             ended.extend(run.step_on("one", device("b", 0), 200 + k, 0.010).trials);
@@ -527,4 +560,41 @@ fn a_share_s_trial_beside_a_job_whose_count_was_raised_elsewhere_is_not_judged()
         .expect("its share's trial ended");
     // `one` is not as it was when `two` was placed: the share is not judged.
     assert_eq!(share.slowed[0].rate_shared, None, "{share:#?}");
+}
+
+#[test]
+fn a_copy_s_steps_are_kept_beside_the_other_copies_that_stepped_each_past_its_own_window() {
+    let mut run = measured_alone();
+    run.tick();
+    assert_eq!(run.counts("one"), count(2));
+    let step = |run: &mut Run, item: u64, copy: u32| {
+        run.t += 0.02;
+        run.apply(Change::Step {
+            job: "one".into(),
+            part: "f".into(),
+            item,
+            device: device("a", 0),
+            arrangement: 0,
+            seconds: 0.02,
+            settled: true,
+            copy,
+        });
+    };
+    // Copy 0 alone through its window and two steps past it: those two are kept alone.
+    for item in 0..TRIAL_STEPS + 2 {
+        step(&mut run, 100 + item, 0);
+    }
+    // Then both by turns: copy 1's steps are in its window, copy 0's are kept beside it.
+    for item in 0..4 {
+        step(&mut run, 200 + 2 * item, 1);
+        step(&mut run, 201 + 2 * item, 0);
+    }
+    let kept = run.pool.shared("one", "f", &device("a", 0), &[]);
+    let alone = kept.iter().find(|s| s.sharing.is_empty()).unwrap();
+    assert_eq!(alone.count, 2);
+    let beside = (kept.iter())
+        .find(|s| s.sharing == Sharing::from([("one".to_string(), "f".to_string())]))
+        .unwrap();
+    assert_eq!(beside.count, 4);
+    assert_eq!(kept.len(), 2);
 }

@@ -590,6 +590,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             arrangement: 7,
             seconds: 0.25,
             settled: true,
+            copy: 0,
         },
         json!({ "stepped": {
             "job": "tally",
@@ -613,6 +614,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             arrangement: 7,
             seconds: 0.125,
             settled: false,
+            copy: 0,
         },
         json!({ "stepped": {
             "job": "tally",
@@ -686,6 +688,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
                 index: 1,
             },
             holds: vec![[7, 9]],
+            copy: 0,
         },
         json!({ "pull": {
             "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
@@ -703,10 +706,67 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
                 index: 1,
             },
             items: vec![[0, 3], [5, 6]],
+            copy: 0,
         },
         json!({ "given": {
             "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
             "items": [[0, 3], [5, 6]]
+        } }),
+    );
+    // A copy after the first on its device names itself in its pull, its answer and its steps.
+    round_trip(
+        &Control::Pull {
+            job: "tally".into(),
+            submission: 4,
+            arrangement: 9,
+            part: "total".into(),
+            device: mag_by::DeviceId {
+                member: "laptop".into(),
+                index: 1,
+            },
+            copy: 1,
+            holds: vec![],
+        },
+        json!({ "pull": {
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
+            "copy": 1, "holds": []
+        } }),
+    );
+    round_trip(
+        &Control::Given {
+            job: "tally".into(),
+            submission: 4,
+            arrangement: 9,
+            part: "total".into(),
+            device: mag_by::DeviceId {
+                member: "laptop".into(),
+                index: 1,
+            },
+            copy: 3,
+            items: vec![[0, 1]],
+        },
+        json!({ "given": {
+            "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
+            "copy": 3, "items": [[0, 1]]
+        } }),
+    );
+    round_trip(
+        &Control::Stepped {
+            job: "tally".into(),
+            part: "total".into(),
+            item: 2,
+            device: mag_by::DeviceId {
+                member: "laptop".into(),
+                index: 1,
+            },
+            arrangement: 9,
+            seconds: 0.25,
+            settled: true,
+            copy: 1,
+        },
+        json!({ "stepped": {
+            "job": "tally", "part": "total", "item": 2, "device": device, "arrangement": 9,
+            "seconds": 0.25, "copy": 1
         } }),
     );
     for bad in [

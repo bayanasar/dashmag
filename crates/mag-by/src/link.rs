@@ -224,6 +224,10 @@ pub enum Control {
     /// nothing of its runner's work queued on the device and ended once the device had finished
     /// what it made. The pool measures a part's cost by its settled steps, and a member's time an
     /// item by its steps past the runner's settled window. Written only when false (version 3).
+    ///
+    /// `copy`: for a part whose copies share the job's items, which of its copies on `device`
+    /// ran the step, counted from 0 ([`crate::Arrangement::counts`]); 0 for any other part.
+    /// Written only when not 0 (version 3).
     Stepped {
         job: String,
         part: String,
@@ -236,6 +240,11 @@ pub enum Control {
             serde(default = "crate::settled", skip_serializing_if = "crate::is_settled")
         )]
         settled: bool,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_first_copy")
+        )]
+        copy: u32,
     },
     /// The coordinator's word: the first `steps` [`Control::Stepped`] the member said on this
     /// control channel are in the ledger, written and synced. A member keeps each step it has not
@@ -253,24 +262,39 @@ pub enum Control {
     /// the copy holds: the items given it that it has not finished, as runs `[first, end)`. An
     /// item the coordinator gave the copy that `holds` does not name, and that has no result, is
     /// given again; one it names is the copy's, the coordinator having given it or not.
+    ///
+    /// `copy`: which of the part's copies on `device` pulls, counted from 0, where the
+    /// arrangement counts more than one there ([`crate::Arrangement::counts`]). Written only when
+    /// not 0 (version 3).
     Pull {
         job: String,
         submission: u64,
         arrangement: u64,
         part: String,
         device: DeviceId,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_first_copy")
+        )]
+        copy: u32,
         holds: Vec<[u64; 2]>,
     },
     /// The coordinator's answer to a [`Control::Pull`]: the copy on `device` runs `items`, as
     /// runs `[first, end)` like [`WorkTold::pending`], each in increasing order, and sends each
     /// result to the coordinator. An item may be given to two copies at the end of the job's
-    /// items; the first result is counted, once.
+    /// items; the first result is counted, once. `copy` is the pull's: which of the part's copies
+    /// on `device` runs them. Written only when not 0 (version 3).
     Given {
         job: String,
         submission: u64,
         arrangement: u64,
         part: String,
         device: DeviceId,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_first_copy")
+        )]
+        copy: u32,
         items: Vec<[u64; 2]>,
     },
     /// The member's word: a part placed on it failed, on the item `item` if it had begun one,

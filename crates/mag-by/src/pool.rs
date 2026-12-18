@@ -1076,6 +1076,9 @@ pub enum Change {
     /// ended
     /// ([`crate::Control::Stepped`]). Written only when false; a step without it is settled, as
     /// every step before it was, its outputs read back in host memory (version 4).
+    ///
+    /// `copy`: which of the part's copies on `device` ran it, counted from 0, as the member said
+    /// ([`crate::Control::Stepped`]). Written only when not 0 (version 4).
     Step {
         job: String,
         part: String,
@@ -1088,6 +1091,11 @@ pub enum Change {
             serde(default = "crate::settled", skip_serializing_if = "crate::is_settled")
         )]
         settled: bool,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_first_copy")
+        )]
+        copy: u32,
     },
     /// The result of `part` for the item `item` of `job`, from `member`, kept by `hash`: written
     /// once for each part and item, before it is counted, so that a coordinator that takes up the

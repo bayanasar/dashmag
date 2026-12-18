@@ -179,7 +179,7 @@ use mag_mortar::{ChangeError, Pool, ReplayError};
 
 use crate::member::{Ended, MemberError, Notice, give_back_by, say};
 use crate::placed::{Arrived, Deliver, Placed};
-use crate::queue::{On, Queue, STEPS_MEANT};
+use crate::queue::{CopyAt, On, Queue, STEPS_MEANT};
 use crate::store::{Store, hash_file};
 use crate::unit::Registry;
 use crate::work::{Context, Runners, Written};
@@ -842,8 +842,8 @@ fn write_away(
 /// How long the coordinator lets the pool go without a run of the loop while a job waits, in
 /// seconds: past it, it writes a tick ([`Change::Tick`]), so that a job's aging, or a tie with
 /// waiting, is weighed with nothing else happening (proposed). Counted from the last change that
-/// ran the loop, a tick among them; a step or a result runs none. A pool with no job waiting, or
-/// that holds no member, gets no tick.
+/// ran the loop, a tick among them; a step or a result runs none. A pool that holds no member,
+/// or with no job waiting and no count of copies to raise ([`Pool::raise_due`]), gets no tick.
 pub const TICK_SECONDS: f64 = 10.0;
 
 /// When the loop last ran, from the ledger's entries: what [`TICK_SECONDS`] counts from. Kept as
@@ -887,9 +887,10 @@ impl Timer {
     }
 
     /// When the next tick is due: [`TICK_SECONDS`] after the loop last ran, while a job waits
-    /// and the pool holds a member. None otherwise.
+    /// and the pool holds a member, or a count of a part's copies may be raised, which only a
+    /// tick weighs ([`Pool::raise_due`]). None otherwise.
     fn due(&self, pool: &Pool) -> Option<Instant> {
-        pool.waits_with_members()
+        (pool.waits_with_members() || pool.raise_due())
             .then(|| self.ran + Duration::from_secs_f64(TICK_SECONDS))
     }
 }
@@ -1220,10 +1221,16 @@ fn release(
                 part,
                 device,
                 items,
+                copy,
             }) => match runners.as_mut() {
                 Some(runners) => {
                     let items = items.iter().flat_map(|&[first, end]| first..end).collect();
-                    runners.given((&job, submission, arrangement), &part, &device, items);
+                    runners.given(
+                        (&job, submission, arrangement),
+                        &part,
+                        (&device, copy),
+                        items,
+                    );
                 }
                 None => say(
                     name,
@@ -1669,10 +1676,10 @@ struct Run {
     parts: u64,
     /// Each part's steps: how many, and their seconds in all. A step run again counts again.
     steps: BTreeMap<String, (u64, f64)>,
-    /// Each step recorded, by its part, item, device, arrangement and the bits of its seconds: one
+    /// Each step recorded, by its part, item, copy, arrangement and the bits of its seconds: one
     /// said again, the same word, as a member says again what it was not told is recorded, is
     /// recorded once.
-    recorded: BTreeSet<(String, u64, DeviceId, u64, u64)>,
+    recorded: BTreeSet<(String, u64, CopyAt, u64, u64)>,
     /// The seconds of the last [`STEPS_MEANT`] steps of each part by each member: a copy's step
     /// time, which sizes the batches it is given ([`crate::queue::batch`]).
     recent: BTreeMap<(String, String), VecDeque<f64>>,
@@ -2338,6 +2345,7 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                 device,
                 arrangement,
                 seconds,
+                copy,
                 ..
             } => {
                 if let Some(run) = runs.get_mut(job) {
@@ -2347,7 +2355,7 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                     run.recorded.insert((
                         part.clone(),
                         *item,
-                        device.clone(),
+                        (device.clone(), *copy),
                         *arrangement,
                         seconds.to_bits(),
                     ));
@@ -2409,6 +2417,14 @@ impl Run {
 
 /// The mean of the last [`STEPS_MEANT`] steps of `part` by `member` in `recent`
 /// ([`Run::recent`]): its copies' step time. `None` before its first.
+/// A copy as the coordinator's words name it: its device, and its number there after the first.
+fn named((device, copy): &CopyAt) -> String {
+    match copy {
+        0 => device.to_string(),
+        c => format!("{device} (copy {c})"),
+    }
+}
+
 fn step_time(
     recent: &BTreeMap<(String, String), VecDeque<f64>>,
     part: &str,
@@ -2712,8 +2728,14 @@ impl Keeper {
                     let items: Vec<u64> = (0..item_count(data))
                         .filter(|&i| !run.results.contains_key(&(part.name.clone(), i)))
                         .collect();
+                    // A copy a pull, each device as many as the arrangement counts there.
+                    let copies: Vec<CopyAt> = (copies.iter())
+                        .flat_map(|d| {
+                            (0..held.arrangement.copies(p, d)).map(move |c| (d.clone(), c))
+                        })
+                        .collect();
                     // A service's items asked interactively still go first.
-                    let mut queue = Queue::new(copies.clone(), items.iter().copied());
+                    let mut queue = Queue::new(copies, items.iter().copied());
                     queue.add(interactive_pending(data, &items), true);
                     Some((part.name.clone(), queue))
                 })
@@ -2733,21 +2755,24 @@ impl Keeper {
             arrangement,
             part,
             device,
+            copy,
             holds,
         } = word
         else {
             return;
         };
+        let at = (device, copy);
         let void = |why: &str| {
             say(
                 &self.name,
                 format_args!(
-                    "drops the pull of `{part}` of `{job}` on {device} under the arrangement \
-                     {arrangement}: {why}"
+                    "drops the pull of `{part}` of `{job}` on {} under the arrangement \
+                     {arrangement}: {why}",
+                    named(&at)
                 ),
             );
         };
-        if device.member != who {
+        if at.0.member != who {
             return void(&format!("said by `{who}`, which does not hold the device"));
         }
         if self.submissions.get(&job) != Some(&submission) {
@@ -2760,17 +2785,18 @@ impl Keeper {
             return void("not the job's arrangement now");
         }
         let step = step_time(&run.recent, &part, who);
-        let Some(queue) = run.queues.get_mut(&part).filter(|q| q.has(&device)) else {
+        let Some(queue) = run.queues.get_mut(&part).filter(|q| q.has(&at)) else {
             return void("no copy of a part sharing the job's items is placed there");
         };
         let mut given = Vec::new();
         let holds: BTreeSet<u64> = holds.iter().flat_map(|&[first, end]| first..end).collect();
-        match queue.pull(&device, on, &holds, step) {
-            Some(items) => given.push((device, on, items)),
+        match queue.pull(&at, on, &holds, step) {
+            Some(items) => given.push((at, on, items)),
             None => say(
                 &self.name,
                 format_args!(
-                    "holds the pull of `{part}` of `{job}` on {device}: nothing to give it yet"
+                    "holds the pull of `{part}` of `{job}` on {}: nothing to give it yet",
+                    named(&at)
                 ),
             ),
         }
@@ -2779,7 +2805,7 @@ impl Keeper {
 
     /// Answers each pull held of `job`'s `part` that its queue now has something for, after
     /// `given`, each copy's batch already given: each a [`Control::Given`] in `answers`, said.
-    fn answer_held(&mut self, job: &str, part: &str, mut given: Vec<(DeviceId, On, Vec<u64>)>) {
+    fn answer_held(&mut self, job: &str, part: &str, mut given: Vec<(CopyAt, On, Vec<u64>)>) {
         let submission = self.submissions.get(job).copied().unwrap_or_default();
         let Some(run) = self.runs.get_mut(job) else {
             return;
@@ -2789,18 +2815,19 @@ impl Keeper {
             return;
         };
         let recent = &run.recent;
-        given.extend(queue.answer_held(|d| step_time(recent, part, &d.member)));
+        given.extend(queue.answer_held(|(d, _)| step_time(recent, part, &d.member)));
         let (free, out) = queue.counts();
-        for (device, on, items) in given {
+        for (at, on, items) in given {
             say(
                 &self.name,
                 format_args!(
-                    "gives `{part}` of `{job}` on {device} {} items, from {}: {free} free, {out} \
-                     out",
+                    "gives `{part}` of `{job}` on {} {} items, from {}: {free} free, {out} out",
+                    named(&at),
                     items.len(),
                     items[0]
                 ),
             );
+            let (device, copy) = at;
             self.answers.push((
                 on,
                 Control::Given {
@@ -2809,6 +2836,7 @@ impl Keeper {
                     arrangement,
                     part: part.into(),
                     device,
+                    copy,
                     items: crate::placed::runs(&items),
                 },
             ));
@@ -3174,6 +3202,7 @@ impl Keeper {
             arrangement,
             seconds,
             settled,
+            copy,
         } = word
         else {
             return Ok(());
@@ -3200,7 +3229,7 @@ impl Keeper {
         if !run.recorded.insert((
             part.into(),
             item,
-            device.clone(),
+            (device.clone(), copy),
             arrangement,
             seconds.to_bits(),
         )) {
@@ -3225,6 +3254,7 @@ impl Keeper {
             arrangement,
             seconds,
             settled,
+            copy,
         }]);
         Ok(())
     }
@@ -5821,6 +5851,7 @@ mod tests {
             arrangement: 0,
             seconds: 0.5,
             settled: true,
+            copy: 0,
         }]);
         keeper.record(vec![]).unwrap();
         assert_eq!(keeper.len(), decided + 1);
@@ -5874,6 +5905,7 @@ mod tests {
             arrangement: 0,
             seconds: 0.5,
             settled: true,
+            copy: 0,
         }]);
         let lines = || std::fs::read_to_string(path).unwrap().lines().count();
         assert_eq!(lines(), 2, "a step noted is not written by itself");
@@ -5939,6 +5971,7 @@ mod tests {
             arrangement,
             seconds,
             settled: true,
+            copy: 0,
         };
         // The same word twice, as a member says again a step it was not told is recorded.
         keeper.stepped("laptop", step("laptop", 0, 7, 0.5)).unwrap();
@@ -6102,6 +6135,7 @@ mod tests {
             arrangement: pool.arranged("tally").unwrap(),
             seconds: 0.5,
             settled: true,
+            copy: 0,
         };
         pool.apply(step, 105.0).unwrap();
         timer.look(&pool, 105.0, at(105.0));

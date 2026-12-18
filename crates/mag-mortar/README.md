@@ -171,6 +171,20 @@ and a job of priority p behind one of priority q with no end is placed within `6
 1)` s, plus what is left of the holder's floor, a run of the coordinator's timer and the step in
 flight.
 
+More than one copy of a part on one device (J11): a running job with an end, alone on a device
+with copies there of one part that share its items, has their count raised on a tick where nothing
+else is chosen, to 2 and then 4 (`Arrangement::counts`, ledger version 4). Its figure at the count
+it has must be measured there, alone, 32 steps past the window; the count raised must not have
+been tried there, and the device's memory must hold the copies. A raise predicts no gain, k copies
+taking k turns of the device a round, with `ESTIMATE_BAND`, so it is tried as a share is, for its
+window and 32 steps past it, and judged on each device by what the copies ran alone there: k over
+their mean step, at the top of its band. A raise that runs no faster goes back to the count before
+and is not tried again; one not judged by its deadline keeps its count. The copies of a part on a
+device are kept beside each other as another job's parts are (`Pool::shared`), each with a window
+of its own, and four copies are priced at what two measured until they are measured. Since only a
+tick weighs a raise, the pool asks for ticks while one may be weighed (`Pool::raise_due`), and a
+coordinator's timer runs the loop for them with no job waiting.
+
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps
 what it was told, with each record, as a ledger: the coordinator is to append each entry, and a pool

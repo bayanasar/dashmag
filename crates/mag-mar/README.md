@@ -220,6 +220,11 @@ While the coordinator is down, or its control channel is, a copy finishes the ba
 about 2 s of its own steps, then stands idle until its member has joined again, when it pulls
 again (mag.md 8.8, rule 3): that idle time is what the batch's size costs. A part placed as copies
 with an edge from or to another part runs on its first copy alone, through every item.
+A device may hold more than one copy of such a part (`Arrangement::counts`, J11): each is a runner
+of its own on the member, numbered from 0 on its device, and pulls, is given and says its steps as
+that copy (`copy` in `Control::Pull`, `Control::Given`, `Control::Stepped` and the ledger's
+`Change::Step`, left out for copy 0, so a word of one copy is the word before it). The queue holds
+each copy's batches apart.
 
 A result is counted to its sender (`Taken`) only once the ledger line that counts it is synced:
 until then the sender's outbox holds it, so a coordinator killed before that sync is sent it

@@ -106,3 +106,10 @@ fn settled() -> bool {
 fn is_settled(settled: &bool) -> bool {
     *settled
 }
+
+/// Whether a copy's number on its device is left unwritten: it is, for the first, 0
+/// ([`Control::Pull`], [`Control::Given`], [`Control::Stepped`], [`Change::Step`]).
+#[cfg(feature = "graph")]
+fn is_first_copy(copy: &u32) -> bool {
+    *copy == 0
+}

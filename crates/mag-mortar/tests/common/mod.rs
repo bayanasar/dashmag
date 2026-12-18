@@ -254,6 +254,7 @@ pub fn tried_and_sent_back(
                 arrangement: 0,
                 seconds,
                 settled: true,
+                copy: 0,
             };
             let record = pool.apply(step, at).unwrap();
             if let Some(t) = record.trials.first() {

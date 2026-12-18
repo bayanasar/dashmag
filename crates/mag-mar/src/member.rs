@@ -1148,12 +1148,16 @@ pub fn run(
                 part,
                 device,
                 items,
+                copy,
             }) => {
                 let items: Vec<u64> = items.iter().flat_map(|&[first, end]| first..end).collect();
                 match runners.as_mut() {
-                    Some(runners) => {
-                        runners.given((&job, submission, arrangement), &part, &device, items)
-                    }
+                    Some(runners) => runners.given(
+                        (&job, submission, arrangement),
+                        &part,
+                        (&device, copy),
+                        items,
+                    ),
                     None => say(&name, "is given items, and runs no part"),
                 }
             }
@@ -1800,6 +1804,7 @@ mod tests {
             arrangement: 0,
             seconds: 0.5,
             settled: true,
+            copy: 0,
         }
     }
 

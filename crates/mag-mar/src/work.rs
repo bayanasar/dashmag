@@ -636,8 +636,9 @@ enum Told {
     Joined,
 }
 
-/// A copy, of a part whose copies share the job's items, by its job, its part and its device.
-type CopyOf = (String, String, DeviceId);
+/// A copy, of a part whose copies share the job's items, by its job, its part, its device and
+/// its number there, counted from 0 ([`mag_by::Arrangement::counts`]).
+type CopyOf = (String, String, DeviceId, u32);
 
 /// The runner of a copy, and where what it is told goes.
 struct Copy {
@@ -663,17 +664,17 @@ impl Runners {
         }
     }
 
-    /// Hands the copy on `device` of the part `part` of `job` the items `items` the coordinator
-    /// gave it ([`Control::Given`]), if it runs under that submission and arrangement; a batch
-    /// given under another is void, and dropped.
+    /// Hands copy `copy` on `device` of the part `part` of `job` the items `items` the
+    /// coordinator gave it ([`Control::Given`]), if it runs under that submission and
+    /// arrangement; a batch given under another is void, and dropped.
     pub(crate) fn given(
         &mut self,
         (job, submission, arrangement): (&str, u64, u64),
         part: &str,
-        device: &DeviceId,
+        (device, copy): (&DeviceId, u32),
         items: Vec<u64>,
     ) {
-        let key = (job.to_string(), part.to_string(), device.clone());
+        let key = (job.to_string(), part.to_string(), device.clone(), copy);
         match self.copies.get(&key) {
             Some(copy)
                 if copy.running.work.submission == submission
@@ -687,8 +688,8 @@ impl Runners {
             _ => say(
                 &self.context.name,
                 format_args!(
-                    "is given items of `{part}` of `{job}` on {device} under the arrangement \
-                     {arrangement}, which no copy here runs under: dropped"
+                    "is given items of `{part}` of `{job}` on {device}, copy {copy}, under the \
+                     arrangement {arrangement}, which no copy here runs under: dropped"
                 ),
             ),
         }
@@ -716,7 +717,7 @@ impl Runners {
                 .1
                 .extend(parts);
         }
-        for ((job, part, _), copy) in &self.copies {
+        for ((job, part, ..), copy) in &self.copies {
             let work = &copy.running.work;
             let index = work.graph.parts.iter().position(|p| p.name == *part);
             let (_, parts) = runs.entry(job).or_insert_with(|| (work, BTreeSet::new()));
@@ -770,7 +771,8 @@ impl Runners {
                 now.insert(job.clone(), (work.clone(), arrangement.places.clone()));
             }
         }
-        // Each copy here of a part whose copies share the items, by its device.
+        // Each copy here of a part whose copies share the items, by its device and its number
+        // there: as many on a device as the arrangement counts.
         let mut copies: BTreeMap<CopyOf, (Work, Vec<Place>, usize)> = BTreeMap::new();
         for work in &placed.work {
             let job = &work.graph.job.name;
@@ -779,9 +781,12 @@ impl Runners {
             };
             for (p, part) in work.graph.parts.iter().enumerate() {
                 for device in placed.copies(job, &part.name).unwrap_or_default() {
-                    if device.member == name {
+                    if device.member != name {
+                        continue;
+                    }
+                    for c in 0..arrangement.copies(p, device) {
                         copies.insert(
-                            (job.clone(), part.name.clone(), device.clone()),
+                            (job.clone(), part.name.clone(), device.clone(), c),
                             (work.clone(), arrangement.places.clone(), p),
                         );
                     }
@@ -871,9 +876,9 @@ impl Runners {
             let stop = self.stop();
             let (told, inbox) = mpsc::channel();
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
-            let (pl, device) = (places.clone(), key.2.clone());
+            let (pl, device, c) = (places.clone(), key.2.clone(), key.3);
             let thread = Some(spawn_feeding(move || {
-                run_copy(&context, &w, &pl, (p, &device), &inbox, &s);
+                run_copy(&context, &w, &pl, (p, &device, c), &inbox, &s);
             }));
             self.copies.insert(
                 key,
@@ -913,12 +918,12 @@ impl Runners {
         let copies: Vec<CopyOf> = self
             .copies
             .keys()
-            .filter(|(_, _, d)| d == device)
+            .filter(|(_, _, d, _)| d == device)
             .cloned()
             .collect();
         let mut stopped: Vec<String> = jobs
             .iter()
-            .chain(copies.iter().map(|(job, _, _)| job))
+            .chain(copies.iter().map(|(job, ..)| job))
             .cloned()
             .collect();
         stopped.sort_unstable();
@@ -987,7 +992,7 @@ impl Runners {
         let running = std::mem::take(&mut self.running);
         let copies = std::mem::take(&mut self.copies);
         let mut jobs: BTreeSet<String> = running.keys().cloned().collect();
-        jobs.extend(copies.keys().map(|(job, _, _)| job.clone()));
+        jobs.extend(copies.keys().map(|(job, ..)| job.clone()));
         stop_together(
             running
                 .into_values()
@@ -1209,7 +1214,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 context,
                 work,
                 places,
-                (p, device),
+                (p, device, 0),
                 (unit.as_mut(), &here),
                 (&mut settling, turn),
                 item,
@@ -1294,7 +1299,7 @@ fn run_copy(
     context: &Context,
     work: &Work,
     places: &[Place],
-    (p, device): (usize, &DeviceId),
+    (p, device, copy): (usize, &DeviceId, u32),
     inbox: &mpsc::Receiver<Told>,
     stop: &AtomicBool,
 ) {
@@ -1345,12 +1350,13 @@ fn run_copy(
             part: part.name.clone(),
             device: device.clone(),
             holds: crate::placed::runs(&holds),
+            copy,
         });
     };
     say(
         me,
         format_args!(
-            "runs a copy of `{}` of the job `{job}` on {device}, pulling its items",
+            "runs copy {copy} of `{}` of the job `{job}` on {device}, pulling its items",
             part.name
         ),
     );
@@ -1503,7 +1509,7 @@ fn run_copy(
                 context,
                 work,
                 places,
-                (p, device),
+                (p, device, copy),
                 (unit.as_mut(), &|_| false),
                 (&mut settling, turn),
                 item,
@@ -1740,7 +1746,7 @@ fn step_part(
     context: &Context,
     work: &Work,
     places: &[Place],
-    (p, device): (usize, &DeviceId),
+    (p, device, copy): (usize, &DeviceId, u32),
     (unit, kept): (&mut dyn Unit, &dyn Fn(usize) -> bool),
     (settling, turn): (&mut Settling, Turn),
     item: u64,
@@ -1802,6 +1808,7 @@ fn step_part(
         arrangement: work.arrangement,
         seconds,
         settled,
+        copy,
     });
     match made {
         Ok((made, _)) => Some(made),

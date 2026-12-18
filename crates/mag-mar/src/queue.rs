@@ -28,6 +28,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use mag_by::DeviceId;
 
+/// A copy of the part, by its device and its number there, counted from 0: a device may hold
+/// more than one ([`mag_by::Arrangement::counts`]), each pulling as its own.
+pub(crate) type CopyAt = (DeviceId, u32);
+
 /// The seconds of work a batch is sized to, at its copy's step time: a pull is one round trip
 /// on a channel already open, so it costs well under 1% of a batch, and the work left unbalanced
 /// at the end is about one batch of the slowest copy, which the end-game takes over.
@@ -61,14 +65,14 @@ pub(crate) fn batch(free: usize, copies: usize, step: Option<f64>) -> usize {
 #[derive(Clone, Debug)]
 struct Out {
     first: u64,
-    holders: BTreeSet<DeviceId>,
+    holders: BTreeSet<CopyAt>,
 }
 
 /// The queue of one part's items under one arrangement of its job.
 #[derive(Clone, Debug)]
 pub(crate) struct Queue {
     /// The part's copies, as the arrangement places them.
-    copies: Vec<DeviceId>,
+    copies: Vec<CopyAt>,
     free: BTreeSet<u64>,
     /// The items a service was asked interactively whose results are not in, free or out: of
     /// them, those free are given ahead of the rest. Kept while out, so that one given and
@@ -76,14 +80,14 @@ pub(crate) struct Queue {
     urgent: BTreeSet<u64>,
     out: BTreeMap<u64, Out>,
     /// The pulls held, by copy, each with the channel it came on.
-    held: BTreeMap<DeviceId, On>,
+    held: BTreeMap<CopyAt, On>,
     /// How many gifts it has made: the order items were given out in.
     gifts: u64,
 }
 
 impl Queue {
     /// The queue of `items`, each without the part's result, for the copies `copies`.
-    pub(crate) fn new(copies: Vec<DeviceId>, items: impl IntoIterator<Item = u64>) -> Queue {
+    pub(crate) fn new(copies: Vec<CopyAt>, items: impl IntoIterator<Item = u64>) -> Queue {
         Queue {
             copies,
             free: items.into_iter().collect(),
@@ -94,8 +98,8 @@ impl Queue {
         }
     }
 
-    /// Whether `device` holds one of its copies.
-    pub(crate) fn has(&self, device: &DeviceId) -> bool {
+    /// Whether `copy` is one of its copies.
+    pub(crate) fn has(&self, device: &CopyAt) -> bool {
         self.copies.contains(device)
     }
 
@@ -104,13 +108,13 @@ impl Queue {
         (self.free.len(), self.out.len())
     }
 
-    /// A pull by the copy on `device`, said on `on`, holding `holds`, its step time `step`: the
+    /// A pull by the copy `device`, said on `on`, holding `holds`, its step time `step`: the
     /// items it is given, in increasing order, or `None` if it is held. First what it holds is
     /// taken as so: an item out to it and not in `holds` comes free, unless another copy holds
     /// it, and a free item in `holds` is out to it.
     pub(crate) fn pull(
         &mut self,
-        device: &DeviceId,
+        device: &CopyAt,
         on: On,
         holds: &BTreeSet<u64>,
         step: Option<f64>,
@@ -157,8 +161,8 @@ impl Queue {
         given
     }
 
-    /// Gives the copy on `device` a batch, if it has anything for it.
-    fn give(&mut self, device: &DeviceId, step: Option<f64>) -> Option<Vec<u64>> {
+    /// Gives the copy `device` a batch, if it has anything for it.
+    fn give(&mut self, device: &CopyAt, step: Option<f64>) -> Option<Vec<u64>> {
         let items: Vec<u64> = if self.free.is_empty() {
             // The end-game, for a copy that is idle: items out that it does not hold, given out
             // first first.
@@ -233,9 +237,9 @@ impl Queue {
     /// gives it: the copy, the channel its pull came on, and its items.
     pub(crate) fn answer_held(
         &mut self,
-        step: impl Fn(&DeviceId) -> Option<f64>,
-    ) -> Vec<(DeviceId, On, Vec<u64>)> {
-        let held: Vec<(DeviceId, On)> = self.held.iter().map(|(d, o)| (d.clone(), *o)).collect();
+        step: impl Fn(&CopyAt) -> Option<f64>,
+    ) -> Vec<(CopyAt, On, Vec<u64>)> {
+        let held: Vec<(CopyAt, On)> = self.held.iter().map(|(d, o)| (d.clone(), *o)).collect();
         let mut answers = Vec::new();
         for (device, on) in held {
             if let Some(items) = self.give(&device, step(&device)) {
@@ -251,11 +255,12 @@ impl Queue {
 mod tests {
     use super::*;
 
-    fn device(member: &str) -> DeviceId {
-        DeviceId {
+    fn device(member: &str) -> CopyAt {
+        let d = DeviceId {
             member: member.into(),
             index: 0,
-        }
+        };
+        (d, 0)
     }
 
     #[test]
@@ -269,7 +274,7 @@ mod tests {
         let answers = queue.answer_held(|_| None);
         let given: Vec<(String, Vec<u64>)> = answers
             .into_iter()
-            .map(|(d, _, items)| (d.member, items))
+            .map(|(d, _, items)| (d.0.member, items))
             .collect();
         assert_eq!(given, [("a".into(), vec![0]), ("b".into(), vec![1])]);
         assert_eq!(queue.counts(), (0, 2));
@@ -327,12 +332,12 @@ mod tests {
     /// A pull by `device`, holding `holds`, on the channel numbered as its member.
     fn pull(
         queue: &mut Queue,
-        device: &DeviceId,
+        device: &CopyAt,
         holds: &[u64],
         step: Option<f64>,
     ) -> Option<Vec<u64>> {
         let holds: BTreeSet<u64> = holds.iter().copied().collect();
-        queue.pull(device, Some(device.member.len() as u64), &holds, step)
+        queue.pull(device, Some(device.0.member.len() as u64), &holds, step)
     }
 
     #[test]

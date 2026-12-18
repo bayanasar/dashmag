@@ -995,6 +995,7 @@ fn a_tick_takes_a_waiting_job_once_its_aging_has_made_up_what_it_costs_a_running
                 arrangement: 0,
                 seconds,
                 settled: true,
+                copy: 0,
             };
             let record = pool.apply(step, 0.0).unwrap();
             if let Some(t) = record.trials.first() {

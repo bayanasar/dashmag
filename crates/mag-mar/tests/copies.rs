@@ -38,6 +38,10 @@ fn main() -> std::process::ExitCode {
                 "a_services_copies_share_the_items_asked_of_it_each_answered_once",
                 test::a_services_copies_share_the_items_asked_of_it_each_answered_once,
             ),
+            (
+                "a_copy_raised_on_its_device_runs_beside_the_first_each_result_counted_once",
+                test::a_copy_raised_on_its_device_runs_beside_the_first_each_result_counted_once,
+            ),
         ],
     );
     #[cfg(not(unix))]
@@ -115,7 +119,9 @@ mod test {
                 .iter()
                 .map(|e| f32::from_le_bytes(*e))
                 .collect();
-            writeln!(self.steps, "{} {began} {}", values[0], now()).unwrap();
+            // One write of the whole line: copies on one device append to the same file.
+            let line = format!("{} {began} {}\n", values[0], now());
+            self.steps.write_all(line.as_bytes()).unwrap();
             Ok(vec![Value::Host(HostTensor {
                 dtype: x.dtype,
                 shape: x.shape.clone(),
@@ -413,6 +419,49 @@ mod test {
         assert!(workstation.terminate().success(), "{:#?}", workstation.said);
     }
 
+    pub fn a_copy_raised_on_its_device_runs_beside_the_first_each_result_counted_once() {
+        let files = Files::new("copies", "raised");
+        // The workstation's device holds no part: the laptop's copy runs alone on its device,
+        // measured there, and is raised to two at a tick (J11).
+        let pool = pool(1 << 10);
+        let at = free_address();
+        let start = files.start(&pool, "workstation", &at, None);
+        let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
+        let mut workstation = Program::start(&start, false, &[]);
+        workstation.says("serves the door");
+        // At 20 ms a step, alone, longer than a tick: the raise comes before the end.
+        let (ms, n) = (20, 1000);
+        let mut laptop = member(&files, &laptop_start, "laptop", ms);
+        laptop.says("joined the pool");
+        let job = graph(&files, "raised");
+        let (code, said, _) = submit(&files, &start, &job, &items(n));
+        assert_eq!(code, Some(0), "{said}");
+        laptop.says("runs copy 1 of `slow` of the job `raised` on laptop/0");
+        done(&files, &start, "raised", n);
+        // The second copy's steps are written as its, and its batches given to it.
+        let ledger = files.ledger();
+        let copies: Vec<u64> = (ledger.iter())
+            .filter_map(|e| e.pointer("/change/step"))
+            .map(|s| s.get("copy").map_or(0, |c| c.as_u64().unwrap()))
+            .collect();
+        assert!(copies.contains(&0) && copies.contains(&1), "{copies:?}");
+        assert!(
+            (workstation.all_said().iter())
+                .any(|l| l.contains("gives `slow` of `raised` on laptop/0 (copy 1)")),
+            "{:#?}",
+            workstation.said
+        );
+        // The two ran at once: a step began before the one before it ended.
+        let mut ran = steps(&files, "laptop");
+        ran.sort_by(|a, b| a.began.total_cmp(&b.began));
+        assert!(
+            ran.windows(2).any(|w| w[1].began < w[0].ended),
+            "no two steps at once"
+        );
+        assert!(laptop.terminate().success(), "{:#?}", laptop.said);
+        assert!(workstation.terminate().success(), "{:#?}", workstation.said);
+    }
+
     pub fn a_coordinator_killed_while_a_copy_runs_makes_its_queue_again() {
         let files = Files::new("copies", "restart");
         // The workstation's device holds no part: the laptop's copy is the only one, and the kill
@@ -475,7 +524,7 @@ mod test {
         let said = laptop.all_said();
         let started = said
             .iter()
-            .filter(|l| l.contains("runs a copy of `slow` of the job `again`"))
+            .filter(|l| l.contains("runs copy 0 of `slow` of the job `again`"))
             .count();
         let cut = said
             .iter()
