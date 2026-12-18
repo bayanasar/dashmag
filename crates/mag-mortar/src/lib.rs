@@ -722,26 +722,26 @@ impl Tally {
 /// one in 32. The steps of that window wait for the device at every part, which the member's
 /// steps after it do not: so the member's time as it runs is taken from the steps after the
 /// window alone (`after`), and the window, begun again with the runner
-/// ([`Traced::begin_again`]), is never in it.
-///
-/// The steps past the window are kept by what shared the device with each, too (`shared`): the
-/// other jobs' parts that told a step on it between the part's step and its step before
-/// ([`Sharing`]), the empty set for a step that ran alone.
-#[derive(Clone, Debug, Default)]
+/// ([`Traced::begin_again`]), is never in it. The pool keeps the steps past the window by what
+/// shared the device with each, too, beyond the trace ([`Beside`]).
+#[derive(Clone, Copy, Debug, Default)]
 struct Traced {
     settled: Tally,
     after: Tally,
-    shared: BTreeMap<Sharing, Tally>,
     /// The settled steps since the runner last began: the window is past at [`TRIAL_STEPS`].
     since: u64,
 }
 
 impl Traced {
-    /// Tells a step, `sharing` the device with the parts given: whether it is counted as settled.
-    fn add(&mut self, seconds: f64, settled: bool, sharing: Sharing) -> bool {
-        if self.since >= TRIAL_STEPS {
+    /// Whether the runner's settled window is past: a step told now is the member's as it runs.
+    fn past(&self) -> bool {
+        self.since >= TRIAL_STEPS
+    }
+
+    /// Tells a step: whether it is counted as settled.
+    fn add(&mut self, seconds: f64, settled: bool) -> bool {
+        if self.past() {
             self.after.add(seconds);
-            self.shared.entry(sharing).or_default().add(seconds);
         }
         if settled {
             self.settled.add(seconds);
@@ -776,6 +776,22 @@ pub struct Shared {
     pub mean_seconds: f64,
     /// Their standard deviation over their mean, 0 for fewer than two.
     pub band: f64,
+}
+
+/// The steps of a job's part on a device past its runner's settled window, by the other jobs'
+/// parts that shared the device with each ([`Sharing`]): keyed by the device, the job's name, the
+/// part's, and the names of the job's parts on the device, the part's own among them, as it was
+/// placed when it stepped. The pool keeps them for as long as it holds the job, wherever the job
+/// goes meanwhile: a job placed beside the same parts again, with its own parts on the device as
+/// they were, is priced at what it was measured at there.
+type Beside = BTreeMap<(DeviceId, String, String, BTreeSet<String>), BTreeMap<Sharing, Tally>>;
+
+/// The names of the parts of `j` that run on `d` as `j` is placed.
+fn own_on(j: &Live, d: &DeviceId) -> BTreeSet<String> {
+    (j.arrangement.places.iter().enumerate())
+        .filter(|(i, place)| runs_on(j, *i, place).contains(&d))
+        .map(|(i, _)| j.graph.parts[i].name.clone())
+        .collect()
 }
 
 /// The order of the steps told on a device, of any job, for [`Sharing`]: how many were told, and
@@ -985,6 +1001,9 @@ pub struct Pool {
     /// there or not: a step said from a device its part has left still ran on it. Kept from the
     /// changes alone.
     turns: BTreeMap<DeviceId, Turns>,
+    /// The steps of each job's parts past their runners' settled windows, by what shared their
+    /// device. Kept from the changes alone.
+    beside: Beside,
     /// The parts of running jobs each device held after the loop last ran, each a job's name and
     /// the part's index: a device that held one it no longer holds has been freed since. Kept
     /// from the changes alone.
@@ -1054,6 +1073,7 @@ impl Pool {
             holds: BTreeMap::new(),
             measured: BTreeMap::new(),
             turns: BTreeMap::new(),
+            beside: BTreeMap::new(),
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
             kept: BTreeMap::new(),
@@ -1291,6 +1311,7 @@ impl Pool {
             holds: self.holds.clone(),
             measured: self.measured.clone(),
             turns: self.turns.clone(),
+            beside: self.beside.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
@@ -1663,8 +1684,14 @@ impl Pool {
                         // The pool's tally of the unit takes the steps the trace counts settled.
                         if devices_of(&j.arrangement.places[p]).contains(&device) {
                             let unit = &j.graph.parts[p].unit;
+                            let own = own_on(j, device);
                             let traced = j.trace.entry((p, device.clone())).or_default();
-                            if traced.add(*seconds, *settled, sharing) {
+                            if traced.past() {
+                                let key = (device.clone(), job.clone(), part.clone(), own);
+                                let by = self.beside.entry(key).or_default();
+                                by.entry(sharing).or_default().add(*seconds);
+                            }
+                            if traced.add(*seconds, *settled) {
                                 let key = (device.clone(), unit.name.clone(), unit.version);
                                 self.measured.entry(key).or_default().add(*seconds);
                             }
@@ -1959,6 +1986,7 @@ impl Pool {
         for turns in self.turns.values_mut() {
             turns.last.retain(|(other, _), _| other != job);
         }
+        self.beside.retain(|(_, other, _, _), _| other != job);
         // A job submitted again under its name has reasons of its own, from its submission.
         self.kept.remove(job);
         self.run(Event::End { job: job.into() }, Vec::new(), None)
@@ -2148,6 +2176,7 @@ impl Pool {
             holds: self.holds.clone(),
             measured: self.measured.clone(),
             turns: self.turns.clone(),
+            beside: self.beside.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
@@ -3354,22 +3383,24 @@ impl Pool {
             .collect()
     }
 
-    /// The steps of part `part` of running job `job` on `device` past its runner's settled
-    /// window, since its parts were last placed where they are, by the parts of other jobs that
-    /// shared the device with each ([`Sharing`]): the set alone, if any ran alone, first. None
-    /// where the pool holds no such job or part, or it has told no step there past its window.
-    pub fn shared(&self, job: &str, part: &str, device: &DeviceId) -> Vec<Shared> {
+    /// The steps of part `part` of job `job` on `device` past its runner's settled window, by the
+    /// parts of other jobs that shared the device with each ([`Sharing`]), the set alone, if any
+    /// ran alone, first: told while the job's parts on the device were those it has there now,
+    /// or, where it waits, `own`. None where the pool holds no such job, or the part has told no
+    /// such step there.
+    pub fn shared(&self, job: &str, part: &str, device: &DeviceId, own: &[&str]) -> Vec<Shared> {
         let Some(j) = self.jobs.iter().find(|j| j.graph.job.name == job) else {
             return Vec::new();
         };
-        let Some(p) = j.graph.parts.iter().position(|q| q.name == part) else {
+        let own = match j.waiting() {
+            true => own.iter().map(|p| p.to_string()).collect(),
+            false => own_on(j, device),
+        };
+        let key = (device.clone(), job.to_owned(), part.to_owned(), own);
+        let Some(by) = self.beside.get(&key) else {
             return Vec::new();
         };
-        let Some(t) = j.trace.get(&(p, device.clone())) else {
-            return Vec::new();
-        };
-        t.shared
-            .iter()
+        by.iter()
             .map(|(sharing, tally)| Shared {
                 sharing: sharing.clone(),
                 count: tally.count,
@@ -3834,6 +3865,7 @@ impl Pool {
             holds: self.holds.clone(),
             measured: self.measured.clone(),
             turns: self.turns.clone(),
+            beside: self.beside.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
@@ -4042,7 +4074,7 @@ impl Pool {
                             .map(|(d, _)| {
                                 // Measured beside the same parts of other jobs, the device's time
                                 // an item of the job takes there is what it was; else its load.
-                                let seconds = match Pool::shared_seconds(jobs, k, d) {
+                                let seconds = match self.shared_seconds(jobs, k, d) {
                                     Some((seconds, b)) => {
                                         band = band.max(b);
                                         seconds
@@ -4076,9 +4108,9 @@ impl Pool {
     /// it, so the sum is the device's time an item as `Traced::after` gives it alone.
     ///
     /// None where no other job's part runs on `d`, or where a part of it there has fewer than
-    /// [`TRIAL_STEPS`] such steps, as one a candidate moves onto `d` has none: the device's load,
-    /// summed, stands for it.
-    fn shared_seconds(jobs: &[Live], k: usize, d: &DeviceId) -> Option<(f64, f64)> {
+    /// [`TRIAL_STEPS`] such steps told with the job's own parts on `d` as the candidate has them
+    /// ([`Beside`]): the device's load, summed, stands for it.
+    fn shared_seconds(&self, jobs: &[Live], k: usize, d: &DeviceId) -> Option<(f64, f64)> {
         let j = &jobs[k];
         let sharing: Sharing = jobs
             .iter()
@@ -4093,12 +4125,16 @@ impl Pool {
         if sharing.is_empty() {
             return None;
         }
+        let own = own_on(j, d);
         let (mut seconds, mut band) = (0.0, 0.0_f64);
-        for (i, place) in j.arrangement.places.iter().enumerate() {
-            if !runs_on(j, i, place).contains(&d) {
-                continue;
-            }
-            let tally = j.trace.get(&(i, d.clone()))?.shared.get(&sharing)?;
+        for part in &own {
+            let key = (
+                d.clone(),
+                j.graph.job.name.clone(),
+                part.clone(),
+                own.clone(),
+            );
+            let tally = self.beside.get(&key)?.get(&sharing)?;
             if tally.count < TRIAL_STEPS {
                 return None;
             }
@@ -4129,7 +4165,7 @@ impl Pool {
         let mut shares = Vec::new();
         for (d, here) in on.into_iter().filter(|(_, here)| here.len() > 1) {
             for (job, k) in here {
-                let (figure, (seconds, band)) = match Pool::shared_seconds(jobs, k, d) {
+                let (figure, (seconds, band)) = match self.shared_seconds(jobs, k, d) {
                     Some(measured) => (Figure::Measured, measured),
                     None => (Figure::Summed, load[d]),
                 };
@@ -4302,6 +4338,7 @@ impl Pool {
             holds: BTreeMap::new(),
             measured: BTreeMap::new(),
             turns: BTreeMap::new(),
+            beside: BTreeMap::new(),
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
             kept: BTreeMap::new(),

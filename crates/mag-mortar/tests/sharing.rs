@@ -33,7 +33,7 @@ impl Run {
     }
 
     fn shared(&self, job: &str, part: &str) -> Vec<Shared> {
-        self.pool.shared(job, part, &device("a", 0))
+        self.pool.shared(job, part, &device("a", 0), &[])
     }
 }
 
