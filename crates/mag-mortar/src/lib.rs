@@ -113,7 +113,10 @@
 //!    then those its places say, where its device changes along the chain, set from the places a
 //!    record commits, so that a replay finds them again. Either is scored as a move of a job with
 //!    no end (3, below), and only an arrival or an end moves it: a squeeze is for a starved job,
-//!    a spread back onto a device freed.
+//!    a spread back onto a device freed. A chain whose places come to put it all on one device,
+//!    which can then hold it whole, is no longer divided, and nothing spreads it back: loop 14
+//!    divides a chain only where no device holds it whole, and a chain that came to fit whole
+//!    stays whole.
 //!    A squeeze is priced and scored as a move of a job with no end (3, below), with no bar, no
 //!    floor and no trial: nothing undoes it, since the squeezed job still runs and gets a device
 //!    back only when one is freed. Each running job takes one of its ways in a candidate, so two
@@ -4354,7 +4357,8 @@ fn squeezes_used(built: &Built, starved: &[usize]) -> bool {
 /// from one device to another, its cuts to where the chain's device changes: a chain divided
 /// again by a squeeze or a spread back puts each group on a device of its own
 /// ([`Pool::divide`]), so its places say its cuts, and a replay, which takes the places from the
-/// record, finds the same.
+/// record, finds the same. A chain its places put on one device has no cuts: it is whole there,
+/// and is not spread back ([`Pool::chain_spreads`] spreads only a divided chain).
 fn redivide(j: &mut Live, places: &[Place]) {
     let g = &j.graph;
     // A job with an end moves its groups whole (J6), its cuts as they were.

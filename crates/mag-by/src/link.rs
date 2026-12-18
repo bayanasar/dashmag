@@ -18,7 +18,9 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// version and from the crate's.
 /// Version 2 closed, as the ledger's version 3 did, with M-1's acceptance on 2026-12-11. Version
 /// 3, open: a step's `settled` ([`Control::Stepped`]); items asked of a service
-/// ([`Control::Asked`]).
+/// ([`Control::Asked`]), and a work's `service` and `interactive` ([`Work`]); a channel's word
+/// that it is there ([`Control::Alive`]); and the time a member's join is held to
+/// ([`Control::Joined`]'s `give_back_seconds`).
 pub const WIRE_VERSION: u64 = 3;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may

@@ -333,3 +333,126 @@ fn a_divided_service_moves_only_on_an_arrival_or_an_end_once_each() {
     }
     Pool::replay(pool.ledger()).unwrap();
 }
+
+#[test]
+fn a_device_a_divided_service_holds_a_part_outside_its_chain_on_is_not_squeezed_for_a_job() {
+    // `serve`'s chain over `a`, `b` and `c`, and its part `q`, outside the chain, pinned to `a`:
+    // dividing the chain again off `a` would leave `q` there, so `a` is not freed for `urgent`;
+    // `b`, which holds a group of the chain and nothing else of the job, is.
+    let costs = |s: f64| [("block", s), ("u", if s == 0.01 { 0.005 } else { 0.01 })];
+    let mut pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 9, &costs(0.01)),
+            offer(device("b", 0), Backend::Cuda, 8, &costs(0.02)),
+            offer(device("c", 0), Backend::Cuda, 12, &costs(0.04)),
+        ],
+    );
+    let mut serve = chain("serve", &[5, 5, 5]);
+    let q = part("q", "u", mag_by::Mark::Atomic, 1);
+    serve.parts.push(pinned(q, mag_by::Pin::Member("a".into())));
+    serve.edges.push(edge("x", Some("q")));
+    serve.edges.push(edge("q", None));
+    pool.apply(
+        mag_by::Change::Submit {
+            graph: serve,
+            stamp: mag_by::Stamp::default(),
+            items: vec![],
+            service: true,
+        },
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(
+        pool.arrangement("serve").unwrap().places,
+        [on("a"), on("b"), on("c"), on("a")]
+    );
+    let r = pool.apply(submit_items(urgent(), 10), 1.0).unwrap().clone();
+    let freed: BTreeSet<String> = (r.candidates.iter())
+        .flat_map(|c| c.moves.iter())
+        .filter_map(|m| match m {
+            mag_by::Move::Squeeze { taken } => Some(taken.iter().map(|(_, d)| d.member.clone())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(freed, BTreeSet::from(["b".into()]), "{r:#?}");
+    // Nor is the chain divided again off `a` with `q` left there: that frees nothing, and would
+    // move a service by a migration, which no arrival does.
+    assert!(
+        !(r.candidates.iter()).any(|c| c.moves.contains(&mag_by::Move::Migrate)),
+        "{r:#?}"
+    );
+}
+
+#[test]
+fn a_divided_service_spread_whole_onto_one_device_is_no_longer_divided_and_is_not_spread_again() {
+    // `serve` divided over `a` and `b`, which neither holds it whole. `c` joins, holds it whole and
+    // runs it faster: once a job on it ends, the service is moved there whole. Loop 14 divides a
+    // chain only where it does not fit whole, so it is a chain on one device now: `d`, faster
+    // still, joins, and once a job on it ends nothing spreads, where a chain still divided would be
+    // spread over `d` and `c`.
+    let mut pool = pool(&[("a", 8, 0.04), ("b", 8, 0.04)]);
+    pool.apply(
+        mag_by::Change::Submit {
+            graph: chain("serve", &[5, 5]),
+            stamp: mag_by::Stamp::default(),
+            items: vec![],
+            service: true,
+        },
+        0.0,
+    )
+    .unwrap();
+    assert_eq!(
+        pool.arrangement("serve").unwrap().places,
+        [on("a"), on("b")]
+    );
+    let joins = |pool: &mut Pool, name: &str, gib: u64, s: f64, at: f64| {
+        pool.apply(
+            mag_by::Change::Join {
+                member: Some(member(name, Owner)),
+                offer: offer(device(name, 0), Backend::Cuda, gib, &[("block", s)]),
+            },
+            at,
+        )
+        .unwrap();
+    };
+    // A job of 1 GiB on `on`, and its end, which frees it: what may spread the service.
+    let comes_and_goes = |pool: &mut Pool, name: &str, on: &str, at: f64| {
+        let tiny = job(
+            name,
+            1,
+            vec![input("y", Owner)],
+            vec![pinned(
+                part("t", "block", mag_by::Mark::Atomic, 1),
+                mag_by::Pin::Member(on.into()),
+            )],
+            vec![edge("y", Some("t")), edge("t", None)],
+        );
+        pool.apply(submit_items(tiny, 10), at).unwrap();
+        pool.end(name, at + 0.5).unwrap().clone()
+    };
+    joins(&mut pool, "c", 16, 0.01, 1.0);
+    assert_eq!(
+        pool.arrangement("serve").unwrap().places,
+        [on("a"), on("b")]
+    );
+    let r = comes_and_goes(&mut pool, "one", "c", 2.0);
+    assert!(r.chosen.is_some(), "{r:#?}");
+    assert_eq!(
+        pool.arrangement("serve").unwrap().places,
+        [on("c"), on("c")]
+    );
+
+    joins(&mut pool, "d", 8, 0.005, 3.0);
+    let r = comes_and_goes(&mut pool, "two", "d", 4.0);
+    assert!(
+        !(r.candidates.iter()).any(|c| c.moves.contains(&mag_by::Move::Spread)),
+        "{r:#?}"
+    );
+    assert_eq!(
+        pool.arrangement("serve").unwrap().places,
+        [on("c"), on("c")]
+    );
+    Pool::replay(pool.ledger()).unwrap();
+}

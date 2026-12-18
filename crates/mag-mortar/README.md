@@ -47,8 +47,10 @@ seconds it stops: a job near its end stays where it is. The record gives both fi
 bands (`mag_by::Moved`); a rate on a device the job never ran on is taken from an estimated cost,
 with a wide band. A job submitted with no items has no end the pool knows, as a service has none,
 and is not moved onto a device that joins; it gives up copies for a waiting job and spreads back
-(below). A member is taken to hold a part's weights once it has run a step of that part,
-and not once it says it dropped them.
+(below). Its divided chain is squeezed and spread back the same way (loop 15); one that comes to be
+on a single device, which holds it whole, is no longer divided and is not spread back, since a
+chain is divided only where no device holds it whole. A member is taken to hold a part's weights
+once it has run a step of that part, and not once it says it dropped them.
 
 Where a move's gain and stop overlap in their bands, the prediction cannot say that it pays, and the
 move is made on trial (`Moved::trial_seconds`). The trial may take 5% of the job's remaining time at
