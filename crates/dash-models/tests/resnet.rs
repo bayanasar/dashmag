@@ -872,15 +872,34 @@ fn the_pieces_trained_in_order_give_the_models_gradients() {
         .into_iter()
         .map(|p| model.piece(p).unwrap())
         .collect();
+    let drawn: Vec<_> = pieces.iter().flat_map(|p| p.running()).collect();
+    assert_eq!(drawn.len(), model.running().len());
     let mut inputs = Vec::new();
     let mut running = Vec::new();
     let mut y = vec![x.clone()];
     for piece in &pieces {
         inputs.push(y[0].clone());
         let out = piece.forward_train(&y[0]).unwrap();
-        running.extend(out.running);
+        running.push(out.running);
         y = out.logits;
     }
+    // Each piece keeps its own running statistics until they are put back.
+    let kept: Vec<_> = pieces.iter().flat_map(|p| p.running()).collect();
+    for (a, b) in kept.iter().zip(&drawn) {
+        assert!(a.mean.to_f32().unwrap() == b.mean.to_f32().unwrap());
+    }
+    let mut put = pieces.clone();
+    for (piece, stats) in put.iter_mut().zip(&running) {
+        piece.set_running(stats).unwrap();
+        let back = piece.running();
+        assert_eq!(back.len(), stats.len());
+        for (a, b) in back.iter().zip(stats) {
+            assert!(a.var.to_f32().unwrap() == b.var.to_f32().unwrap());
+        }
+    }
+    // The heads hold no batch norm: one statistic more is refused.
+    assert!(put.last_mut().unwrap().set_running(&running[0]).is_err());
+    let running: Vec<_> = running.into_iter().flatten().collect();
     for (a, b) in y.iter().zip(&whole.logits) {
         assert!(
             a.to_f32().unwrap() == b.to_f32().unwrap(),
@@ -917,6 +936,11 @@ fn the_pieces_trained_in_order_give_the_models_gradients() {
     );
     for (name, want) in &expected {
         let have = &got[name];
+        assert_eq!(have.len(), want.len(), "{name}");
+        assert!(
+            have.iter().chain(want).all(|v| v.is_finite()),
+            "{name}: not finite"
+        );
         let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
         let worst = want
             .iter()
