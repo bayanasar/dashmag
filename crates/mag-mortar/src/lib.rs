@@ -2038,6 +2038,7 @@ impl Pool {
             arrangement: Arrangement {
                 job: name.clone(),
                 places: vec![Place::Waiting; parts],
+                counts: Vec::new(),
             },
             waited: 0.0,
             arranged: 0,

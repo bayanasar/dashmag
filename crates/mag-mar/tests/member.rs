@@ -3176,6 +3176,7 @@ fn the_coordinator_tells_each_member_what_is_placed_on_it_and_whom_it_shares_it_
             Place::On(device("server", 0)),
             Place::On(device("laptop", 0)),
         ],
+        counts: Vec::new(),
     };
     assert_eq!(
         server.word().unwrap(),
@@ -3549,6 +3550,7 @@ fn a_program_whose_probe_failed_joins_stating_no_rate_and_says_the_rate_of_its_f
         jobs: vec![Arrangement {
             job: "two".into(),
             places: vec![Place::On(device("laptop", 0))],
+            counts: Vec::new(),
         }],
         peers: vec![Announced {
             member: "workstation".into(),
@@ -4011,6 +4013,7 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
         jobs: vec![Arrangement {
             job: "two".into(),
             places: vec![Place::On(device("laptop", 0))],
+            counts: Vec::new(),
         }],
         peers: vec![Announced {
             member: "workstation".into(),
@@ -4228,6 +4231,7 @@ fn placed_with_work(
         jobs: vec![Arrangement {
             job: job.into(),
             places,
+            counts: Vec::new(),
         }],
         peers: vec![Announced {
             member: "workstation".into(),

@@ -50,6 +50,7 @@ fn a_record_of_one_run() {
             Place::Copies(vec![device("a", 0), device("b", 0)]),
             Place::Waiting,
         ],
+        counts: Vec::new(),
     };
     let kept = Candidate {
         arrangements: vec![a.clone()],

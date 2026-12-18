@@ -227,6 +227,7 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
         arrangement: Arrangement {
             job: "tally".into(),
             places: vec![Place::On(device.clone())],
+            counts: Vec::new(),
         },
     };
     round_trip(
@@ -243,6 +244,7 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
         arrangement: Arrangement {
             job: "tally".into(),
             places: vec![Place::On(device), Place::Waiting],
+            counts: Vec::new(),
         },
     };
     assert_eq!(waits.placed(), Some(false));

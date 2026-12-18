@@ -1667,6 +1667,7 @@ mod tests {
                 arrangement: Arrangement {
                     job: "tally".into(),
                     places,
+                    counts: Vec::new(),
                 },
                 priority: 1,
                 waited_seconds: 0.0,
@@ -2083,6 +2084,7 @@ mod tests {
             jobs: vec![Arrangement {
                 job: "tally".into(),
                 places: vec![Place::On(device("laptop", 0)), copies.clone()],
+                counts: Vec::new(),
             }],
             work: vec![tally],
             ..Placed::default()

@@ -385,6 +385,7 @@ fn the_coordinator_says_what_is_placed_on_a_member_and_whom_it_shares_it_with() 
                 Place::Copies(vec![device("server", 0), device("server", 1)]),
                 Place::Waiting,
             ],
+            counts: Vec::new(),
         }],
         peers: vec![
             Announced {

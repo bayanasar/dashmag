@@ -390,6 +390,10 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     if matches!(entry.record.event, crate::Event::Fetched { .. }) {
         return Some("a record of blobs fetched ahead of a move (`fetched`)");
     }
+    if (entry.record.candidates.iter()).any(|c| c.arrangements.iter().any(|a| !a.counts.is_empty()))
+    {
+        return Some("more than one copy of a part on a device (`counts`)");
+    }
     None
 }
 

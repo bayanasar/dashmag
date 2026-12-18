@@ -677,6 +677,7 @@ mod tests {
             jobs: vec![Arrangement {
                 job: "tally".into(),
                 places: places.into(),
+                counts: Vec::new(),
             }],
             peers: vec![announced("server"), announced("workstation")],
             blobs: vec![],

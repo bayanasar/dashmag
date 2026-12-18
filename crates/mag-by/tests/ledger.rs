@@ -4,10 +4,10 @@
 use std::path::Path;
 
 use mag_by::{
-    Arrangement, Backend, Candidate, Change, Cost, DeviceId, DeviceKind, Dtype, Entry, Event,
-    FetchAhead, Figure, Graph, InputItems, Ledger, LedgerError, Measured, Member, Move, Moved,
-    Offer, Place, Record, Removal, Share, Slowed, Stamp, Tolerance, Trial, Trust, Unit, Weighed,
-    ledger_schema,
+    Arrangement, Backend, Candidate, Change, CopyCount, Cost, DeviceId, DeviceKind, Dtype, Entry,
+    Event, FetchAhead, Figure, Graph, InputItems, Ledger, LedgerError, Measured, Member, Move,
+    Moved, Offer, Place, Record, Removal, Share, Slowed, Stamp, Tolerance, Trial, Trust, Unit,
+    Weighed, ledger_schema,
 };
 use serde_json::Value;
 
@@ -73,6 +73,7 @@ fn sample() -> Ledger {
             Place::Copies(vec![device("a", 0), device("b", 0)]),
             Place::Waiting,
         ],
+        counts: Vec::new(),
     };
     Ledger {
         at: 0.0,
@@ -1044,6 +1045,95 @@ fn a_fetch_ahead_and_its_end_are_written_and_read_back_and_are_version_4s() {
     }
 }
 
+/// A part's copies counted on a device are version 4's: written only where a device holds more
+/// than one, read back, taken by the schema, and refused under a header of version 3.
+#[test]
+fn copies_counted_on_a_device_are_written_only_above_one_and_are_version_4s() {
+    let mut ledger = sample();
+    let mut two = Arrangement::new(
+        "j",
+        vec![Place::Copies(vec![device("a", 0), device("b", 0)])],
+    );
+    let one = two.clone();
+    two.counts = vec![CopyCount {
+        part: 0,
+        device: device("b", 0),
+        copies: 2,
+    }];
+    assert_eq!(
+        (
+            two.copies(0, &device("b", 0)),
+            two.copies(0, &device("a", 0))
+        ),
+        (2, 1)
+    );
+    assert_eq!(
+        (
+            two.copies(0, &device("c", 0)),
+            two.copies(1, &device("b", 0))
+        ),
+        (0, 0)
+    );
+    let candidate = |a: Arrangement| Candidate {
+        arrangements: vec![a],
+        moves: vec![Move::Spread],
+        removed: None,
+        left_out: vec![],
+        score: Some(1.0),
+        band: Some(0.0),
+        moved: vec![],
+        shares: vec![],
+    };
+    let event = || Event::Join {
+        device: device("b", 0),
+    };
+    let leave = || Change::Leave {
+        device: device("c", 0),
+    };
+    for a in [one, two] {
+        ledger.entries.push(Entry {
+            at: 13.0,
+            change: leave(),
+            record: record(event(), vec![candidate(a)], Some(0)),
+        });
+    }
+    let text = ledger.to_lines();
+    let lines: Vec<&str> = text.lines().collect();
+    let (one, two) = (lines[lines.len() - 2], lines[lines.len() - 1]);
+    assert!(!one.contains("counts"), "{one}");
+    assert!(
+        two.contains(r#""counts":[{"part":0,"device":{"member":"b","index":0},"copies":2}]"#),
+        "{two}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let value: Value = serde_json::from_str(two).unwrap();
+    assert!(validator().is_valid(&value), "{two}");
+    for (entry, refused) in [
+        (ledger.entries.len() - 2, false),
+        (ledger.entries.len() - 1, true),
+    ] {
+        let mut three = sample();
+        three.entries.push(ledger.entries[entry].clone());
+        let lines = three
+            .to_lines()
+            .replacen(r#""version":4"#, r#""version":3"#, 1);
+        let read = Ledger::from_lines(&lines);
+        let line = 1 + three.entries.len();
+        let what = "more than one copy of a part on a device (`counts`)";
+        match read {
+            Err(LedgerError::Later {
+                line: l,
+                what: w,
+                version: 4,
+            }) => {
+                assert!(refused && l == line && w == what)
+            }
+            Err(e) => panic!("{e:?}"),
+            Ok(_) => assert!(!refused),
+        }
+    }
+}
+
 #[test]
 fn what_version_3_adds_is_refused_under_an_earlier_header() {
     let two = sample()
@@ -1360,6 +1450,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
         arrangements: vec![Arrangement {
             job: "label".into(),
             places: vec![Place::On(offer.device.clone())],
+            counts: Vec::new(),
         }],
         moves: vec![Move::Migrate],
         removed: None,

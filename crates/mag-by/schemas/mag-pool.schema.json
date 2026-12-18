@@ -4,6 +4,13 @@
       "additionalProperties": false,
       "description": "Where each part of one job is, in the graph's order of parts.",
       "properties": {
+        "counts": {
+          "description": "The devices of a part's copies that hold more than one of them, and how many; on every\nother device of its copies, one. Written only where some device holds more than one, so\nthat an arrangement of one copy a device reads as it did before ledger version 4.",
+          "items": {
+            "$ref": "#/$defs/CopyCount"
+          },
+          "type": "array"
+        },
         "job": {
           "type": "string"
         },
@@ -37,6 +44,31 @@
           "type": "string"
         }
       ]
+    },
+    "CopyCount": {
+      "additionalProperties": false,
+      "description": "How many copies of one part one device holds, where it is more than one: `part` is the part's\nindex in the graph's order, as in [`Arrangement::places`].",
+      "properties": {
+        "copies": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "device": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "part": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "part",
+        "device",
+        "copies"
+      ],
+      "type": "object"
     },
     "Cost": {
       "additionalProperties": false,
@@ -259,7 +291,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "A replicable part's copies, one on each device, each pulling items from one queue.",
+          "description": "A replicable part's copies, each pulling items from one queue: on each device named once,\none copy, or as many as the arrangement's [`Arrangement::counts`] say.",
           "properties": {
             "copies": {
               "items": {

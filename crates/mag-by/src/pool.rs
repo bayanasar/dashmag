@@ -212,7 +212,8 @@ pub enum Place {
     Waiting,
     /// On one device.
     On(DeviceId),
-    /// A replicable part's copies, one on each device, each pulling items from one queue.
+    /// A replicable part's copies, each pulling items from one queue: on each device named once,
+    /// one copy, or as many as the arrangement's [`Arrangement::counts`] say.
     Copies(Vec<DeviceId>),
 }
 
@@ -226,6 +227,55 @@ pub enum Place {
 pub struct Arrangement {
     pub job: String,
     pub places: Vec<Place>,
+    /// The devices of a part's copies that hold more than one of them, and how many; on every
+    /// other device of its copies, one. Written only where some device holds more than one, so
+    /// that an arrangement of one copy a device reads as it did before ledger version 4.
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub counts: Vec<CopyCount>,
+}
+
+impl Arrangement {
+    /// The arrangement of `job` at `places`, one copy on each device of a part's copies.
+    pub fn new(job: impl Into<String>, places: Vec<Place>) -> Arrangement {
+        Arrangement {
+            job: job.into(),
+            places,
+            counts: Vec::new(),
+        }
+    }
+
+    /// How many copies of the part `part` (its index in the graph's order) `device` holds: as
+    /// [`Arrangement::counts`] say, else one where the part is on it, else none.
+    pub fn copies(&self, part: usize, device: &DeviceId) -> u32 {
+        let on = match self.places.get(part) {
+            Some(Place::On(d)) => d == device,
+            Some(Place::Copies(on)) => on.contains(device),
+            _ => false,
+        };
+        if !on {
+            return 0;
+        }
+        (self.counts.iter())
+            .find(|c| c.part == part && &c.device == device)
+            .map_or(1, |c| c.copies)
+    }
+}
+
+/// How many copies of one part one device holds, where it is more than one: `part` is the part's
+/// index in the graph's order, as in [`Arrangement::places`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct CopyCount {
+    pub part: usize,
+    pub device: DeviceId,
+    pub copies: u32,
 }
 
 /// What the loop runs on.
