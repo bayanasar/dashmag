@@ -945,6 +945,43 @@ pub fn run(
     // Joined on a new channel, and not yet told what is placed here on it: the failures kept are
     // said again once that word has pruned them, not before.
     let mut say_failures = false;
+    // The fetches ahead of a move the coordinator asked on this channel and not yet answered:
+    // each answered once its store holds all its blobs ([`Control::FetchedAhead`]).
+    let mut ahead: Vec<(mag_by::DeviceId, Vec<String>)> = Vec::new();
+    let answer_ahead = |ahead: &mut Vec<(mag_by::DeviceId, Vec<String>)>,
+                        control: &mut Option<crate::alive::Speaking>| {
+        let Some(store) = store.as_ref() else {
+            return;
+        };
+        let Some(sending) = control.as_mut() else {
+            return;
+        };
+        ahead.retain(|(device, blobs)| {
+            if !blobs.iter().all(|b| store.path(b).is_some()) {
+                return true;
+            }
+            let word = Control::FetchedAhead {
+                device: device.clone(),
+                blobs: blobs.clone(),
+            };
+            match sending.send_word(&word) {
+                Ok(()) => {
+                    say(
+                        &name,
+                        format_args!(
+                            "fetched {} blobs ahead of a move onto {device}",
+                            blobs.len()
+                        ),
+                    );
+                    false
+                }
+                Err(e) => {
+                    say(&name, format_args!("could not say it fetched ahead ({e})"));
+                    true
+                }
+            }
+        });
+    };
     loop {
         match next() {
             Event::Notice => {
@@ -1087,6 +1124,22 @@ pub fn run(
                 if joined && let Some(sending) = control.as_mut() {
                     say_rate(&name, &mut said_rate, fetched.rate(), sending);
                 }
+                answer_ahead(&mut ahead, &mut control);
+            }
+            // Fetched as any blob it is named a reader of; answered at once if its store holds
+            // them already, and else after the round of fetches that keeps the last of them.
+            Event::Heard(Control::FetchAhead { job, device, blobs }) => {
+                say(
+                    &name,
+                    format_args!(
+                        "is asked to fetch {} blobs of `{job}` ahead of a move onto {device}",
+                        blobs.len()
+                    ),
+                );
+                if !ahead.iter().any(|(d, b)| *d == device && *b == blobs) {
+                    ahead.push((device, blobs));
+                }
+                answer_ahead(&mut ahead, &mut control);
             }
             Event::Heard(Control::Given {
                 job,
@@ -1417,6 +1470,8 @@ pub fn run(
                 steps.ended();
                 control = None;
                 joined = false;
+                // The coordinator asks again after the join.
+                ahead.clear();
                 redial(REDIAL_FIRST, None);
             }
         }

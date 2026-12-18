@@ -30,6 +30,10 @@ fn main() -> std::process::ExitCode {
                 "a_move_tried_on_a_member_slower_than_it_estimated_goes_back",
                 test::a_move_tried_on_a_member_slower_than_it_estimated_goes_back,
             ),
+            (
+                "d_a_move_its_fetch_alone_keeps_from_paying_is_made_once_fetched_ahead",
+                test::d_a_move_its_fetch_alone_keeps_from_paying_is_made_once_fetched_ahead,
+            ),
         ],
     );
     #[cfg(not(unix))]
@@ -86,6 +90,9 @@ mod test {
         long_from: Option<usize>,
         laptop_long_from: Option<usize>,
         hold: bool,
+        /// Whether a held step waits until the ledger says the laptop fetched ahead, not only
+        /// for its join.
+        hold_until_fetched: bool,
     }
 
     impl Case {
@@ -99,6 +106,7 @@ mod test {
                 long_from: None,
                 laptop_long_from: None,
                 hold: false,
+                hold_until_fetched: false,
             }
         }
     }
@@ -366,6 +374,15 @@ mod test {
         let mut laptop = Program::start(&laptop_start, true, &lt_env);
         laptop.says("did not time a probe");
         laptop.says("joined the pool");
+        while case.hold_until_fetched
+            && !files
+                .ledger()
+                .iter()
+                .any(|e| e.pointer("/change/fetched").is_some())
+        {
+            assert!(Instant::now() < limit, "{:#?}", laptop.all_said());
+            thread::sleep(Duration::from_millis(10));
+        }
         std::fs::write(&hold, "").unwrap();
 
         // Waited for on the ledger alone: the coordinator acts on the steps and results between
@@ -460,7 +477,8 @@ mod test {
 
     pub fn a_job_near_its_end_is_not_moved_to_a_member_that_joins() {
         // The last three items take 3 s a step, so the laptop joins with at most three left and
-        // a step of 3 s in flight: 0.15 s saved at most, against 0.2 s to fetch the weight.
+        // a step of 3 s in flight: 0.15 s saved at most, against 0.2 s to fetch the weight. Not
+        // moved at the join; the weight is fetched ahead, and the move weighed again then.
         let ran = run(
             "near-end",
             &Case {
@@ -497,8 +515,22 @@ mod test {
             alone["rate"].as_f64().unwrap() < alone["rate_now"].as_f64().unwrap(),
             "{alone:#}"
         );
-        assert!(ran.laptop.is_empty(), "the laptop ran {:?}", ran.laptop);
-        assert_eq!(ran.workstation.len(), ITEMS, "{:?}", ran.workstation);
+        // With the fetch at no seconds the move would pay, 0.147 s against half a step stated:
+        // the weight is asked of the laptop ahead (D). The laptop runs only what a move made on
+        // its word that it fetched gives it.
+        assert_eq!(ran.join["fetch_ahead"][0]["job"], "j6", "{:#}", ran.join);
+        let fetched = ran
+            .ledger
+            .iter()
+            .position(|e| e.pointer("/change/fetched").is_some());
+        if !ran.laptop.is_empty() {
+            let at = fetched.expect("the laptop ran, and never said it fetched");
+            assert!(
+                (moving(&ran.ledger[at]["record"]).iter()).any(|(chosen, _, _)| *chosen),
+                "{:#}",
+                ran.ledger[at]
+            );
+        }
     }
 
     pub fn a_move_tried_on_a_member_slower_than_it_estimated_goes_back() {
@@ -581,5 +613,46 @@ mod test {
             "{}",
             ran.said
         );
+    }
+
+    pub fn d_a_move_its_fetch_alone_keeps_from_paying_is_made_once_fetched_ahead() {
+        // Six items, the workstation's steps from item 1 held: at the join five are left, 0.245 s
+        // saved on the laptop against 0.4 s to fetch a weight of 50 MB, its band all of it, and
+        // two stops more than a trial may take. With the fetch at no seconds the move pays: the
+        // laptop is asked to fetch the weight ahead, and once it says it holds it, the move is
+        // weighed again, now at no fetch, and made. The workstation's steps wait for that.
+        let case = Case {
+            items: 6,
+            weight_bytes: 50_000_000,
+            hold: true,
+            hold_until_fetched: true,
+            ..Case::new(1)
+        };
+        let ran = run("ahead", &case);
+        assert!(
+            moving(&ran.join).iter().all(|(chosen, _, _)| !chosen),
+            "{:#}",
+            ran.join
+        );
+        let asked = ran.join["fetch_ahead"].as_array().expect("a fetch ahead");
+        assert_eq!(asked.len(), 1, "{asked:#?}");
+        assert_eq!(asked[0]["job"], "j6");
+        assert_eq!(asked[0]["device"]["member"], "laptop");
+        let fetched = ran
+            .ledger
+            .iter()
+            .find(|e| e.pointer("/change/fetched").is_some())
+            .expect("the laptop's word that it fetched");
+        assert_eq!(fetched["change"]["fetched"]["blobs"], asked[0]["blobs"]);
+        let record = &fetched["record"];
+        let (_, m, places) = moving(record)
+            .into_iter()
+            .find(|(chosen, _, _)| *chosen)
+            .unwrap_or_else(|| panic!("the job did not move once fetched: {record:#}"));
+        assert_eq!(m["fetch_seconds"].as_f64(), Some(0.0), "{m:#}");
+        assert!(places[1].contains("laptop"), "{places:?}");
+        // The laptop ran the rest.
+        assert!(!ran.laptop.is_empty(), "the laptop ran nothing");
+        assert!(ran.workstation.len() < case.items, "{:?}", ran.workstation);
     }
 }

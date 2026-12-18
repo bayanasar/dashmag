@@ -19,8 +19,9 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// Version 2 closed, as the ledger's version 3 did, with M-1's acceptance on 2026-12-11. Version
 /// 3, open: a step's `settled` ([`Control::Stepped`]); items asked of a service
 /// ([`Control::Asked`]), and a work's `service` and `interactive` ([`Work`]); a channel's word
-/// that it is there ([`Control::Alive`]); and the time a member's join is held to
-/// ([`Control::Joined`]'s `give_back_seconds`).
+/// that it is there ([`Control::Alive`]); the time a member's join is held to
+/// ([`Control::Joined`]'s `give_back_seconds`); and a fetch ahead of a move
+/// ([`Control::FetchAhead`], [`Control::FetchedAhead`]).
 pub const WIRE_VERSION: u64 = 3;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may
@@ -314,6 +315,24 @@ pub enum Control {
     /// of a running job, as a join does: the rate prices the moves weighed after it. A rate not
     /// above 0, or not finite, it does not take.
     FetchRate { bytes_per_second: f64 },
+    /// The coordinator's word: fetch `blobs`, the weights of `job` this member does not hold,
+    /// ahead of a move of the job onto its device `device` that the pool would make once it held
+    /// them ([`crate::FetchAhead`]; version 3). Said after the [`Control::Placed`] that names the
+    /// member a reader of each, which it fetches as any blob it reads, though it runs no part of
+    /// the job; and said again after each join while the pool asks it. The member answers with
+    /// [`Control::FetchedAhead`] once its store holds them all.
+    FetchAhead {
+        job: String,
+        device: DeviceId,
+        blobs: Vec<String>,
+    },
+    /// The member's answer to [`Control::FetchAhead`]: its store holds `blobs`, asked ahead of a
+    /// move onto `device` (version 3). The coordinator records it ([`crate::Change::Fetched`]),
+    /// and the pool weighs the moves onto the device again with them held.
+    FetchedAhead {
+        device: DeviceId,
+        blobs: Vec<String>,
+    },
     /// Either end's word on a control channel that has said nothing else for half a second (version
     /// 3): that it is there. Each end says it on a thread of its own, which waits on nothing the
     /// end does, so that a quiet channel is told from a cut one. A member that has heard nothing

@@ -172,8 +172,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mag_by::{
     Announced, Blob, CONTROL, Change, Control, Description, DeviceId, DoorAnswer, DoorRefusal,
-    DoorRequest, Dtype, Failure, Graph, InputItems, Items, Ledger, LedgerError, Member, Offer,
-    Place, Progress, Record, ResultFile, Runs, TakeBack, Trust, Work,
+    DoorRequest, Dtype, Failure, FetchAhead, Graph, InputItems, Items, Ledger, LedgerError, Member,
+    Offer, Place, Progress, Record, ResultFile, Runs, TakeBack, Trust, Work,
 };
 use mag_mortar::{ChangeError, Pool, ReplayError};
 
@@ -1052,6 +1052,9 @@ struct Attached {
     /// Its receiving half ended while a close was held for it: kept until that is said, then
     /// dropped.
     gone: bool,
+    /// The fetches ahead of a move asked of it on this channel ([`Control::FetchAhead`]), while
+    /// the pool asks them: one asked again, after a join, is said again.
+    ahead: Vec<FetchAhead>,
 }
 
 /// A word held for a member's channel until what it rests on is synced.
@@ -1184,6 +1187,7 @@ fn release(
                         // Nothing more is said on it: what was due after this word is dropped
                         // with what is still held.
                         m.told = None;
+                        m.ahead.clear();
                         m.held.clear();
                         giving
                             .iter_mut()
@@ -1273,6 +1277,11 @@ fn what_word(word: &Control) -> String {
         Control::Placed { .. } => "what is placed on it".into(),
         Control::Joined { .. } => "it joined".into(),
         Control::Drop { .. } => "the blobs above its trust".into(),
+        Control::FetchAhead { job, device, .. } => {
+            format!(
+                "to fetch weights of `{job}` ahead of a move onto {device}: asked again at its join"
+            )
+        }
         Control::GiveBack { device, .. } => format!("to give {device} back"),
         Control::Recorded { steps } => format!("that its {steps} steps are recorded"),
         Control::Asked { job, first, .. } => {
@@ -1301,7 +1310,9 @@ fn answers_at(came_from: Option<SocketAddr>, port: Option<u16>) -> Option<String
 /// what is placed on the coordinator's own member, `me`, for the channels other members open to
 /// it and its own parts. The coordinator is announced to each member at the address that member
 /// reached it at. The blobs each part reads are `data`'s, which the coordinator holds, and each
-/// job's work is `works`'.
+/// job's work is `works`'. Each fetch ahead the pool asks (`ahead`) names its member a reader of
+/// its blobs, and is said to it after that word, once on each channel ([`Control::FetchAhead`]):
+/// so a member joining again, and a coordinator begun again from its ledger, ask it again.
 #[allow(clippy::too_many_arguments)]
 fn tell(
     members: &mut BTreeMap<u64, Attached>,
@@ -1311,6 +1322,7 @@ fn tell(
     me: &Announced,
     holding: &mut Holding,
     need: usize,
+    ahead: &[FetchAhead],
 ) {
     let trust = |member: &str| {
         pool.members
@@ -1340,14 +1352,14 @@ fn tell(
             .unwrap_or_default()
     };
     let work = |job: &str| works.get(job).cloned();
-    let mine = Placed::of(&me.member, pool, announce, reads, &me.member, work);
+    let mine = Placed::of_ahead(&me.member, pool, announce, reads, &me.member, work, ahead);
     if holding.own_told.as_ref() != Some(&mine) {
         holding.own.push_back((need, Own::Placed(mine.clone())));
         holding.own_told = Some(mine);
     }
     for m in members.values_mut().filter(|m| m.joined.is_some()) {
         let reached = m.reached.map(|a| a.to_string());
-        let placed = Placed::of(
+        let placed = Placed::of_ahead(
             &m.peer.member,
             pool,
             |member: &str| {
@@ -1360,31 +1372,64 @@ fn tell(
             reads,
             &me.member,
             work,
+            ahead,
         );
-        if m.told.as_ref() == Some(&placed) {
-            continue;
+        // Each fetch ahead asked of it and not yet said on this channel, after the word that
+        // names it a reader of the blobs; one no longer asked is forgotten, to be said again if
+        // it is asked again.
+        let asked: Vec<&FetchAhead> = (ahead.iter())
+            .filter(|f| f.device.member == m.peer.member)
+            .collect();
+        m.ahead.retain(|f| asked.contains(&f));
+        let unsaid: Vec<FetchAhead> = (asked.into_iter())
+            .filter(|f| !m.ahead.contains(f))
+            .cloned()
+            .collect();
+        if m.told.as_ref() != Some(&placed) {
+            tell_placed(m, placed, data, need);
         }
-        // The items asked of a service since the last word on this channel, each ask as a word
-        // of its own, before the word that gives them pending ([`asked_since`]).
-        let mut told = m.told.clone();
-        if let Some(told) = told.as_mut() {
-            for word in asked_since(told, &placed, data) {
-                m.held.push_back((need, Held::Word(word, None)));
-            }
+        for f in unsaid {
+            let then = format!(
+                "asks `{}` to fetch {} blobs of `{}` ahead of a move onto {}",
+                m.peer.member,
+                f.blobs.len(),
+                f.job,
+                f.device
+            );
+            let word = Control::FetchAhead {
+                job: f.job.clone(),
+                device: f.device.clone(),
+                blobs: f.blobs.clone(),
+            };
+            m.held.push_back((need, Held::Word(word, Some(then))));
+            m.ahead.push(f);
         }
-        // Only what the last word on this channel did not say: a job's items once. Held until
-        // the lines it rests on are synced, and the next word made against it: a word that
-        // cannot be said makes the next say everything again ([`release`]).
-        let word = placed.word(told.as_ref());
-        let then = format!(
-            "tells `{}` what is placed on it: {} jobs, shared with {}",
-            m.peer.member,
-            placed.jobs.len(),
-            sharing(&placed)
-        );
-        m.held.push_back((need, Held::Word(word, Some(then))));
-        m.told = Some(placed);
     }
+}
+
+/// Tells `m` that `placed` is placed on it, held until the ledger's first `need` entries are
+/// synced.
+fn tell_placed(m: &mut Attached, placed: Placed, data: &BTreeMap<String, Data>, need: usize) {
+    // The items asked of a service since the last word on this channel, each ask as a word
+    // of its own, before the word that gives them pending ([`asked_since`]).
+    let mut told = m.told.clone();
+    if let Some(told) = told.as_mut() {
+        for word in asked_since(told, &placed, data) {
+            m.held.push_back((need, Held::Word(word, None)));
+        }
+    }
+    // Only what the last word on this channel did not say: a job's items once. Held until
+    // the lines it rests on are synced, and the next word made against it: a word that
+    // cannot be said makes the next say everything again ([`release`]).
+    let word = placed.word(told.as_ref());
+    let then = format!(
+        "tells `{}` what is placed on it: {} jobs, shared with {}",
+        m.peer.member,
+        placed.jobs.len(),
+        sharing(&placed)
+    );
+    m.held.push_back((need, Held::Word(word, Some(then))));
+    m.told = Some(placed);
 }
 
 /// Of `pending`, in order, the items asked interactively of the job whose data is `data`: each
@@ -3270,6 +3315,40 @@ impl Keeper {
         Ok(())
     }
 
+    /// Takes `who`'s word that its store holds `blobs`, fetched ahead of a move onto `device`
+    /// ([`Control::FetchedAhead`]): written as [`Change::Fetched`] and synced, and the pool weighs
+    /// the moves onto the device again. Only of a device of `who`'s, and of the blobs the pool
+    /// asked of it; a word of none of them changes nothing.
+    fn fetched(
+        &mut self,
+        who: &str,
+        device: DeviceId,
+        blobs: Vec<String>,
+    ) -> Result<(), MemberError> {
+        let asked: BTreeSet<&String> = (self.pool.fetching_ahead())
+            .filter(|f| f.device == device)
+            .flat_map(|f| &f.blobs)
+            .collect();
+        let blobs: Vec<String> = (blobs.into_iter()).filter(|b| asked.contains(b)).collect();
+        if device.member != who || blobs.is_empty() {
+            say(
+                &self.name,
+                format_args!("`{who}` says it fetched ahead what was not asked of it: not taken"),
+            );
+            return Ok(());
+        }
+        let n = blobs.len();
+        let what = format!("`{who}` fetched {n} blobs ahead of a move onto {device}");
+        match self.take(Change::Fetched { device, blobs })? {
+            Ok(_) => self.says_written(format_args!("{what}: written")),
+            Err(e) => say(
+                &self.name,
+                format_args!("{what}, and the pool refused it ({e})"),
+            ),
+        }
+        Ok(())
+    }
+
     /// Takes `who`'s word that its fetches keep blobs at `bytes_per_second`
     /// ([`Control::FetchRate`]): written, as `Change::Report` of the member as the pool holds it
     /// with that rate, and synced, unless the pool holds that rate already. A report weighs no
@@ -4282,6 +4361,15 @@ pub(crate) fn run(
         if !quiet {
             keeper.refresh();
             let need = keeper.len();
+            // A fetch ahead asked of its own devices it has done: it holds every job's data.
+            let own: Vec<FetchAhead> = (keeper.pool.fetching_ahead())
+                .filter(|f| f.device.member == name)
+                .cloned()
+                .collect();
+            for f in own {
+                keeper.fetched(&name, f.device, f.blobs)?;
+            }
+            let ahead: Vec<FetchAhead> = keeper.pool.fetching_ahead().cloned().collect();
             tell(
                 &mut members,
                 &keeper.pool.describe(),
@@ -4290,6 +4378,7 @@ pub(crate) fn run(
                 &me_announced,
                 &mut holding,
                 need,
+                &ahead,
             );
         }
         // What waits on nothing unsynced goes now; a member that could not take a word is told
@@ -4499,6 +4588,7 @@ pub(crate) fn run(
                         steps_at: VecDeque::new(),
                         held: VecDeque::new(),
                         gone: false,
+                        ahead: Vec::new(),
                     },
                 );
             }
@@ -4821,6 +4911,15 @@ pub(crate) fn run(
             }
             Event::Said {
                 id,
+                word: Control::FetchedAhead { device, blobs },
+            } => {
+                if let Some(m) = members.get(&id).filter(|m| m.joined.is_some()) {
+                    let who = m.peer.member.clone();
+                    keeper.fetched(&who, device, blobs)?;
+                }
+            }
+            Event::Said {
+                id,
                 word: Control::FetchRate { bytes_per_second },
             } => {
                 // A member not joined states its rate at its join.
@@ -4852,6 +4951,7 @@ pub(crate) fn run(
                     | Control::Joined { .. }
                     | Control::Placed { .. }
                     | Control::Drop { .. }
+                    | Control::FetchAhead { .. }
                     | Control::Recorded { .. }
                     | Control::Given { .. }
                     | Control::Asked { .. }),

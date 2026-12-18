@@ -783,6 +783,33 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         &Control::Dropped { blobs: vec![] },
         json!({ "dropped": { "blobs": [] } }),
     );
+    // Weights to fetch ahead of a move onto a device, and that the store holds them.
+    let on = DeviceId {
+        member: "laptop".into(),
+        index: 0,
+    };
+    round_trip(
+        &Control::FetchAhead {
+            job: "j".into(),
+            device: on.clone(),
+            blobs: vec![hash.clone()],
+        },
+        json!({ "fetch_ahead": {
+            "job": "j",
+            "device": { "member": "laptop", "index": 0 },
+            "blobs": [hash],
+        } }),
+    );
+    round_trip(
+        &Control::FetchedAhead {
+            device: on,
+            blobs: vec![hash.clone()],
+        },
+        json!({ "fetched_ahead": {
+            "device": { "member": "laptop", "index": 0 },
+            "blobs": [hash],
+        } }),
+    );
     // That an end is there, on a quiet channel: a bare word.
     round_trip(&Control::Alive, json!("alive"));
     assert!(serde_json::from_value::<Control>(json!({ "alive": {} })).is_err());

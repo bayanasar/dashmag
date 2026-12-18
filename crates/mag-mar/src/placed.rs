@@ -34,8 +34,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mag_by::{
-    Announced, Arrangement, Blob, CONTROL, Control, Description, DeviceId, Edge, Fetch, Graph,
-    Holding, ItemsHeld, PROBE, Place, Refused, Taken, Tensor, Trust, Work, WorkTold,
+    Announced, Arrangement, Blob, CONTROL, Control, Description, DeviceId, Edge, Fetch, FetchAhead,
+    Graph, Holding, ItemsHeld, PROBE, Place, Refused, Taken, Tensor, Trust, Work, WorkTold,
 };
 
 use crate::member::{PROBE_BYTES, PROBE_WITHIN, say};
@@ -78,6 +78,21 @@ impl Placed {
         holder: &str,
         work: impl Fn(&str) -> Option<Work>,
     ) -> Placed {
+        Placed::of_ahead(member, pool, announce, reads, holder, work, &[])
+    }
+
+    /// [`Placed::of`], with the fetches ahead of a move the pool asks (`mag_by::FetchAhead`):
+    /// the member asked is named a reader of each blob of one, held by `holder`, though it runs
+    /// no part of the job, and `holder` names it so.
+    pub fn of_ahead(
+        member: &str,
+        pool: &Description,
+        announce: impl Fn(&str) -> Option<Announced>,
+        reads: impl Fn(&str, usize) -> Vec<Blob>,
+        holder: &str,
+        work: impl Fn(&str) -> Option<Work>,
+        ahead: &[FetchAhead],
+    ) -> Placed {
         let mut blobs = Vec::new();
         for arrangement in pool.jobs.iter().map(|held| &held.arrangement) {
             for (part, place) in arrangement.places.iter().enumerate() {
@@ -98,6 +113,33 @@ impl Placed {
                             reader: (*reader).into(),
                         });
                     }
+                }
+            }
+        }
+        for asked in ahead {
+            let reader = asked.device.member.as_str();
+            if reader == holder || (reader != member && holder != member) {
+                continue;
+            }
+            let Some(arrangement) = (pool.jobs.iter())
+                .map(|held| &held.arrangement)
+                .find(|a| a.job == asked.job)
+            else {
+                continue;
+            };
+            let read: Vec<Blob> = (0..arrangement.places.len())
+                .flat_map(|part| reads(&asked.job, part))
+                .collect();
+            for hash in &asked.blobs {
+                if let Some(blob) = read.iter().find(|b| &b.hash == hash) {
+                    blobs.push(Holding {
+                        job: asked.job.clone(),
+                        hash: blob.hash.clone(),
+                        bytes: blob.bytes,
+                        keep: blob.keep,
+                        holder: holder.into(),
+                        reader: reader.into(),
+                    });
                 }
             }
         }
@@ -423,7 +465,8 @@ impl Placed {
     }
 
     /// Whether `peer` may open a channel for `job` to this member: the job is placed here, the
-    /// peer holds a part of it, and it is the certificate the peer joined on.
+    /// peer holds a part of it or is named a reader of a blob of it held here, and it is the
+    /// certificate the peer joined on.
     pub fn may_open(&self, peer: &Identity, job: &str) -> Result<(), NotTaken> {
         if job == CONTROL {
             return Err(NotTaken::Control);
@@ -431,7 +474,11 @@ impl Placed {
         let Some(arrangement) = self.jobs.iter().find(|a| a.job == job) else {
             return Err(NotTaken::NotPlaced);
         };
-        if !holders(arrangement).any(|m| m == peer.member) {
+        // A member named a reader of a blob of the job held here, as one fetching it ahead of a
+        // move, holds none of its parts yet.
+        if !holders(arrangement).any(|m| m == peer.member)
+            && !(self.blobs.iter()).any(|b| b.job == job && b.reader == peer.member)
+        {
             return Err(NotTaken::HoldsNoPart);
         }
         let Some(announced) = self.peers.iter().find(|p| p.member == peer.member) else {
@@ -1682,6 +1729,72 @@ mod tests {
         // The holder among its peers, so that it may dial it; the other copy's member too.
         assert_eq!(names(&laptop), ["server", "workstation"]);
         assert_eq!(laptop.jobs.len(), 1);
+    }
+
+    #[test]
+    fn a_member_asked_to_fetch_ahead_is_named_a_reader_and_its_channel_taken() {
+        // `tally` runs on `server`; `laptop` is asked to fetch `w` ahead of a move onto it.
+        let pool = pool(vec![
+            Place::On(device("server", 0)),
+            Place::On(device("server", 1)),
+        ]);
+        let ahead = [FetchAhead {
+            job: "tally".into(),
+            device: device("laptop", 0),
+            blobs: vec!["w".into()],
+        }];
+        let laptop = Placed::of_ahead(
+            "laptop",
+            &pool,
+            announce,
+            reads,
+            "workstation",
+            |_| None,
+            &ahead,
+        );
+        assert_eq!(laptop.blobs, [holding("w", "laptop")]);
+        assert_eq!(names(&laptop), ["workstation"]);
+        // It runs no part of it: its work is not told it.
+        assert!(laptop.jobs.is_empty() && laptop.work.is_empty());
+        let holder = Placed::of_ahead(
+            "workstation",
+            &pool,
+            announce,
+            reads,
+            "workstation",
+            |_| None,
+            &ahead,
+        );
+        assert!(
+            holder.blobs.contains(&holding("w", "laptop")),
+            "{:?}",
+            holder.blobs
+        );
+        assert_eq!(names(&holder), ["laptop", "server"]);
+        let identity = Identity {
+            member: "laptop".into(),
+            serial: vec![1],
+        };
+        assert_eq!(holder.may_open(&identity, "tally"), Ok(()));
+        // Asked of nobody, it holds no part, and its channel is refused.
+        let before = Placed::of("workstation", &pool, announce, reads, "workstation", |_| {
+            None
+        });
+        assert_eq!(
+            before.may_open(&identity, "tally"),
+            Err(NotTaken::HoldsNoPart)
+        );
+        // A member neither asked nor holding is told nothing of it.
+        let phone = Placed::of_ahead(
+            "phone",
+            &pool,
+            announce,
+            reads,
+            "workstation",
+            |_| None,
+            &ahead,
+        );
+        assert!(phone.blobs.is_empty() && phone.peers.is_empty());
     }
 
     #[test]
