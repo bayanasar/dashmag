@@ -2314,6 +2314,29 @@
       ],
       "type": "object"
     },
+    "Slowed": {
+      "additionalProperties": false,
+      "description": "A running job a share's trial slowed ([`Trial::slowed`]): its rates, in items a second, alone\nbefore the job beside it was placed, and beside it at the trial's end, each as the rate model\ngives it from the steps measured.",
+      "properties": {
+        "job": {
+          "type": "string"
+        },
+        "rate_alone": {
+          "format": "double",
+          "type": "number"
+        },
+        "rate_shared": {
+          "description": "Left out where the trial was not judged: not measured beside the job placed.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "job",
+        "rate_alone"
+      ],
+      "type": "object"
+    },
     "Stamp": {
       "additionalProperties": false,
       "description": "The host's stamp on a submission: its one handle on a job, since priority between jobs is\ndecided inside the pool. Each field may be left out, and a stamp with none puts no bound on\nthe job: as a program that submits its own job to a pool of its own stamps it.",
@@ -2418,8 +2441,15 @@
           "format": "double",
           "type": "number"
         },
+        "slowed": {
+          "description": "For a share's trial, each running job the job placed beside it slowed, with its rates alone\nand beside it (version 4; none for a move's trial). A job placed from waiting on a device\nthat parts of running jobs share, at a figure summed ([`Figure::Summed`]), is placed on\ntrial: the trial ends once the figure is measured for every job there, and the job placed\ngoes back to waiting where the score of it and the jobs it slowed, each at its rate\nmeasured, at its priority over its best alone (its own as it was placed), is below that of\nthe jobs it slowed alone, or a need breaks. A trial that ends otherwise, past its deadline\nor with a job it slowed moved meanwhile, is not judged, and the job stays: each\n`rate_shared` is left out. Its `rate_before` is 0 and it has no `back`.",
+          "items": {
+            "$ref": "#/$defs/Slowed"
+          },
+          "type": "array"
+        },
         "went_back": {
-          "description": "Whether it went back: where going back's gain is more than its stop.",
+          "description": "Whether it went back: where going back's gain is more than its stop. For a share's trial,\nwhether the job placed beside the others went back to waiting.",
           "type": "boolean"
         }
       },

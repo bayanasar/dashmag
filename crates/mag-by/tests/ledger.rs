@@ -6,7 +6,7 @@ use std::path::Path;
 use mag_by::{
     Arrangement, Backend, Candidate, Change, Cost, DeviceId, DeviceKind, Dtype, Entry, Event,
     Figure, Graph, InputItems, Ledger, LedgerError, Measured, Member, Move, Moved, Offer, Place,
-    Record, Removal, Share, Stamp, Tolerance, Trial, Trust, Unit, Weighed, ledger_schema,
+    Record, Removal, Share, Slowed, Stamp, Tolerance, Trial, Trust, Unit, Weighed, ledger_schema,
 };
 use serde_json::Value;
 
@@ -664,6 +664,76 @@ fn a_candidate_s_shares_are_written_with_their_figures_and_are_version_4s() {
     );
 }
 
+/// The end of a share's trial, version 4's: each job it slowed written with its rates alone and
+/// beside it, `rate_shared` left out where the trial was not judged; read back, and the schema
+/// takes it. Under a header of version 3 such an end is refused at its line.
+#[test]
+fn a_share_s_trial_is_written_with_the_jobs_it_slowed_and_is_version_4s() {
+    let mut ledger = sample();
+    let mut ended = record(Event::Arrival { job: "j".into() }, vec![], None);
+    ended.trials = vec![Trial {
+        job: "two".into(),
+        rate_predicted: 50.0,
+        rate_predicted_band: 0.05,
+        rate_measured: 20.0,
+        rate_before: 0.0,
+        costs: vec![],
+        back: None,
+        went_back: true,
+        slowed: vec![
+            Slowed {
+                job: "one".into(),
+                rate_alone: 100.0,
+                rate_shared: Some(20.0),
+            },
+            Slowed {
+                job: "three".into(),
+                rate_alone: 10.0,
+                rate_shared: None,
+            },
+        ],
+    }];
+    ledger.entries.push(Entry {
+        at: 13.0,
+        change: Change::End { job: "x".into() },
+        record: ended,
+    });
+    let text = ledger.to_lines();
+    let last = text.lines().last().unwrap();
+    assert!(
+        last.contains(
+            r#""went_back":true,"slowed":[{"job":"one","rate_alone":100.0,"rate_shared":20.0},{"job":"three","rate_alone":10.0}]"#
+        ),
+        "{last}"
+    );
+    assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
+    let line: Value = serde_json::from_str(last).unwrap();
+    assert!(validator().is_valid(&line), "{last}");
+    // A `null` for a rate not judged is refused, as every `null` is.
+    let null = last.replacen(
+        r#""rate_alone":10.0}"#,
+        r#""rate_alone":10.0,"rate_shared":null}"#,
+        1,
+    );
+    let lines = text.replacen(last, &null, 1);
+    assert!(Ledger::from_lines(&lines).is_err());
+
+    let lines = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let err = Ledger::from_lines(&lines).unwrap_err();
+    let line = ledger.entries.len() + 1;
+    assert!(
+        matches!(
+            err,
+            LedgerError::Later {
+                line: l,
+                what: "the end of a share's trial (`slowed`)",
+                version: 4
+            } if l == line
+        ),
+        "{err:?}"
+    );
+}
+
 /// The coordinator's timer, version 4's one word: a tick and its record are written as `"tick"`
 /// and read back, and the schema takes them. Under a header of version 3 each is refused at its
 /// line; a ledger of version 3 with none reads as it did.
@@ -1255,6 +1325,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
             ..back
         }),
         went_back: true,
+        slowed: vec![],
     }];
     for (entry, written) in [
         (join, r#""units":[{"name":"split","version":1}]"#),

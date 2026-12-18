@@ -378,6 +378,9 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     if entry.record.candidates.iter().any(|c| !c.shares.is_empty()) {
         return Some("a candidate's figures where jobs share a device (`shares`)");
     }
+    if entry.record.trials.iter().any(|t| !t.slowed.is_empty()) {
+        return Some("the end of a share's trial (`slowed`)");
+    }
     None
 }
 

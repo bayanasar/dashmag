@@ -81,6 +81,15 @@ it was measured beside, at least eight steps each, the rate model takes the seco
 in place of the device's summed load, their spread as the band (loop 16). A record says, for each
 job on a shared device in each candidate, which figure it took (`Candidate::shares`).
 
+A job placed from waiting beside running jobs at the summed figure is placed on trial. Once the
+share is measured for every job there, it is judged by the score: each job at its rate measured,
+at its priority over its best alone (the job placed at its priority as it was placed), against the
+jobs it slowed at their rates alone before it. Where that is less, or a need breaks, the job goes
+back to waiting, and the record of the trial's end says so with each job it slowed
+(`Trial::slowed`). A trial past its deadline unmeasured, or whose slowed job moved meanwhile, is not
+judged, and the job stays. The figures measured are kept by the pool, so a job gone back is placed
+again, as only its aging can do then, at the figure measured, and not on trial.
+
 A replicable part's copies go on every device that may take it and has room for it. For a job
 whose end the pool knows, the loop also lists copies that leave out a device another job holds or
 wants, each alone and all of them at once, so the job may take the devices no one else contends

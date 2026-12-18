@@ -44,7 +44,7 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// ([`Record::kept_off`]) and a group too large for a device alone ([`Removal::Alone`]); the
 /// copies a candidate takes off a running job ([`Move::Squeeze`]); and a running job stopped
 /// ([`Move::Stop`]); and the figure a candidate priced a job's parts at where other jobs' parts
-/// share their device ([`Candidate::shares`]). It is open.
+/// share their device ([`Candidate::shares`]) and a share's trial ([`Trial::slowed`]). It is open.
 pub const LEDGER_VERSION: u64 = 4;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -724,8 +724,47 @@ pub struct Trial {
         )
     )]
     pub back: Option<Moved>,
-    /// Whether it went back: where going back's gain is more than its stop.
+    /// Whether it went back: where going back's gain is more than its stop. For a share's trial,
+    /// whether the job placed beside the others went back to waiting.
     pub went_back: bool,
+    /// For a share's trial, each running job the job placed beside it slowed, with its rates alone
+    /// and beside it (version 4; none for a move's trial). A job placed from waiting on a device
+    /// that parts of running jobs share, at a figure summed ([`Figure::Summed`]), is placed on
+    /// trial: the trial ends once the figure is measured for every job there, and the job placed
+    /// goes back to waiting where the score of it and the jobs it slowed, each at its rate
+    /// measured, at its priority over its best alone (its own as it was placed), is below that of
+    /// the jobs it slowed alone, or a need breaks. A trial that ends otherwise, past its deadline
+    /// or with a job it slowed moved meanwhile, is not judged, and the job stays: each
+    /// `rate_shared` is left out. Its `rate_before` is 0 and it has no `back`.
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub slowed: Vec<Slowed>,
+}
+
+/// A running job a share's trial slowed ([`Trial::slowed`]): its rates, in items a second, alone
+/// before the job beside it was placed, and beside it at the trial's end, each as the rate model
+/// gives it from the steps measured.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct Slowed {
+    pub job: String,
+    pub rate_alone: f64,
+    /// Left out where the trial was not judged: not measured beside the job placed.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub rate_shared: Option<f64>,
 }
 
 /// One run of the placement loop: the event, every candidate, and the choice.
