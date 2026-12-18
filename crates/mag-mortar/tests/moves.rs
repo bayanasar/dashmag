@@ -153,6 +153,32 @@ fn fetched_in(seconds: f64) -> u64 {
     (seconds * FETCH_BYTES_PER_SECOND) as u64
 }
 
+/// A step said under an arrangement before, by a runner its change stopped, is not in flight: its
+/// output was dropped with its runner, and its item runs again under the arrangement now.
+#[test]
+fn a_step_said_under_another_arrangement_is_not_charged_to_run_again() {
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(1.0))), Some(1000));
+    let arranged = run.pool.arranged("map").unwrap();
+    run.steps("map", "f", "a", 0..1, 0.1);
+    run.apply(Change::Step {
+        job: "map".into(),
+        part: "f".into(),
+        item: 1,
+        device: mag_by::DeviceId {
+            member: "a".into(),
+            index: 0,
+        },
+        arrangement: arranged + 1,
+        seconds: 0.1,
+        settled: true,
+        copy: 0,
+    });
+    let r = run.join("b", &[("u", 0.01)]);
+    let m = &r.candidates[r.chosen.expect("the move is made")].moved[0];
+    assert!(close(m.rerun_seconds, 0.1), "{m:?}");
+}
+
 #[test]
 fn a_move_that_pays_is_made_and_its_cost_charged_once() {
     let mut run = Run::new();

@@ -279,18 +279,22 @@
 //!    copies at a copy's item in their mean each. On a tick where nothing else is chosen, a job
 //!    with an end, not on trial, holding a device alone with copies there of one part that share
 //!    its items, its figure there measured, has its count there weighed raised to the next of 2 and
-//!    4, where the memory holds it and that count was not tried there. Within the band, it is tried
-//!    as a share is, the part beside its own copies, for a share's seconds, and judged by the same
-//!    rule, on what the copies raised run there alone: their items a second at the top of their
-//!    mean's band against what they ran at the count before, measured. It goes back to the count
-//!    before where that is less, or the job's need breaks, and its steps at the count raised go
-//!    with it. Where another job's part comes beside them, or they tell fewer than two steps each
-//!    by its deadline, it is not judged and the count stays. A count judged is not raised to again.
-//!    A count's figure, as its trial, takes [`SHARE_STEPS`] of each copy: on one CUDA card, four
-//!    copies judged on 32 steps of all four went back in three runs of five from a count that ran
-//!    22% faster; on 32 of each, in one. A count not measured is priced from a count of more than
-//!    one measured there, at no gain over it; from one copy, at the part's cost. A job that leaves
-//!    its devices leaves its counts, and a squeeze takes a device with all its copies there.
+//!    4, where the memory holds it and that count was not tried there. It is tried, whatever its
+//!    band, as a share is, the part beside its own copies, for a share's seconds, so that both its
+//!    counts are measured where it is judged; and it is judged by the same rule, on what the copies
+//!    raised run there alone: their items a second at the top of their mean's band against what
+//!    they ran at the count before, measured. It goes back to the count before where that is less,
+//!    or the job's need breaks, and its steps at the count raised go with it. Where another job's
+//!    part comes beside them, or they tell fewer than two steps each by its deadline, it is not
+//!    judged and the count stays. A count judged is not raised to again. A count's figure, as its
+//!    trial, takes [`SHARE_STEPS`] of each copy: on one CUDA card, four copies judged on 32 steps
+//!    of all four went back in three runs of five from a count that ran 22% faster; on 32 of each,
+//!    in one; with the rules after, in none of five. A copy's step is measured only under the
+//!    arrangement that runs it, once every copy there is past its window, and beside the others'
+//!    count (`f×2`); from the trace, each of k copies' steps costs the device a k-th of its time. A
+//!    count not measured is priced from a count of more than one measured there, at no gain over
+//!    it; from one copy, at the part's cost. A job that leaves its devices leaves its counts, and a
+//!    squeeze takes a device with all its copies there.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //! 5. **Fetch ahead** (D): on a device's join, where the candidate the run would commit with every
@@ -434,8 +438,10 @@ use mag_by::{
 /// once the member says it holds them (`Record::fetch_ahead`, `Change::Fetched`; D, M-6); loop
 /// 18 weighs on a tick a count of a part's copies raised on a device the job holds alone, and
 /// tries it as a share is, the part beside its own copies, going back to the count before where
-/// it measures less (`Arrangement::counts`; J11, M-6).
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.18");
+/// it measures less (`Arrangement::counts`; J11, M-6); loop 19 measures copies only under the
+/// arrangement that runs them, once every copy is past its window, beside the others' count
+/// (`f×2`), and tries every raise, so that both its counts are measured (J11, M-6).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.19");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -1896,11 +1902,14 @@ impl Pool {
             } => {
                 self.advance(at);
                 if let Some(i) = self.jobs.iter().position(|j| &j.graph.job.name == job) {
-                    self.jobs[i].step(*item, *seconds);
                     // A step said under an arrangement before, by a runner its change stopped, is
                     // not this arrangement's, even where it leaves the part on the device, as a
-                    // count of copies raised or gone back does (J11): it is measured nowhere.
+                    // count of copies raised or gone back does (J11): it is measured nowhere, nor
+                    // counted in flight, its output dropped with its runner.
                     let current = *arrangement == self.jobs[i].arranged;
+                    if current {
+                        self.jobs[i].step(*item, *seconds);
+                    }
                     let sharing: Sharing = match current {
                         true => (self.turns.entry(device.clone()).or_default())
                             .step(job, part, *copy)
@@ -2662,9 +2671,11 @@ impl Pool {
                     figures.gain_band_seconds = 0.0;
                 }
                 // Where its bands overlap the move is tried, for a share of its remaining time; a
-                // raise for a share's steps.
+                // raise always, for a share's steps, so that it is judged on what both its counts
+                // measured, never on a figure measured beside one stated.
                 let tried = |figures: &mut Moved| {
-                    if figures.overlaps() && self.jobs[i].items_left().is_some() {
+                    let raise = b.raise_seconds.is_some();
+                    if (raise || figures.overlaps()) && self.jobs[i].items_left().is_some() {
                         let measured = measured_now.get(&i).map_or(0.0, |&(rate, _)| rate);
                         figures.trial_seconds = Some(match b.raise_seconds {
                             Some(seconds) => seconds,
@@ -3098,18 +3109,16 @@ impl Pool {
         !self.members.is_empty() && (0..self.jobs.len()).any(|i| !self.raisable(i).is_empty())
     }
 
-    /// Of the raises listed from `first` on ([`Pool::raises`]), the one to make: the best of
-    /// those a trial is set for, whose score, the job raised at its rate times 1 +
-    /// [`ESTIMATE_BAND`], is above leaving things as they are, as for a share
-    /// ([`Pool::share_to_try`]); and of those set no trial, their count measured there before and
-    /// not judged, whose score itself is above it.
+    /// Of the raises listed from `first` on ([`Pool::raises`]), each set a trial, the one to try:
+    /// the best whose score, the job raised at its rate times 1 + [`ESTIMATE_BAND`], is above
+    /// leaving things as they are, as for a share ([`Pool::share_to_try`]).
     fn raise_to_try(&self, candidates: &[Candidate], first: usize, current: f64) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         for (c, candidate) in candidates.iter().enumerate().skip(first) {
             let Some(s) = candidate.score.filter(|_| candidate.removed.is_none()) else {
                 continue;
             };
-            let Some(m) = candidate.moved.first() else {
+            let Some(m) = (candidate.moved.first()).filter(|m| m.trial_seconds.is_some()) else {
                 continue;
             };
             let Some(j) = self.jobs.iter().find(|j| j.graph.job.name == m.job) else {
@@ -3118,11 +3127,7 @@ impl Pool {
             if j.best_alone <= 0.0 || best.is_some_and(|(_, top)| s <= top) {
                 continue;
             }
-            let band = match m.trial_seconds {
-                Some(_) => self.priority(j) * m.rate / j.best_alone * ESTIMATE_BAND,
-                None => 0.0,
-            };
-            if s + band > current {
+            if s + self.priority(j) * m.rate / j.best_alone * ESTIMATE_BAND > current {
                 best = Some((c, s));
             }
         }

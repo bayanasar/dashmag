@@ -835,6 +835,13 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         } }))
         .is_err()
     );
+    assert!(
+        serde_json::from_value::<Control>(json!({ "failed": {
+            "job": "tally", "submission": 4, "part": "total", "places": [], "arrangement": null,
+            "reason": "x"
+        } }))
+        .is_err()
+    );
     // The blobs a member may not hold, and those of them it held.
     let hash = format!("sha256:{}", "b".repeat(64));
     round_trip(

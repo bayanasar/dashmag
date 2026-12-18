@@ -463,9 +463,10 @@ fn a_device_that_leaves_takes_its_counts_and_a_job_placed_again_holds_one_copy()
 }
 
 /// A count measured there before and never judged, as a raise left unjudged at its deadline
-/// leaves it, is raised to with no trial where its figure scores above leaving things as they are.
+/// leaves it, is raised to again on trial, though its figure measured does not overlap the
+/// stated cost the count now is priced at: a raise is judged on what both its counts measured.
 #[test]
-fn a_count_measured_before_and_not_judged_is_raised_to_with_no_trial() {
+fn a_count_measured_before_and_not_judged_is_raised_to_again_on_trial() {
     let mut run = measured_alone();
     let r = run.tick();
     let seconds = r.candidates[1].moved[0].trial_seconds.unwrap();
@@ -488,7 +489,8 @@ fn a_count_measured_before_and_not_judged_is_raised_to_with_no_trial() {
     let r = run.tick();
     let chosen = &r.candidates[r.chosen.expect("a raise chosen")];
     assert_eq!(chosen.arrangements[0].counts, count(2));
-    assert_eq!(chosen.moved[0].trial_seconds, None);
+    assert!(!chosen.moved[0].overlaps(), "{chosen:#?}");
+    assert!(chosen.moved[0].trial_seconds.is_some());
     assert_eq!(run.counts("one"), count(2));
 }
 
