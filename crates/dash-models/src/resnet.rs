@@ -619,6 +619,50 @@ impl ResNetPiece {
         }
     }
 
+    /// In training, what the piece does inside [`ResNet::forward_train`], batch norm on the
+    /// batch's statistics: its outputs as [`Self::forward`] gives them, in [`Training::logits`],
+    /// and its batch norms' new running statistics, in the order of [`Self::running`]. The piece
+    /// keeps its own. The pieces run so in the order of [`Depth::pieces`] give the model's
+    /// training forward, and with [`dash_mag::vjp`] over each, from its saved input and the
+    /// cotangent of the piece after it, the model's gradients: a model trained as a chain of
+    /// parts, one piece each.
+    pub fn forward_train(&self, x: &Tensor) -> Result<Training> {
+        let mut mode = Mode::Train(Vec::new());
+        let logits = match &self.0 {
+            Kind::Stem(stem) => vec![run_stem(stem, x, &mut mode)?],
+            Kind::Block { block, .. } => vec![block.run(x, &mut mode)?],
+            Kind::Heads { depth, heads } => run_heads(*depth, heads, x)?,
+        };
+        Ok(Training {
+            logits,
+            running: mode.into_running(),
+        })
+    }
+
+    /// Its parameters, with the names torch's file gives them, in the order the whole model
+    /// lists them ([`ResNet::parameters`]): the model's, restricted to the piece.
+    pub fn parameters(&self) -> Vec<(String, Tensor)> {
+        layers::parameters(self)
+    }
+
+    /// The piece with each parameter replaced by the tensor at its place in `values`, in the
+    /// order of [`Self::parameters`]: inside [`dash_mag::vjp`], the primals. Refuses another
+    /// number of tensors or another shape.
+    pub fn with_parameters(&self, values: &[Tensor]) -> Result<Self> {
+        layers::with_parameters(self, values)
+    }
+
+    /// Each of its batch norms' running statistics, in the model's order.
+    pub fn running(&self) -> Vec<Running> {
+        layers::running(self)
+    }
+
+    /// Puts back its batch norms' running statistics, as [`Training::running`] gives them.
+    /// Refuses another number of them or another shape.
+    pub fn set_running(&mut self, stats: &[Running]) -> Result<()> {
+        layers::set_running(self, stats)
+    }
+
     /// Its tensors as safetensors bytes in torch's names and layouts: what
     /// [`Self::from_safetensors`] reads.
     pub fn to_safetensors(&self) -> Result<Vec<u8>> {

@@ -837,3 +837,91 @@ mod torchvision {
         }
     }
 }
+
+/// Trained as a chain of parts, one piece each: each piece's training forward in the order of
+/// `Depth::pieces`, then from the heads back each piece's vjp from its saved input and the
+/// cotangent of the piece after it, give the whole model's running statistics and its gradients,
+/// every parameter's, by name. What a part of a divided training chain computes on its device.
+#[test]
+fn the_pieces_trained_in_order_give_the_models_gradients() {
+    let heads = [3];
+    let model = ResNet::init(Depth::R18, &heads, &mut Rng::new(8)).unwrap();
+    let x = Rng::new(9)
+        .uniform_tensor(&[2, 3, 64, 48], -1.0, 1.0)
+        .unwrap();
+
+    // The whole model.
+    let whole = model.forward_train(&x).unwrap();
+    let params = model.parameters();
+    let primals: Vec<Tensor> = params.iter().map(|(_, t)| t.clone()).collect();
+    let ones = |t: &Tensor| Some(Tensor::ones(&t.shape(), DType::F32).unwrap());
+    let cotangents: Vec<Option<Tensor>> = whole.logits.iter().map(ones).collect();
+    let f = |p: &[Tensor]| -> dash_mag::Result<Vec<Tensor>> {
+        Ok(model.with_parameters(p)?.forward_train(&x)?.logits)
+    };
+    let (_, grads) = dash_mag::vjp(f, &primals, &cotangents).unwrap();
+    let expected: BTreeMap<String, Vec<f32>> = params
+        .iter()
+        .zip(&grads)
+        .map(|((name, _), g)| (name.clone(), g.to_f32().unwrap()))
+        .collect();
+
+    // The pieces, forward in order, each keeping its input.
+    let pieces: Vec<ResNetPiece> = Depth::R18
+        .pieces()
+        .into_iter()
+        .map(|p| model.piece(p).unwrap())
+        .collect();
+    let mut inputs = Vec::new();
+    let mut running = Vec::new();
+    let mut y = vec![x.clone()];
+    for piece in &pieces {
+        inputs.push(y[0].clone());
+        let out = piece.forward_train(&y[0]).unwrap();
+        running.extend(out.running);
+        y = out.logits;
+    }
+    for (a, b) in y.iter().zip(&whole.logits) {
+        assert!(
+            a.to_f32().unwrap() == b.to_f32().unwrap(),
+            "the logits differ"
+        );
+    }
+    assert_eq!(running.len(), whole.running.len());
+    for (a, b) in running.iter().zip(&whole.running) {
+        assert!(a.mean.to_f32().unwrap() == b.mean.to_f32().unwrap());
+        assert!(a.var.to_f32().unwrap() == b.var.to_f32().unwrap());
+    }
+
+    // Back from the heads, each piece from its saved input, its input's cotangent passed on.
+    let mut cotangents: Vec<Option<Tensor>> = whole.logits.iter().map(ones).collect();
+    let mut got: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+    for (piece, input) in pieces.iter().zip(&inputs).rev() {
+        let names = piece.parameters();
+        let mut primals: Vec<Tensor> = names.iter().map(|(_, t)| t.clone()).collect();
+        primals.push(input.clone());
+        let n = names.len();
+        let f = |p: &[Tensor]| -> dash_mag::Result<Vec<Tensor>> {
+            Ok(piece.with_parameters(&p[..n])?.forward_train(&p[n])?.logits)
+        };
+        let (_, grads) = dash_mag::vjp(f, &primals, &cotangents).unwrap();
+        for ((name, _), g) in names.iter().zip(&grads) {
+            got.insert(name.clone(), g.to_f32().unwrap());
+        }
+        cotangents = vec![Some(grads[n].clone())];
+    }
+
+    assert_eq!(
+        got.keys().collect::<Vec<_>>(),
+        expected.keys().collect::<Vec<_>>()
+    );
+    for (name, want) in &expected {
+        let have = &got[name];
+        let scale = want.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+        let worst = want
+            .iter()
+            .zip(have)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst <= 1e-4 * scale, "{name}: {worst} of {scale}");
+    }
+}
