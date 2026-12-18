@@ -462,21 +462,21 @@ fn a_device_that_leaves_takes_its_counts_and_a_job_placed_again_holds_one_copy()
     assert!(a.counts.is_empty());
 }
 
-/// A count measured there before and never judged, as a raise left unjudged at its deadline
-/// leaves it, is raised to again on trial, though its figure measured does not overlap the
-/// stated cost the count now is priced at: a raise is judged on what both its counts measured.
-#[test]
-fn a_count_measured_before_and_not_judged_is_raised_to_again_on_trial() {
-    let mut run = measured_alone();
+/// `one` measured alone at `alone` seconds a step, raised to two copies and left unjudged at the
+/// trial's deadline, its two copies then measured at `two` seconds a step each; the device leaves
+/// and joins again, and one copy is measured again at `alone`: the record of the tick after.
+fn raised_again_after_two_were_measured(alone: f64, two: f64) -> (Run, Record) {
+    let mut run = Run::new();
+    run.apply(single("one", 1, 1));
+    run.steps("one", 0, TRIAL_STEPS + SHARE_STEPS, alone);
     let r = run.tick();
-    let seconds = r.candidates[1].moved[0].trial_seconds.unwrap();
-    run.steps("one", 100, 2, 0.008);
+    let raise = &r.candidates[r.chosen.expect("raised")];
+    let seconds = raise.moved[0].trial_seconds.unwrap();
+    run.steps("one", 100, 2, two);
     run.t += 3.0 * seconds;
     let r = run.tick();
     assert!(!r.trials[0].went_back && r.trials[0].rate_measured == 0.0);
-    // Then two copies measured, 0.008 s each beside the other: 250 items a second.
-    run.steps("one", 200, 2 * (TRIAL_STEPS + SHARE_STEPS), 0.008);
-    // The device leaves and joins again: the job holds one copy, measured again alone.
+    run.steps("one", 200, 2 * (TRIAL_STEPS + SHARE_STEPS), two);
     run.apply(Change::Leave {
         device: device("a", 0),
     });
@@ -485,11 +485,33 @@ fn a_count_measured_before_and_not_judged_is_raised_to_again_on_trial() {
         offer: offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
     });
     assert!(run.counts("one").is_empty());
-    run.steps("one", 400, TRIAL_STEPS + SHARE_STEPS, 0.010);
+    run.steps("one", 400, TRIAL_STEPS + SHARE_STEPS, alone);
     let r = run.tick();
+    (run, r)
+}
+
+/// A count measured there before and never judged, as a raise left unjudged at its deadline
+/// leaves it, is raised to again on trial, though its figure measured does not overlap the
+/// stated cost one copy is priced at: a raise is judged on what both its counts measured.
+#[test]
+fn a_count_measured_before_and_not_judged_is_raised_to_again_on_trial() {
+    // Two copies at 0.008 s each, 250 items a second, against one stated at 100.
+    let (run, r) = raised_again_after_two_were_measured(0.010, 0.008);
     let chosen = &r.candidates[r.chosen.expect("a raise chosen")];
     assert_eq!(chosen.arrangements[0].counts, count(2));
     assert!(!chosen.moved[0].overlaps(), "{chosen:#?}");
+    assert!(chosen.moved[0].trial_seconds.is_some());
+    assert_eq!(run.counts("one"), count(2));
+}
+
+/// The same where two copies measured less than one copy's stated cost gives, 0.045 s each, 44
+/// items a second against 100, and more than one copy measured, 33: tried, with no bar of score
+/// against the stated cost, and judged on what its trial measures.
+#[test]
+fn a_count_measured_below_one_copy_s_stated_cost_is_still_tried() {
+    let (run, r) = raised_again_after_two_were_measured(0.030, 0.045);
+    let chosen = &r.candidates[r.chosen.expect("a raise chosen")];
+    assert_eq!(chosen.arrangements[0].counts, count(2));
     assert!(chosen.moved[0].trial_seconds.is_some());
     assert_eq!(run.counts("one"), count(2));
 }

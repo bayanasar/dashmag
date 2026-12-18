@@ -279,22 +279,24 @@
 //!    copies at a copy's item in their mean each. On a tick where nothing else is chosen, a job
 //!    with an end, not on trial, holding a device alone with copies there of one part that share
 //!    its items, its figure there measured, has its count there weighed raised to the next of 2 and
-//!    4, where the memory holds it and that count was not tried there. It is tried, whatever its
-//!    band, as a share is, the part beside its own copies, for a share's seconds, so that both its
-//!    counts are measured where it is judged; and it is judged by the same rule, on what the copies
-//!    raised run there alone: their items a second at the top of their mean's band against what
-//!    they ran at the count before, measured. It goes back to the count before where that is less,
-//!    or the job's need breaks, and its steps at the count raised go with it. Where another job's
-//!    part comes beside them, or they tell fewer than two steps each by its deadline, it is not
-//!    judged and the count stays. A count judged is not raised to again. A count's figure, as its
-//!    trial, takes [`SHARE_STEPS`] of each copy: on one CUDA card, four copies judged on 32 steps
-//!    of all four went back in three runs of five from a count that ran 22% faster; on 32 of each,
-//!    in one; with the rules after, in none of five. A copy's step is measured only under the
-//!    arrangement that runs it, once every copy there is past its window, and beside the others'
-//!    count (`f×2`); from the trace, each of k copies' steps costs the device a k-th of its time. A
-//!    count not measured is priced from a count of more than one measured there, at no gain over
-//!    it; from one copy, at the part's cost. A job that leaves its devices leaves its counts, and a
-//!    squeeze takes a device with all its copies there.
+//!    4, where the memory holds it and that count was not tried there. It is tried, the best by
+//!    score and whatever its score, as a share is, the part beside its own copies, for a share's
+//!    seconds, so that both its counts are measured where it is judged: one copy is priced at its
+//!    stated cost and a count raised that ran before at what it measured, which no bar between the
+//!    two scores could weigh. It is judged by a share's rule, on what the copies raised run there
+//!    alone: their items a second at the top of their mean's band against what they ran at the
+//!    count before, measured. It goes back to the count before where that is less, or the job's
+//!    need breaks, and its steps at the count raised go with it. Where another job's part comes
+//!    beside them, or they tell fewer than two steps each by its deadline, it is not judged and the
+//!    count stays. A count judged is not raised to again. A count's figure, as its trial, takes
+//!    [`SHARE_STEPS`] of each copy: on one CUDA card, four copies judged on 32 steps of all four
+//!    went back in three runs of five from a count that ran 22% faster; on 32 of each, in one; with
+//!    the rules after, in none of five. A copy's step is measured only under the arrangement that
+//!    runs it, once every copy there is past its window, and beside the others' count (`f×2`); from
+//!    the trace, each of k copies' steps costs the device a k-th of its time. A count not measured
+//!    is priced from a count of more than one measured there, at no gain over it; from one copy, at
+//!    the part's cost. A job that leaves its devices leaves its counts, and a squeeze takes a
+//!    device with all its copies there.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //! 5. **Fetch ahead** (D): on a device's join, where the candidate the run would commit with every
@@ -2811,7 +2813,7 @@ impl Pool {
                     }
                 }
             }
-            chosen = self.raise_to_try(&candidates, first, current);
+            chosen = self.raise_to_try(&candidates, first);
         }
         // The candidate it would choose with every fetch priced at no seconds (D): where that is
         // not the one chosen, the fetches of its moves are asked ahead.
@@ -3029,9 +3031,9 @@ impl Pool {
     /// next of 2 and 4 above it, where its figure at its count there is measured, [`SHARE_STEPS`]
     /// steps of each copy past its window, the count raised has not been tried there ([`Tried`]),
     /// and the device's memory holds it. A raise predicts no gain, k copies taking k turns of the
-    /// device a round, with [`ESTIMATE_BAND`], so it is tried as a share is
-    /// ([`Pool::raise_to_try`]), for a share's seconds: its window and [`SHARE_STEPS`] past it at
-    /// the slower of a step of the device and an item of the job, as the sum predicts them.
+    /// device a round, with [`ESTIMATE_BAND`], so it is always tried ([`Pool::raise_to_try`]), for
+    /// a share's seconds: its window and [`SHARE_STEPS`] past it at the slower of a step of the
+    /// device and an item of the job, as the sum predicts them.
     fn raises(&self, i: usize, touched: usize) -> Vec<Built> {
         let name = &self.jobs[i].graph.job.name;
         let mut out = Vec::new();
@@ -3110,9 +3112,12 @@ impl Pool {
     }
 
     /// Of the raises listed from `first` on ([`Pool::raises`]), each set a trial, the one to try:
-    /// the best whose score, the job raised at its rate times 1 + [`ESTIMATE_BAND`], is above
-    /// leaving things as they are, as for a share ([`Pool::share_to_try`]).
-    fn raise_to_try(&self, candidates: &[Candidate], first: usize, current: f64) -> Option<usize> {
+    /// the best by score, with no bar against leaving things as they are. A share's bar
+    /// ([`Pool::share_to_try`]) is not a raise's: the count a raise leaves is priced at the stated
+    /// cost where it holds one copy, and the count raised at what it measured where it ran
+    /// before, so the two scores are not of one kind; the trial measures both, and its end judges
+    /// them.
+    fn raise_to_try(&self, candidates: &[Candidate], first: usize) -> Option<usize> {
         let mut best: Option<(usize, f64)> = None;
         for (c, candidate) in candidates.iter().enumerate().skip(first) {
             let Some(s) = candidate.score.filter(|_| candidate.removed.is_none()) else {
@@ -3127,9 +3132,7 @@ impl Pool {
             if j.best_alone <= 0.0 || best.is_some_and(|(_, top)| s <= top) {
                 continue;
             }
-            if s + self.priority(j) * m.rate / j.best_alone * ESTIMATE_BAND > current {
-                best = Some((c, s));
-            }
+            best = Some((c, s));
         }
         best.map(|(c, _)| c)
     }
