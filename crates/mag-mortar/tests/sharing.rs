@@ -1233,11 +1233,11 @@ fn a_job_on_a_share_s_trial_may_be_stopped_and_its_trial_ends_with_it() {
     let chosen = &r.candidates[r.chosen.expect("`big` placed")];
     assert!(chosen.moves.contains(&mag_by::Move::Stop), "{chosen:?}");
     assert!(placed(&run, "big") && !placed(&run, "two"));
-    // `big`'s own trial, beside `one`, ends there too; none of `two`'s.
+    // `big`, placed beside `one` by a candidate that stops a running job, is not on trial: no
+    // trial ends there.
     run.t += 1000.0;
     let r = run.apply(Change::Tick);
-    let ended: Vec<&str> = r.trials.iter().map(|t| t.job.as_str()).collect();
-    assert_eq!(ended, ["big"], "{r:?}");
+    assert!(r.trials.is_empty(), "{r:?}");
 }
 
 #[test]
@@ -1444,4 +1444,118 @@ fn a_share_s_trial_rates_a_job_it_slowed_by_its_runners_trace_where_it_runs_alon
     let [t] = &ended[..] else { panic!("{ended:?}") };
     let rate = t.slowed[0].rate_shared.expect("judged");
     assert!(close(rate, 1.0 / 0.014), "{t:?}");
+}
+
+#[test]
+fn a_share_s_trial_lasts_as_long_as_any_job_placed_with_it_there_takes() {
+    // `one` runs on `a/0`, `blocker` fills it. `w1` and `w2` wait for it, each pinned there:
+    // `w2` a chain whose `q`, of 2 s an item, is on `b/0`. `blocker` ends, and both are placed
+    // beside `one`. `w1`'s trial waits for `w2`'s steps there too, 2 s each: it does not end
+    // 5 s on, as it would at `a/0`'s step of 30 ms.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner), member("b", Owner)],
+            vec![
+                offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+                offer(device("b", 0), Backend::Cuda, 16, &[("v", 2.0)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    run.apply(on_member("one", 1, None, "a"));
+    for item in 0..TRIAL_STEPS + 4 {
+        run.step("one", "f", item, 0.01);
+    }
+    let mut blocker = on_member("blocker", 1, None, "a");
+    if let Change::Submit { graph, .. } = &mut blocker {
+        graph.parts[0].mark = Mark::Atomic;
+        graph.parts[0].memory_bytes = 15 << 30;
+    }
+    run.apply(blocker);
+    assert!(placed(&run, "blocker"));
+    run.apply(on_member("w1", 4, None, "a"));
+    let w2 = job(
+        "w2",
+        4,
+        vec![input("x", Owner)],
+        vec![
+            pinned(
+                part("q", "v", Mark::Atomic, 1),
+                mag_by::Pin::Member("b".into()),
+            ),
+            pinned(
+                part("p", "u", Mark::Atomic, 1),
+                mag_by::Pin::Member("a".into()),
+            ),
+        ],
+        vec![edge("x", Some("q")), edge("q", Some("p")), edge("p", None)],
+    );
+    run.apply(submit_items(w2, 1000));
+    assert!(!placed(&run, "w1") && !placed(&run, "w2"));
+    run.apply(Change::End {
+        job: "blocker".into(),
+    });
+    assert!(placed(&run, "w1") && placed(&run, "w2"));
+    run.t += 5.0;
+    let r = run.apply(Change::Tick);
+    assert!(r.trials.is_empty(), "{r:#?}");
+}
+
+#[test]
+fn a_job_placed_by_a_candidate_that_squeezes_another_is_placed_at_the_sum_untried() {
+    // `other` runs on `m1/0`, `third`, with no end, in copies on both cards. `w`, of four times
+    // their priority, fits on `m1/0` only if `third`'s copy there goes: the candidate squeezes it
+    // and places `w` beside `other`, whose rate alone was measured with `third` beside it. No
+    // trial is made, nor ends.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("m1", Owner), member("m2", Owner)],
+            vec![
+                offer(
+                    device("m1", 0),
+                    Backend::Cuda,
+                    16,
+                    &[("u", 0.01), ("s", 0.09)],
+                ),
+                offer(device("m2", 0), Backend::Cuda, 16, &[("s", 0.09)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    let mut other = on_member("other", 1, None, "m1");
+    if let Change::Submit { graph, .. } = &mut other {
+        graph.parts[0].mark = Mark::Atomic;
+    }
+    run.apply(other);
+    let third = job(
+        "third",
+        1,
+        vec![input("x", Owner)],
+        vec![part("r", "s", Mark::Replicable, 10)],
+        vec![edge("x", Some("r")), edge("r", None)],
+    );
+    run.apply(Change::Submit {
+        service: false,
+        graph: third,
+        stamp: Stamp::default(),
+        items: vec![],
+    });
+    assert_eq!(
+        run.pool.arrangement("third").unwrap().places,
+        [Place::Copies(vec![device("m1", 0), device("m2", 0)])]
+    );
+    let mut w = on_member("w", 4, None, "m1");
+    if let Change::Submit { graph, .. } = &mut w {
+        graph.parts[0].mark = Mark::Atomic;
+        graph.parts[0].memory_bytes = 10 << 30;
+    }
+    let r = run.apply(w);
+    assert!(placed(&run, "w"), "{r:#?}");
+    assert_eq!(
+        run.pool.arrangement("third").unwrap().places,
+        [Place::Copies(vec![device("m2", 0)])]
+    );
+    run.t += 10_000.0;
+    let r = run.apply(Change::Tick);
+    assert!(r.trials.is_empty(), "{r:#?}");
 }

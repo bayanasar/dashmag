@@ -1127,6 +1127,12 @@ fn d_a_move_its_fetch_alone_keeps_from_paying_has_its_fetch_asked_ahead() {
         run.pool.fetching_ahead().cloned().collect::<Vec<_>>(),
         asked
     );
+    // A coordinator begun again from its ledger holds it as asked, to ask it again.
+    let replayed = Pool::replay(run.pool.ledger()).unwrap();
+    assert_eq!(
+        replayed.fetching_ahead().cloned().collect::<Vec<_>>(),
+        asked
+    );
 
     // The loop runs again, and a second device of `b`'s joins, whose move would fetch the same:
     // one fetch ahead is asked of a job at a time, and nothing more is asked.
@@ -1212,17 +1218,171 @@ fn d_a_fetch_ahead_is_dropped_when_its_device_leaves_or_its_job_ends() {
 }
 
 #[test]
-fn d_a_member_that_could_not_fetch_is_not_asked_again_on_its_word() {
+fn d_a_word_that_names_none_of_the_blobs_asked_answers_nothing_and_asks_nothing() {
     let mut run = Run::new();
     run.submit(map(Some(fetched_in(8.0))), Some(50));
     run.join("b", &[("u", 0.01)]);
-    // `b` fetched none of it: the move is weighed again at the fetch, and not asked again.
+    // `b` fetched something else: the move is weighed again at the fetch, still asked, and
+    // nothing more is asked, on this word or any but a join.
     let r = run.apply(Change::Fetched {
         device: device("b", 0),
-        blobs: vec![],
+        blobs: vec!["sha256:other".into()],
     });
     assert_eq!(r.chosen, None);
     assert!(r.fetch_ahead.is_empty(), "{r:#?}");
-    assert_eq!(run.pool.fetching_ahead().count(), 0);
+    assert_eq!(run.pool.fetching_ahead().count(), 1);
     assert_eq!(run.places("map"), [on("a")]);
+}
+
+/// A pool of `a/0` and `c/0`, each running a job of 20 items and 10 GiB at a second a step,
+/// `j1` with weights `w1` that take `fetch_1` seconds to fetch, `j2` with `w2` of `fetch_2`.
+fn two_slow_jobs(fetch_1: f64, fetch_2: f64) -> Run {
+    let slow = |m: &str| offer(device(m, 0), Backend::Cuda, 16, &[("u", 1.0)]);
+    let mut run = Run {
+        pool: Pool::new(
+            ["a", "b", "c"].iter().map(|m| member(m, Owner)).collect(),
+            vec![slow("a"), slow("c")],
+        ),
+        t: 0.0,
+    };
+    for (name, hash, seconds) in [("j1", "w1", fetch_1), ("j2", "w2", fetch_2)] {
+        let mut g = map(None);
+        g.job.name = name.into();
+        g.parts[0].memory_bytes = 10 << 30;
+        g.parts[0].weights = vec![Blob {
+            hash: hash.into(),
+            bytes: fetched_in(seconds),
+            keep: Outside,
+        }];
+        run.submit(g, Some(20));
+    }
+    assert_eq!(run.places("j1"), [on("a")]);
+    assert_eq!(run.places("j2"), [on("c")]);
+    run
+}
+
+fn joins_b(run: &mut Run) -> Record {
+    run.apply(Change::Join {
+        member: None,
+        offer: offer(device("b", 0), Backend::Cuda, 32, &[("u", 0.01)]),
+    })
+}
+
+fn asked_of(r: &Record) -> Vec<&str> {
+    r.fetch_ahead.iter().map(|f| f.job.as_str()).collect()
+}
+
+#[test]
+fn d_a_job_the_choice_moves_now_is_not_asked_ahead() {
+    // On `b/0` `j1` pays with its fetch of 0.2 s, and is moved; `j2`'s 20 s keep it from paying.
+    // With the fetches at no seconds both would move: `j2`'s fetch is asked, not `j1`'s.
+    let mut run = two_slow_jobs(0.2, 20.0);
+    let r = joins_b(&mut run);
+    assert_eq!(run.places("j1"), [on("b")], "{r:#?}");
+    assert_eq!(run.places("j2"), [on("c")]);
+    assert_eq!(asked_of(&r), ["j2"], "{r:#?}");
+}
+
+#[test]
+fn d_a_word_that_answers_one_job_s_fetch_ahead_leaves_another_s_asked_of_the_device() {
+    let mut run = two_slow_jobs(20.0, 20.0);
+    let r = joins_b(&mut run);
+    assert_eq!(asked_of(&r), ["j1", "j2"], "{r:#?}");
+    run.apply(Change::Fetched {
+        device: device("b", 0),
+        blobs: vec!["w1".into()],
+    });
+    let left: Vec<String> = run.pool.fetching_ahead().map(|f| f.job.clone()).collect();
+    assert_eq!(left, ["j2"]);
+}
+
+#[test]
+fn d_nothing_is_asked_ahead_but_on_a_join_for_a_job_with_an_end() {
+    // `svc`, with no end, in copies on `a/0`; `hold` on `b/0` ends, and `b/0` is freed: a copy of
+    // `svc` there would fetch weights of 40 s. With no fetch it would spread; nothing is asked
+    // ahead, since no run on the member's word would weigh that spread again.
+    let card = |m: &str| offer(device(m, 0), Backend::Cuda, 16, &[("u", 0.1)]);
+    let mut run = Run {
+        pool: Pool::new(
+            ["a", "b"].iter().map(|m| member(m, Owner)).collect(),
+            vec![card("a"), card("b")],
+        ),
+        t: 0.0,
+    };
+    let mut hold = map(None);
+    hold.job.name = "hold".into();
+    hold.parts[0].memory_bytes = 16 << 30;
+    hold.parts[0].pin = Some(Pin::Member("b".into()));
+    run.submit(hold, Some(1000));
+    let mut svc = map(Some(fetched_in(40.0)));
+    svc.job.name = "svc".into();
+    svc.parts[0].mark = Mark::Replicable;
+    run.submit(svc, None);
+    assert_eq!(run.places("svc"), [Place::Copies(vec![device("a", 0)])]);
+    let r = run.apply(Change::End { job: "hold".into() });
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+    assert_eq!(run.pool.fetching_ahead().count(), 0);
+}
+
+#[test]
+fn d_a_fetch_ahead_onto_a_member_whose_trust_falls_below_the_weights_is_dropped() {
+    let mut run = Run::new();
+    let mut g = map(Some(fetched_in(8.0)));
+    g.parts[0].weights[0].keep = Owner;
+    run.submit(g, Some(50));
+    let r = run.join("b", &[("u", 0.01)]);
+    assert_eq!(asked_of(&r), ["map"], "{r:#?}");
+    run.apply(Change::Report {
+        member: member("b", Site),
+    });
+    assert_eq!(run.pool.fetching_ahead().count(), 0);
+}
+
+#[test]
+fn d_a_word_that_it_fetched_from_a_device_gone_moves_nothing_onto_it() {
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(8.0))), Some(50));
+    run.join("b", &[("u", 0.01)]);
+    run.apply(Change::Leave {
+        device: device("b", 0),
+    });
+    let r = fetched(&mut run, "b");
+    assert!(moving(&r, "map").is_empty(), "{r:#?}");
+    assert_eq!(run.places("map"), [on("a")]);
+}
+
+#[test]
+fn d_a_move_too_dear_to_try_even_with_no_fetch_is_not_asked_ahead() {
+    // `b` estimates `u` at 50 ms: 1.25 s saved on 25 items, its band all of `b`'s 1.25 s. With
+    // the fetch at no seconds the bands still overlap, and two stops of 0.15 s are more than its
+    // trial may take, 5% of the 2.5 s left: removed as with the fetch, and nothing is asked.
+    let mut run = Run::new();
+    run.submit(map(Some(fetched_in(8.0))), Some(25));
+    run.steps("map", "f", "a", 0..1, 0.1);
+    let mut b = offer(device("b", 0), Backend::Cuda, 16, &[]);
+    b.costs = vec![Cost {
+        unit: unit("u"),
+        seconds_per_step: 0.05,
+        band: ESTIMATE_BAND,
+        estimate: true,
+    }];
+    let r = run.apply(Change::Join {
+        member: None,
+        offer: b,
+    });
+    assert_eq!(r.chosen, None);
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+}
+
+#[test]
+fn d_a_copy_of_a_job_with_no_end_onto_a_device_that_joins_is_not_asked_ahead() {
+    // `svc`, with no end, in copies on `a/0`; a copy on `b/0`, which joins, would fetch weights
+    // of 40 s. No run on the member's word would weigh that copy again: nothing is asked.
+    let mut run = Run::new();
+    let mut svc = map(Some(fetched_in(40.0)));
+    svc.job.name = "svc".into();
+    svc.parts[0].mark = Mark::Replicable;
+    run.submit(svc, None);
+    let r = run.join("b", &[("u", 0.1)]);
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
 }

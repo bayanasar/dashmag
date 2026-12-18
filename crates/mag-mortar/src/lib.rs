@@ -257,10 +257,11 @@
 //!    within that band of it: its score, each job rated at a summed figure on a device it would
 //!    try taken at the top of its band, above leaving things as they are. A job placed from
 //!    waiting beside running jobs where any is rated at a summed figure is placed on trial,
-//!    unless the candidate also moves a job beside it, whose rate alone is then not where it
-//!    runs. The trial waits for every job there to have its window and [`SHARE_STEPS`] past it
+//!    unless the candidate also moves, stops or squeezes a running job, when the rates alone of
+//!    the jobs beside it are not what they then are. The trial waits for every job there to have
+//!    its window and [`SHARE_STEPS`] past it
 //!    beside the others on every device shared, at the slowest the sum predicts of a step there
-//!    or of an item of a job there, and at most [`TRIAL_DEADLINE`] times that. It is judged on
+//!    or of an item of any job there, and at most [`TRIAL_DEADLINE`] times that. It is judged on
 //!    what it has then by the score, each job at its rate measured at the top of the band of its
 //!    mean (its steps' spread over the root of their count), the job placed at its priority as it
 //!    was placed, against every running job it was placed beside at their rates alone before it;
@@ -273,15 +274,18 @@
 //!    ends the trial.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
-//! 5. **Fetch ahead** (D): where the candidate the run would commit with every fetch priced at no
-//!    seconds, scoring above leaving things as they are, is not the one it committed, the run asks
-//!    each member that candidate moves a running job to for the weights it does not hold
+//! 5. **Fetch ahead** (D): on a device's join, where the candidate the run would commit with every
+//!    fetch priced at no seconds, scoring above leaving things as they are, is not the one it
+//!    committed, the run asks the device's member for the weights it does not hold of each job
+//!    with an end that candidate moves onto the device, and that the committed one does not move
 //!    ([`mag_by::FetchAhead`], [`Record::fetch_ahead`]). The job stays where it is meanwhile. The
-//!    member says what it fetched ([`Change::Fetched`]), and the loop weighs the moves onto its
-//!    device again, as at its join, with those held. A job has one fetch ahead at a time, until
-//!    its member says so, the job ends or the device leaves; the run on a device's own word asks
-//!    nothing of it, so what it could not fetch is not asked again at once. What a member fetched
-//!    for a move no run chooses stays held, as anything it holds ([`Pool::fetching_ahead`]).
+//!    member says what it fetched ([`Change::Fetched`]), which answers each fetch asked of the
+//!    device that names a blob of it or all of whose blobs it now holds, and the loop weighs the
+//!    moves onto its device again, as at its join, with those held; it asks nothing then. A job
+//!    has one fetch ahead at a time, until its member answers it, the job ends, the device leaves
+//!    or no part of the job may go there any more, as when the member's trust falls below the
+//!    weights' keep. What a member fetched for a move no run chooses stays held, as anything it
+//!    holds ([`Pool::fetching_ahead`]).
 //!
 //! The rate model is this step's, and simple. A device runs a step of each part placed on it in
 //! turn: its time is the sum of what every part on it, of any job, takes per step, and each part
@@ -406,8 +410,10 @@ use mag_by::{
 /// (`Candidate::shares`), and places a job from waiting beside running jobs at the summed figure,
 /// an estimate, on trial, within that estimate's band of leaving things as they are, sending it
 /// back to waiting where the share, measured, scores less by more than the error of its mean or
-/// breaks a need (`Trial::slowed`, M-6).
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.16");
+/// breaks a need (`Trial::slowed`, M-6); loop 17 asks the member of a device that joins ahead
+/// for the weights of a move onto it its fetch alone keeps from paying, and weighs the move again
+/// once the member says it holds them (`Record::fetch_ahead`, `Change::Fetched`; D, M-6).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.17");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -1776,7 +1782,18 @@ impl Pool {
                 (self.holds.entry(device.member.clone()))
                     .or_default()
                     .extend(blobs.iter().cloned());
-                self.forget_ahead(device);
+                // The fetches ahead it answers: those of the device that name a blob it fetched,
+                // or whose blobs it now holds every one of. Another job's, asked of the device
+                // too, stays asked.
+                let held = &self.holds[&device.member];
+                for asked in self.ahead.values_mut() {
+                    asked.retain(|f| {
+                        &f.device != device
+                            || !(f.blobs.iter().any(|b| blobs.contains(b))
+                                || f.blobs.iter().all(|b| held.contains(b)))
+                    });
+                }
+                self.ahead.retain(|_, asked| !asked.is_empty());
                 // The moves onto the device are weighed again, as at its join, with what it holds
                 // now; where it has left, the loop runs as on a report.
                 let offered = self.offers.iter().any(|o| &o.device == device);
@@ -2383,6 +2400,7 @@ impl Pool {
     /// `joined`, the running jobs that may move onto it (J6); and on any run, the running jobs
     /// that may spread onto a device freed since they were last weighed for it.
     fn run(&mut self, event: Event, lowered: Vec<String>, joined: Option<DeviceId>) -> Record {
+        self.prune_ahead();
         let touched: Vec<usize> = (0..self.jobs.len())
             .filter(|&i| self.jobs[i].waiting())
             .collect();
@@ -2688,16 +2706,24 @@ impl Pool {
             })
             .filter(|&(_, s)| s > current)
             .map(|(c, _)| c);
-        // None is asked of a device on its own word that it fetched: what it could not fetch it
-        // would be asked again at once, and again.
-        let fetched = match &event {
-            Event::Fetched { device } => Some(device),
+        // Asked only on a join, of the device that joined, for the moves J6 weighs onto it, of
+        // jobs with an end: the moves the run on the member's word that it fetched weighs again.
+        // None is asked on that word itself: what it could not fetch it would be asked again at
+        // once, and again. Nor for a job the choice moves now.
+        let asking = match (&event, &joined) {
+            (Event::Join { .. }, Some(d)) => Some(d),
             _ => None,
         };
-        let fetch_ahead = match unfetched {
-            Some(c) if Some(c) != chosen => {
+        let moving: Vec<usize> = chosen.map_or_else(Vec::new, |c| migrated[c].clone());
+        let fetch_ahead = match (unfetched, asking) {
+            (Some(c), Some(d)) if Some(c) != chosen => {
                 let mut asked = self.fetches_ahead(&candidates[c], &migrated[c], touched.len());
-                asked.retain(|f| Some(&f.device) != fetched);
+                asked.retain(|f| {
+                    &f.device == d
+                        && !(moving.iter()).any(|&i| self.jobs[i].graph.job.name == f.job)
+                        && (self.jobs.iter())
+                            .any(|j| j.graph.job.name == f.job && j.items_left().is_some())
+                });
                 asked
             }
             _ => Vec::new(),
@@ -2791,13 +2817,18 @@ impl Pool {
                 let predicted = rates[&job.graph.job.name];
                 // Its settled window and a share's steps past it, at the slowest the sum
                 // predicts of a device shared, a step of each part there in turn, and of an
-                // item of a job there: a job waits on its slowest part, wherever it is.
-                let slowest = (moved.iter())
-                    .filter_map(|(_, d)| loads.get(d).map(|l| l.0))
+                // item of any job there: a job waits on its slowest part, wherever it is.
+                let there: BTreeSet<&DeviceId> = moved.iter().map(|(_, d)| d).collect();
+                let slowest = (there.iter())
+                    .filter_map(|d| loads.get(*d).map(|l| l.0))
                     .chain(
-                        std::iter::once(job.graph.job.name.as_str())
-                            .chain(slowed.iter().map(|(name, ..)| name.as_str()))
-                            .filter_map(|name| rates.get(name))
+                        (self.jobs.iter())
+                            .filter(|o| {
+                                (o.arrangement.places.iter().enumerate()).any(|(p, place)| {
+                                    runs_on(o, p, place).iter().any(|d| there.contains(d))
+                                })
+                            })
+                            .filter_map(|o| rates.get(&o.graph.job.name))
                             .filter(|r| r.0 > 0.0)
                             .map(|r| 1.0 / r.0),
                     )
@@ -2860,9 +2891,13 @@ impl Pool {
     /// any job on a device it shares is rated at a figure summed, each with its priority aged by
     /// its wait, every device it shares with a running job, and every running job it is placed
     /// beside: each with its rate alone where it runs, measured ([`Pool::rate_before`]), and its
-    /// places. A job placed beside one the candidate also moves is not: that job's rate alone is
-    /// not where it then runs, and the share is made at the sum.
+    /// places. None of a candidate that also moves, stops or squeezes a running job: the rates
+    /// alone of the jobs beside it are not what they would then be, and its shares are made at
+    /// the sum.
     fn sharing_trials(&self, candidate: &Candidate, touched: &[usize]) -> Vec<ShareToTry> {
+        if !candidate.moved.is_empty() {
+            return Vec::new();
+        }
         let running = |name: &str| {
             self.jobs
                 .iter()
@@ -2878,7 +2913,6 @@ impl Pool {
             let mut slowed: Vec<SlowedBy> = Vec::new();
             let mut shared = Vec::new();
             let mut summed = false;
-            let mut moves_one = false;
             for share in candidate.shares.iter().filter(|s| s.job == name) {
                 let there = (candidate.shares.iter()).filter(|o| o.device == share.device);
                 let beside: Vec<usize> = there
@@ -2900,15 +2934,13 @@ impl Pool {
                 for i in beside {
                     let other = &self.jobs[i];
                     let other_name = &other.graph.job.name;
-                    moves_one |= (candidate.arrangements.iter())
-                        .any(|a| &a.job == other_name && a.places != other.arrangement.places);
                     if !slowed.iter().any(|(s, ..)| s == other_name) {
                         let places = other.arrangement.places.clone();
                         slowed.push((other_name.clone(), self.rate_before(i), places));
                     }
                 }
             }
-            if summed && !moves_one && !slowed.is_empty() {
+            if summed && !slowed.is_empty() {
                 trials.push(ShareToTry {
                     job: j,
                     priority: self.priority(&self.jobs[j]),
@@ -2940,7 +2972,7 @@ impl Pool {
             let Some(s) = candidate.score.filter(|_| candidate.removed.is_none()) else {
                 continue;
             };
-            if !candidate.moved.is_empty() || best.is_some_and(|(_, top)| s <= top) {
+            if best.is_some_and(|(_, top)| s <= top) {
                 continue;
             }
             let trials = self.sharing_trials(candidate, touched);
@@ -4091,7 +4123,25 @@ impl Pool {
         by_member.into_values().collect()
     }
 
-    /// The fetches ahead asked of `device` are done with: it fetched them, or left.
+    /// The fetches ahead of moves the job could no longer make are done with: of a job the pool
+    /// no longer holds, or onto a device gone, or on which no part of the job may now go, as
+    /// when its member's trust is lowered below the weights' keep ([`Pool::eligibility`]).
+    fn prune_ahead(&mut self) {
+        let mut ahead = std::mem::take(&mut self.ahead);
+        for (job, asked) in &mut ahead {
+            let Some(j) = self.jobs.iter().find(|j| &j.graph.job.name == job) else {
+                asked.clear();
+                continue;
+            };
+            asked.retain(|f| {
+                (0..j.graph.parts.len()).any(|p| self.eligibility(j, p, &f.device).is_none())
+            });
+        }
+        ahead.retain(|_, asked| !asked.is_empty());
+        self.ahead = ahead;
+    }
+
+    /// The fetches ahead asked of `device` are done with: it left.
     fn forget_ahead(&mut self, device: &DeviceId) {
         for asked in self.ahead.values_mut() {
             asked.retain(|f| &f.device != device);

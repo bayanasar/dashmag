@@ -746,14 +746,14 @@ pub struct Trial {
     pub slowed: Vec<Slowed>,
 }
 
-/// A fetch ahead of a move, asked of the member of `device` (version 4): the move of `job` onto
-/// `device` in the candidate the run would have chosen with every fetch priced at no seconds,
-/// which it did not choose, would have the member fetch `blobs`, the weights it does not hold.
-/// The member fetches them into its store while the job runs where it is, and says so
-/// ([`Change::Fetched`]); the move is then weighed again with them held. A job has one fetch ahead
-/// at a time: a run asks none of a job one is asked of until its member says it fetched them, the
-/// job ends, or the device leaves. Blobs fetched for a move no run chooses stay in the member's
-/// store, as any it holds.
+/// A fetch ahead of a move, asked of the member of `device` as it joins (version 4): the move of
+/// `job`, which has an end, onto `device` in the candidate the run would have chosen with every
+/// fetch priced at no seconds, which it did not choose, would have the member fetch `blobs`, the
+/// weights it does not hold. The member fetches them into its store while the job runs where it
+/// is, and says so ([`Change::Fetched`]); the move is then weighed again with them held. A job has
+/// one fetch ahead at a time: a run asks none of a job one is asked of until its member answers
+/// it, the job ends, the device leaves, or no part of the job may go on the device any more.
+/// Blobs fetched for a move no run chooses stay in the member's store, as any it holds.
 ///
 /// The fetches not yet said fetched are the pool's, from the ledger alone
 /// ([`Record::fetch_ahead`] and [`Change::Fetched`]): a coordinator begun again from its ledger
@@ -1076,10 +1076,10 @@ pub enum Change {
         blobs: Vec<String>,
     },
     /// The member of `device` fetched `blobs` ahead of a move onto it ([`FetchAhead`]), and holds
-    /// them: the pool counts them held, so that a move onto the member fetches them no more, the
-    /// fetch ahead asked of the device is done, and the loop runs (version 4). Blobs it could not
-    /// fetch are not among them, and are priced as before; that run asks no fetch ahead of
-    /// `device`, which would ask again at once what it could not fetch.
+    /// them: the pool counts them held, so that a move onto the member fetches them no more; each
+    /// fetch ahead asked of the device that names one of them, or whose blobs the member now holds
+    /// every one of, is answered; and the loop runs (version 4), asking no fetch ahead. Blobs it
+    /// could not fetch are not among them, and are priced as before.
     Fetched {
         device: DeviceId,
         blobs: Vec<String>,

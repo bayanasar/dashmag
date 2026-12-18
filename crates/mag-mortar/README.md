@@ -52,17 +52,19 @@ on a single device, which holds it whole, is no longer divided and is not spread
 chain is divided only where no device holds it whole. A member is taken to hold a part's weights
 once it has run a step of that part, and not once it says it dropped them.
 
-A move that its fetch alone keeps from paying has its fetch asked ahead (D). Where the candidate a
-run would commit with every fetch priced at no seconds, scoring above leaving things as they are,
-is not the one it commits, the record asks each member that candidate moves a running job to for
-the weights it does not hold (`Record::fetch_ahead`), while the job runs where it is. The member
-fetches them and says so (`Change::Fetched`); the pool counts them held, and the loop weighs the
-moves onto that device again, as at its join, now at no fetch. A job has one fetch ahead at a time,
-until its member says it fetched, the job ends or the device leaves; the run on a member's word
-asks nothing more of that device, so blobs it could not fetch are not asked again at once. What a
-member fetched for a move no run then chooses stays held, as anything it holds. The fetches not
-yet said fetched are kept from the ledger alone (`Pool::fetching_ahead`), so a coordinator begun
-again from its ledger asks each again of its member when it joins.
+A move onto a device that joins that its fetch alone keeps from paying has its fetch asked ahead
+(D, loop 17). Where the candidate the join's run would commit with every fetch priced at no
+seconds, scoring above leaving things as they are, is not the one it commits, the record asks the
+device's member for the weights it does not hold of each job with an end that candidate moves onto
+it and the committed one does not (`Record::fetch_ahead`), while the job runs where it is. The
+member fetches them and says so (`Change::Fetched`); the pool counts them held, the fetches of
+the device that name one of them or whose blobs it now holds all are answered, and the loop weighs
+the moves onto that device again, as at its join, now at no fetch; it asks nothing then. A job has
+one fetch ahead at a time, until it is answered, the job ends, the device leaves or no part of the
+job may go there any more, as when the member's trust falls below the weights' keep. What a member
+fetched for a move no run then chooses stays held, as anything it holds. The fetches not yet
+answered are kept from the ledger alone (`Pool::fetching_ahead`), so a coordinator begun again from
+its ledger asks each again of its member when it joins.
 
 Where a move's gain and stop overlap in their bands, the prediction cannot say that it pays, and the
 move is made on trial (`Moved::trial_seconds`). The trial may take 5% of the job's remaining time at
@@ -103,10 +105,11 @@ Where no candidate scores above leaving things as they are, the best one that pl
 beside a running one at a summed figure, and moves no running job, is made if it is within that
 band: its score, each job rated at a summed figure on a device it would try taken at the top of
 its band, above leaving things as they are. A job placed from waiting beside running jobs where
-any is rated at a summed figure is placed on trial, unless the candidate also moves a job beside
-it, whose rate alone is then not where it runs. The trial waits for every job there to have its
-window and 32 steps past it beside the others on every device shared, at the slowest the sum
-predicts of a step there or of an item of a job there, and at most `TRIAL_DEADLINE` times that;
+any is rated at a summed figure is placed on trial, unless the candidate also moves, stops or
+squeezes a running job, when the rates alone of the jobs beside it are not what they then are.
+The trial waits for every job there to have its window and 32 steps past it beside the others on
+every device shared, at the slowest the sum predicts of a step there or of an item of any job
+there, and at most `TRIAL_DEADLINE` times that;
 it is judged on what it has then by the score:
 each job at its rate measured, at the top of the band of its mean (its steps' spread over the
 root of their count), at its priority over its best alone (the job placed at its priority as it
