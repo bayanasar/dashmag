@@ -761,9 +761,13 @@ Whole, the chain is 5% below the model alone (116.8 against 122.8 items a second
 item settled in the runs below). What that comes from is not established. What is measured: the
 ten parts' steps take 8.3 ms an item against the model's median step of 7.53 ms, so most of it is
 inside the steps, and the time between them is 3.5% of a run (below, what the pool predicts
-from the trace). The steps' share is not split further: ten launches where the model makes one, each with
-the runner's own work around it, and Burn's fusion stopping at each part's edges, are each
-possible and none is measured. PROGRESS lists it as not sealed.
+from the trace). The cut itself costs nothing measurable: `machine-list-infer standalone WEIGHT
+ITEM... --pieces DIR` steps the ten pieces in turn in one process, each output kept on the device
+for the next and the logits brought back, with no runner between them, and ran at 125.0, 125.6 and
+128.7 items a second (median step 7.37 to 7.59 ms) against the whole model's 118.8, 125.8 and
+125.8 (7.51 to 7.81 ms), three runs each on the idle card, 2026-12-18. So neither the ten launches
+nor Burn's fusion stopping at each piece's edges makes the gap: it is the member's own work around
+each part's step, which is not split further here. PROGRESS lists it as not sealed.
 
 **Kept on the device, queued or waited for.** A part that keeps its output on the device returns
 once its work is queued; the part that next waits for the device pays for it. So one part's seconds

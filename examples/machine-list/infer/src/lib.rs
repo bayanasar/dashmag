@@ -631,7 +631,7 @@ pub mod standalone {
         }
         let mut unit = make(weight, device)?;
         let inputs: Vec<Value> = items.iter().cloned().map(Value::Host).collect();
-        let mut step = |i: usize| -> Result<f64, String> {
+        let step = |i: usize| -> Result<f64, String> {
             let began = Instant::now();
             let out = unit
                 .step(std::slice::from_ref(&inputs[i % inputs.len()]))
@@ -639,12 +639,81 @@ pub mod standalone {
             std::hint::black_box(out);
             Ok(began.elapsed().as_secs_f64())
         };
+        timed(step, items.len(), warm, seconds)
+    }
+
+    /// As [`run`], over ResNet-18's pieces in one process: each `resnet18-piece` made from its
+    /// tensors in `pieces` (`DIR/<part>.safetensors`, as `chain` writes them), stepped in the
+    /// chain's order, each piece's output kept on the device for the next, as on one member, and
+    /// the heads' brought back. No runner, no channel and no ledger between them: what the chain
+    /// costs against the whole model in the steps alone.
+    pub fn run_pieces(
+        pieces: &Path,
+        weight: &Path,
+        items: &[HostTensor],
+        device: usize,
+        warm: usize,
+        seconds: f64,
+    ) -> Result<Report, String> {
+        if items.is_empty() {
+            return Err("no items to run".into());
+        }
+        dash_mag::use_device(device).map_err(|e| e.0)?;
+        Tensor::from_bytes(&[0; 4], &[1], DType::F32).map_err(|e| e.0)?;
+        let name = mag_by::Unit {
+            name: PIECE_UNIT.into(),
+            version: PIECE_VERSION,
+        };
+        let mut units_made = Vec::new();
+        for (piece, _) in chain::split(weight)? {
+            let path = pieces.join(format!("{}.safetensors", chain::part(piece)));
+            let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let blob = blob(&bytes);
+            let weights = [Weight {
+                blob: &blob,
+                path: &path,
+            }];
+            units_made.push(units().make(&name, &weights).map_err(|e| e.to_string())?);
+        }
+        let inputs: Vec<Value> = items.iter().cloned().map(Value::Host).collect();
+        let step = |i: usize| -> Result<f64, String> {
+            let began = Instant::now();
+            let mut value = inputs[i % inputs.len()].clone();
+            for unit in units_made.iter_mut() {
+                let out = unit
+                    .step(std::slice::from_ref(&value))
+                    .map_err(|e| e.to_string())?;
+                value = <[Value; 1]>::try_from(out)
+                    .map_err(|out| format!("{} outputs, not one", out.len()))?
+                    .into_iter()
+                    .next()
+                    .expect("one");
+            }
+            // The heads' logits brought back, as the runner brings a result back.
+            #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
+            if let Value::Device(t) = &value {
+                std::hint::black_box(t.0.to_bytes().map_err(|e| e.0)?);
+            }
+            std::hint::black_box(value);
+            Ok(began.elapsed().as_secs_f64())
+        };
+        timed(step, items.len(), warm, seconds)
+    }
+
+    /// Runs `step` on items `0..` in turn: `warm` untimed, then until `seconds` have passed and
+    /// each of `items` items has run once timed.
+    fn timed(
+        mut step: impl FnMut(usize) -> Result<f64, String>,
+        items: usize,
+        warm: usize,
+        seconds: f64,
+    ) -> Result<Report, String> {
         for i in 0..warm {
             step(i)?;
         }
         let began = Instant::now();
         let mut times = Vec::new();
-        while times.len() < items.len() || began.elapsed().as_secs_f64() < seconds {
+        while times.len() < items || began.elapsed().as_secs_f64() < seconds {
             times.push(step(warm + times.len())?);
         }
         let total = began.elapsed().as_secs_f64();
