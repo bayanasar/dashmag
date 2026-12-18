@@ -77,18 +77,28 @@ That sum is not what a shared device does: two whole ResNet-18 jobs on one CUDA 
 steps, each at about 0.7 of its rate alone where the sum gives each 0.5. So the pool keeps each
 part's steps by the other jobs' parts that stepped on its device since its step before
 (`Pool::shared`), and where a job's parts on a device share it with the same parts of other jobs as
-it was measured beside, at least eight steps each, the rate model takes the seconds measured there
-in place of the device's summed load, their spread as the band (loop 16). A record says, for each
-job on a shared device in each candidate, which figure it took (`Candidate::shares`).
+it was measured beside, 32 steps each past their windows (`SHARE_STEPS`; eight were 10% to 18%
+off what the share then ran at), the rate model takes the mean of all of them in place of the
+device's summed load, their spread as the band (loop 16). The mean is of every step kept, so a
+drift is averaged in, not followed. A part that settles one step in 32 has its figure only after
+1024 items; a job with fewer left is priced by the sum to its end. A record says, for each job on
+a shared device in each candidate, which figure it took (`Candidate::shares`).
 
-A job placed from waiting beside running jobs at the summed figure is placed on trial. Once the
-share is measured for every job there, it is judged by the score: each job at its rate measured,
-at its priority over its best alone (the job placed at its priority as it was placed), against the
-jobs it slowed at their rates alone before it. Where that is less, or a need breaks, the job goes
-back to waiting, and the record of the trial's end says so with each job it slowed
-(`Trial::slowed`). A trial past its deadline unmeasured, or whose slowed job moved meanwhile, is not
-judged, and the job stays. The figures measured are kept by the pool, so a job gone back is placed
-again, as only its aging can do then, at the figure measured, and not on trial.
+A device's time summed over more than one job's parts is an estimate, with `ESTIMATE_BAND`.
+Where no candidate scores above leaving things as they are, the best one that places a waiting job
+beside a running one at a summed figure is made if it is within that band, and the job is placed
+on trial. The trial waits for every job there to have its window and 32 steps past it beside the
+others, at the slowest rate the sum predicts, and at most `TRIAL_DEADLINE` times that; it is
+judged on what it has then by the score: each job at its rate measured, at the top of the band of
+its mean (its steps' spread over the root of their count), at its priority over its best alone
+(the job placed at its priority as it was placed), against the jobs it slowed at their rates alone
+before it. Where that is less, or a need breaks, the job goes back to waiting, and the record of
+the trial's end says so with each job it slowed (`Trial::slowed`). A trial with nothing measured
+by its deadline, or whose slowed job ended or moved meanwhile, is not judged, and the job stays.
+The figures measured are kept by the pool, and a share judged is priced at what it measured,
+however few its steps: a job gone back is placed again, as only its aging can do then, at that
+figure, and not on trial. A job on a share's trial may be stopped or squeezed as any running job,
+which ends the trial.
 
 A replicable part's copies go on every device that may take it and has room for it. For a job
 whose end the pool knows, the loop also lists copies that leave out a device another job holds or

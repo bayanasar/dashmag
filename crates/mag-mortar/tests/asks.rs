@@ -437,9 +437,10 @@ fn only_the_waiting_jobs_parts_make_the_kinds_asked_for() {
 
 #[test]
 fn a_job_the_pool_would_place_on_its_own_devices_asks_for_no_new_one() {
-    // `low` waits beside `high`, which it would halve, and is stamped to that device alone. By
-    // 600 s its wait has raised it past half of `high`, so the loop, run then, would place it
-    // there: the gain is the pool's own, not a new device's.
+    // `low` waits beside `high`, which it halves, and is stamped to that device alone: tried
+    // there as it arrives, it was measured at the sum and went back. By 600 s its wait has raised
+    // it past half of `high`, so the loop, run then, would place it there: the gain is the pool's
+    // own, not a new device's.
     let mut pool = Pool::new(
         vec![member("a", Owner)],
         vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)])],
@@ -451,6 +452,7 @@ fn a_job_the_pool_would_place_on_its_own_devices_asks_for_no_new_one() {
         ..Stamp::default()
     };
     pool.submit(one_part("low", 1, 1), only_a, 0.0).unwrap();
+    tried_and_sent_back(&mut pool, ("high", "low"), "p", &device("a", 0), 0.02, 0.0);
     assert!(waits(&pool, "low"));
     assert_eq!(pool.wants(0.0), None);
     assert_eq!(pool.wants(600.0), None);

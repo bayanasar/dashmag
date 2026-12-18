@@ -231,3 +231,36 @@ pub fn urgent() -> Graph {
         vec![edge("y", Some("u0")), edge("u0", None)],
     )
 }
+
+/// Steps `arriving`, placed beside `running` on `device` on a share's trial, and `running`, each
+/// its part `part` in `seconds` a step, all told at `at`, until the trial ends; asserts it sent
+/// `arriving` back to waiting, its share measured. A waiting job beside a running one is tried
+/// at the sum (loop 16): a test of a job that waits for aging begins here.
+pub fn tried_and_sent_back(
+    pool: &mut mag_mortar::Pool,
+    (running, arriving): (&str, &str),
+    part: &str,
+    device: &DeviceId,
+    seconds: f64,
+    at: f64,
+) {
+    for k in 0..200 {
+        for (job, item) in [(arriving, k), (running, 10_000 + k)] {
+            let step = Change::Step {
+                job: job.into(),
+                part: part.into(),
+                item,
+                device: device.clone(),
+                arrangement: 0,
+                seconds,
+                settled: true,
+            };
+            let record = pool.apply(step, at).unwrap();
+            if let Some(t) = record.trials.first() {
+                assert!(t.job == arriving && t.went_back, "{t:?}");
+                return;
+            }
+        }
+    }
+    panic!("no trial ended");
+}

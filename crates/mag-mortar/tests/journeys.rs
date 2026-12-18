@@ -884,15 +884,14 @@ fn j1_copies_may_leave_out_a_device_their_own_job_shares_with_another() {
 }
 
 #[test]
-fn j1_a_part_that_cannot_share_goes_on_one_device_and_a_tie_with_waiting_waits_a_run() {
+fn j1_a_part_that_cannot_share_goes_on_one_device_and_a_tie_with_running_is_tried() {
     // `r` reads what `a` makes, so its copies could not share the items, and it is placed as an
     // atomic part is. `j` alone runs 100 a second at best, `a` on the MLX card and `r` on the CUDA
     // card. Beside `other`, the MLX card runs `other` and `a` at 50 each, `r` runs 100, and `j`
-    // 50: 50 / 100 + 50 / 100 = 1.000, the same as waiting, and the loop commits only on a higher
-    // score. At the next run, a report 0.5 s later, `j` has waited 0.5 s: 0.5 + (1 + 0.5 / 60) ×
-    // 0.5 = 1.0042.
-    let (mut pool, r) = beside_other("a");
-    assert_eq!(r.chosen, None);
+    // 50: 50 / 100 + 50 / 100 = 1.000, the same as waiting. Under loop 15 the tie waited a run
+    // and aging broke it; now the sum on the shared card is an estimate (`ESTIMATE_BAND`), the
+    // tie within its band, and the share is placed on trial, to be judged on what it measures.
+    let (pool, r) = beside_other("a");
     let placed = |r: &mag_by::Record| {
         r.candidates
             .iter()
@@ -910,12 +909,6 @@ fn j1_a_part_that_cannot_share_goes_on_one_device_and_a_tie_with_waiting_waits_a
         (r.candidates[0].score.unwrap() - 1.0).abs() < 1e-9,
         "{r:#?}"
     );
-    let report = mag_by::Change::Report {
-        member: member("b", Owner),
-    };
-    let r = pool.apply(report, 1.5).unwrap().clone();
-    let want = 0.5 + (1.0 + 0.5 / 60.0) * 0.5;
-    assert!((placed(&r) - want).abs() < 1e-9, "{r:#?}");
     assert!(r.chosen.is_some());
     assert_eq!(
         pool.arrangement("j").unwrap().places,
@@ -958,16 +951,13 @@ fn j1_a_replicable_part_that_feeds_another_part_goes_on_one_device() {
 }
 
 #[test]
-fn a_tick_breaks_a_tie_with_waiting_as_a_report_does_and_moves_no_running_job() {
-    // The tie of `j1_a_part_that_cannot_share_goes_on_one_device…`, broken by the coordinator's
-    // timer 0.5 s later, no member reporting: 0.5 + (1 + 0.5 / 60) × 0.5 = 1.0042.
+fn a_tick_runs_the_loop_as_a_report_does_and_moves_no_running_job() {
+    // The tie of `j1_a_part_that_cannot_share_goes_on_one_device…`, tried as it arrives; the
+    // coordinator's timer 0.5 s later, no member reporting, runs the loop as a report would.
     let (mut pool, r) = beside_other("a");
-    assert_eq!(r.chosen, None);
+    assert!(r.chosen.is_some());
     let r = pool.apply(mag_by::Change::Tick, 1.5).unwrap().clone();
     assert_eq!(r.event, mag_by::Event::Tick);
-    let chosen = &r.candidates[r.chosen.expect("`j` placed")];
-    let want = 0.5 + (1.0 + 0.5 / 60.0) * 0.5;
-    assert!((chosen.score.unwrap() - want).abs() < 1e-9, "{chosen:#?}");
     assert_eq!(
         pool.arrangement("j").unwrap().places,
         [Place::On(device("a", 0)), Place::On(device("b", 0))]
@@ -984,12 +974,40 @@ fn a_tick_breaks_a_tie_with_waiting_as_a_report_does_and_moves_no_running_job() 
 
 #[test]
 fn a_tick_takes_a_waiting_job_once_its_aging_has_made_up_what_it_costs_a_running_one() {
-    // `sweep` waits beside `label` at priority 3 until its aging makes up 0.111, at 7.5 s, with
-    // nothing else happening.
+    // `sweep`, beside `label` at priority 3, is tried at the sum as it arrives (loop 16), and,
+    // measured there, goes back to wait: until its aging makes up 0.111, at 7.5 s, with nothing
+    // else happening. At the sum `house` runs a step of each of the three parts in 0.15 s:
+    // `label`'s two take 0.075 each of it, as the job's step is measured, and `sweep`'s 0.15.
     let (mut pool, r) = label_and_sweep(3);
-    assert_eq!(r.chosen, None);
+    assert!(r.chosen.is_some());
+    let mut ended = None;
+    'steps: for item in 0..200 {
+        for (job, part, seconds) in [
+            ("label", "detect", 0.075),
+            ("label", "count", 0.075),
+            ("sweep", "try", 0.15),
+        ] {
+            let step = mag_by::Change::Step {
+                job: job.into(),
+                part: part.into(),
+                item,
+                device: device("house", 0),
+                arrangement: 0,
+                seconds,
+                settled: true,
+            };
+            let record = pool.apply(step, 0.0).unwrap();
+            if let Some(t) = record.trials.first() {
+                ended = Some(t.clone());
+                break 'steps;
+            }
+        }
+    }
+    assert!(ended.is_some_and(|t| t.job == "sweep" && t.went_back));
+    assert_eq!(pool.arrangement("sweep").unwrap().places, [Place::Waiting]);
     // Its aging turns between the ticks at 7.4 s and 10 s, and the first tick after places it, 10 s
-    // after the last change that ran the loop: at most one interval after the turn.
+    // after the last change that ran the loop: at most one interval after the turn. Judged, the
+    // share is priced at what it measured, and is no trial.
     for at in [5.0, 7.4] {
         let r = pool.apply(mag_by::Change::Tick, at).unwrap().clone();
         assert_eq!(r.chosen, None, "{at}");
@@ -1106,8 +1124,9 @@ fn label_and_sweep(p: u32) -> (Pool, mag_by::Record) {
 /// items a second, and `sweep`, priority 1 and no end the pool knows, arrives in copies. On `house`
 /// and `rented`, `house` runs a step of each in turn, 0.15 s: `label` 6.67, and `sweep` 6.67 + 100
 /// of its 120 at best. Sharing scores p × 2/3 + 0.889 against p waiting, so it wins while p is
-/// under 2.667: at 2, 2.222 against 2.0. At 3, 2.889 against 3.0, and `sweep` waits until its
-/// aging makes up the 0.111, at 7.5 s: 0.889 × (1 + 7.5 / 60) = 1.0.
+/// under 2.667: at 2, 2.222 against 2.0. At 3, 2.889 against 3.0: under loop 15 `sweep` waited
+/// until its aging made up the 0.111; now the sum on the shared card is an estimate, 2.889 within
+/// its band of 3.0, and the share is tried as it arrives.
 #[test]
 fn j1_a_job_with_no_end_shares_a_running_job_s_device_only_where_the_score_says() {
     let arrive = label_and_sweep;
@@ -1125,14 +1144,9 @@ fn j1_a_job_with_no_end_shares_a_running_job_s_device_only_where_the_score_says(
         std::slice::from_ref(&both)
     );
 
-    let (mut pool, r) = arrive(3);
+    let (pool, r) = arrive(3);
     assert!((r.candidates[1].score.unwrap() - (2.0 + 106.67 / 120.0)).abs() < 1e-3);
-    assert_eq!(r.chosen, None);
-    let report = || mag_by::Change::Report {
-        member: member("rented", Outside),
-    };
-    assert_eq!(pool.apply(report(), 7.4).unwrap().chosen, None);
-    assert!(pool.apply(report(), 7.6).unwrap().chosen.is_some());
+    assert_eq!(r.chosen, Some(1));
     assert_eq!(pool.arrangement("sweep").unwrap().places, [both]);
 }
 

@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use mag_by::{Backend, Change, Figure, Mark, Place, Record, Share, Slowed, Trial};
-use mag_mortar::{AGING_SECONDS, Pool, Shared, Sharing, TRIAL_STEPS};
+use mag_mortar::{AGING_SECONDS, ESTIMATE_BAND, Pool, SHARE_STEPS, Shared, Sharing, TRIAL_STEPS};
 
 /// A pool told its changes a millisecond apart.
 struct Run {
@@ -19,8 +19,10 @@ impl Run {
         self.pool.apply(change, self.t).unwrap().clone()
     }
 
-    /// `job`'s part `part` ran item `item` on `a/0`, settled, in `seconds`: the record.
+    /// `job`'s part `part` ran item `item` on `a/0`, settled, in `seconds`, told that long after
+    /// the change before: the record.
     fn step(&mut self, job: &str, part: &str, item: u64, seconds: f64) -> Record {
+        self.t += seconds;
         self.apply(Change::Step {
             job: job.into(),
             part: part.into(),
@@ -29,6 +31,26 @@ impl Run {
             arrangement: 0,
             seconds,
             settled: true,
+        })
+    }
+
+    /// `two` and `one` each ran a step of `f` on `a/0` at once, in their seconds, told as each
+    /// ends: the records.
+    fn together(&mut self, item: u64, seconds_one: f64, seconds_two: f64) -> [Record; 2] {
+        let mut told = [(seconds_two, "two", item), (seconds_one, "one", 100 + item)];
+        told.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let began = self.t;
+        told.map(|(seconds, job, item)| {
+            self.t = self.t.max(began + seconds);
+            self.apply(Change::Step {
+                job: job.into(),
+                part: "f".into(),
+                item,
+                device: device("a", 0),
+                arrangement: 0,
+                seconds,
+                settled: true,
+            })
         })
     }
 
@@ -213,30 +235,31 @@ fn spread(steps: &[f64]) -> f64 {
 #[test]
 fn a_device_shared_by_the_same_parts_as_measured_rates_them_at_what_was_measured() {
     let mut run = pair();
-    // `two` steps through its settled window beside `one`, which has one step fewer than
-    // `TRIAL_STEPS` beside it: both are rated at the device's load, the sum of their stated
-    // costs, 50 items a second each, each at its priority over its best alone of 100.
-    for k in 0..TRIAL_STEPS - 1 {
+    // `two` steps through its settled window and on beside `one`, which has one step fewer than
+    // `SHARE_STEPS` beside it: both are rated at the device's load, the sum of their stated
+    // costs, 50 items a second each, each at its priority over its best alone of 100; the sum,
+    // over two jobs' parts, an estimate.
+    for k in 0..SHARE_STEPS - 1 {
         run.step("two", "f", k, 0.016);
         run.step("one", "f", 100 + k, 0.014);
     }
     let (score, band, shares) = kept(&mut run, "t1");
-    assert!(close(band, 0.05), "{band}");
+    assert!(close(band, ESTIMATE_BAND), "{band}");
     assert!(close(score, (1.0 * 50.0 + 2.0 * 50.0) / 100.0), "{score}");
     assert_eq!(shares.len(), 2);
     assert!(
-        is(&shares[0], "one", Figure::Summed, 0.02, 0.05),
+        is(&shares[0], "one", Figure::Summed, 0.02, ESTIMATE_BAND),
         "{shares:?}"
     );
     assert!(
-        is(&shares[1], "two", Figure::Summed, 0.02, 0.05),
+        is(&shares[1], "two", Figure::Summed, 0.02, ESTIMATE_BAND),
         "{shares:?}"
     );
 
-    // One more each: `one` has `TRIAL_STEPS` beside `two` and is rated at their 14 ms; `two`,
-    // its window just past, at the load still.
-    run.step("two", "f", TRIAL_STEPS - 1, 0.016);
-    run.step("one", "f", 100 + TRIAL_STEPS - 1, 0.014);
+    // One more each: `one` has `SHARE_STEPS` beside `two` and is rated at their 14 ms; `two`,
+    // its window past, at the load still.
+    run.step("two", "f", SHARE_STEPS - 1, 0.016);
+    run.step("one", "f", 100 + SHARE_STEPS - 1, 0.014);
     let (score, _, shares) = kept(&mut run, "t2");
     assert!(close(score, (1.0 / 0.014 + 2.0 * 50.0) / 100.0), "{score}");
     assert!(
@@ -244,14 +267,17 @@ fn a_device_shared_by_the_same_parts_as_measured_rates_them_at_what_was_measured
         "{shares:?}"
     );
     assert!(
-        is(&shares[1], "two", Figure::Summed, 0.02, 0.05),
+        is(&shares[1], "two", Figure::Summed, 0.02, ESTIMATE_BAND),
         "{shares:?}"
     );
 
-    // `TRIAL_STEPS` more each, 4 ms over and under in turn: `two` is rated at its 16 ms too, and
+    // `SHARE_STEPS` more each, 4 ms over and under in turn: `two` is rated at its 16 ms too, and
     // each band is its steps' spread.
-    let (mut one, mut two) = (vec![0.014; TRIAL_STEPS as usize], Vec::new());
-    for k in 0..TRIAL_STEPS {
+    let (mut one, mut two) = (
+        vec![0.014; SHARE_STEPS as usize],
+        vec![0.016; (SHARE_STEPS - TRIAL_STEPS) as usize],
+    );
+    for k in 0..SHARE_STEPS {
         let wide = if k % 2 == 0 { 0.004 } else { -0.004 };
         run.step("two", "f", 100 + k, 0.016 + wide);
         run.step("one", "f", 200 + k, 0.014 + wide);
@@ -261,8 +287,8 @@ fn a_device_shared_by_the_same_parts_as_measured_rates_them_at_what_was_measured
     let (score, band, shares) = kept(&mut run, "t3");
     assert!(close(score, (1.0 / 0.014 + 2.0 / 0.016) / 100.0), "{score}");
     // The candidate's band is its jobs' widest: `two`'s spread, wider than the costs stated.
-    assert!(spread(&two) > spread(&one) && spread(&one) > 0.05);
-    assert!(close(band, spread(&two)), "{band}");
+    assert!(spread(&one).min(spread(&two)) > 0.05);
+    assert!(close(band, spread(&one).max(spread(&two))), "{band}");
     assert!(
         is(&shares[0], "one", Figure::Measured, 0.014, spread(&one)),
         "{shares:?}"
@@ -276,8 +302,8 @@ fn a_device_shared_by_the_same_parts_as_measured_rates_them_at_what_was_measured
 #[test]
 fn a_job_rated_at_seconds_measured_takes_their_spread_for_its_band_not_its_cost_s() {
     let mut run = pair();
-    // Both step steadily beside each other, `two` through its window and as many past it.
-    for k in 0..2 * TRIAL_STEPS {
+    // Both step steadily beside each other, `two` through its window and a share's steps past it.
+    for k in 0..TRIAL_STEPS + SHARE_STEPS {
         run.step("two", "f", k, 0.016);
         run.step("one", "f", 100 + k, 0.014);
     }
@@ -295,15 +321,12 @@ fn a_job_rated_at_seconds_measured_takes_their_spread_for_its_band_not_its_cost_
     assert!(close(band, 0.0), "{band}");
 }
 
-/// `pair`'s jobs stepping beside each other, `two` through its settled window and on, `one` past
-/// its: `one` in `seconds_one` a step, `two` in `seconds_two`, until a record ends a trial; that
-/// trial.
+/// `pair`'s jobs stepping at once beside each other, `two` through its settled window and on,
+/// `one` past its: `one` in `seconds_one` a step, `two` in `seconds_two`, until a record ends a
+/// trial; that trial.
 fn until_judged(run: &mut Run, seconds_one: f64, seconds_two: f64) -> Trial {
-    for k in 0..4 * TRIAL_STEPS {
-        for record in [
-            run.step("two", "f", k, seconds_two),
-            run.step("one", "f", 100 + k, seconds_one),
-        ] {
+    for k in 0..4 * SHARE_STEPS {
+        for record in run.together(k, seconds_one, seconds_two) {
             if let Some(t) = record.trials.first() {
                 return t.clone();
             }
@@ -378,7 +401,7 @@ fn a_share_that_loses_measured_goes_back_to_waiting_and_only_aging_places_it_aga
     let r = run.apply(tick("t2"));
     assert!(placed(&run, "two"), "{r:?}");
     assert_eq!(share(&r).figure, Figure::Measured);
-    for k in 0..4 * TRIAL_STEPS {
+    for k in 0..4 * SHARE_STEPS {
         for record in [
             run.step("two", "f", 500 + k, 0.050),
             run.step("one", "f", 500 + k, 0.050),
@@ -410,14 +433,26 @@ fn alone(seconds: f64, need: Option<f64>) -> Run {
 }
 
 #[test]
-fn a_share_placed_by_aging_is_judged_at_the_priority_it_was_placed_at() {
+fn a_share_placed_after_a_wait_is_judged_at_the_priority_it_was_placed_at() {
     let mut run = alone(0.01, None);
-    // `two` at `one`'s priority ties with waiting at the sum, and waits; 30 s later its aged
-    // priority of 1.5 places it beside `one`, on trial.
+    // `big` holds the card's memory left; `two`, at `one`'s priority, waits for it 30 s, and is
+    // then placed beside `one` at its aged priority of 1.5, on trial.
+    let big = submit_items(
+        job(
+            "big",
+            1,
+            vec![input("x", Owner)],
+            vec![part("f", "u", Mark::Atomic, 15)],
+            vec![edge("x", Some("f")), edge("f", None)],
+        ),
+        1000,
+    );
+    run.apply(big);
+    assert!(placed(&run, "big"));
     run.apply(single("two", 1));
     assert!(!placed(&run, "two"));
     run.t += 30.0;
-    run.apply(tick("t"));
+    run.apply(Change::End { job: "big".into() });
     assert!(placed(&run, "two"));
     // Each runs at 45 a second beside the other: at the 1.5 it was placed at, 1.125 against
     // `one`'s 1 alone, and it stays; at its priority unaged, 0.9, it would go back.
@@ -499,14 +534,14 @@ fn a_share_s_trial_whose_slowed_job_moved_meanwhile_is_not_judged() {
 }
 
 #[test]
-fn a_share_s_trial_waits_for_the_jobs_it_slows_to_be_measured_beside_it_too() {
+fn a_share_s_trial_waits_for_every_job_there_to_be_measured_beside_the_others() {
     let mut run = pair();
     // `two` steps twice for each of `one`'s, so only every other step of `two` has `one` beside
-    // it. Past its window and 8 steps more at `one`'s 8th, it is measured beside `one` only at
-    // `one`'s 12th, its 8th step beside it past the window: the trial waits for that, and is
-    // judged, where it would have ended at the 8th, `one`'s figure measured and `two`'s not.
+    // it: its window past at `one`'s 4th, it has `SHARE_STEPS` beside `one` at `one`'s 36th,
+    // `one` its own at its 32nd. The trial waits for both, though `two`'s own trace has its
+    // window and as many past it at `one`'s 8th.
     let mut ended = None;
-    for k in 0..4 * TRIAL_STEPS {
+    for k in 0..4 * SHARE_STEPS {
         let mut records = vec![
             run.step("two", "f", 2 * k, 0.014),
             run.step("two", "f", 2 * k + 1, 0.014),
@@ -520,7 +555,7 @@ fn a_share_s_trial_waits_for_the_jobs_it_slows_to_be_measured_beside_it_too() {
     let (t, k) = ended.expect("the trial ended");
     assert_eq!(
         k + 1,
-        TRIAL_STEPS + TRIAL_STEPS / 2,
+        SHARE_STEPS + TRIAL_STEPS / 2,
         "ended with `one`'s step {k}"
     );
     assert!(
@@ -533,7 +568,7 @@ fn a_share_s_trial_waits_for_the_jobs_it_slows_to_be_measured_beside_it_too() {
 fn a_job_ended_takes_the_figures_measured_beside_it_with_it() {
     let mut run = pair();
     // `one` measured beside `two`, both past their windows.
-    for k in 0..2 * TRIAL_STEPS {
+    for k in 0..TRIAL_STEPS + SHARE_STEPS {
         run.step("two", "f", k, 0.016);
         run.step("one", "f", 100 + k, 0.014);
     }
@@ -549,7 +584,7 @@ fn a_job_ended_takes_the_figures_measured_beside_it_with_it() {
     run.apply(single("two", 2));
     let (_, _, shares) = kept(&mut run, "t2");
     assert!(
-        is(&shares[0], "one", Figure::Summed, 0.02, 0.05),
+        is(&shares[0], "one", Figure::Summed, 0.02, ESTIMATE_BAND),
         "{shares:?}"
     );
 }
@@ -595,17 +630,23 @@ fn a_move_s_trial_takes_its_rate_before_at_the_figure_measured_where_it_ran() {
         ),
         t: 0.0,
     };
-    let mut one = single("one", 1);
-    if let Change::Submit { graph, .. } = &mut one {
-        graph.parts[0].mark = Mark::Atomic;
-    }
-    run.apply(one);
+    // 5000 items, so that its trial may take what rerunning its steps so far stops.
+    run.apply(submit_items(
+        job(
+            "one",
+            1,
+            vec![input("x", Owner)],
+            vec![part("f", "u", Mark::Atomic, 1)],
+            vec![edge("x", Some("f")), edge("f", None)],
+        ),
+        5000,
+    ));
     let mut two = single("two", 2);
     if let Change::Submit { graph, .. } = &mut two {
         graph.parts[0] = pinned(graph.parts[0].clone(), mag_by::Pin::Member("a".into()));
     }
     run.apply(two);
-    for k in 0..2 * TRIAL_STEPS {
+    for k in 0..TRIAL_STEPS + SHARE_STEPS {
         run.step("two", "f", k, 0.014);
         run.step("one", "f", 100 + k, 0.014);
     }
@@ -622,7 +663,7 @@ fn a_move_s_trial_takes_its_rate_before_at_the_figure_measured_where_it_ran() {
     // The move is weighed from the rate the score gives `one` now, at the figure measured.
     assert!(close(m.rate_now, 1.0 / 0.014), "{m:?}");
     let mut ended = None;
-    for k in 0..4 * TRIAL_STEPS {
+    for k in 0..4 * SHARE_STEPS {
         let r = run.apply(Change::Step {
             job: "one".into(),
             part: "f".into(),
@@ -643,4 +684,288 @@ fn a_move_s_trial_takes_its_rate_before_at_the_figure_measured_where_it_ran() {
     // device it left.
     assert!(close(t.rate_before, 1.0 / 0.014), "{t:?}");
     assert!(close(t.rate_measured, 1.0 / 0.007) && !t.went_back, "{t:?}");
+}
+
+#[test]
+fn a_share_short_of_its_steps_at_its_deadline_is_judged_on_what_it_has() {
+    // `pair`: the sum says 50 a second each, so the trial waits for its window and
+    // `SHARE_STEPS` past it, 41 steps at 50 a second, twice: 1.64 s. At 10 a second each, `two`
+    // has 8 steps past its window then, steady: 0.1 and 0.2 against `one`'s 1, in a band of 0,
+    // and it goes back on what it has.
+    let mut run = pair();
+    let t = until_judged(&mut run, 0.1, 0.1);
+    assert_eq!(t.job, "two");
+    assert!(t.went_back, "{t:?}");
+    assert!(close(t.slowed[0].rate_shared.unwrap(), 10.0), "{t:?}");
+    assert!(!placed(&run, "two") && placed(&run, "one"));
+}
+
+#[test]
+fn a_share_s_trial_whose_slowed_job_ended_is_not_judged_and_says_so() {
+    let mut run = pair();
+    for k in 0..2 {
+        run.together(k, 0.05, 0.05);
+    }
+    run.apply(Change::End { job: "one".into() });
+    // `one` gone, nothing is measured beside it: past the deadline the trial ends, the job it
+    // slowed still in its record.
+    run.t += 60.0;
+    let r = run.apply(tick("t"));
+    let t = r.trials.first().expect("the trial ended");
+    assert_eq!(t.job, "two");
+    assert!(!t.went_back, "{t:?}");
+    assert_eq!(t.slowed.len(), 1);
+    assert_eq!(
+        (t.slowed[0].job.as_str(), t.slowed[0].rate_shared),
+        ("one", None)
+    );
+    assert!(placed(&run, "two"));
+}
+
+#[test]
+fn a_share_s_trial_is_measured_on_the_devices_shared_alone() {
+    // `one` pinned to `a`; `two` takes a copy on `a` beside it and one on `b` alone.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner), member("b", Owner)],
+            vec![
+                offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+                offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    let mut one = single("one", 1);
+    if let Change::Submit { graph, .. } = &mut one {
+        graph.parts[0] = pinned(graph.parts[0].clone(), mag_by::Pin::Member("a".into()));
+    }
+    run.apply(one);
+    for item in 0..TRIAL_STEPS + 4 {
+        run.step("one", "f", item, 0.010);
+    }
+    run.apply(single("two", 2));
+    let both = Place::Copies(vec![device("a", 0), device("b", 0)]);
+    assert_eq!(run.pool.arrangement("two").unwrap().places, [both]);
+    // Measured beside each other on `a`, the trial is judged, whatever `b` says.
+    let t = until_judged(&mut run, 0.014, 0.014);
+    assert_eq!(t.job, "two");
+    assert!(
+        close(t.slowed[0].rate_shared.unwrap(), 1.0 / 0.014),
+        "{t:?}"
+    );
+}
+
+/// `one` alone on `a/0` past its window, and `two` at its priority: placed beside it on trial, the
+/// sum's 0.5 and 0.5 within [`ESTIMATE_BAND`] of `one`'s 1 alone. Both then step at once, each
+/// step's seconds `seconds(k)`, until a record ends the trial; that trial.
+fn equal_judged(seconds: impl Fn(u64) -> f64) -> (Run, Trial) {
+    let mut run = alone(0.01, None);
+    let r = run.apply(single("two", 1));
+    assert!(placed(&run, "two"), "{r:?}");
+    for k in 0..4 * SHARE_STEPS {
+        let s = seconds(k);
+        for record in run.together(k, s, s) {
+            if let Some(t) = record.trials.first() {
+                let t = t.clone();
+                return (run, t);
+            }
+        }
+    }
+    panic!("no trial ended");
+}
+
+#[test]
+fn a_share_of_equal_jobs_at_half_each_is_a_tie_and_stays() {
+    // 20 ms a step, a millisecond over and under in turn: 0.5 and 0.5 against `one`'s 1, the
+    // band of their means above it.
+    let (run, t) = equal_judged(|k| if k % 2 == 0 { 0.021 } else { 0.019 });
+    assert_eq!(t.job, "two");
+    assert!(!t.went_back, "{t:?}");
+    assert!(placed(&run, "two") && placed(&run, "one"));
+}
+
+#[test]
+fn a_share_of_equal_jobs_at_four_tenths_each_goes_back() {
+    // 25 ms a step, steady: 0.4 and 0.4 against 1, in a band of 0.
+    let (run, t) = equal_judged(|_| 0.025);
+    assert!(t.went_back, "{t:?}");
+    assert!(close(t.slowed[0].rate_shared.unwrap(), 40.0), "{t:?}");
+    assert!(!placed(&run, "two") && placed(&run, "one"));
+}
+
+#[test]
+fn a_share_that_loses_past_the_error_of_its_mean_goes_back_though_within_its_spread() {
+    // 23.5 ms a step, 7 ms over and under in turn: 0.85 against 1, in a spread of 0.30 a step,
+    // which would hold 1; over the root of the steps' count, 0.05 or so, it does not.
+    let (run, t) = equal_judged(|k| if k % 2 == 0 { 0.0305 } else { 0.0165 });
+    let shared = t.slowed[0].rate_shared.unwrap();
+    assert!((shared - 1.0 / 0.0235).abs() < 1.0, "{t:?}");
+    assert!(t.went_back, "{t:?}");
+    assert!(!placed(&run, "two"));
+}
+
+#[test]
+fn a_share_that_pays_stays_with_one_stall_among_its_steps() {
+    // 70 a second each, 1.4 against 1, but for one step of 282 ms, both jobs' at once, among the
+    // steps they keep: their means read 22.7 ms, 0.88 against 1. The stall's spread, over the
+    // root of the steps' count, puts 1 inside their band, and the share stays.
+    let stall = TRIAL_STEPS + 10;
+    let (run, t) = equal_judged(|k| if k == stall { 0.282 } else { 1.0 / 70.0 });
+    let shared = t.slowed[0].rate_shared.unwrap();
+    assert!(shared < 50.0, "{t:?}");
+    assert!(!t.went_back, "{t:?}");
+    assert!(placed(&run, "two"));
+}
+
+/// A job of one replicable part `f` of `u`, of priority `priority` and need `need`, on member
+/// `on`'s devices alone.
+fn on_member(name: &str, priority: u32, need: Option<f64>, on: &str) -> Change {
+    let mut change = single(name, priority);
+    if let Change::Submit { graph, .. } = &mut change {
+        graph.job.need.rate_per_second = need;
+        graph.parts[0] = pinned(graph.parts[0].clone(), mag_by::Pin::Member(on.into()));
+    }
+    change
+}
+
+#[test]
+fn a_share_that_breaks_a_need_goes_back_though_a_job_elsewhere_is_under_its_own() {
+    // `zero` on `b/0` and `one` on `a/0` each need 80 a second, are stated at 200, and run alone,
+    // `one` measured at 100. `three` arrives beside `zero` and `two` beside `one`, at twice their
+    // priority, each share keeping the need at the sum, 100 each: on trial. All four step at
+    // once at 14 ms, 71 a second; `b`'s program is started again at the 21st, and `three`'s
+    // runner begins again, so that its trial is not yet judged when `zero` is measured beside it,
+    // under its need. `two`'s trial is judged then: `one`, under its own, sends it back, though
+    // the two together score 1.07 against its 0.5 alone, and though `zero`, earlier among the
+    // jobs, is under its need too.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner), member("b", Owner)],
+            vec![
+                offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.005)]),
+                offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.005)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    let step = |run: &mut Run, job: &str, item: u64, on: &str, seconds: f64| {
+        run.t += seconds;
+        run.apply(Change::Step {
+            job: job.into(),
+            part: "f".into(),
+            item,
+            device: device(on, 0),
+            arrangement: 0,
+            seconds,
+            settled: true,
+        })
+        .trials
+    };
+    run.apply(on_member("zero", 1, Some(80.0), "b"));
+    run.apply(on_member("one", 1, Some(80.0), "a"));
+    for item in 0..TRIAL_STEPS + 4 {
+        step(&mut run, "zero", item, "b", 0.005);
+        step(&mut run, "one", item, "a", 0.010);
+    }
+    run.apply(on_member("two", 2, None, "a"));
+    run.apply(on_member("three", 2, None, "b"));
+    assert!(placed(&run, "two") && placed(&run, "three"));
+    let mut ended = Vec::new();
+    for k in 0..4 * SHARE_STEPS {
+        if k == 20 {
+            let three = run.pool.arranged("three").unwrap();
+            run.apply(Change::Differs {
+                member: "b".into(),
+                placed: vec![mag_by::Runs {
+                    job: "three".into(),
+                    submission: three,
+                    arrangement: three,
+                    parts: vec!["f".into()],
+                }],
+                said: vec![],
+            });
+        }
+        let began = run.t;
+        for (job, on) in [("zero", "b"), ("three", "b"), ("one", "a"), ("two", "a")] {
+            run.t = began;
+            ended.extend(step(&mut run, job, 100 + k, on, 0.014));
+        }
+        if !ended.is_empty() {
+            break;
+        }
+    }
+    let [t] = &ended[..] else { panic!("{ended:?}") };
+    assert_eq!(t.job, "two");
+    // `zero` measured beside `three` (its first step was before `three`'s), `three` not yet.
+    let beside = |job: &str| {
+        let shared = run.pool.shared(job, "f", &device("b", 0), &[]);
+        (shared.iter().find(|s| !s.sharing.is_empty())).map_or(0, |s| s.count)
+    };
+    assert_eq!((beside("zero"), beside("three")), (39, 24));
+    assert!(t.went_back, "{t:?}");
+    assert!(!placed(&run, "two") && placed(&run, "zero") && placed(&run, "three"));
+}
+
+#[test]
+fn a_job_placed_again_beside_one_whose_figure_is_summed_is_on_trial() {
+    // `one` on `a/0`; `two`, in copies on `a/0` and `b/0`, on trial beside it. They step in turn,
+    // 40 steps each; at the first and the 21st `a`'s program is started again and `one`'s runner
+    // begins again, its window again before its steps count: `two` is measured beside `one`, its
+    // window and `SHARE_STEPS` past it, and `one`, 24 past its windows, is still rated at the
+    // sum. `b/0` leaves: `two` is placed again on `a/0` alone, its own figure measured and
+    // `one`'s summed, and is on trial again, judged once `one` is measured beside it.
+    let mut run = Run {
+        pool: Pool::new(
+            vec![member("a", Owner), member("b", Owner)],
+            vec![
+                offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+                offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+            ],
+        ),
+        t: 0.0,
+    };
+    run.apply(on_member("one", 1, None, "a"));
+    for item in 0..TRIAL_STEPS + 4 {
+        run.step("one", "f", item, 0.010);
+    }
+    run.apply(single("two", 2));
+    let both = Place::Copies(vec![device("a", 0), device("b", 0)]);
+    assert_eq!(run.pool.arrangement("two").unwrap().places, [both]);
+    for k in 0..40 {
+        if k == 0 || k == 20 {
+            let one = run.pool.arranged("one").unwrap();
+            run.apply(Change::Differs {
+                member: "a".into(),
+                placed: vec![mag_by::Runs {
+                    job: "one".into(),
+                    submission: one,
+                    arrangement: one,
+                    parts: vec!["f".into()],
+                }],
+                said: vec![],
+            });
+        }
+        for r in run.together(k, 0.014, 0.014) {
+            assert!(r.trials.is_empty(), "{r:?}");
+        }
+    }
+    let beside = |job: &str| {
+        let shared = run.shared(job, "f");
+        (shared.iter().find(|s| !s.sharing.is_empty())).map_or(0, |s| s.count)
+    };
+    assert_eq!((beside("two"), beside("one")), (SHARE_STEPS, 24));
+    let r = run.apply(Change::Leave {
+        device: device("b", 0),
+    });
+    let chosen = &r.candidates[r.chosen.expect("`two` placed again")];
+    let figure = |job: &str| (chosen.shares.iter().find(|s| s.job == job)).map(|s| s.figure);
+    assert_eq!(figure("two"), Some(Figure::Measured), "{chosen:?}");
+    assert_eq!(figure("one"), Some(Figure::Summed), "{chosen:?}");
+    let t = until_judged(&mut run, 0.014, 0.014);
+    assert_eq!(t.job, "two");
+    assert!(
+        close(t.slowed[0].rate_shared.unwrap(), 1.0 / 0.014),
+        "{t:?}"
+    );
+    assert!(!t.went_back, "{t:?}");
 }

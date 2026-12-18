@@ -103,18 +103,26 @@ fn a_plan_leaves_the_description_and_the_records_as_they_were() {
 #[test]
 fn a_plan_at_a_later_time_weighs_the_waiting_jobs_as_they_would_be_then() {
     let mut pool = one_device();
-    // A job of priority 10 holds the device. Sharing it with a job of priority 1 would halve the
-    // first job's rate for half of the second's: 5 + 0.5 is less than 10, so the second waits.
+    // A job of priority 10 holds the device. Sharing it with a job of priority 1 halves the first
+    // job's rate for half of the second's: 5 + 0.5 is less than 10. Tried at the sum as it
+    // arrives, the share is measured at that, and the second goes back to wait.
     pool.submit(one_part("first", 10, 1), Stamp::default(), 0.0)
         .unwrap();
-    let r = pool
-        .submit(one_part("second", 1, 1), Stamp::default(), 0.0)
+    pool.submit(one_part("second", 1, 1), Stamp::default(), 0.0)
         .unwrap();
-    assert_eq!(r.chosen, None);
+    tried_and_sent_back(
+        &mut pool,
+        ("first", "second"),
+        "p",
+        &device("a", 0),
+        2.0,
+        0.0,
+    );
 
-    // Planned now, a third job changes nothing. Planned 1000 s later, the second job has waited
-    // 1000 s and weighs 1 + 1000/60: sharing now scores 5 + 8.8, and it is placed, not the third.
-    let third = one_part("third", 1, 1);
+    // Planned now, a third job, of the whole device's memory, changes nothing. Planned 1000 s
+    // later, the second job has waited 1000 s and weighs 1 + 1000/60: sharing now scores 5 + 8.8
+    // at the figure measured, and it is placed, not the third.
+    let third = one_part("third", 1, 64);
     let now = pool.plan(&third, &Stamp::default(), 0.0).unwrap();
     assert_eq!(now.chosen, None);
     let later = pool.plan(&third, &Stamp::default(), 1000.0).unwrap();
@@ -255,13 +263,22 @@ fn a_plan_on_a_pool_whose_time_has_moved_ages_its_waiting_jobs_from_the_pool_s_t
         .unwrap();
     pool.submit(one_part("second", 1, 1), Stamp::default(), 0.0)
         .unwrap();
+    tried_and_sent_back(
+        &mut pool,
+        ("first", "second"),
+        "p",
+        &device("a", 0),
+        2.0,
+        0.0,
+    );
     // The pool's time moves to 500 s; the second job has waited all of it.
     pool.apply(tick("tick"), 500.0).unwrap();
     assert_eq!(pool.describe().at, 500.0);
     assert_eq!(pool.describe().jobs[1].waited_seconds, 500.0);
     // At 500 s it weighs 1 + 500/60 and still waits; at 600 s, 1 + 600/60, and it is placed.
-    // Each plan is the record a submit at that time makes, on a copy of the pool.
-    let third = one_part("third", 1, 1);
+    // Each plan is the record a submit at that time makes, on a copy of the pool, of a third job
+    // of the whole device's memory, which waits.
+    let third = one_part("third", 1, 64);
     for (at, placed) in [(500.0, false), (600.0, true)] {
         let planned = pool.plan(&third, &Stamp::default(), at).unwrap();
         let mut copy = pool.clone();

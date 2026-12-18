@@ -86,11 +86,13 @@ fn the_device_whose_jobs_lose_least_is_given_up_their_jobs_placed_again_where_th
         [Place::On(device("c", 0))]
     );
 
-    // With no room on `c/0`, `low` waits and loses all its rate; `high` still shares `a/0`.
+    // With no room on `c/0`, `low` would wait, but the share of `b/0` with `high`, at the sum
+    // 1.5 against 2.0, is within its band, and tried: losing `a/0` is weighed at the share, as
+    // much as losing `b/0`, and the first ranked stays.
     let pool = two_jobs(2);
     let chosen = pool.give_up("none", &at_least(16), 10.0, 0.0).unwrap();
     assert_eq!(chosen.device, device("a", 0));
-    assert!(close(chosen.loss, 1.0), "{chosen:?}");
+    assert!(close(chosen.loss, 1.5), "{chosen:?}");
     assert!(close(chosen.ranked[1].1, 1.5), "{chosen:?}");
 }
 
