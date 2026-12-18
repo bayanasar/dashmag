@@ -318,8 +318,10 @@ refusing a step, its outputs not what its edges carry (a shape that does not fil
 them), or an item it reads unreadable, stops its runner, and its member says so (`Control::Failed`),
 and again after each join, once told what is placed on it, while the job is placed as it was. Taken
 only from the member the part runs on now, and of a runner started on the job's arrangement now, at
-one of the pending items it was given (the word says both), the job ends as failed, `Change::Failed`
-with the part, the item, the member and why, its devices free and its results counted so far kept.
+one of the pending items it was given (the word says its places and its arrangement's entry, so that
+a runner a raise of copies stopped, on the same places, is not taken), the job ends as failed,
+`Change::Failed` with the part, the item, the member and why, its devices free and its results
+counted so far kept.
 `status` names it failed with the reason, `door result` refuses it with the reason
 (`DoorRefusal::Failed`), and nothing of it runs again unless it is submitted again. A coordinator
 that takes up the ledger counts the results in it: a job running when its coordinator stopped runs

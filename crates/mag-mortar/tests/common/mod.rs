@@ -251,7 +251,7 @@ pub fn tried_and_sent_back(
                 part: part.into(),
                 item,
                 device: device.clone(),
-                arrangement: 0,
+                arrangement: pool.arranged(job).unwrap_or(0),
                 seconds,
                 settled: true,
                 copy: 0,

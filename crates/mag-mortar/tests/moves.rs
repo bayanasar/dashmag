@@ -67,7 +67,7 @@ impl Run {
                     member: member.into(),
                     index: 0,
                 },
-                arrangement: 0,
+                arrangement: self.pool.arranged(job).unwrap_or(0),
                 seconds: s,
                 settled: true,
                 copy: 0,

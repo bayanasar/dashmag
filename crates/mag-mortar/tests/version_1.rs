@@ -159,7 +159,7 @@ fn judged_at_the_sum(pool: &mut Pool) {
                 part: part.into(),
                 item,
                 device: house(0),
-                arrangement: 0,
+                arrangement: pool.arranged(job).unwrap_or(0),
                 seconds: 0.04,
                 settled: true,
                 copy: 0,

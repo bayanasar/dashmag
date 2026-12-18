@@ -57,7 +57,7 @@ impl Run {
                     member: "a".into(),
                     index: 0,
                 },
-                arrangement: 0,
+                arrangement: self.pool.arranged("map").unwrap_or(0),
                 seconds: 0.1,
                 settled: true,
                 copy: 0,

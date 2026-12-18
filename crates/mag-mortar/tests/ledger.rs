@@ -539,7 +539,7 @@ fn a_jobs_arrangement_is_the_entry_that_last_placed_it_and_replays_the_same() {
                 member: "a".into(),
                 index: 0,
             },
-            arrangement: 0,
+            arrangement: pool.arranged("j0").unwrap_or(0),
             seconds: 0.5,
             settled: true,
             copy: 0,

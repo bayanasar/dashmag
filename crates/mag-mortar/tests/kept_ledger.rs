@@ -150,6 +150,7 @@ fn written() -> Pool {
         },
     );
     // The copies' job runs an item and is done.
+    let sweep_at = pool.arranged("sweep").unwrap_or(0);
     next(
         &mut pool,
         Change::Step {
@@ -160,7 +161,7 @@ fn written() -> Pool {
                 member: "lab".into(),
                 index: 0,
             },
-            arrangement: 0,
+            arrangement: sweep_at,
             seconds: 0.02,
             settled: true,
             copy: 0,
@@ -253,6 +254,7 @@ fn written() -> Pool {
         },
     );
     for item in 0..2 {
+        let scan_at = pool.arranged("scan").unwrap_or(0);
         next(
             &mut pool,
             Change::Step {
@@ -263,7 +265,7 @@ fn written() -> Pool {
                     member: "house".into(),
                     index: 0,
                 },
-                arrangement: 0,
+                arrangement: scan_at,
                 seconds: 0.05,
                 settled: true,
                 copy: 0,

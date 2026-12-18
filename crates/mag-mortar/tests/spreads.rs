@@ -672,7 +672,13 @@ fn a_trial_gone_back_frees_its_device_for_the_next_run() {
     );
     pool.apply(submit_items(atomic("map"), 1000), 0.0).unwrap();
     let mut t = 0.0;
-    let mut next = |pool: &mut Pool, change: Change| {
+    let mut next = |pool: &mut Pool, mut change: Change| {
+        if let Change::Step {
+            job, arrangement, ..
+        } = &mut change
+        {
+            *arrangement = pool.arranged(job).unwrap_or(0);
+        }
         t += 0.001;
         pool.apply(change, t).unwrap().clone()
     };
@@ -928,7 +934,13 @@ fn a_device_freed_while_a_job_is_on_trial_is_weighed_once_the_trial_is_over() {
     assert_eq!(places(&pool, "atomic"), [on("c")]);
     assert_eq!(places(&pool, "infer"), [copies(&["a"])]);
     let mut t = 0.0;
-    let mut next = |pool: &mut Pool, change: Change| {
+    let mut next = |pool: &mut Pool, mut change: Change| {
+        if let Change::Step {
+            job, arrangement, ..
+        } = &mut change
+        {
+            *arrangement = pool.arranged(job).unwrap_or(0);
+        }
         t += 0.001;
         pool.apply(change, t).unwrap().clone()
     };

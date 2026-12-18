@@ -1035,7 +1035,14 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
     let job = work.graph.job.name.as_str();
     let graph = &work.graph;
     let failed = |part: &str, item: Option<u64>, reason: String| {
-        fail(context, (job, work.submission), places, part, item, reason);
+        fail(
+            context,
+            (job, work.submission, work.arrangement),
+            places,
+            part,
+            item,
+            reason,
+        );
     };
     let counts: Vec<usize> = work.items.iter().map(|i| i.items.len()).collect();
     let order = match order(graph, Some(&counts)) {
@@ -1312,7 +1319,7 @@ fn run_copy(
         Some(Err(why)) => {
             return fail(
                 context,
-                (job, work.submission),
+                (job, work.submission, work.arrangement),
                 places,
                 &part.name,
                 None,
@@ -1496,7 +1503,7 @@ fn run_copy(
                 Some(Err(why)) => {
                     return fail(
                         context,
-                        (job, work.submission),
+                        (job, work.submission, work.arrangement),
                         places,
                         &part.name,
                         Some(item),
@@ -1758,7 +1765,7 @@ fn step_part(
     let failed = |reason: String| {
         fail(
             context,
-            (job, work.submission),
+            (job, work.submission, work.arrangement),
             places,
             &part.name,
             Some(item),
@@ -1896,13 +1903,13 @@ fn empty_value() -> Value {
     })
 }
 
-/// The part `part` of `job`'s submission `submission`, run on the placing `places`, failed, at
-/// the item `item` if it had begun one, for `reason`: said here, and to the coordinator, so that
-/// it ends the job as failed instead of waiting for results that will not come
-/// ([`Control::Failed`]).
+/// The part `part` of `job`'s submission `submission`, run on the placing `places` its arrangement
+/// `arrangement` made, failed, at the item `item` if it had begun one, for `reason`: said here, and
+/// to the coordinator, so that it ends the job as failed instead of waiting for results that will
+/// not come ([`Control::Failed`]).
 pub(crate) fn fail(
     context: &Context,
-    (job, submission): (&str, u64),
+    (job, submission, arrangement): (&str, u64, u64),
     places: &[Place],
     part: &str,
     item: Option<u64>,
@@ -1924,6 +1931,7 @@ pub(crate) fn fail(
         submission,
         part: part.into(),
         places: places.to_vec(),
+        arrangement: Some(arrangement),
         item,
         reason,
     });

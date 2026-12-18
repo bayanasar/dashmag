@@ -4,7 +4,9 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Change, CopyCount, DeviceId, Dtype, Ledger, Mark, Move, Pin, Place, Record};
+use mag_by::{
+    Backend, Change, CopyCount, DeviceId, Dtype, Figure, Ledger, Mark, Move, Pin, Place, Record,
+};
 use mag_mortar::{ESTIMATE_BAND, Pool, SHARE_STEPS, Sharing, TRIAL_STEPS};
 
 /// A pool told its changes a millisecond apart.
@@ -71,7 +73,7 @@ impl Run {
             part: "f".into(),
             item,
             device,
-            arrangement: 0,
+            arrangement: self.pool.arranged(job).unwrap_or(0),
             seconds,
             settled: true,
             copy,
@@ -219,6 +221,24 @@ fn a_job_alone_on_a_device_is_raised_to_two_copies_on_a_tick_once_its_figure_is_
     let seconds = (TRIAL_STEPS + SHARE_STEPS + 1) as f64 * 0.02;
     assert!(close(m.trial_seconds.unwrap(), seconds));
     assert_eq!(run.counts("one"), count(2));
+}
+
+/// A raise's trial is given its seconds at a copy's step as the sum gives it from what the count
+/// measured, where that is slower than the stated cost gives.
+#[test]
+fn a_raise_s_trial_takes_its_seconds_from_the_count_measured_where_it_is_slower() {
+    let mut run = Run::new();
+    run.apply(single("one", 1, 1));
+    // Stated 0.01 s, measured 0.03 s alone: two copies each take 0.06 s, as the sum gives them.
+    run.steps("one", 0, TRIAL_STEPS + SHARE_STEPS, 0.030);
+    let r = run.tick();
+    let raise = &r.candidates[r.chosen.expect("raised")];
+    assert_eq!(raise.arrangements[0].counts, count(2));
+    let seconds = (TRIAL_STEPS + SHARE_STEPS + 1) as f64 * 0.06;
+    assert!(
+        close(raise.moved[0].trial_seconds.unwrap(), seconds),
+        "{raise:#?}"
+    );
 }
 
 #[test]
@@ -442,6 +462,36 @@ fn a_device_that_leaves_takes_its_counts_and_a_job_placed_again_holds_one_copy()
     assert!(a.counts.is_empty());
 }
 
+/// A count measured there before and never judged, as a raise left unjudged at its deadline
+/// leaves it, is raised to with no trial where its figure scores above leaving things as they are.
+#[test]
+fn a_count_measured_before_and_not_judged_is_raised_to_with_no_trial() {
+    let mut run = measured_alone();
+    let r = run.tick();
+    let seconds = r.candidates[1].moved[0].trial_seconds.unwrap();
+    run.steps("one", 100, 2, 0.008);
+    run.t += 3.0 * seconds;
+    let r = run.tick();
+    assert!(!r.trials[0].went_back && r.trials[0].rate_measured == 0.0);
+    // Then two copies measured, 0.008 s each beside the other: 250 items a second.
+    run.steps("one", 200, 2 * (TRIAL_STEPS + SHARE_STEPS), 0.008);
+    // The device leaves and joins again: the job holds one copy, measured again alone.
+    run.apply(Change::Leave {
+        device: device("a", 0),
+    });
+    run.apply(Change::Join {
+        member: None,
+        offer: offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+    });
+    assert!(run.counts("one").is_empty());
+    run.steps("one", 400, TRIAL_STEPS + SHARE_STEPS, 0.010);
+    let r = run.tick();
+    let chosen = &r.candidates[r.chosen.expect("a raise chosen")];
+    assert_eq!(chosen.arrangements[0].counts, count(2));
+    assert_eq!(chosen.moved[0].trial_seconds, None);
+    assert_eq!(run.counts("one"), count(2));
+}
+
 #[test]
 fn a_raise_another_job_is_placed_beside_is_not_judged_and_keeps_its_count() {
     let mut run = measured_alone();
@@ -467,6 +517,24 @@ fn a_raise_another_job_is_placed_beside_is_not_judged_and_keeps_its_count() {
     assert!(!raise.went_back);
     assert_eq!(raise.rate_measured, 0.0);
     assert_eq!(run.counts("one"), count(2));
+    // `two`'s steps are kept beside `one`'s two copies, the count named.
+    let kept = run.pool.shared("two", "f", &device("a", 0), &[]);
+    let beside = Sharing::from([("one".to_string(), "f×2".to_string())]);
+    assert!(kept.iter().any(|s| s.sharing == beside), "{kept:#?}");
+    // Its share's trial weighed `one` alone before it at what its two copies ran, each copy's
+    // 0.025 s a turn of both: 80 items a second, not 40.
+    let share = (ended.iter())
+        .find(|t| t.job == "two")
+        .expect("its share's trial ended");
+    assert!(close(share.slowed[0].rate_alone, 80.0), "{share:#?}");
+    // Judged, on `two`'s figure beside the two copies, found under the same set.
+    assert!(share.rate_measured > 0.0, "{share:#?}");
+    // Weighed next, `two` is priced at that figure, looked up beside `one`'s two copies.
+    let r = run.tick();
+    let two = (r.candidates[0].shares.iter())
+        .find(|s| s.job == "two")
+        .expect("it shares the device");
+    assert_eq!(two.figure, Figure::Measured, "{two:#?}");
 }
 
 #[test]
@@ -582,38 +650,45 @@ fn a_share_s_trial_beside_a_job_whose_count_was_raised_elsewhere_is_not_judged()
 }
 
 #[test]
-fn a_copy_s_steps_are_kept_beside_the_other_copies_that_stepped_each_past_its_own_window() {
+fn a_copy_s_steps_are_kept_once_every_copy_is_past_its_window_beside_the_others() {
     let mut run = measured_alone();
+    let before = run.pool.arranged("one").unwrap();
+    let unit = run.pool.measured()[0].count;
     run.tick();
     assert_eq!(run.counts("one"), count(2));
-    let step = |run: &mut Run, item: u64, copy: u32| {
+    let step = |run: &mut Run, item: u64, copy: u32, arrangement: u64| {
         run.t += 0.02;
         run.apply(Change::Step {
             job: "one".into(),
             part: "f".into(),
             item,
             device: device("a", 0),
-            arrangement: 0,
+            arrangement,
             seconds: 0.02,
             settled: true,
             copy,
         });
     };
-    // Copy 0 alone through its window and two steps past it: those two are kept alone.
+    let now = run.pool.arranged("one").unwrap();
+    // A step of the runner the raise stopped, said under the arrangement before: kept nowhere.
+    step(&mut run, 90, 0, before);
+    // Copy 0 alone through its window and two steps past it: not kept, copy 1 not running.
     for item in 0..TRIAL_STEPS + 2 {
-        step(&mut run, 100 + item, 0);
+        step(&mut run, 100 + item, 0, now);
     }
-    // Then both by turns: copy 1's steps are in its window, copy 0's are kept beside it.
-    for item in 0..4 {
-        step(&mut run, 200 + 2 * item, 1);
-        step(&mut run, 201 + 2 * item, 0);
+    // Then both by turns: copy 1 through its window, copy 0 not kept meanwhile; from copy 0's
+    // step after copy 1's window, past every window, each kept beside the other copy, the
+    // count named: that one and four of each.
+    for item in 0..TRIAL_STEPS + 4 {
+        step(&mut run, 200 + 2 * item, 1, now);
+        step(&mut run, 201 + 2 * item, 0, now);
     }
     let kept = run.pool.shared("one", "f", &device("a", 0), &[]);
-    let alone = kept.iter().find(|s| s.sharing.is_empty()).unwrap();
-    assert_eq!(alone.count, 2);
     let beside = (kept.iter())
-        .find(|s| s.sharing == Sharing::from([("one".to_string(), "f".to_string())]))
+        .find(|s| s.sharing == Sharing::from([("one".to_string(), "f×2".to_string())]))
         .unwrap();
-    assert_eq!(beside.count, 4);
-    assert_eq!(kept.len(), 2);
+    assert_eq!(beside.count, 1 + 2 * 4);
+    assert_eq!(kept.len(), 1);
+    // The pool's tally of the unit there takes no step of two copies: each is two copies' turn.
+    assert_eq!(run.pool.measured()[0].count, unit);
 }

@@ -263,7 +263,7 @@ fn keep(
             let tensor = &refused.tensor;
             fail(
                 context,
-                (job, submission),
+                (job, submission, arrangement),
                 places,
                 &tensor.from,
                 Some(tensor.step),

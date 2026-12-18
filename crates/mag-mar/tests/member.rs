@@ -8459,7 +8459,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
                     member: "laptop".into(),
                     index: 0,
                 },
-                arrangement: 0,
+                arrangement: on_trial.work[0].arrangement,
                 seconds: 5.0,
                 settled: true,
                 copy: 0,

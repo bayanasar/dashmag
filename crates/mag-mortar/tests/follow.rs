@@ -211,7 +211,7 @@ fn a_job_done_ends_and_its_steps_and_results_change_no_arrangement() {
                 member: "a".into(),
                 index: 0,
             },
-            arrangement: 0,
+            arrangement: pool.arranged("tally").unwrap_or(0),
             seconds: 0.5,
             settled: true,
             copy: 0,
@@ -362,12 +362,13 @@ fn a_step_is_measured_on_the_device_that_ran_it_and_only_where_its_part_is_place
         pool.arrangement("tally").unwrap().places,
         [Place::On(device("b", 1))]
     );
+    let at = pool.arranged("tally").unwrap();
     let step = |index: u32, item: u64| Change::Step {
         job: "tally".into(),
         part: "p".into(),
         item,
         device: device("b", index),
-        arrangement: 1,
+        arrangement: at,
         seconds: 0.5,
         settled: true,
         copy: 0,
@@ -382,4 +383,12 @@ fn a_step_is_measured_on_the_device_that_ran_it_and_only_where_its_part_is_place
     assert_eq!(measured.len(), 1);
     assert_eq!(measured[0].device, device("b", 1));
     assert_eq!(measured[0].count, 1);
+    // Said under another arrangement, on the device it is placed on, as a runner its change
+    // stopped says one: measured nowhere.
+    let mut before = step(1, 2);
+    if let Change::Step { arrangement, .. } = &mut before {
+        *arrangement = at + 1;
+    }
+    pool.apply(before, 4.0).unwrap();
+    assert_eq!(pool.measured()[0].count, 1);
 }

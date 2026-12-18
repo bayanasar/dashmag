@@ -1322,6 +1322,7 @@ pub fn run(
                     submission,
                     part,
                     places,
+                    arrangement,
                     item,
                     ..
                 } = &word
@@ -1329,6 +1330,7 @@ pub fn run(
                     let now = placed.lock().unwrap_or_else(|e| e.into_inner());
                     if now.submission(job) == Some(*submission)
                         && now.arrangement(job).is_some_and(|a| a.places == *places)
+                        && arrangement.is_none_or(|a| now.arranged(job) == Some(a))
                         && item
                             .is_none_or(|i| now.work(job).is_some_and(|w| w.pending.contains(&i)))
                         && now.makes(job, part, &name)

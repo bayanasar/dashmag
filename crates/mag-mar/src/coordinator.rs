@@ -3453,6 +3453,7 @@ impl Keeper {
             submission,
             part,
             places,
+            arrangement,
             item,
             reason,
         } = said
@@ -3495,7 +3496,8 @@ impl Keeper {
             .find(|h| h.arrangement.job == job)
             .map(|h| h.arrangement.places.clone());
         let pending = |i: u64| self.runs.get(job).is_some_and(|r| r.pending.contains(&i));
-        if placed_now.as_ref() != Some(&places) || item.is_some_and(|i| !pending(i)) {
+        let before = arrangement.is_some_and(|a| self.pool.arranged(job) != Some(a));
+        if placed_now.as_ref() != Some(&places) || before || item.is_some_and(|i| !pending(i)) {
             say(
                 &self.name,
                 format_args!(
@@ -6335,6 +6337,7 @@ mod tests {
         );
         keeper.submissions.insert("tally".into(), 0);
         let now = keeper.pool.arrangement("tally").unwrap().places.clone();
+        let arranged = keeper.pool.arranged("tally");
         let said = |who: &str, submission, places: &[mag_by::Place], item| {
             (
                 who.to_string(),
@@ -6343,6 +6346,7 @@ mod tests {
                     submission,
                     part: "split".into(),
                     places: places.to_vec(),
+                    arrangement: arranged,
                     item: Some(item),
                     reason: "its unit refused the step".into(),
                 },
@@ -6363,6 +6367,15 @@ mod tests {
         fail_at(&mut keeper, said("laptop", 0, &before, 0));
         assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
         assert_eq!(keeper.pool.ledger().entries.len(), 1);
+        // From a runner of the same places under an arrangement before, as a count of copies
+        // raised or gone back leaves them: the same.
+        let (who, mut word) = said("laptop", 0, &now, 0);
+        if let Control::Failed { arrangement, .. } = &mut word {
+            *arrangement = arranged.map(|a| a + 1);
+        }
+        fail_at(&mut keeper, (who, word));
+        assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
+        assert_eq!(keeper.pool.ledger().entries.len(), 1);
         // For another submission: the job runs on, and nothing is written.
         fail(&mut keeper, "laptop", 7);
         assert!(keeper.runs.contains_key("tally") && keeper.done.is_empty());
@@ -6373,6 +6386,7 @@ mod tests {
         assert_eq!(keeper.pool.ledger().entries.len(), 1);
         // For this one, by the member it runs on, of the placing now: it ends, failed, even at an
         // item whose result came in from elsewhere, as its runner has stopped.
+        assert!(arranged.is_some());
         fail_at(&mut keeper, said("laptop", 0, &now, 1));
         assert!(!keeper.runs.contains_key("tally"));
         assert!(keeper.done["tally"].failed.is_some());

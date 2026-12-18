@@ -803,12 +803,13 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             submission: 4,
             part: "total".into(),
             places: vec![mag_by::Place::Waiting],
+            arrangement: Some(9),
             item: Some(2),
             reason: "the unit refused the step".into(),
         },
         json!({ "failed": {
-            "job": "tally", "submission": 4, "part": "total", "places": ["waiting"], "item": 2,
-            "reason": "the unit refused the step"
+            "job": "tally", "submission": 4, "part": "total", "places": ["waiting"],
+            "arrangement": 9, "item": 2, "reason": "the unit refused the step"
         } }),
     );
     round_trip(
@@ -817,9 +818,11 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             submission: 4,
             part: "total".into(),
             places: vec![],
+            arrangement: None,
             item: None,
             reason: "its unit could not be made".into(),
         },
+        // A member before version 3 names no arrangement.
         json!({ "failed": {
             "job": "tally", "submission": 4, "part": "total", "places": [],
             "reason": "its unit could not be made"

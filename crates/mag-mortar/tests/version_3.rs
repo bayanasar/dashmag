@@ -140,7 +140,7 @@ fn judged_at_the_sum(
                 part: part.clone(),
                 item,
                 device: device.clone(),
-                arrangement: 0,
+                arrangement: pool.arranged(job).unwrap_or(0),
                 seconds: *seconds,
                 settled: true,
                 copy: 0,

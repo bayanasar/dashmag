@@ -181,11 +181,18 @@ for its window and 32 steps past it, and judged on each device by what the copie
 over their mean step, at the top of its band. The 32 steps are each copy's: on the CUDA card, with
 four copies of ResNet-18 judged on 32 steps of all four, the trial sent back a count that then ran
 22% faster in three runs of five; on 32 of each, in one of five. A raise that runs no faster goes
-back to the count before and is not tried again; one not judged by its deadline keeps its count. The
-copies of a part on a device are kept beside each other as another job's parts are (`Pool::shared`),
-each with a window of its own, and four copies are priced at what two measured until they are
-measured. Since only a tick weighs a raise, the pool asks for ticks while one may be weighed
-(`Pool::raise_due`), and a coordinator's timer runs the loop for them with no job waiting.
+back to the count before and is not tried again; one not judged by its deadline keeps its count, and
+a count measured and not judged is raised to again with no trial where its figure scores above
+leaving things as they are. The copies of a part on a device are kept beside each other as another
+job's parts are (`Pool::shared`), and a part beside k copies of another's is named with its count
+(`f×2`), so that a figure beside one copy is not taken for one beside two. Each copy has a window of
+its own, and a step is kept once every copy there is past its window, so that the steps of k copies
+are k copies running. A step said under an arrangement before, by a runner its change stopped, is
+measured nowhere, as a raise or its going back leaves the part where it was. From the trace, each of
+k copies' steps costs the device a k-th of its time, and the pool's own tally of a unit takes the
+steps of one copy alone. Four copies are priced at what two measured until they are measured. Since
+only a tick weighs a raise, the pool asks for ticks while one may be weighed (`Pool::raise_due`),
+and a coordinator's timer runs the loop for them with no job waiting.
 
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps

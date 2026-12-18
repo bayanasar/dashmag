@@ -992,7 +992,7 @@ fn a_tick_takes_a_waiting_job_once_its_aging_has_made_up_what_it_costs_a_running
                 part: part.into(),
                 item,
                 device: device("house", 0),
-                arrangement: 0,
+                arrangement: pool.arranged(job).unwrap_or(0),
                 seconds,
                 settled: true,
                 copy: 0,
