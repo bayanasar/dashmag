@@ -742,6 +742,15 @@ impl Measured {
 /// the trial's seconds once each part moved has one, or with any change past twice them. Going
 /// back is weighed as any J6 move, from the rates measured on both sides, its own stop charged
 /// and the first stop not counted again.
+///
+/// A raise's trial (J11) ends in one too: a count of a part's copies on a device raised
+/// ([`Arrangement::counts`]), tried as a share is. Its `rate_before` and `rate_measured` are not
+/// the job's: they are the items a second the part's copies on the devices raised ran there
+/// alone, at the count before and at the count raised, each from their steps past the window.
+/// The count goes back where `rate_measured`, at the top of its mean's band, is below
+/// `rate_before`, or the job's need breaks. Where another job's part came beside the copies, or
+/// they told fewer than two steps by the deadline, it is not judged, `rate_measured` is 0, and
+/// the count stays. It has no `back` and no `slowed`.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",

@@ -281,9 +281,14 @@
 //!    its items, its figure there measured, has its count there weighed raised to the next of 2
 //!    and 4, where the memory holds it and that count was not tried there. Within the band, it is
 //!    tried as a share is, the part beside its own copies, for a share's seconds, and judged by
-//!    the same rule against its rate measured before: it goes back to the count before where its
-//!    rate measured, at the top of its mean's band, is less, or its need breaks. A count tried is
-//!    not raised to again, judged or not. A squeeze takes a device with all its copies there.
+//!    the same rule, on what the copies raised run there alone: their items a second at the top
+//!    of their mean's band against what they ran at the count before, measured. It goes back to
+//!    the count before where that is less, or the job's need breaks, and its steps at the count
+//!    raised go with it. Where another job's part comes beside them, or they tell fewer than two
+//!    steps by its deadline, it is not judged and the count stays. A count judged is not raised
+//!    to again. A count not measured is priced from a count of more than one measured there, at
+//!    no gain over it; from one copy, at the part's cost. A job that leaves its devices leaves its
+//!    counts, and a squeeze takes a device with all its copies there.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //! 5. **Fetch ahead** (D): on a device's join, where the candidate the run would commit with every
@@ -885,6 +890,10 @@ fn parts_on<'j>(j: &'j Live, d: &DeviceId) -> Vec<&'j String> {
         .collect()
 }
 
+/// The counts a part's copies on a device are raised to, in turn, from one (J11): each raise is
+/// tried as a share is, so the counts double, each trial a step the sum predicts no gain from.
+const RAISED: [u32; 2] = [2, 4];
+
 /// The order of the steps told on a device, of any job, for [`Sharing`]: how many were told, and
 /// for each job's part that told one, the place of its last among them.
 #[derive(Clone, Debug, Default)]
@@ -963,8 +972,8 @@ fn traced_cost(
 }
 
 /// A running job a share's trial slowed: its name, its rate alone there before and its band,
-/// and its places then.
-type SlowedBy = (String, (f64, f64), Vec<Place>);
+/// and its arrangement then, its counts of copies with its places.
+type SlowedBy = (String, (f64, f64), Arrangement);
 
 /// A job a share's trial slowed, at its end: its name, the job if the pool still holds it, its
 /// rate alone before the trial and its band, and whether it is still where it was.
@@ -2218,6 +2227,7 @@ impl Pool {
                     .places
                     .iter_mut()
                     .for_each(|p| *p = Place::Waiting);
+                j.arrangement.counts.clear();
             }
         }
         // Its costs gone, those estimated for devices that never measured a unit may rise.
@@ -2278,11 +2288,9 @@ impl Pool {
 
     /// Takes job `k` off its devices, to wait.
     fn unplace(&mut self, k: usize) {
-        self.jobs[k]
-            .arrangement
-            .places
-            .iter_mut()
-            .for_each(|p| *p = Place::Waiting);
+        let a = &mut self.jobs[k].arrangement;
+        a.places.iter_mut().for_each(|p| *p = Place::Waiting);
+        a.counts.clear();
     }
 
     /// Records a member's report; returns its name if it lowers the trust the member was known
@@ -2824,15 +2832,20 @@ impl Pool {
                 let counts = self.jobs[j].arrangement.counts.clone();
                 // A count raised alone (J11), its places as they were.
                 let raise = placed.places == back && placed.counts != counts;
-                let rate_before = match measured_now.get(&j) {
-                    Some(&rate) => rate,
-                    None => self.rate_before(j),
+                let lifted = raised(&counts, &placed.counts);
+                // A raise is judged by the rate of the copies raised alone, at the count before.
+                let rate_before = match (raise, measured_now.get(&j)) {
+                    (true, _) => self
+                        .copies_rate(j, &lifted, SHARE_STEPS)
+                        .map_or((0.0, 0.0), |r| r.0),
+                    (false, Some(&rate)) => rate,
+                    (false, None) => self.rate_before(j),
                 };
                 redivide(&mut self.jobs[j], &placed.places);
                 self.jobs[j].arrangement = placed;
                 if let Some(seconds) = candidates[c].moved[k].trial_seconds {
                     let moved = match raise {
-                        true => raised(&self.jobs[j], &counts),
+                        true => lifted,
                         false => (self.jobs[j].arrangement.places.iter())
                             .zip(&back)
                             .enumerate()
@@ -2959,9 +2972,8 @@ impl Pool {
     /// a share's seconds: its window and [`SHARE_STEPS`] past it at the slower of a step of the
     /// device and an item of the job, as the sum predicts them.
     fn raises(&self, i: usize, touched: usize) -> Vec<Built> {
-        const COUNTS: [u32; 2] = [2, 4];
         let j = &self.jobs[i];
-        if j.waiting() || j.trial.is_some() || j.items_left().is_none() {
+        if j.waiting() || j.trial.is_some() || j.items_left().is_none_or(|left| left == 0) {
             return Vec::new();
         }
         let name = &j.graph.job.name;
@@ -2981,7 +2993,7 @@ impl Pool {
                 let measured = (self.beside.get(&key(own)))
                     .and_then(|by| by.get(&Sharing::new()))
                     .is_some_and(|t| t.count >= SHARE_STEPS);
-                let Some(next) = COUNTS.into_iter().find(|&n| n > copies_on(j, p, d)) else {
+                let Some(next) = RAISED.into_iter().find(|&n| n > copies_on(j, p, d)) else {
                     continue;
                 };
                 if !measured {
@@ -3084,8 +3096,8 @@ impl Pool {
                     let other = &self.jobs[i];
                     let other_name = &other.graph.job.name;
                     if !slowed.iter().any(|(s, ..)| s == other_name) {
-                        let places = other.arrangement.places.clone();
-                        slowed.push((other_name.clone(), self.rate_before(i), places));
+                        let then = other.arrangement.clone();
+                        slowed.push((other_name.clone(), self.rate_before(i), then));
                     }
                 }
             }
@@ -3977,24 +3989,59 @@ impl Pool {
         trial
     }
 
+    /// The items a second the copies of job `jobs[i]`'s parts on each device of `on` run, each
+    /// part alone on its device, summed, and the widest band of their means (a step's spread over
+    /// the root of their count), from the steps kept of each at its count there, alone
+    /// ([`Beside`]), once each has `least`; with the fewest steps among them. None where another
+    /// job's part runs on a device of `on`, or a part has fewer steps there: a raise is judged by
+    /// what the copies raised run, not by the job's rate, whose other parts and devices it does
+    /// not change.
+    fn copies_rate(
+        &self,
+        i: usize,
+        on: &[(usize, DeviceId)],
+        least: u64,
+    ) -> Option<((f64, f64), u64)> {
+        let j = &self.jobs[i];
+        let (mut rate, mut band, mut fewest) = (0.0, 0.0_f64, u64::MAX);
+        for (p, d) in on {
+            if !sharing_on(&self.jobs, i, d).is_empty() {
+                return None;
+            }
+            let key = (
+                d.clone(),
+                j.graph.job.name.clone(),
+                j.graph.parts[*p].name.clone(),
+                own_on(j, d),
+            );
+            let tally = self.beside.get(&key)?.get(&Sharing::new())?;
+            if tally.count < least.max(1) || tally.mean() <= 0.0 {
+                return None;
+            }
+            rate += f64::from(copies_on(j, *p, d)) / tally.mean();
+            band = band.max(tally.band() / (tally.count as f64).sqrt());
+            fewest = fewest.min(tally.count);
+        }
+        Some(((rate, band), fewest))
+    }
+
     /// Ends the raise's trial `t` of job `i` (J11): judged as a share's trial of the part beside
-    /// its own copies. Where the job has fewer than two steps at the count raised on a device it
-    /// was raised on, it is not judged, and the count stays. Else the job's rate there, measured
-    /// from those steps however few, at the top of its mean's band, against its rate before at
-    /// the count before, measured: where that is less, or its need breaks, the count goes back.
-    /// Judged or not, the count raised is tried there, and not raised to again.
+    /// its own copies, by the copies raised alone ([`Pool::copies_rate`]). Where another job's
+    /// part runs on a device raised, or the copies there have fewer than two steps at the count
+    /// raised, it is not judged, and the count stays. Else their items a second, measured from
+    /// those steps however few, at the top of their mean's band, against what they ran at the
+    /// count before, measured: where that is less, or the job's need breaks at its rate now, the
+    /// count goes back, and the job's trace with it, its steps at the count raised no measure of
+    /// the count it goes back to. A count judged is tried there, and not raised to again.
     fn end_raise_trial(&mut self, i: usize, t: OnTrial) -> Trial {
         const LEAST: u64 = 2;
-        let rate = self.rate_traced(i, LEAST);
-        let (band, judged) = (t.moved.iter()).fold((0.0_f64, true), |(band, kept), (_, d)| {
-            match self.shared_seconds(&self.jobs, i, d, LEAST) {
-                Some((_, b, n)) => (band.max(b / (n as f64).sqrt()), kept),
-                None => (band.max(ESTIMATE_BAND), false),
-            }
-        });
+        let measured = self.copies_rate(i, &t.moved, LEAST);
+        let judged = measured.is_some();
+        let ((rate, band), _) = measured.unwrap_or(((0.0, 0.0), 0));
         let j = &self.jobs[i];
-        let need = (j.graph.job.need.rate_per_second).is_some_and(|need| rate.0 < need);
-        let went_back = judged && (need || rate.0 * (1.0 + band) < t.rate_before.0);
+        let need = (j.graph.job.need.rate_per_second)
+            .is_some_and(|need| self.rate_traced(i, LEAST).0 < need);
+        let went_back = judged && (need || rate * (1.0 + band) < t.rate_before.0);
         let mut costs = Vec::new();
         let mut seen = BTreeSet::new();
         for (p, d) in &t.moved {
@@ -4010,18 +4057,33 @@ impl Pool {
             job: j.graph.job.name.clone(),
             rate_predicted: t.rate_predicted.0,
             rate_predicted_band: t.rate_predicted.1,
-            rate_measured: rate.0,
+            rate_measured: rate,
             rate_before: t.rate_before.0,
             costs,
             back: None,
             went_back,
             slowed: Vec::new(),
         };
-        for (_, d) in &t.moved {
-            self.judged_on(i, d);
+        if judged {
+            let j = &self.jobs[i];
+            let keys: Vec<_> = (t.moved.iter())
+                .map(|(p, d)| {
+                    (
+                        d.clone(),
+                        j.graph.job.name.clone(),
+                        j.graph.parts[*p].name.clone(),
+                        own_on(j, d),
+                    )
+                })
+                .collect();
+            for key in keys {
+                self.tried.entry(key).or_default().insert(Sharing::new());
+            }
         }
         if went_back {
-            self.jobs[i].arrangement.counts = t.counts;
+            let j = &mut self.jobs[i];
+            j.arrangement.counts = t.counts;
+            j.trace.clear();
         }
         trial
     }
@@ -4069,7 +4131,7 @@ impl Pool {
         let slowed: Vec<SlowedNow> = (t.slowed.iter())
             .map(|(other, alone, places)| {
                 let o = self.jobs.iter().find(|o| &o.graph.job.name == other);
-                let stayed = o.is_some_and(|o| &o.arrangement.places == places);
+                let stayed = o.is_some_and(|o| &o.arrangement == places);
                 (other.as_str(), o, *alone, stayed)
             })
             .collect();
@@ -4246,7 +4308,7 @@ impl Pool {
                 let stated = self.cost(o, &j.graph.parts[p].unit);
                 let seconds = cost(p, d, stated).seconds_per_step;
                 if shares {
-                    copies += seconds / 2.0;
+                    copies += f64::from(copies_on(j, p, d)) * seconds / 2.0;
                 } else {
                     let most = costliest.entry(d.member.as_str()).or_insert(0.0);
                     *most = most.max(seconds);
@@ -4973,7 +5035,9 @@ impl Pool {
                                 // an item of the job takes there is what it was; else its load.
                                 let measured = match given && fresh.contains(d) {
                                     true => None,
-                                    false => self.shared_seconds(jobs, k, d, least),
+                                    false => self
+                                        .shared_seconds(jobs, k, d, least)
+                                        .or_else(|| self.copies_summed(jobs, k, d, least)),
                                 };
                                 let (seconds, b) = measured
                                     .map(|(seconds, band, _)| (seconds, band))
@@ -5045,6 +5109,45 @@ impl Pool {
             count = count.min(tally.count);
         }
         (seconds > 0.0).then_some((seconds, band, count))
+    }
+
+    /// The seconds of an item of a copy of job `jobs[k]`'s one part on `d`, alone there, at a
+    /// count of copies not measured, that the sum gives from a count of more than one measured
+    /// there alone, with `least` steps (the one with the most steps): k copies take k turns of
+    /// the device a round, so each copy's item takes the seconds measured times the ratio of the
+    /// counts, and they run what the count measured ran, with [`ESTIMATE_BAND`]. One copy alone
+    /// is priced at its cost, as any part alone is, so a raise from one is not priced from it.
+    fn copies_summed(
+        &self,
+        jobs: &[Live],
+        k: usize,
+        d: &DeviceId,
+        least: u64,
+    ) -> Option<(f64, f64, u64)> {
+        let j = &jobs[k];
+        if !sharing_on(jobs, k, d).is_empty() {
+            return None;
+        }
+        let parts: Vec<usize> = (j.arrangement.places.iter().enumerate())
+            .filter(|(i, place)| runs_on(j, *i, place).contains(&d))
+            .map(|(i, _)| i)
+            .collect();
+        let [p] = parts[..] else { return None };
+        let now = copies_on(j, p, d);
+        let name = &j.graph.parts[p].name;
+        let by = |m: u32| {
+            let own = BTreeSet::from([format!("{name}×{m}")]);
+            let key = (d.clone(), j.graph.job.name.clone(), name.clone(), own);
+            (self.beside.get(&key)?.get(&Sharing::new()))
+                .filter(|t| t.count >= least.max(1) && t.mean() > 0.0)
+                .map(|t| (m, t))
+        };
+        let (m, tally) = (RAISED.into_iter())
+            .filter(|&m| now > 1 && m != now)
+            .filter_map(by)
+            .max_by_key(|(_, t)| t.count)?;
+        let seconds = tally.mean() * f64::from(now) / f64::from(m);
+        Some((seconds, tally.band().max(ESTIMATE_BAND), tally.count))
     }
 
     /// Marks the sets job `jobs[k]`'s parts on `d` are beside under `jobs` as a share's trial,
@@ -5265,11 +5368,9 @@ impl Pool {
             freed: BTreeSet::new(),
             kept: BTreeMap::new(),
         };
-        alone.jobs[0]
-            .arrangement
-            .places
-            .iter_mut()
-            .for_each(|p| *p = Place::Waiting);
+        let a = &mut alone.jobs[0].arrangement;
+        a.places.iter_mut().for_each(|p| *p = Place::Waiting);
+        a.counts.clear();
         alone.jobs[0].cuts = alone.division(&alone.jobs[0]);
         let lists = vec![alone.group_devices(&alone.jobs[0])];
         let built = if placements(&lists[0]) > EXHAUSTIVE as f64 {
@@ -5443,15 +5544,15 @@ fn copies_beside(j: &Live, d: &DeviceId) -> bool {
         .any(|(i, place)| devices_of(place).contains(&d) && copies_on(j, i, d) > 1)
 }
 
-/// The copies `j`'s counts raised from `counts` (J11): each part with the device it holds more
-/// copies on than `counts` said.
-fn raised(j: &Live, counts: &[CopyCount]) -> Vec<(usize, DeviceId)> {
+/// The copies counts `after` raised from `before` (J11): each part with the device it holds
+/// more copies on than `before` said.
+fn raised(before: &[CopyCount], after: &[CopyCount]) -> Vec<(usize, DeviceId)> {
     let was = |c: &CopyCount| {
-        (counts.iter())
+        (before.iter())
             .find(|o| o.part == c.part && o.device == c.device)
             .map_or(1, |o| o.copies)
     };
-    (j.arrangement.counts.iter())
+    (after.iter())
         .filter(|c| c.copies > was(c))
         .map(|c| (c.part, c.device.clone()))
         .collect()

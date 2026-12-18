@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Change, CopyCount, Mark, Move, Place, Record};
+use mag_by::{Backend, Change, CopyCount, DeviceId, Dtype, Ledger, Mark, Move, Pin, Place, Record};
 use mag_mortar::{ESTIMATE_BAND, Pool, SHARE_STEPS, TRIAL_STEPS};
 
 /// A pool told its changes a millisecond apart.
@@ -34,19 +34,52 @@ impl Run {
         self.apply(Change::Tick)
     }
 
+    /// A pool of two members `a` and `b`, a device of 16 GiB each, where `u` takes 0.01 s a
+    /// step on `a/0` and is stated at 0.05 s on `b/0`.
+    fn two() -> Run {
+        Run {
+            pool: Pool::new(
+                vec![member("a", Owner), member("b", Owner)],
+                vec![
+                    offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+                    offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.05)]),
+                ],
+            ),
+            t: 0.0,
+        }
+    }
+
     /// `job`'s part `f` ran item `item` on `a/0`, settled, in `seconds`, told that long after the
     /// change before: the record.
     fn step(&mut self, job: &str, item: u64, seconds: f64) -> Record {
+        self.step_on(job, device("a", 0), item, seconds)
+    }
+
+    /// The same, on `device`, and its result counted: the step's record, with any trial the
+    /// result ended.
+    fn step_on(&mut self, job: &str, device: DeviceId, item: u64, seconds: f64) -> Record {
         self.t += seconds;
-        self.apply(Change::Step {
+        let member = device.member.clone();
+        let mut r = self.apply(Change::Step {
             job: job.into(),
             part: "f".into(),
             item,
-            device: device("a", 0),
+            device,
             arrangement: 0,
             seconds,
             settled: true,
-        })
+        });
+        let result = self.apply(Change::Result {
+            job: job.into(),
+            part: "f".into(),
+            item,
+            member,
+            hash: format!("{job}-{item}"),
+            dtype: Dtype::Bf16,
+            shape: vec![1],
+        });
+        r.trials.extend(result.trials);
+        r
     }
 
     /// `n` steps of `job`'s `f` from item `from`, each in `seconds`: the records.
@@ -69,6 +102,32 @@ fn single(name: &str, priority: u32, gib: u64) -> Change {
             priority,
             vec![input("x", Owner)],
             vec![part("f", "u", Mark::Replicable, gib)],
+            vec![edge("x", Some("f")), edge("f", None)],
+        ),
+        1000,
+    )
+}
+
+/// `single`, its need `need` items a second.
+fn needing(name: &str, need: f64) -> Change {
+    let mut change = single(name, 1, 1);
+    if let Change::Submit { graph, .. } = &mut change {
+        graph.job.need.rate_per_second = Some(need);
+    }
+    change
+}
+
+/// `single`, of 1 GiB, its part pinned to member `on`.
+fn pinned_single(name: &str, on: &str) -> Change {
+    submit_items(
+        job(
+            name,
+            1,
+            vec![input("x", Owner)],
+            vec![pinned(
+                part("f", "u", Mark::Replicable, 1),
+                Pin::Member(on.into()),
+            )],
             vec![edge("x", Some("f")), edge("f", None)],
         ),
         1000,
@@ -182,6 +241,12 @@ fn a_raise_whose_copies_run_more_items_a_second_stays_and_the_next_count_is_weig
     assert_eq!(r.chosen, Some(1));
     assert_eq!(r.candidates[1].arrangements[0].counts, count(4));
     assert_eq!(run.counts("one"), count(4));
+    // Its ledger, written and read, replays to the records it logged.
+    let read = Ledger::from_lines(&run.pool.ledger().to_lines()).unwrap();
+    assert_eq!(
+        Pool::replay(&read.ledger).unwrap().ledger(),
+        run.pool.ledger()
+    );
 }
 
 #[test]
@@ -286,4 +351,180 @@ fn a_raise_is_weighed_on_a_tick_only() {
     let r = run.tick();
     assert!(!no_raise(&r));
     assert_eq!(run.counts("one"), count(2));
+}
+
+#[test]
+fn two_copies_that_run_twice_the_items_are_raised_to_four_at_what_they_measured() {
+    let mut run = measured_alone();
+    run.tick();
+    // Each copy's item in 0.009 s: above twice its rate alone, and above its stated cost.
+    run.steps("one", 100, TRIAL_STEPS + SHARE_STEPS, 0.009);
+    assert_eq!(run.counts("one"), count(2));
+    let r = run.tick();
+    assert_eq!(r.chosen, Some(1));
+    // Four, unmeasured, are priced at what two measured: no gain predicted over them.
+    let m = &r.candidates[1].moved[0];
+    assert!(close(m.rate_now, 2.0 / 0.009) && close(m.rate, 2.0 / 0.009));
+    // Each of its two copies has half a step in flight, at the cost stated.
+    assert!(close(m.in_flight_seconds, 2.0 * 0.01 / 2.0));
+    assert_eq!(run.counts("one"), count(4));
+}
+
+#[test]
+fn a_device_that_leaves_takes_its_counts_and_a_job_placed_again_holds_one_copy() {
+    let mut run = measured_alone();
+    run.tick();
+    assert_eq!(run.counts("one"), count(2));
+    run.apply(Change::Leave {
+        device: device("a", 0),
+    });
+    let a = run.pool.arrangement("one").unwrap();
+    assert_eq!(
+        (a.places.as_slice(), a.counts.as_slice()),
+        (&[Place::Waiting][..], &[][..])
+    );
+    run.apply(Change::Join {
+        member: None,
+        offer: offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+    });
+    let a = run.pool.arrangement("one").unwrap();
+    assert_eq!(a.places, [Place::Copies(vec![device("a", 0)])]);
+    assert!(a.counts.is_empty());
+}
+
+#[test]
+fn a_raise_another_job_is_placed_beside_is_not_judged_and_keeps_its_count() {
+    let mut run = measured_alone();
+    run.tick();
+    // Its copies' window and four steps past it alone, at 80 items a second: then `two` comes.
+    run.steps("one", 100, TRIAL_STEPS + 4, 0.025);
+    run.apply(single("two", 1, 1));
+    assert_eq!(
+        run.pool.arrangement("two").unwrap().places,
+        [Place::Copies(vec![device("a", 0)])]
+    );
+    let mut ended = Vec::new();
+    for k in 0..2 * (TRIAL_STEPS + SHARE_STEPS) {
+        ended.extend(run.step("one", 200 + k, 0.025).trials);
+        ended.extend(run.step("two", k, 0.025).trials);
+    }
+    run.t += 10.0;
+    ended.extend(run.tick().trials);
+    let raise = ended
+        .iter()
+        .find(|t| t.job == "one")
+        .expect("its trial ended");
+    assert!(!raise.went_back);
+    assert_eq!(raise.rate_measured, 0.0);
+    assert_eq!(run.counts("one"), count(2));
+}
+
+#[test]
+fn a_raise_left_unjudged_at_its_deadline_is_not_priced_by_its_few_steps() {
+    let mut run = Run::new();
+    run.apply(needing("one", 90.0));
+    run.steps("one", 0, TRIAL_STEPS + SHARE_STEPS, 0.010);
+    let r = run.tick();
+    assert_eq!(run.counts("one"), count(2), "{r:#?}");
+    // Its window, then one step past it at 80 items a second, below its need; then its deadline.
+    run.steps("one", 100, TRIAL_STEPS, 0.010);
+    run.step("one", 200, 0.025);
+    run.t += 10.0;
+    let r = run.tick();
+    assert_eq!(r.trials.len(), 1);
+    assert!(!r.trials[0].went_back);
+    // Unjudged, its one step is no figure: it is priced by the sum, and stays placed.
+    assert_eq!(run.counts("one"), count(2));
+    assert_eq!(
+        run.pool.arrangement("one").unwrap().places,
+        [Place::Copies(vec![device("a", 0)])]
+    );
+}
+
+#[test]
+fn a_raise_that_goes_back_leaves_no_steps_of_its_copies_to_price_the_count_before() {
+    let mut run = measured_alone();
+    run.tick();
+    // Its window and five steps past it at 80 items a second: then nothing until its deadline.
+    run.steps("one", 100, TRIAL_STEPS + 5, 0.025);
+    run.t += 10.0;
+    // `two` arrives past the deadline: the raise goes back first, then `two` is placed beside.
+    let r = run.apply(single("two", 1, 1));
+    assert!(r.trials.iter().any(|t| t.job == "one" && t.went_back));
+    assert!(run.counts("one").is_empty());
+    let mut ended = Vec::new();
+    for k in 0..2 * (TRIAL_STEPS + SHARE_STEPS) {
+        ended.extend(run.step("two", k, 0.02).trials);
+        ended.extend(run.step("one", 300 + k, 0.02).trials);
+    }
+    let share = ended
+        .iter()
+        .find(|t| t.job == "two")
+        .expect("its share's trial ended");
+    // `one` alone before it at its cost, 100 items a second: not at its copies' 40.
+    assert_eq!(share.slowed.len(), 1);
+    assert!(close(share.slowed[0].rate_alone, 100.0), "{share:#?}");
+}
+
+#[test]
+fn a_raise_on_one_device_is_judged_by_what_its_copies_run_there() {
+    let mut run = Run::two();
+    run.apply(single("one", 1, 1));
+    let both = Place::Copies(vec![device("a", 0), device("b", 0)]);
+    assert_eq!(run.pool.arrangement("one").unwrap().places, [both]);
+    for k in 0..TRIAL_STEPS + SHARE_STEPS {
+        run.step_on("one", device("a", 0), 2 * k, 0.010);
+        run.step_on("one", device("b", 0), 2 * k + 1, 0.010);
+    }
+    let r = run.tick();
+    assert_eq!(
+        r.candidates[r.chosen.unwrap()].arrangements[0].counts,
+        count(2)
+    );
+    // Its two copies on `a/0` run 2 / 0.012 items a second against 100; `b/0`, its trace begun
+    // again, tells too few steps to be measured, and is priced at its stated cost meanwhile.
+    let mut ended = Vec::new();
+    for k in 0..TRIAL_STEPS + SHARE_STEPS {
+        ended.extend(run.step_on("one", device("a", 0), 100 + k, 0.012).trials);
+        if k < TRIAL_STEPS {
+            ended.extend(run.step_on("one", device("b", 0), 200 + k, 0.010).trials);
+        }
+    }
+    assert_eq!(ended.len(), 1);
+    assert!(close(ended[0].rate_before, 100.0) && close(ended[0].rate_measured, 2.0 / 0.012));
+    assert!(!ended[0].went_back);
+    assert_eq!(run.counts("one"), count(2));
+}
+
+#[test]
+fn a_share_s_trial_beside_a_job_whose_count_was_raised_elsewhere_is_not_judged() {
+    let mut run = Run::two();
+    run.apply(single("one", 1, 1));
+    for k in 0..TRIAL_STEPS + SHARE_STEPS {
+        run.step_on("one", device("a", 0), 2 * k, 0.010);
+        run.step_on("one", device("b", 0), 2 * k + 1, 0.010);
+    }
+    // `two`, pinned to `b`, is placed beside `one` there, on a share's trial.
+    run.apply(pinned_single("two", "b"));
+    assert_eq!(
+        run.pool.arrangement("two").unwrap().places,
+        [Place::Copies(vec![device("b", 0)])]
+    );
+    // A tick raises `one` on `a/0`, which it holds alone.
+    run.tick();
+    assert_eq!(run.counts("one"), count(2));
+    let mut ended = Vec::new();
+    for k in 0..2 * (TRIAL_STEPS + SHARE_STEPS) {
+        ended.extend(run.step_on("two", device("b", 0), k, 0.02).trials);
+        ended.extend(run.step_on("one", device("b", 0), 300 + k, 0.02).trials);
+        ended.extend(run.step_on("one", device("a", 0), 600 + k, 0.012).trials);
+    }
+    run.t += 10.0;
+    ended.extend(run.tick().trials);
+    let share = ended
+        .iter()
+        .find(|t| t.job == "two")
+        .expect("its share's trial ended");
+    // `one` is not as it was when `two` was placed: the share is not judged.
+    assert_eq!(share.slowed[0].rate_shared, None, "{share:#?}");
 }
