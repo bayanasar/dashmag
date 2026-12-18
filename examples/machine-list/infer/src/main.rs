@@ -12,7 +12,7 @@
 //!     machine-list-infer memory WEIGHT [N H W]   each piece's memory, predicted and measured
 //!                                                alone on the device, at an item [N, 3, H, W]
 //!                                                (by default [1, 3, 224, 224]) (M-6)
-//!     machine-list-infer standalone WEIGHT ITEM... [--pieces DIR] [--device N] [--seconds S]
+//!     machine-list-infer standalone (WEIGHT | --pieces DIR) ITEM... [--device N] [--seconds S]
 //!                                                the unit alone on one device: items a second
 //!     machine-list-infer reference WEIGHT OUT ITEM... [--device N]
 //!                                                the unit alone on one device: its output for
@@ -33,7 +33,7 @@ const USAGE: &str = "usage: machine-list-infer, with MAG_START naming the member
        machine-list-infer graph WEIGHT ITEM [JOB]
        machine-list-infer chain WEIGHT OUT [JOB]
        machine-list-infer memory WEIGHT [N H W]
-       machine-list-infer standalone WEIGHT ITEM... [--pieces DIR] [--device N] [--seconds S]
+       machine-list-infer standalone (WEIGHT | --pieces DIR) ITEM... [--device N] [--seconds S]
        machine-list-infer reference WEIGHT OUT ITEM... [--device N]
        machine-list-infer throughput LEDGER JOB [MEMBER=RATE]...";
 
@@ -246,7 +246,7 @@ fn item_of(n: &str, h: &str, w: &str) -> Result<[u64; 3], String> {
     }
 }
 
-/// `standalone WEIGHT ITEM... [--pieces DIR] [--device N] [--seconds S]`.
+/// `standalone (WEIGHT | --pieces DIR) ITEM... [--device N] [--seconds S]`.
 fn run_standalone(args: &[String]) -> Result<(), String> {
     if !BACKEND {
         return Err(NO_BACKEND.trim_start_matches("machine-list-infer: ").into());
@@ -276,22 +276,26 @@ fn run_standalone(args: &[String]) -> Result<(), String> {
             _ => files.push(arg.into()),
         }
     }
-    let [weight, items @ ..] = files.as_slice() else {
-        return usage();
+    // With `--pieces` every file is an item; without, the first is the weight.
+    let (weight, items) = match (&pieces, files.as_slice()) {
+        (Some(_), items) => (None, items),
+        (None, [weight, items @ ..]) => (Some(weight), items),
+        (None, []) => return usage(),
     };
     let items = items
         .iter()
         .map(|p| item::read(p))
         .collect::<Result<Vec<_>, _>>()?;
-    let (report, unit) = match &pieces {
-        Some(dir) => (
-            standalone::run_pieces(dir, weight, &items, device, 3, seconds)?,
+    let (report, unit) = match (&pieces, weight) {
+        (Some(dir), _) => (
+            standalone::run_pieces(dir, &items, device, 3, seconds)?,
             "its ten pieces in turn",
         ),
-        None => (
+        (None, Some(weight)) => (
             standalone::run(weight, &items, device, 3, seconds)?,
             machine_list_infer::UNIT,
         ),
+        (None, None) => return usage(),
     };
     println!(
         "standalone: {} on {}{}: {} steps in {:.3} s, {:.3} items/s; the median step {:.2} ms",

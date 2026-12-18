@@ -649,7 +649,6 @@ pub mod standalone {
     /// costs against the whole model in the steps alone.
     pub fn run_pieces(
         pieces: &Path,
-        weight: &Path,
         items: &[HostTensor],
         device: usize,
         warm: usize,
@@ -665,7 +664,7 @@ pub mod standalone {
             version: PIECE_VERSION,
         };
         let mut units_made = Vec::new();
-        for (piece, _) in chain::split(weight)? {
+        for piece in Depth::R18.pieces() {
             let path = pieces.join(format!("{}.safetensors", chain::part(piece)));
             let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             let blob = blob(&bytes);
@@ -678,20 +677,23 @@ pub mod standalone {
         let inputs: Vec<Value> = items.iter().cloned().map(Value::Host).collect();
         let step = |i: usize| -> Result<f64, String> {
             let began = Instant::now();
-            let mut value = inputs[i % inputs.len()].clone();
+            let mut value: Option<Value> = None;
             for unit in units_made.iter_mut() {
+                let input = value.as_ref().unwrap_or(&inputs[i % inputs.len()]);
                 let out = unit
-                    .step(std::slice::from_ref(&value))
+                    .step(std::slice::from_ref(input))
                     .map_err(|e| e.to_string())?;
-                value = <[Value; 1]>::try_from(out)
-                    .map_err(|out| format!("{} outputs, not one", out.len()))?
-                    .into_iter()
-                    .next()
-                    .expect("one");
+                value = Some(
+                    <[Value; 1]>::try_from(out)
+                        .map_err(|out| format!("{} outputs, not one", out.len()))?
+                        .into_iter()
+                        .next()
+                        .expect("one"),
+                );
             }
             // The heads' logits brought back, as the runner brings a result back.
             #[cfg(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx"))]
-            if let Value::Device(t) = &value {
+            if let Some(Value::Device(t)) = &value {
                 std::hint::black_box(t.0.to_bytes().map_err(|e| e.0)?);
             }
             std::hint::black_box(value);
