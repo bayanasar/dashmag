@@ -272,6 +272,18 @@
 //!    trial again: placed again, as only its aging can do after it went back, it is weighed at
 //!    that figure. A job on a share's trial may be stopped or squeezed as any running job, which
 //!    ends the trial.
+//!    A part's copies may share one device too (J11, [`mag_by::Arrangement::counts`]): k copies of
+//!    a part there take k turns of it a round, so the sum predicts no gain from them, with
+//!    [`ESTIMATE_BAND`], and their memory is k times the part's. Measured, each copy's steps there
+//!    are kept as a share's, by the other jobs' parts beside them, under the count, and price the
+//!    copies at a copy's item in their mean each. On a tick where nothing else is chosen, a job
+//!    with an end, not on trial, holding a device alone with copies there of one part that share
+//!    its items, its figure there measured, has its count there weighed raised to the next of 2
+//!    and 4, where the memory holds it and that count was not tried there. Within the band, it is
+//!    tried as a share is, the part beside its own copies, for a share's seconds, and judged by
+//!    the same rule against its rate measured before: it goes back to the count before where its
+//!    rate measured, at the top of its mean's band, is less, or its need breaks. A count tried is
+//!    not raised to again, judged or not. A squeeze takes a device with all its copies there.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //! 5. **Fetch ahead** (D): on a device's join, where the candidate the run would commit with every
@@ -363,11 +375,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use mag_by::{
-    Arrangement, Asks, Backend, Candidate, Change, Cost, Description, DeviceId, DeviceKind, Dtype,
-    Entry, Event, FetchAhead, FetchRate, Figure, Format, GRAPH_FORMAT, GRAPH_VERSION, Graph, Held,
-    InputItems, Keeps, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark, Measured, Member, Move, Moved,
-    Offer, POOL_FORMAT, POOL_VERSION, Pin, Place, Record, Refusal, Removal, Share, Slowed, Stamp,
-    Trial, Trust, Unit, Weighed,
+    Arrangement, Asks, Backend, Candidate, Change, CopyCount, Cost, Description, DeviceId,
+    DeviceKind, Dtype, Entry, Event, FetchAhead, FetchRate, Figure, Format, GRAPH_FORMAT,
+    GRAPH_VERSION, Graph, Held, InputItems, Keeps, LEDGER_FORMAT, LEDGER_VERSION, Ledger, Mark,
+    Measured, Member, Move, Moved, Offer, POOL_FORMAT, POOL_VERSION, Pin, Place, Record, Refusal,
+    Removal, Share, Slowed, Stamp, Trial, Trust, Unit, Weighed,
 };
 
 /// Which loop wrote a ledger, as a ledger it begins records it in `written_by`: this crate's
@@ -412,8 +424,11 @@ use mag_by::{
 /// back to waiting where the share, measured, scores less by more than the error of its mean or
 /// breaks a need (`Trial::slowed`, M-6); loop 17 asks the member of a device that joins ahead
 /// for the weights of a move onto it its fetch alone keeps from paying, and weighs the move again
-/// once the member says it holds them (`Record::fetch_ahead`, `Change::Fetched`; D, M-6).
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.17");
+/// once the member says it holds them (`Record::fetch_ahead`, `Change::Fetched`; D, M-6); loop
+/// 18 weighs on a tick a count of a part's copies raised on a device the job holds alone, and
+/// tries it as a share is, the part beside its own copies, going back to the count before where
+/// it measures less (`Arrangement::counts`; J11, M-6).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.18");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -855,7 +870,18 @@ fn sharing_on(jobs: &[Live], k: usize, d: &DeviceId) -> Sharing {
 fn own_on(j: &Live, d: &DeviceId) -> BTreeSet<String> {
     (j.arrangement.places.iter().enumerate())
         .filter(|(i, place)| runs_on(j, *i, place).contains(&d))
-        .map(|(i, _)| j.graph.parts[i].name.clone())
+        .map(|(i, _)| match copies_on(j, i, d) {
+            1 => j.graph.parts[i].name.clone(),
+            k => format!("{}×{k}", j.graph.parts[i].name),
+        })
+        .collect()
+}
+
+/// The names of the parts of `j` that run on `d` as `j` is placed, each once, whatever its count.
+fn parts_on<'j>(j: &'j Live, d: &DeviceId) -> Vec<&'j String> {
+    (j.arrangement.places.iter().enumerate())
+        .filter(|(i, place)| runs_on(j, *i, place).contains(&d))
+        .map(|(i, _)| &j.graph.parts[i].name)
         .collect()
 }
 
@@ -966,6 +992,11 @@ struct OnTrial {
     seconds: f64,
     /// Where the job's parts were.
     back: Vec<Place>,
+    /// The counts of its parts' copies then ([`Arrangement::counts`]).
+    counts: Vec<CopyCount>,
+    /// Whether it is a raise's trial: a count of a part's copies on a device raised, measured as
+    /// a share's trial of the part beside its own copies ([`Pool::raise`]).
+    raise: bool,
     /// The job's rate there, measured, and its band.
     rate_before: (f64, f64),
     /// The rate the move predicted, and its band.
@@ -1130,6 +1161,8 @@ struct Built {
     no_copy: Option<Removal>,
     /// The running jobs it moves (J6), by index, each with how.
     migrated: Vec<(usize, Move)>,
+    /// For a raise (J11), the seconds its trial may take ([`Pool::raises`]).
+    raise_seconds: Option<f64>,
 }
 
 impl Pool {
@@ -1656,10 +1689,10 @@ impl Pool {
         let (holding, present) = (self.holders(), self.present());
         // Where each job's parts were: a job placed otherwise by this change, or new, is
         // arranged by its entry. A step or a result moves a job only where it ends a trial.
-        let before: Vec<(String, Vec<Place>)> = self
+        let before: Vec<(String, Arrangement)> = self
             .jobs
             .iter()
-            .map(|j| (j.graph.job.name.clone(), j.arrangement.places.clone()))
+            .map(|j| (j.graph.job.name.clone(), j.arrangement.clone()))
             .collect();
         // A change told past a trial's deadline ends it before the loop runs on the change; a
         // step or a result of the job, past its seconds too, once it is counted.
@@ -1921,8 +1954,8 @@ impl Pool {
             let was = before
                 .iter()
                 .find(|(name, _)| *name == job.graph.job.name)
-                .map(|(_, places)| places);
-            if was != Some(&job.arrangement.places) {
+                .map(|(_, arrangement)| arrangement);
+            if was != Some(&job.arrangement) {
                 job.arranged = entry;
                 // Its runners begin again: the steps they ran are what was lost, and their trace
                 // begins again. A trial ends with any move but its own.
@@ -2570,14 +2603,17 @@ impl Pool {
                     figures.gain_seconds = 0.0;
                     figures.gain_band_seconds = 0.0;
                 }
-                // Where its bands overlap the move is tried, for a share of its remaining time.
+                // Where its bands overlap the move is tried, for a share of its remaining time; a
+                // raise for a share's steps.
                 let tried = |figures: &mut Moved| {
                     if figures.overlaps() && self.jobs[i].items_left().is_some() {
                         let measured = measured_now.get(&i).map_or(0.0, |&(rate, _)| rate);
-                        figures.trial_seconds = Some(if measured > 0.0 {
-                            TRIAL_SHARE * figures.items_left as f64 / measured
-                        } else {
-                            0.0
+                        figures.trial_seconds = Some(match b.raise_seconds {
+                            Some(seconds) => seconds,
+                            None if measured > 0.0 => {
+                                TRIAL_SHARE * figures.items_left as f64 / measured
+                            }
+                            None => 0.0,
                         });
                     }
                 };
@@ -2690,8 +2726,24 @@ impl Pool {
         let (current, _) = self.score(&self.jobs);
         // Where none scores above leaving things as they are, a share within the band of a summed
         // figure of that is tried.
-        let chosen = (best.filter(|&(_, s)| s > current).map(|(i, _)| i))
+        let mut chosen = (best.filter(|&(_, s)| s > current).map(|(i, _)| i))
             .or_else(|| self.share_to_try(&candidates, &touched, current));
+        // On a tick where nothing else is chosen, a count of a part's copies raised is weighed,
+        // and tried as a share is (J11).
+        if chosen.is_none() && matches!(event, Event::Tick) {
+            let first = candidates.len();
+            for i in 0..self.jobs.len() {
+                for b in self.raises(i, touched.len()) {
+                    if let Some((candidate, moves, rates, free)) = weigh(b) {
+                        frees.push(free);
+                        migrated.push(moves);
+                        predicted.push(rates);
+                        candidates.push(candidate);
+                    }
+                }
+            }
+            chosen = self.raise_to_try(&candidates, first, current);
+        }
         // The candidate it would choose with every fetch priced at no seconds (D): where that is
         // not the one chosen, the fetches of its moves are asked ahead.
         let unfetched = (frees.iter().enumerate())
@@ -2769,29 +2821,38 @@ impl Pool {
                 // A job stopped waits, its wait counted from 0, as a running job's is; it has a
                 // floor again only where a stop places it again.
                 let back = self.jobs[j].arrangement.places.clone();
+                let counts = self.jobs[j].arrangement.counts.clone();
+                // A count raised alone (J11), its places as they were.
+                let raise = placed.places == back && placed.counts != counts;
+                let rate_before = match measured_now.get(&j) {
+                    Some(&rate) => rate,
+                    None => self.rate_before(j),
+                };
                 redivide(&mut self.jobs[j], &placed.places);
                 self.jobs[j].arrangement = placed;
                 if let Some(seconds) = candidates[c].moved[k].trial_seconds {
-                    let moved = self.jobs[j]
-                        .arrangement
-                        .places
-                        .iter()
-                        .zip(&back)
-                        .enumerate()
-                        .flat_map(|(p, (will, was))| {
-                            let was = devices_of(was);
-                            devices_of(will)
-                                .into_iter()
-                                .filter(move |d| !was.contains(d))
-                                .map(move |d| (p, d.clone()))
-                        })
-                        .collect();
+                    let moved = match raise {
+                        true => raised(&self.jobs[j], &counts),
+                        false => (self.jobs[j].arrangement.places.iter())
+                            .zip(&back)
+                            .enumerate()
+                            .flat_map(|(p, (will, was))| {
+                                let was = devices_of(was);
+                                devices_of(will)
+                                    .into_iter()
+                                    .filter(move |d| !was.contains(d))
+                                    .map(move |d| (p, d.clone()))
+                            })
+                            .collect(),
+                    };
                     self.jobs[j].trial = Some(OnTrial {
                         entry: self.ledger.entries.len() as u64,
                         began: self.now,
                         seconds,
                         back,
-                        rate_before: measured_now[&j],
+                        counts,
+                        raise,
+                        rate_before,
                         rate_predicted: predicted[c][k],
                         moved,
                         slowed: Vec::new(),
@@ -2839,6 +2900,8 @@ impl Pool {
                     began: self.now,
                     seconds,
                     back,
+                    counts: Vec::new(),
+                    raise: false,
                     rate_before: (0.0, 0.0),
                     rate_predicted: predicted,
                     moved,
@@ -2884,6 +2947,93 @@ impl Pool {
             kept_off,
             fetch_ahead,
         }
+    }
+
+    /// The raises weighed for running job `i` on a tick (J11), each a candidate that leaves the
+    /// `touched` jobs waiting: for a job not on trial, with an end, on each device it holds alone
+    /// with copies there of one part, which share the job's items, the count there raised to the
+    /// next of 2 and 4 above it, where its figure at its count there is measured, [`SHARE_STEPS`]
+    /// steps past its window, the count raised has not been tried there ([`Tried`]), and the
+    /// device's memory holds it. A raise predicts no gain, k copies taking k turns of the device
+    /// a round, with [`ESTIMATE_BAND`], so it is tried as a share is ([`Pool::raise_to_try`]), for
+    /// a share's seconds: its window and [`SHARE_STEPS`] past it at the slower of a step of the
+    /// device and an item of the job, as the sum predicts them.
+    fn raises(&self, i: usize, touched: usize) -> Vec<Built> {
+        const COUNTS: [u32; 2] = [2, 4];
+        let j = &self.jobs[i];
+        if j.waiting() || j.trial.is_some() || j.items_left().is_none() {
+            return Vec::new();
+        }
+        let name = &j.graph.job.name;
+        let mut out = Vec::new();
+        for (p, place) in j.arrangement.places.iter().enumerate() {
+            let Place::Copies(on) = place else { continue };
+            if !j.graph.shares(p, place) {
+                continue;
+            }
+            let part = &j.graph.parts[p].name;
+            for d in on {
+                let own = own_on(j, d);
+                if own.len() != 1 || !sharing_on(&self.jobs, i, d).is_empty() {
+                    continue;
+                }
+                let key = |own| (d.clone(), name.clone(), part.clone(), own);
+                let measured = (self.beside.get(&key(own)))
+                    .and_then(|by| by.get(&Sharing::new()))
+                    .is_some_and(|t| t.count >= SHARE_STEPS);
+                let Some(next) = COUNTS.into_iter().find(|&n| n > copies_on(j, p, d)) else {
+                    continue;
+                };
+                if !measured {
+                    continue;
+                }
+                let mut jobs = self.jobs.clone();
+                set_count(&mut jobs[i].arrangement, p, d, next);
+                let tried = (self.tried.get(&key(own_on(&jobs[i], d))))
+                    .is_some_and(|by| by.contains(&Sharing::new()));
+                let fits = (self.offer(d)).is_some_and(|o| memory_used(&jobs, d) <= o.memory_bytes);
+                if tried || !fits {
+                    continue;
+                }
+                let step = self.loads(&jobs).get(d).copied().unwrap_or(0.0);
+                let rate = self.rates(&jobs)[name.as_str()].0;
+                let item = if rate > 0.0 { 1.0 / rate } else { 0.0 };
+                out.push(Built {
+                    jobs,
+                    moves: vec![Move::Wait; touched],
+                    left_out: Vec::new(),
+                    no_copy: None,
+                    migrated: vec![(i, Move::Spread)],
+                    raise_seconds: Some((TRIAL_STEPS + SHARE_STEPS + 1) as f64 * step.max(item)),
+                });
+            }
+        }
+        out
+    }
+
+    /// Of the raises listed from `first` on ([`Pool::raises`]), the one to try: the best of those
+    /// a trial is set for, whose score, the job raised at its rate times 1 + [`ESTIMATE_BAND`],
+    /// is above leaving things as they are, as for a share ([`Pool::share_to_try`]).
+    fn raise_to_try(&self, candidates: &[Candidate], first: usize, current: f64) -> Option<usize> {
+        let mut best: Option<(usize, f64)> = None;
+        for (c, candidate) in candidates.iter().enumerate().skip(first) {
+            let Some(s) = candidate.score.filter(|_| candidate.removed.is_none()) else {
+                continue;
+            };
+            let Some(m) = (candidate.moved.first()).filter(|m| m.trial_seconds.is_some()) else {
+                continue;
+            };
+            let Some(j) = self.jobs.iter().find(|j| j.graph.job.name == m.job) else {
+                continue;
+            };
+            if j.best_alone <= 0.0 || best.is_some_and(|(_, top)| s <= top) {
+                continue;
+            }
+            if s + self.priority(j) * m.rate / j.best_alone * ESTIMATE_BAND > current {
+                best = Some((c, s));
+            }
+        }
+        best.map(|(c, _)| c)
     }
 
     /// The jobs `candidate` places from waiting, of `touched`, beside parts of running jobs where
@@ -3724,11 +3874,12 @@ impl Pool {
                         .is_some_and(|s| s.settled.count >= settled && s.after.count >= after)
                 })
             };
+            let shared = !t.slowed.is_empty() || t.raise;
             let measured = own
                 && told(TRIAL_STEPS, TRIAL_STEPS)
-                && (t.slowed.is_empty() || self.share_measured(i, &t.moved));
-            // A share's trial is judged only measured, or past its deadline.
-            let past = own && t.slowed.is_empty() && at > t.began + t.seconds && told(1, 0);
+                && (!shared || self.share_measured(i, &t.moved));
+            // A share's trial, or a raise's, is judged only measured, or past its deadline.
+            let past = own && !shared && at > t.began + t.seconds && told(1, 0);
             if measured || past || at > t.began + TRIAL_DEADLINE * t.seconds {
                 ended.push(self.end_trial(i, at));
             }
@@ -3743,6 +3894,9 @@ impl Pool {
         let t = self.jobs[i].trial.take().expect("a job on trial");
         if !t.slowed.is_empty() {
             return self.end_share_trial(i, t);
+        }
+        if t.raise {
+            return self.end_raise_trial(i, t);
         }
         let j = &self.jobs[i];
         // Each part's cost on trial: the mean of its settled steps since the move, however few,
@@ -3790,6 +3944,7 @@ impl Pool {
         // Going back: onto devices still in the pool, its places meeting every constraint now.
         let mut jobs = self.jobs.clone();
         jobs[i].arrangement.places = t.back.clone();
+        jobs[i].arrangement.counts = t.counts.clone();
         let present = t
             .back
             .iter()
@@ -3817,6 +3972,56 @@ impl Pool {
         };
         if went_back {
             self.jobs[i].arrangement.places = t.back;
+            self.jobs[i].arrangement.counts = t.counts;
+        }
+        trial
+    }
+
+    /// Ends the raise's trial `t` of job `i` (J11): judged as a share's trial of the part beside
+    /// its own copies. Where the job has fewer than two steps at the count raised on a device it
+    /// was raised on, it is not judged, and the count stays. Else the job's rate there, measured
+    /// from those steps however few, at the top of its mean's band, against its rate before at
+    /// the count before, measured: where that is less, or its need breaks, the count goes back.
+    /// Judged or not, the count raised is tried there, and not raised to again.
+    fn end_raise_trial(&mut self, i: usize, t: OnTrial) -> Trial {
+        const LEAST: u64 = 2;
+        let rate = self.rate_traced(i, LEAST);
+        let (band, judged) = (t.moved.iter()).fold((0.0_f64, true), |(band, kept), (_, d)| {
+            match self.shared_seconds(&self.jobs, i, d, LEAST) {
+                Some((_, b, n)) => (band.max(b / (n as f64).sqrt()), kept),
+                None => (band.max(ESTIMATE_BAND), false),
+            }
+        });
+        let j = &self.jobs[i];
+        let need = (j.graph.job.need.rate_per_second).is_some_and(|need| rate.0 < need);
+        let went_back = judged && (need || rate.0 * (1.0 + band) < t.rate_before.0);
+        let mut costs = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (p, d) in &t.moved {
+            let unit = &j.graph.parts[*p].unit;
+            let key = (d.clone(), unit.name.clone(), unit.version);
+            if seen.insert(key.clone())
+                && let Some(m) = self.measured_one(&key)
+            {
+                costs.push(m);
+            }
+        }
+        let trial = Trial {
+            job: j.graph.job.name.clone(),
+            rate_predicted: t.rate_predicted.0,
+            rate_predicted_band: t.rate_predicted.1,
+            rate_measured: rate.0,
+            rate_before: t.rate_before.0,
+            costs,
+            back: None,
+            went_back,
+            slowed: Vec::new(),
+        };
+        for (_, d) in &t.moved {
+            self.judged_on(i, d);
+        }
+        if went_back {
+            self.jobs[i].arrangement.counts = t.counts;
         }
         trial
     }
@@ -3958,6 +4163,7 @@ impl Pool {
         }
         if went_back {
             self.jobs[i].arrangement.places = t.back;
+            self.jobs[i].arrangement.counts = t.counts;
         }
         trial
     }
@@ -4239,6 +4445,7 @@ impl Pool {
                         left_out: Vec::new(),
                         no_copy: None,
                         migrated: Vec::new(),
+                        raise_seconds: None,
                     };
                     for (s, c) in squeezes.iter().enumerate() {
                         let Some(c) = c else { continue };
@@ -4439,6 +4646,7 @@ impl Pool {
             left_out: Vec::new(),
             no_copy: None,
             migrated: Vec::new(),
+            raise_seconds: None,
         };
         for i in order {
             let k = touched.iter().position(|&t| t == i).expect("touched");
@@ -4448,6 +4656,7 @@ impl Pool {
                 left_out: Vec::new(),
                 no_copy: None,
                 migrated: Vec::new(),
+                raise_seconds: None,
             };
             let mut devices = Vec::new();
             for group in trial.jobs[i].groups() {
@@ -4664,7 +4873,8 @@ impl Pool {
 
     /// [`Pool::loads`], the costs of the parts of job `k` of `over` as its function gives them for
     /// a part and device from the cost stated or estimated, each with the widest band among the
-    /// costs summed, and at least [`ESTIMATE_BAND`] where they are more than one job's.
+    /// costs summed, and at least [`ESTIMATE_BAND`] where they are more than one job's or of more
+    /// than one copy of a part (J11).
     fn loads_by(
         &self,
         jobs: &[Live],
@@ -4672,6 +4882,7 @@ impl Pool {
     ) -> BTreeMap<DeviceId, (f64, f64)> {
         let mut load: BTreeMap<DeviceId, (f64, f64)> = BTreeMap::new();
         let mut held: BTreeMap<DeviceId, BTreeSet<usize>> = BTreeMap::new();
+        let mut copied: BTreeSet<&DeviceId> = BTreeSet::new();
         for (k, j) in jobs.iter().enumerate() {
             for (i, place) in j.arrangement.places.iter().enumerate() {
                 for (d, c) in self.part_costs(j, k, i, place, over) {
@@ -4679,13 +4890,16 @@ impl Pool {
                     *seconds += c.seconds_per_step;
                     *band = band.max(c.band);
                     held.entry(d.clone()).or_default().insert(k);
+                    if copies_on(j, i, d) > 1 {
+                        copied.insert(d);
+                    }
                 }
             }
         }
-        // Summed over the parts of more than one job, a device's time is an estimate: a shared
-        // device is not what its costs add to.
+        // Summed over the parts of more than one job, or over a part's copies, a device's time is
+        // an estimate: a shared device is not what its costs add to.
         for (d, (_, band)) in &mut load {
-            if held.get(d).is_some_and(|jobs| jobs.len() > 1) {
+            if copied.contains(d) || held.get(d).is_some_and(|jobs| jobs.len() > 1) {
                 *band = band.max(ESTIMATE_BAND);
             }
         }
@@ -4792,9 +5006,14 @@ impl Pool {
     /// spread. A part whose step leaves its work queued for the next is timed as the member runs
     /// it, so the sum is the device's time an item as `Traced::after` gives it alone.
     ///
-    /// None where no other job's part runs on `d`, or where a part of it there has fewer than
-    /// [`TRIAL_STEPS`] such steps told with the job's own parts on `d` as the candidate has them
-    /// ([`Beside`]): the device's load, summed, stands for it.
+    /// A part's copies on `d` share it with each other (J11): where the job holds more than one
+    /// copy of a part there, the set of other jobs' parts may be empty, and the seconds are a
+    /// copy's, each copy running an item in them.
+    ///
+    /// None where no other job's part runs on `d` and the job holds one copy of each part there,
+    /// or where a part of it there has fewer than `least` such steps told with the job's own
+    /// parts on `d` as the candidate has them, their counts among them ([`Beside`]): the device's
+    /// load, summed, stands for it.
     fn shared_seconds(
         &self,
         jobs: &[Live],
@@ -4804,12 +5023,12 @@ impl Pool {
     ) -> Option<(f64, f64, u64)> {
         let j = &jobs[k];
         let sharing = sharing_on(jobs, k, d);
-        if sharing.is_empty() {
+        if sharing.is_empty() && !copies_beside(j, d) {
             return None;
         }
         let own = own_on(j, d);
         let (mut seconds, mut band, mut count) = (0.0, 0.0_f64, u64::MAX);
-        for part in &own {
+        for part in parts_on(j, d) {
             let key = (
                 d.clone(),
                 j.graph.job.name.clone(),
@@ -4828,16 +5047,16 @@ impl Pool {
         (seconds > 0.0).then_some((seconds, band, count))
     }
 
-    /// Marks the sets job `jobs[k]`'s parts on `d` are beside under `jobs` as a share's trial
-    /// judged on them ([`Tried`]).
+    /// Marks the sets job `jobs[k]`'s parts on `d` are beside under `jobs` as a share's trial,
+    /// or a raise's, judged on them ([`Tried`]).
     fn judged_on(&mut self, k: usize, d: &DeviceId) {
         let j = &self.jobs[k];
         let sharing = sharing_on(&self.jobs, k, d);
-        if sharing.is_empty() {
+        if sharing.is_empty() && !copies_beside(j, d) {
             return;
         }
         let own = own_on(j, d);
-        for part in &own {
+        for part in parts_on(j, d) {
             let key = (
                 d.clone(),
                 j.graph.job.name.clone(),
@@ -5203,8 +5422,52 @@ fn runs_on<'d>(j: &Live, i: usize, place: &'d Place) -> Vec<&'d DeviceId> {
     let mut on = devices_of(place);
     if !j.graph.shares(i, place) {
         on.truncate(1);
+        return on;
     }
-    on
+    (on.into_iter())
+        .flat_map(|d| std::iter::repeat_n(d, copies_on(j, i, d) as usize))
+        .collect()
+}
+
+/// How many copies of part `i` of `j` its arrangement counts on `d`: one where it says none
+/// ([`Arrangement::counts`]).
+fn copies_on(j: &Live, i: usize, d: &DeviceId) -> u32 {
+    (j.arrangement.counts.iter())
+        .find(|c| c.part == i && &c.device == d)
+        .map_or(1, |c| c.copies)
+}
+
+/// Whether `j` holds more than one copy of a part on `d`, its copies sharing the device.
+fn copies_beside(j: &Live, d: &DeviceId) -> bool {
+    (j.arrangement.places.iter().enumerate())
+        .any(|(i, place)| devices_of(place).contains(&d) && copies_on(j, i, d) > 1)
+}
+
+/// The copies `j`'s counts raised from `counts` (J11): each part with the device it holds more
+/// copies on than `counts` said.
+fn raised(j: &Live, counts: &[CopyCount]) -> Vec<(usize, DeviceId)> {
+    let was = |c: &CopyCount| {
+        (counts.iter())
+            .find(|o| o.part == c.part && o.device == c.device)
+            .map_or(1, |o| o.copies)
+    };
+    (j.arrangement.counts.iter())
+        .filter(|c| c.copies > was(c))
+        .map(|c| (c.part, c.device.clone()))
+        .collect()
+}
+
+/// Sets the count of part `part`'s copies on `d` in `a` to `copies`: written only above one.
+fn set_count(a: &mut Arrangement, part: usize, d: &DeviceId, copies: u32) {
+    a.counts.retain(|c| !(c.part == part && &c.device == d));
+    if copies > 1 {
+        a.counts.push(CopyCount {
+            part,
+            device: d.clone(),
+            copies,
+        });
+        a.counts.sort();
+    }
 }
 
 fn spreadable(j: &Live, p: usize) -> bool {
@@ -5323,6 +5586,10 @@ fn redivide(j: &mut Live, places: &[Place]) {
         }
     }
     j.arrangement.places = places.to_vec();
+    // A count stands while its device holds the part's copies.
+    j.arrangement.counts.retain(
+        |c| matches!(places.get(c.part), Some(Place::Copies(on)) if on.contains(&c.device)),
+    );
 }
 
 /// The parts of chain `c` of `g`, by their index among its parts, in the chain's order.
@@ -5361,7 +5628,7 @@ fn memory_used(jobs: &[Live], device: &DeviceId) -> u64 {
                 .iter()
                 .enumerate()
                 .filter(|(_, p)| devices_of(p).contains(&device))
-                .map(|(i, _)| j.graph.parts[i].memory_bytes)
+                .map(|(i, _)| j.graph.parts[i].memory_bytes * u64::from(copies_on(j, i, device)))
         })
         .sum()
 }
