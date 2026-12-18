@@ -263,10 +263,10 @@
 //!    placed, against every running job it was placed beside at their rates alone before it; the
 //!    job goes back to waiting where that is less or a need breaks ([`mag_by::Trial::slowed`]).
 //!    With a job there measured beside the others in fewer than two steps by its deadline, or a
-//!    job it slowed ended or moved meanwhile, it is not judged and the job stays. A share judged is priced at what it
-//!    measured, however few its steps, and is no trial again: placed again, as only its aging can
-//!    do after it went back, it is weighed at that figure. A job on a share's trial may be
-//!    stopped or squeezed as any running job, which ends the trial.
+//!    job it slowed ended or moved meanwhile, it is not judged and the job stays. A share judged
+//!    is priced at what it measured, however few its steps, and is no trial again: placed again,
+//!    as only its aging can do after it went back, it is weighed at that figure. A job on a
+//!    share's trial may be stopped or squeezed as any running job, which ends the trial.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //!
