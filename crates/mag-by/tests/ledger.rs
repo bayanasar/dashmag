@@ -1900,11 +1900,21 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
     if let Change::Step { sent, .. } = &mut unsent.change {
         *sent = 0;
     }
+    // One byte is a step that sent something.
+    let mut byte = step.clone();
+    if let Change::Step { sent, .. } = &mut byte.change {
+        *sent = 1;
+    }
     for (entry, what, text) in [
         (
             &step,
             Some("the bytes a step sent to other members (`sent`)"),
             r#""sent":4096"#,
+        ),
+        (
+            &byte,
+            Some("the bytes a step sent to other members (`sent`)"),
+            r#""sent":1"#,
         ),
         (&unsent, None, r#""seconds":0.25}"#),
         (

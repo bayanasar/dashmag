@@ -7349,6 +7349,150 @@ mod tests {
         );
     }
 
+    /// A state sent again, as a member sends a tensor not counted in time, is not taken again:
+    /// one `State` line for the pair, the run's count unchanged, and the job done only once the
+    /// other pair's state is in too.
+    #[test]
+    fn a_state_sent_again_is_not_taken_again() {
+        let temp = Temp::new("state-twice");
+        let path = temp.0.join("ledger.jsonl");
+        let store = Arc::new(temp.store());
+        let unit = |name: &str| mag_by::Unit {
+            name: name.into(),
+            version: 1,
+        };
+        let offer = mag_by::Offer {
+            device: mag_by::DeviceId {
+                member: "server".into(),
+                index: 0,
+            },
+            backend: mag_by::Backend::Flex,
+            memory_bytes: 1 << 30,
+            tolerances: vec![mag_by::Tolerance::Exact],
+            dtypes: vec![Dtype::F32],
+            costs: ["split", "sum", "split.back", "sum.back"]
+                .map(|u| mag_by::Cost {
+                    unit: unit(u),
+                    seconds_per_step: 0.01,
+                    band: 0.0,
+                    estimate: false,
+                })
+                .to_vec(),
+        };
+        let pool = Pool::new(
+            vec![mag_by::Member {
+                name: "server".into(),
+                trust: Trust::Owner,
+                give_back_seconds: 5.0,
+                units: None,
+                fetch_bytes_per_second: None,
+            }],
+            vec![offer],
+        );
+        let ledger = LedgerFile::create(path.to_str().unwrap(), pool.ledger()).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
+            idle_seconds: 900.0,
+            trust: Trust::Owner,
+            store: Some(store),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            moved: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
+            written: Vec::new(),
+            said: Vec::new(),
+        };
+        // Both parts train: `sum.back` from the result's cotangent, `split.back` from its.
+        let mut g = graph(Trust::Site, None, None);
+        for (k, forward) in [(1, "sum"), (0, "split")] {
+            let mut back = g.parts[k].clone();
+            back.name = format!("{forward}.back");
+            back.unit = back.unit.back();
+            back.memory_bytes = 0;
+            back.weights = vec![];
+            back.with = Some(forward.into());
+            g.parts.push(back);
+        }
+        let mut edge = g.edges[2].clone();
+        edge.to = Some("sum.back".into());
+        g.edges.push(edge);
+        let mut edge = g.edges[1].clone();
+        (edge.from, edge.to) = ("sum.back".into(), Some("split.back".into()));
+        g.edges.push(edge);
+        for back in ["sum.back", "split.back"] {
+            let mut out = g.edges[2].clone();
+            out.from = back.into();
+            (out.dtype, out.bytes) = (Dtype::Bytes, 0);
+            g.edges.push(out);
+        }
+        g.check().unwrap();
+        let item = temp.item("a", b"aaaaaaaa");
+        let request = DoorRequest::Submit {
+            graph: g,
+            stamp: Default::default(),
+            inputs: vec![items("numbers", &[&item])],
+            weights: vec![],
+            service: false,
+        };
+        assert!(matches!(
+            keeper.door(request, None).unwrap(),
+            Answering::Now(DoorAnswer::Submitted { .. })
+        ));
+        keeper.refresh();
+        let submission = keeper.submissions["tally"];
+        let arrived = |from: &str, dtype: Dtype, bytes: Vec<u8>| Arrived {
+            job: "tally".into(),
+            submission,
+            arrangement: 0,
+            first_pending: 0,
+            peer: "server".into(),
+            tensor: mag_by::Tensor {
+                from: from.into(),
+                to: None,
+                step: 0,
+                arrangement: 0,
+                dtype,
+                shape: vec![bytes.len() as u64 / if dtype == Dtype::F32 { 4 } else { 1 }],
+                bytes: bytes.len() as u64,
+            },
+            bytes,
+        };
+        keeper
+            .result(arrived("sum", Dtype::F32, vec![0; 4]), Arc::default())
+            .unwrap();
+        let state = || arrived("sum.back", Dtype::Bytes, b"the state of sum".to_vec());
+        keeper.result(state(), Arc::default()).unwrap();
+        let have = keeper.runs["tally"].have();
+        // Sent again before the other pair's state: not taken, not written, not done.
+        keeper.result(state(), Arc::default()).unwrap();
+        assert_eq!(keeper.runs["tally"].have(), have);
+        assert!(!keeper.done.contains_key("tally"));
+        keeper.sync().unwrap();
+        let states = |part: &str| {
+            (std::fs::read_to_string(&path).unwrap().lines())
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|e| e.pointer("/change/state/part").and_then(|p| p.as_str()) == Some(part))
+                .count()
+        };
+        assert_eq!(states("sum.back"), 1);
+        // The other pair's state ends it.
+        let other = arrived("split.back", Dtype::Bytes, b"the state of split".to_vec());
+        keeper.result(other, Arc::default()).unwrap();
+        keeper.sync().unwrap();
+        assert!(keeper.done.contains_key("tally"), "{:#?}", keeper.said);
+        assert_eq!((states("sum.back"), states("split.back")), (1, 1));
+    }
+
     /// A coordinator begun again from a ledger in which a change ended a job with state for a
     /// place it lost reads the job back as failed, with that failure, its results so far kept,
     /// and holds no data of it: it never runs on.
