@@ -187,17 +187,17 @@ its count. Every raise listed is tried, the best by score first, with no bar aga
 as they are, even to a count measured there before and not judged: one copy is priced at its stated
 cost and a count that ran before at what it measured, so the raise is judged on what its trial
 measures of both, never on a figure measured beside one stated. A raise costs a restart of the job's
-runners, about 0.43 s with no step on one CUDA card, and a job is raised twice at most. The copies
-of a part on a device are kept beside each other as another job's parts are (`Pool::shared`), and a
-part beside k copies of another's is named with its count (`f×2`), so that a figure beside one copy
-is not taken for one beside two. Each copy has a window of its own, and a step is kept once every
-copy there is past its window, so that the steps of k copies are k copies running. A step said under
-an arrangement before, by a runner its change stopped, is measured nowhere, as a raise or its going
-back leaves the part where it was. From the trace, each of k copies' steps costs the device a k-th
-of its time, and the pool's own tally of a unit takes the steps of one copy alone. Four copies are
-priced at what two measured until they are measured. Since only a tick weighs a raise, the pool asks
-for ticks while one may be weighed (`Pool::raise_due`), and a coordinator's timer runs the loop for
-them with no job waiting.
+runners, about 0.43 s with no step on one CUDA card; a part on a device is raised to 2 and then 4,
+each count tried until it is judged. The copies of a part on a device are kept beside each other as
+another job's parts are (`Pool::shared`), and a part beside k copies of another's is named with its
+count (`f×2`), so that a figure beside one copy is not taken for one beside two. Each copy has a
+window of its own, and a step is kept once every copy there is past its window, so that the steps of
+k copies are k copies running. A step said under an arrangement before, by a runner its change
+stopped, is measured nowhere, as a raise or its going back leaves the part where it was. From the
+trace, each of k copies' steps costs the device a k-th of its time, and the pool's own tally of a
+unit takes the steps of one copy alone. Four copies are priced at what two measured until they are
+measured. Since only a tick weighs a raise, the pool asks for ticks while one may be weighed
+(`Pool::raise_due`), and a coordinator's timer runs the loop for them with no job waiting.
 
 An author asks the pool two things before submitting: `describe`, the pool as one virtual device,
 and `plan`, the record a graph's arrival would make, with the pool left as it is. The pool keeps

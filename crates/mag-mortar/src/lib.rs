@@ -284,13 +284,13 @@
 //!    seconds, so that both its counts are measured where it is judged: one copy is priced at its
 //!    stated cost and a count raised that ran before at what it measured, which no bar between the
 //!    two scores could weigh. A raise costs a restart of the job's runners, about 0.43 s with no
-//!    step on one CUDA card, and a job is raised twice at most. It is judged by a share's rule, on
-//!    what the copies raised run there alone: their items a second at the top of their mean's band
-//!    against what they ran at the count before, measured. It goes back to the count before where
-//!    that is less, or the job's need breaks, and its steps at the count raised go with it. Where
-//!    another job's part comes beside them, or they tell fewer than two steps each by its deadline,
-//!    it is not judged and the count stays. A count judged is not raised to again. A count's
-//!    figure, as its trial, takes
+//!    step on one CUDA card; a part on a device is raised to 2 and then 4, each count tried until
+//!    it is judged. It is judged by a share's rule, on what the copies raised run there alone:
+//!    their items a second at the top of their mean's band against what they ran at the count
+//!    before, measured. It goes back to the count before where that is less, or the job's need
+//!    breaks, and its steps at the count raised go with it. Where another job's part comes beside
+//!    them, or they tell fewer than two steps each by its deadline, it is not judged and the count
+//!    stays. A count judged is not raised to again. A count's figure, as its trial, takes
 //!    [`SHARE_STEPS`] of each copy: on one CUDA card, four copies judged on 32 steps of all four
 //!    went back in three runs of five from a count that ran 22% faster; on 32 of each, in one; with
 //!    the rules after, in none of five. A copy's step is measured only under the arrangement that

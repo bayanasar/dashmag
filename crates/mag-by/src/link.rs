@@ -16,14 +16,15 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 
 /// The version of the words members send each other on a link. Its own, apart from each file's
 /// version and from the crate's.
-/// Version 2 closed, as the ledger's version 3 did, with M-1's acceptance on 2026-12-11. Version
-/// 3, open: a step's `settled` ([`Control::Stepped`]); items asked of a service
-/// ([`Control::Asked`]), and a work's `service` and `interactive` ([`Work`]); a channel's word
-/// that it is there ([`Control::Alive`]); the time a member's join is held to
-/// ([`Control::Joined`]'s `give_back_seconds`); a fetch ahead of a move
-/// ([`Control::FetchAhead`], [`Control::FetchedAhead`]); which of a part's copies on a device
-/// pulled, was given or stepped (`copy` on [`Control::Pull`], [`Control::Given`] and
-/// [`Control::Stepped`]); and the arrangement a part failed under ([`Control::Failed`]'s
+/// Version 2 closed, as the ledger's version 3 did, with M-1's acceptance on 2026-12-11. Version 3,
+/// open: a step's `settled` ([`Control::Stepped`]); items asked of a service ([`Control::Asked`]),
+/// and a work's `service` and `interactive` ([`Work`]); a channel's word that it is there
+/// ([`Control::Alive`]); the time a member's join is held to ([`Control::Joined`]'s
+/// `give_back_seconds`); a fetch ahead of a move ([`Control::FetchAhead`],
+/// [`Control::FetchedAhead`]); which of a part's copies on a device pulled, was given or stepped
+/// (`copy` on [`Control::Pull`], [`Control::Given`] and [`Control::Stepped`]), and the count of a
+/// part's copies on a device in [`Control::Placed`]'s arrangements
+/// ([`crate::Arrangement::counts`]); and the arrangement a part failed under ([`Control::Failed`]'s
 /// `arrangement`). It closes at M-6's acceptance (Bayan, 2026-12-18).
 pub const WIRE_VERSION: u64 = 3;
 
