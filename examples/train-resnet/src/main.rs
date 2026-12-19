@@ -8,8 +8,10 @@
 //!     MAG_START=start.json train-resnet   # a member, as `mag-mar` is started
 //!     train-resnet compare REF RUN        # two runs' states and losses, written out at the door
 //!
-//! The unit, `resnet18.piece` at version 1, holds one piece of ResNet-18 (dash-models), its weights
-//! the part's one weight, the piece's file, and AdamW over its parameters (dash-mag's). Its step
+//! The unit, `resnet18.PIECE` at version 1 for each piece (`resnet18.conv1`, `resnet18.layer1.0`,
+//! …, `resnet18.heads`, so that an offer prices each apart), holds one piece of ResNet-18
+//! (dash-models), its weights the part's one weight, the piece's file, and AdamW over its
+//! parameters (dash-mag's). Its step
 //! is the piece's training forward, batch norm on the item's statistics; its step back, the vjp of
 //! that forward from the input it kept and the cotangent of the piece after it, then AdamW's
 //! update; its state, the piece's file and the optimiser's two moments of each parameter. The
@@ -278,10 +280,13 @@ mod pair {
         }
     }
 
-    /// The units this program carries: `mag-mar`'s own, and `resnet18.piece`, which trains.
+    /// The units this program carries: `mag-mar`'s own, and `resnet18.PIECE` for each piece,
+    /// each of which trains. Each is made from its weight, whose names tell the piece.
     pub fn units() -> Registry {
         let mut units = Registry::builtin();
-        units.register_trained(NAME, 1, Pair::make);
+        for piece in Depth::R18.pieces() {
+            units.register_trained(&super::unit_of(&piece.name()), 1, Pair::make);
+        }
         units
     }
 }
@@ -386,11 +391,16 @@ fn prepare(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The unit of the piece `name`: `resnet18.conv1`, `resnet18.layer1.0`, …
+fn unit_of(piece: &str) -> String {
+    format!("resnet18.{piece}")
+}
+
 /// A piece of the run: its name, its file, the file's size, its input's and output's shapes, and
 /// its pair's peak.
 type Prepared = (String, PathBuf, u64, Vec<usize>, Vec<usize>, u64);
 
-/// The graph of the job `job`: each piece a forward part of `resnet18.piece`, its weight its file,
+/// The graph of the job `job`: each piece a forward part of its unit, its weight its file,
 /// in one chain, and its back part after; the heads reading the labels, its loss the result.
 fn graph(job: &str, pieces: &[Prepared]) -> Result<String, String> {
     use serde_json::json;
@@ -407,7 +417,7 @@ fn graph(job: &str, pieces: &[Prepared]) -> Result<String, String> {
         let (hash, _) = mag_mar::store::hash_file(path).map_err(|e| e.to_string())?;
         parts.push(json!({
             "name": name,
-            "unit": { "name": "resnet18.piece", "version": 1 },
+            "unit": { "name": unit_of(name), "version": 1 },
             "mark": "atomic",
             "step": "item",
             "memory_bytes": peak,
@@ -416,7 +426,7 @@ fn graph(job: &str, pieces: &[Prepared]) -> Result<String, String> {
         }));
         backs.push(json!({
             "name": format!("{name}.back"),
-            "unit": { "name": "resnet18.piece.back", "version": 1 },
+            "unit": { "name": format!("{}.back", unit_of(name)), "version": 1 },
             "mark": "atomic",
             "step": "item",
             "memory_bytes": 0,
