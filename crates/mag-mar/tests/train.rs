@@ -503,11 +503,24 @@ mod test {
         let (code, said, _) = submit(&files, &start, &graph(&files, [None, None]), &items());
         assert_eq!(code, Some(0), "{said}");
         laptop.says("of the job `train` on");
+        // Among its items: one of its steps is written first.
+        let limit = Instant::now() + Duration::from_secs(60);
+        while steps(&files).is_empty() {
+            assert!(Instant::now() < limit, "no step: {:#?}", laptop.all_said());
+            thread::sleep(Duration::from_millis(10));
+        }
 
-        // Silent among its items.
+        // Silent among its items: the coordinator says so once it has heard nothing for half
+        // the grace, and lets it go a grace after that.
         laptop.signal(libc::SIGSTOP);
         let silent = Instant::now();
         workstation.says("`laptop` went without leaving (nothing came from the other end");
+        let said = Instant::now();
+        assert!(
+            silent.elapsed() >= Duration::from_secs(4),
+            "{:?}",
+            silent.elapsed()
+        );
         let lost = |files: &Files| -> Vec<serde_json::Value> {
             (files.ledger().iter())
                 .filter_map(|e| {
@@ -532,11 +545,12 @@ mod test {
         assert_eq!(lost[0]["job"], "train");
         let reason = lost[0]["failure"]["reason"].as_str().unwrap();
         assert!(reason.contains("left the pool"), "{reason}");
-        // Let go no sooner than its grace's silence: half the grace, then the grace.
+        // Let go no sooner than its grace (10 s) after the coordinator said why: a second is
+        // left for the line to come through the pipe.
         assert!(
-            silent.elapsed() >= Duration::from_secs(10),
+            said.elapsed() >= Duration::from_secs(9),
             "{:?}",
-            silent.elapsed()
+            said.elapsed()
         );
         workstation.says("`train` failed: the part `s0` failed on `laptop`");
         let dir = files.dir.join("results-train");
@@ -544,19 +558,23 @@ mod test {
         assert_ne!(code, Some(0), "{said}");
         assert!(said.contains("left the pool"), "{said}");
 
-        // Heard again, it joins again, and nothing of the job runs after: no step of it is
-        // written once the laptop has joined again.
-        laptop.signal(libc::SIGCONT);
-        let joined = |w: &mut Program| {
-            (w.all_said().iter())
-                .filter(|l| l.contains("`laptop` joined with 1 devices"))
+        // Heard again, it joins again and is told the job is not placed on it, and nothing of
+        // the job runs after. A step it held across the silence, or ran before it was told, may
+        // be said late, as J5 has it; a step in flight when it is told ends within its 200 ms,
+        // well inside the second given it.
+        let told = |l: &mut Program| {
+            (l.all_said().iter())
+                .filter(|l| l.contains("is told what is placed on it: 0 jobs"))
                 .count()
         };
+        let before = told(&mut laptop);
+        laptop.signal(libc::SIGCONT);
         let limit = Instant::now() + Duration::from_secs(60);
-        while joined(&mut workstation) < 2 {
-            assert!(Instant::now() < limit, "{:#?}", workstation.said);
+        while told(&mut laptop) <= before {
+            assert!(Instant::now() < limit, "{:#?}", laptop.said);
             thread::sleep(Duration::from_millis(20));
         }
+        thread::sleep(Duration::from_secs(1));
         let at_join = steps(&files).len();
         thread::sleep(Duration::from_secs(1));
         let (ledger, steps_after) = (files.ledger(), steps(&files).len());

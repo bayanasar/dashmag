@@ -203,10 +203,15 @@ mod pair {
                 updated.push(self.adamw.update(name, p, g, RATE)?);
             }
             let mut piece = self.piece.with_parameters(&updated)?;
-            piece.set_running(&self.piece.running())?;
+            let running = self.piece.running();
+            piece.set_running(&running)?;
             self.piece = piece;
+            // The running statistics with the rest: the forward set them, and on a lazy side
+            // (MLX) nothing else evaluates them, so each item would chain its batch's statistics
+            // onto the last until the state is read at the job's end.
             let mut done: Vec<&Tensor> = updated.iter().collect();
             done.extend(self.adamw.state());
+            done.extend(running.iter().flat_map(|r| [&r.mean, &r.var]));
             dash_mag::eval(&done)?;
             Ok((!stem).then(|| grads[n].clone()))
         }
@@ -558,11 +563,34 @@ fn family(name: &str) -> &'static str {
     }
 }
 
-/// The largest absolute difference over the reference's largest absolute value.
+/// The largest absolute difference over the reference's largest absolute value. A value that is
+/// not finite in either run, and not the same bits in both, makes it infinite: a run gone to NaN
+/// or infinity is as far from the other as can be, never at no distance.
 fn gap(reference: &[f32], other: &[f32]) -> f64 {
-    let scale = reference.iter().fold(0f64, |m, v| m.max(v.abs() as f64));
-    let worst = (reference.iter().zip(other)).fold(0f64, |m, (a, b)| m.max((a - b).abs() as f64));
+    let mut scale = 0f64;
+    let mut worst = 0f64;
+    for (&a, &b) in reference.iter().zip(other) {
+        if a.to_bits() == b.to_bits() {
+            continue;
+        }
+        let d = (a as f64 - b as f64).abs();
+        if !d.is_finite() {
+            return f64::INFINITY;
+        }
+        worst = worst.max(d);
+    }
+    for a in reference.iter().filter(|a| a.is_finite()) {
+        scale = scale.max(a.abs() as f64);
+    }
     if scale == 0.0 { worst } else { worst / scale }
+}
+
+/// A gap as JSON: a number, or `"inf"`, which JSON has no number for.
+fn number(g: f64) -> serde_json::Value {
+    match g.is_finite() {
+        true => serde_json::json!(g),
+        false => serde_json::json!("inf"),
+    }
 }
 
 /// Each family's gap between the runs written out in `reference` and `other`, the largest of its
@@ -574,7 +602,7 @@ fn compare(reference: &Path, other: &Path) -> Result<(), String> {
     if names(&a) != names(&b) || la.len() != lb.len() {
         return Err("the two runs do not hold the same tensors and items".into());
     }
-    let mut families = serde_json::Map::new();
+    let mut families: std::collections::BTreeMap<&str, f64> = Default::default();
     let mut worst: Vec<(String, f64)> = Vec::new();
     for ((name, x), (_, y)) in a.iter().zip(&b) {
         if x.len() != y.len() {
@@ -585,27 +613,32 @@ fn compare(reference: &Path, other: &Path) -> Result<(), String> {
             ));
         }
         let g = gap(x, y);
-        let f = family(name);
-        let at = families.entry(f).or_insert(serde_json::json!(0.0));
-        if g > at.as_f64().unwrap_or(0.0) {
-            *at = serde_json::json!(g);
-        }
+        let at = families.entry(family(name)).or_insert(0.0);
+        *at = at.max(g);
         worst.push((name.clone(), g));
     }
     worst.sort_by(|x, y| y.1.total_cmp(&x.1));
     worst.truncate(5);
+    let loss = gap(&la, &lb);
+    let gaps: serde_json::Map<String, serde_json::Value> = (families.iter())
+        .map(|(f, &g)| (f.to_string(), number(g)))
+        .collect();
     let answer = serde_json::json!({
-        "families": families,
-        "loss": gap(&la, &lb),
+        "families": gaps,
+        "loss": number(loss),
         "losses": [la, lb],
         "tensors": a.len(),
-        "worst": worst,
+        "worst": worst.iter().map(|(name, g)| (name, number(*g))).collect::<Vec<_>>(),
     });
     println!(
         "{}",
         serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?
     );
-    Ok(())
+    // A run gone to NaN or infinity is said, and fails.
+    match families.values().chain([&loss]).all(|g| g.is_finite()) {
+        true => Ok(()),
+        false => Err("a value of one run is not finite where the other's is not the same".into()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -633,5 +666,23 @@ fn main() -> ExitCode {
             eprintln!("train-resnet: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gap;
+
+    #[test]
+    fn a_gap_is_relative_and_infinite_where_a_value_is_not_finite() {
+        assert_eq!(gap(&[2.0, -4.0], &[2.0, -3.0]), 0.25);
+        assert_eq!(gap(&[0.0], &[0.5]), 0.5);
+        for other in [f32::NAN, f32::INFINITY] {
+            assert_eq!(gap(&[1.0, 2.0], &[1.0, other]), f64::INFINITY, "{other}");
+        }
+        assert_eq!(gap(&[f32::NAN], &[1.0]), f64::INFINITY);
+        // The same bits in both are no difference, whatever they are.
+        assert_eq!(gap(&[1.0, f32::INFINITY], &[1.0, f32::INFINITY]), 0.0);
+        assert_eq!(gap(&[1.0, 3.0], &[1.0, 3.0]), 0.0);
     }
 }
