@@ -59,6 +59,7 @@ fn record(event: Event, candidates: Vec<Candidate>, chosen: Option<usize>) -> Re
         trials: vec![],
         kept_off: Default::default(),
         fetch_ahead: Vec::new(),
+        lost: Vec::new(),
     }
 }
 
@@ -293,6 +294,7 @@ fn the_end_of_a_lease_is_written_and_read_back() {
             trials: vec![],
             kept_off: Default::default(),
             fetch_ahead: Vec::new(),
+            lost: Vec::new(),
         },
     });
     let text = ledger.to_lines();
@@ -1343,6 +1345,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
         trials: vec![],
         kept_off: Default::default(),
         fetch_ahead: Vec::new(),
+        lost: Vec::new(),
     };
     let added = [
         (
@@ -1466,6 +1469,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
         trials: vec![],
         kept_off: Default::default(),
         fetch_ahead: Vec::new(),
+        lost: Vec::new(),
     };
     // A join whose member says its units: only they are version 3's here.
     let join = Entry {
@@ -1653,6 +1657,7 @@ fn a_header_member_carrying_units_and_a_version_3_record_are_refused_under_versi
                 trials: vec![],
                 kept_off: Default::default(),
                 fetch_ahead: Vec::new(),
+                lost: Vec::new(),
             },
         });
         let err = Ledger::from_lines(&at_2(&recorded)).unwrap_err();
@@ -1855,6 +1860,24 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
     recorded.change = Change::Leave {
         device: device("b", 0),
     };
+    // A job with state ended for the place its device's leave took.
+    let mut lost = stateful.clone();
+    lost.record = record(
+        Event::Leave {
+            device: device("b", 0),
+        },
+        vec![],
+        None,
+    );
+    lost.record.lost = vec![mag_by::Lost {
+        job: "label".into(),
+        failure: mag_by::Failure {
+            part: "b0".into(),
+            item: None,
+            member: "b".into(),
+            reason: "its device `b/0` left the pool, and its state there with it".into(),
+        },
+    }];
     let mut unsent = step.clone();
     if let Change::Step { sent, .. } = &mut unsent.change {
         *sent = 0;
@@ -1880,6 +1903,11 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
             &stateful,
             Some("a candidate removed for a job's state (`stateful`)"),
             r#""removed":{"stateful":{"job":"label"}}"#,
+        ),
+        (
+            &lost,
+            Some("a job with state ended for a place it lost (`lost`)"),
+            r#""lost":[{"job":"label","failure":{"part":"b0","member":"b","reason":"#,
         ),
     ] {
         let mut ledger = sample();

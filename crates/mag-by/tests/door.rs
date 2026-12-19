@@ -36,6 +36,7 @@ fn record(job: &str) -> Record {
         trials: vec![],
         kept_off: Default::default(),
         fetch_ahead: Vec::new(),
+        lost: Vec::new(),
     }
 }
 

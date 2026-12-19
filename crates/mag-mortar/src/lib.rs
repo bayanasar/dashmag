@@ -330,6 +330,17 @@
 //! priced by the devices' summed time as if it took turns with a part that is mostly idle; what
 //! a share measures corrects that, and nothing else does.
 //!
+//! A job with state holds its state on its devices, and the pool does not move a state: it is
+//! never moved, spread or stopped (each such candidate removed, [`mag_by::Removal::Stateful`]),
+//! never placed from waiting where another job's part runs (so that a share's trial, which may
+//! send the placed job back, is never its), and it has items, an end. A change that takes a place
+//! of it anyway (its device leaves or is given back, a part of it is no longer eligible where it
+//! is, its device holds more than it offers, or its member begins its runners again) ends it as
+//! failed in that change ([`mag_by::Record::lost`]), and the coordinator ends it as it ends one
+//! a part of which failed. A device it holds is given up for a need after every other but the
+//! coordinator's. Below its need, its costs risen since it was placed, it is not taken off: it
+//! was weighed against its need when it was placed, and candidates still keep it at its need.
+//!
 //! An author asks the pool two things before submitting: [`Pool::describe`], the pool as one
 //! virtual device, and [`Pool::plan`], the record a graph's arrival would make, with the pool
 //! left as it is.
@@ -674,6 +685,7 @@ fn quiet(event: Event) -> Record {
         trials: vec![],
         kept_off: Default::default(),
         fetch_ahead: Vec::new(),
+        lost: Vec::new(),
     }
 }
 
@@ -1240,6 +1252,9 @@ pub struct Pool {
     /// carries it says them ([`Record::kept_off`]): a run writes a job's only where they differ.
     /// Kept from the changes alone.
     kept: BTreeMap<String, Vec<Removal>>,
+    /// The jobs with state the change being taken has ended for a place they lost, for its
+    /// record ([`Record::lost`]); empty between changes.
+    losing: Vec<mag_by::Lost>,
 }
 
 /// One candidate under construction: the jobs as they would be, and what was left out.
@@ -1306,6 +1321,7 @@ impl Pool {
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
             kept: BTreeMap::new(),
+            losing: Vec::new(),
         };
         for m in members {
             pool.add_member(m);
@@ -1414,6 +1430,11 @@ impl Pool {
                 // A run on the timer changes nothing but the time, which the new pool begins at.
                 Change::Tick => {}
                 Change::Ended { .. } => ended.push(e.change.clone()),
+            }
+            // A job with state the change ended for a place it lost is gone as an end is.
+            for lost in &e.record.lost {
+                jobs.retain(|(g, _, _, _)| g.job.name != lost.job);
+                asks.retain(|a| !matches!(a, Change::Ask { job: j, .. } if *j == lost.job));
             }
         }
         let mut pool = Pool::begin(members, offers.into_values().collect(), at);
@@ -1556,6 +1577,7 @@ impl Pool {
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
+            losing: Vec::new(),
         };
         trial.submit(graph.clone(), stamp.clone(), at).cloned()
     }
@@ -1710,16 +1732,32 @@ impl Pool {
                 let mut after = now.without_ledger();
                 after.remove_device(&o.device, at);
                 let mut jobs = now.jobs.clone();
-                for (j, moved) in jobs.iter_mut().zip(after.jobs) {
-                    j.arrangement = moved.arrangement;
+                for j in &mut jobs {
+                    // A job with state it held is gone after it: it scores as waiting.
+                    match (after.jobs.iter()).find(|a| a.graph.job.name == j.graph.job.name) {
+                        Some(moved) => j.arrangement = moved.arrangement.clone(),
+                        None => {
+                            j.arrangement.places.fill(Place::Waiting);
+                            j.arrangement.counts.clear();
+                        }
+                    }
                 }
                 (o, before - now.score(&jobs).0)
             })
             .collect();
         let last = |o: &Offer| o.device.member == coordinator;
+        // A device that a job with state holds is given up last but the coordinator's: the job
+        // would end with it.
+        let holds_state = |o: &Offer| {
+            (now.jobs.iter()).any(|j| {
+                stateful(j)
+                    && (j.arrangement.places.iter()).any(|p| devices_of(p).contains(&&o.device))
+            })
+        };
         ranked.sort_by(|(a, la), (b, lb)| {
             last(a)
                 .cmp(&last(b))
+                .then(holds_state(a).cmp(&holds_state(b)))
                 .then(la.total_cmp(lb))
                 .then(a.memory_bytes.cmp(&b.memory_bytes))
                 .then(a.device.cmp(&b.device))
@@ -1869,6 +1907,7 @@ impl Pool {
                     trials: vec![],
                     kept_off: Default::default(),
                     fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
                 }
             }
             Change::Done { job } => {
@@ -1899,6 +1938,7 @@ impl Pool {
                     trials: vec![],
                     kept_off: Default::default(),
                     fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
                 }
             }
             Change::Fetched { device, blobs } => {
@@ -1995,6 +2035,7 @@ impl Pool {
                     trials: vec![],
                     kept_off: Default::default(),
                     fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
                 }
             }
             Change::Differs {
@@ -2003,10 +2044,28 @@ impl Pool {
                 said,
             } => {
                 self.advance(at);
+                let mut began = self.begins(placed, said);
+                // A job with state whose runners on the member begin again has lost its state
+                // there: it ends, and is not begun again.
+                let lost: Vec<(String, String)> = (began.iter())
+                    .filter_map(|job| {
+                        let j = self.jobs.iter().find(|j| &j.graph.job.name == job)?;
+                        let on = |p: &Place| devices_of(p).iter().any(|d| &d.member == member);
+                        let i = (j.arrangement.places.iter()).position(on)?;
+                        stateful(j).then(|| (job.clone(), j.graph.parts[i].name.clone()))
+                    })
+                    .collect();
+                began.retain(|job| !lost.iter().any(|(l, _)| l == job));
+                for (job, part) in &lost {
+                    let reason = format!(
+                        "its member `{member}` began its runners again, and its state there is gone"
+                    );
+                    self.lose(job, part, member, reason);
+                }
                 Record {
                     event: Event::Differs {
                         member: member.clone(),
-                        began: self.begins(placed, said),
+                        began,
                     },
                     candidates: vec![],
                     chosen: None,
@@ -2015,6 +2074,7 @@ impl Pool {
                     trials: vec![],
                     kept_off: Default::default(),
                     fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
                 }
             }
             Change::Result {
@@ -2037,6 +2097,7 @@ impl Pool {
                     trials: vec![],
                     kept_off: Default::default(),
                     fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
                 }
             }
             // A part's state is the coordinator's to keep and the door's to give: the pool records
@@ -2055,6 +2116,7 @@ impl Pool {
                     trials: vec![],
                     kept_off: Default::default(),
                     fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
                 }
             }
         };
@@ -2099,6 +2161,7 @@ impl Pool {
                 job.trace.values_mut().for_each(Traced::begin_again);
             }
         }
+        record.lost = std::mem::take(&mut self.losing);
         self.ledger.entries.push(Entry { at, change, record });
         Ok(&self.ledger.entries.last().expect("just pushed").record)
     }
@@ -2321,6 +2384,27 @@ impl Pool {
 
     fn finish(&mut self, job: &str, at: f64) -> Record {
         self.advance(at);
+        self.forget(job);
+        self.run(Event::End { job: job.into() }, Vec::new(), None)
+    }
+
+    /// Job `job` with state, which lost the place of `part` on `member` for `reason`, ends as
+    /// failed, in the change that took the place ([`mag_by::Lost`]).
+    fn lose(&mut self, job: &str, part: &str, member: &str, reason: String) {
+        self.losing.push(mag_by::Lost {
+            job: job.into(),
+            failure: mag_by::Failure {
+                part: part.into(),
+                item: None,
+                member: member.into(),
+                reason,
+            },
+        });
+        self.forget(job);
+    }
+
+    /// Takes job `job` out of the pool, with everything kept of it.
+    fn forget(&mut self, job: &str) {
         self.jobs.retain(|j| j.graph.job.name != job);
         self.ahead.remove(job);
         // Its steps share no device from now on; one submitted again under its name begins anew.
@@ -2340,7 +2424,6 @@ impl Pool {
         self.tried.retain(|_, by| !by.is_empty());
         // A job submitted again under its name has reasons of its own, from its submission.
         self.kept.remove(job);
-        self.run(Event::End { job: job.into() }, Vec::new(), None)
     }
 
     fn add_device(&mut self, member: Option<Member>, offer: Offer, at: f64) -> Record {
@@ -2365,19 +2448,30 @@ impl Pool {
         self.advance(at);
         self.offers.retain(|o| &o.device != device);
         self.forget_ahead(device);
+        // A job with state on it ends: its state there is gone with it.
+        let mut lost: Vec<(String, String)> = Vec::new();
         for j in &mut self.jobs {
-            let on_it = j.arrangement.places.iter().any(|p| match p {
+            let on_it = (j.arrangement.places.iter()).position(|p| match p {
                 Place::On(d) => d == device,
                 Place::Copies(ds) => ds.contains(device),
                 Place::Waiting => false,
             });
-            if on_it {
+            if let Some(i) = on_it {
+                if stateful(j) {
+                    lost.push((j.graph.job.name.clone(), j.graph.parts[i].name.clone()));
+                    continue;
+                }
                 j.arrangement
                     .places
                     .iter_mut()
                     .for_each(|p| *p = Place::Waiting);
                 j.arrangement.counts.clear();
             }
+        }
+        for (job, part) in lost {
+            let reason =
+                format!("its device `{device}` left the pool, and its state there with it");
+            self.lose(&job, &part, &device.member, reason);
         }
         // Its costs gone, those estimated for devices that never measured a unit may rise.
         self.unplace_unsound();
@@ -2410,7 +2504,11 @@ impl Pool {
                         .any(|d| self.eligibility(j, i, d).is_some())
                 })
             });
-            let off: Vec<usize> = match (ineligible, self.removal(&self.jobs)) {
+            let removal = match ineligible {
+                Some(_) => None,
+                None => self.removal(&self.jobs),
+            };
+            let off: Vec<usize> = match (ineligible, &removal) {
                 (Some(k), _) => vec![k],
                 (None, Some(Removal::Memory { device })) => (0..self.jobs.len())
                     .filter(|&k| {
@@ -2418,19 +2516,48 @@ impl Pool {
                             .arrangement
                             .places
                             .iter()
-                            .any(|p| devices_of(p).contains(&&device))
+                            .any(|p| devices_of(p).contains(&device))
                     })
                     .collect(),
+                // A job with state below its need is not taken off: its removal skips it.
                 (None, Some(Removal::Need { job })) => (0..self.jobs.len())
-                    .filter(|&k| self.jobs[k].graph.job.name == job && !self.jobs[k].waiting())
+                    .filter(|&k| &self.jobs[k].graph.job.name == job && !self.jobs[k].waiting())
                     .collect(),
                 _ => break,
             };
             if off.is_empty() {
                 break;
             }
+            // A job with state ends instead, for the first of its places that broke: its state
+            // is on its devices, and it cannot be placed again.
+            let mut lost: Vec<(String, String, String, String)> = Vec::new();
+            for &k in &off {
+                let j = &self.jobs[k];
+                if !stateful(j) {
+                    continue;
+                }
+                let broke = (j.arrangement.places.iter().enumerate()).find_map(|(i, place)| {
+                    devices_of(place).into_iter().find_map(|d| {
+                        let why = match &removal {
+                            Some(r @ Removal::Memory { device }) if device == d => Some(r.clone()),
+                            _ => self.eligibility(j, i, d),
+                        };
+                        why.map(|r| (i, d.member.clone(), r))
+                    })
+                });
+                let (i, member, why) = broke.expect("a job taken off has a place that broke");
+                lost.push((
+                    j.graph.job.name.clone(),
+                    j.graph.parts[i].name.clone(),
+                    member,
+                    format!("{why}, and its state there cannot be moved"),
+                ));
+            }
             for k in off {
                 self.unplace(k);
+            }
+            for (job, part, member, reason) in lost {
+                self.lose(&job, &part, &member, reason);
             }
         }
     }
@@ -2535,6 +2662,7 @@ impl Pool {
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
+            losing: Vec::new(),
         };
         trial.advance(at);
         trial.members.push(Member {
@@ -3116,6 +3244,7 @@ impl Pool {
             trials: vec![],
             kept_off,
             fetch_ahead,
+            lost: Vec::new(),
         }
     }
 
@@ -3798,6 +3927,10 @@ impl Pool {
                 group += 1;
             }
             places[p] = Place::On(self.offers[on[group]].device.clone());
+            // A back part goes with its forward part: a pair is one group.
+            for b in backs_of(&j.graph, p) {
+                places[b] = places[p].clone();
+            }
         }
         (places != j.arrangement.places).then_some(places)
     }
@@ -5003,6 +5136,7 @@ impl Pool {
             placed: self.placed.clone(),
             freed: self.freed.clone(),
             kept: self.kept.clone(),
+            losing: Vec::new(),
         }
     }
 
@@ -5102,10 +5236,25 @@ impl Pool {
             }
         }
         let rates = self.rates(jobs);
+        // A job with state that runs below its need as the pool now is, its costs having risen
+        // since it was placed, is not taken off for it, nor does every candidate fall for it: it
+        // was weighed against its need when it was placed. One at its need is kept at it.
+        let below = |j: &Live| {
+            let need = j.graph.job.need.rate_per_second;
+            let k = self
+                .jobs
+                .iter()
+                .position(|o| o.graph.job.name == j.graph.job.name);
+            stateful(j)
+                && k.is_some_and(|k| !self.jobs[k].waiting())
+                && need
+                    .is_some_and(|need| self.rates(&self.jobs)[j.graph.job.name.as_str()].0 < need)
+        };
         for j in jobs {
             if let Some(need) = j.graph.job.need.rate_per_second
                 && !j.waiting()
                 && rates[j.graph.job.name.as_str()].0 < need
+                && !below(j)
             {
                 return Some(Removal::Need {
                     job: j.graph.job.name.clone(),
@@ -5476,7 +5625,9 @@ impl Pool {
         let g = &j.graph;
         let mut cuts = BTreeMap::new();
         for c in 0..g.chains.len() {
-            let parts = chain_parts(g, c);
+            // A device holds the chain whole only if it may take its back parts too, which go
+            // where their forward parts go.
+            let parts = with_backs(g, &chain_parts(g, c));
             let whole =
                 (self.offers.iter()).any(|o| self.group_kept_off(j, &parts, &o.device).is_empty());
             if whole {
@@ -5501,12 +5652,15 @@ impl Pool {
     ) -> Option<(Vec<usize>, Vec<usize>)> {
         let g = &j.graph;
         let parts = chain_parts(g, c);
+        // A device takes a forward part's back part with it: it must be eligible for both, and
+        // is ranked by both their costs. A back part needs no memory.
+        let paired = with_backs(g, &parts);
         let mut devices: Vec<(f64, usize)> = (self.offers.iter().enumerate())
             .filter(|&(d, o)| {
-                on(d) && (parts.iter()).all(|&p| self.eligibility(j, p, &o.device).is_none())
+                on(d) && (paired.iter()).all(|&p| self.eligibility(j, p, &o.device).is_none())
             })
             .map(|(d, o)| {
-                let seconds = (parts.iter())
+                let seconds = (paired.iter())
                     .map(|&p| self.cost(o, &g.parts[p].unit).seconds_per_step)
                     .sum::<f64>();
                 (seconds, d)
@@ -5581,6 +5735,7 @@ impl Pool {
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
             kept: BTreeMap::new(),
+            losing: Vec::new(),
         };
         let a = &mut alone.jobs[0].arrangement;
         a.places.iter_mut().for_each(|p| *p = Place::Waiting);
@@ -5926,6 +6081,20 @@ fn leave_outs(contended: &[DeviceId]) -> Vec<Vec<DeviceId>> {
         ways.push(contended.to_vec());
     }
     ways
+}
+
+/// The back parts of part `p` of `g`: each part whose `with` names it ([`mag_by::Part::with`]).
+fn backs_of<'g>(g: &'g Graph, p: usize) -> impl Iterator<Item = usize> + 'g {
+    let name = &g.parts[p].name;
+    (g.parts.iter().enumerate())
+        .filter_map(move |(b, part)| (part.with.as_ref() == Some(name)).then_some(b))
+}
+
+/// `parts` of `g`, each followed by its back parts ([`backs_of`]).
+fn with_backs(g: &Graph, parts: &[usize]) -> Vec<usize> {
+    (parts.iter())
+        .flat_map(|&p| std::iter::once(p).chain(backs_of(g, p)))
+        .collect()
 }
 
 /// Whether job `j` has state: a back part ([`mag_by::Part::with`]) that updates its forward

@@ -411,6 +411,9 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     if matches!(entry.record.event, crate::Event::State { .. }) {
         return Some("a record of a part's state written (`state`)");
     }
+    if !entry.record.lost.is_empty() {
+        return Some("a job with state ended for a place it lost (`lost`)");
+    }
     let stateful = |r: &crate::Removal| matches!(r, crate::Removal::Stateful { .. });
     if (entry.record.candidates.iter()).any(|c| {
         c.removed.as_ref().is_some_and(stateful) || c.left_out.iter().any(|(_, r)| stateful(r))

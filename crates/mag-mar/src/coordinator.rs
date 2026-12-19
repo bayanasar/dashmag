@@ -2084,6 +2084,9 @@ fn data_of(ledger: &Ledger) -> BTreeMap<String, Data> {
             }
             _ => {}
         }
+        for lost in &entry.record.lost {
+            data.remove(&lost.job);
+        }
     }
     data
 }
@@ -2401,6 +2404,14 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
             }
             _ => {}
         }
+        // A job with state the change ended for a place it lost failed as one a part of which
+        // failed did.
+        for lost in &entry.record.lost {
+            if let Some(mut run) = runs.remove(&lost.job) {
+                run.failed = Some(lost.failure.clone());
+                done.insert(lost.job.clone(), run);
+            }
+        }
     }
     (runs, done)
 }
@@ -2586,6 +2597,22 @@ impl Keeper {
         };
         self.decided = self.len();
         self.sync()?;
+        // A job with state the change ended for a place it lost ends as failed, as one a part of
+        // which failed does: written with the change, and said.
+        for lost in &record.lost {
+            let job = &lost.job;
+            self.says_written(format_args!(
+                "`{job}` failed: {}. It has state, which is not moved; it ends, written",
+                lost.failure
+            ));
+            if let Some(mut run) = self.runs.remove(job) {
+                run.failed = Some(lost.failure.clone());
+                run.ended_at = self.len();
+                self.done.insert(job.clone(), run);
+            }
+            self.finished += 1;
+            self.data.remove(job);
+        }
         Ok(Ok(record))
     }
 
@@ -5210,6 +5237,7 @@ mod tests {
                 trials: vec![],
                 kept_off: Default::default(),
                 fetch_ahead: Vec::new(),
+                lost: Vec::new(),
             },
         };
         let submit = |name: &str, items: Vec<InputItems>| {
@@ -6677,6 +6705,7 @@ mod tests {
                     trials: vec![],
                     kept_off: Default::default(),
                     fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
                 },
             }
         };
@@ -6730,6 +6759,7 @@ mod tests {
                 trials: vec![],
                 kept_off: Default::default(),
                 fetch_ahead: Vec::new(),
+                lost: Vec::new(),
             },
         };
         let mut ledger = Ledger {
@@ -6770,6 +6800,7 @@ mod tests {
                 trials: vec![],
                 kept_off: Default::default(),
                 fetch_ahead: Vec::new(),
+                lost: Vec::new(),
             },
         };
         Ledger {
@@ -6999,6 +7030,63 @@ mod tests {
         );
         let (runs, done) = runs_of(&ledger);
         assert!(runs["tally"].failed.is_none() && done.is_empty());
+    }
+
+    /// A coordinator begun again from a ledger in which a change ended a job with state for a
+    /// place it lost reads the job back as failed, with that failure, its results so far kept,
+    /// and holds no data of it: it never runs on.
+    #[test]
+    fn a_job_with_state_ended_for_a_place_it_lost_is_read_back_failed() {
+        let items: Vec<String> = [b"aaaaaaaa", b"bbbbbbbb"]
+            .iter()
+            .map(|b| crate::store::hash_of(*b))
+            .collect();
+        let failure = Failure {
+            part: "sum".into(),
+            item: None,
+            member: "server".into(),
+            reason: "its device `server/0` left the pool, and its state there with it".into(),
+        };
+        let mut ledger = ledger_of(vec![
+            Change::Submit {
+                service: false,
+                graph: graph(Trust::Site, None, None),
+                stamp: Default::default(),
+                items: vec![InputItems {
+                    input: "numbers".into(),
+                    dtype: mag_by::Dtype::F32,
+                    shape: vec![2],
+                    items,
+                }],
+            },
+            Change::Result {
+                job: "tally".into(),
+                part: "sum".into(),
+                item: 0,
+                member: "server".into(),
+                hash: crate::store::hash_of(b"r"),
+                dtype: Dtype::F32,
+                shape: vec![],
+            },
+            Change::Leave {
+                device: mag_by::DeviceId {
+                    member: "server".into(),
+                    index: 0,
+                },
+            },
+        ]);
+        let (runs, _) = runs_of(&ledger);
+        assert!(runs.contains_key("tally"));
+        ledger.entries[2].record.lost = vec![mag_by::Lost {
+            job: "tally".into(),
+            failure: failure.clone(),
+        }];
+        let (runs, done) = runs_of(&ledger);
+        assert!(runs.is_empty());
+        let run = &done["tally"];
+        assert_eq!(run.results.len(), 1);
+        assert_eq!(run.failed.as_ref(), Some(&failure));
+        assert!(data_of(&ledger).is_empty());
     }
 
     #[test]

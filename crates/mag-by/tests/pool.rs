@@ -94,6 +94,7 @@ fn a_record_of_one_run() {
         trials: vec![],
         kept_off: Default::default(),
         fetch_ahead: Vec::new(),
+        lost: Vec::new(),
     };
     assert_eq!(r.candidates.len(), 2);
     for e in [
