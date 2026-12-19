@@ -463,8 +463,11 @@ use mag_by::{
 /// tries it as a share is, the part beside its own copies, going back to the count before where
 /// it measures less (`Arrangement::counts`; J11, M-6); loop 19 measures copies only under the
 /// arrangement that runs them, once every copy is past its window, beside the others' count
-/// (`f×2`), and tries every raise, so that both its counts are measured (J11, M-6).
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.19");
+/// (`f×2`), and tries every raise, so that both its counts are measured (J11, M-6); loop 20
+/// places a job with state, each back part with its forward part, prices it as serial, never
+/// moves it and ends it where a change takes a place of it (`Record::lost`), and records on the
+/// chosen candidate the rates it promised (`Candidate::rates`; M-6.4).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.20");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -2935,11 +2938,11 @@ impl Pool {
                 .or_else(|| stateful_removed.clone())
                 .or_else(|| self.removal(&b.jobs))
                 .or(too_dear);
-            let (score, band, shares) = match removed {
-                Some(_) => (None, None, Vec::new()),
+            let (score, band, shares, promised) = match removed {
+                Some(_) => (None, None, Vec::new(), Vec::new()),
                 None => {
-                    let (s, band) = self.score_moved(&b.jobs, &moved);
-                    (Some(s), Some(band), self.shares(&b.jobs))
+                    let (s, band, promised) = self.score_moved(&b.jobs, &moved);
+                    (Some(s), Some(band), self.shares(&b.jobs), promised)
                 }
             };
             // Its score with every fetch priced at no seconds, as the run would weigh it once the
@@ -2965,6 +2968,7 @@ impl Pool {
                 band,
                 moved,
                 shares,
+                rates: promised,
             };
             Some((
                 candidate,
@@ -3235,6 +3239,12 @@ impl Pool {
         }
         self.freed = pending;
         self.placed = after;
+        // What was promised is the chosen candidate's alone.
+        for (i, c) in candidates.iter_mut().enumerate() {
+            if Some(i) != chosen {
+                c.rates.clear();
+            }
+        }
         Record {
             event,
             candidates,
@@ -5574,18 +5584,29 @@ impl Pool {
     /// The candidate's score and its band: the sum over jobs of priority times rate, each rate
     /// over the job's best alone.
     fn score(&self, jobs: &[Live]) -> (f64, f64) {
-        self.score_moved(jobs, &[])
+        let (score, band, _) = self.score_moved(jobs, &[]);
+        (score, band)
     }
 
     /// [`Pool::score`], each job in `moved` at its rate over what it has left: its items left
-    /// over the seconds it stops and the seconds they take at its rate under the candidate.
-    fn score_moved(&self, jobs: &[Live], moved: &[Moved]) -> (f64, f64) {
+    /// over the seconds it stops and the seconds they take at its rate under the candidate. With
+    /// it, each placed job's rate and band as the rate model gave them to it, before a move's
+    /// stop is charged: what the candidate promises ([`mag_by::Candidate::rates`]).
+    fn score_moved(&self, jobs: &[Live], moved: &[Moved]) -> (f64, f64, Vec<mag_by::Predicted>) {
         let rates = self.rates(jobs);
         let mut score = 0.0;
         let mut band: f64 = 0.0;
+        let mut promised = Vec::new();
         for j in jobs {
             let name = j.graph.job.name.as_str();
             let (mut rate, b) = rates[name];
+            if !j.waiting() {
+                promised.push(mag_by::Predicted {
+                    job: name.into(),
+                    rate,
+                    band: b,
+                });
+            }
             if let Some(m) = moved.iter().find(|m| m.job == name) {
                 rate = if j.items_left().is_none() {
                     // With no end there are no seconds saved: its rate under the candidate,
@@ -5602,7 +5623,7 @@ impl Pool {
             }
             band = band.max(b);
         }
-        (score, band)
+        (score, band, promised)
     }
 
     /// The job's best rate alone on the pool as it now is, among the arrangements a run would list

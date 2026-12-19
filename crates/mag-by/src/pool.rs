@@ -50,7 +50,8 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// ([`Change::Step`]'s `copy`); for a job with state (M-6.4), its submission's graph of version 3
 /// with back parts ([`crate::Part::with`]), the bytes a step sent ([`Change::Step`]'s `sent`), a
 /// part's state written ([`Change::State`], [`Event::State`]), a candidate removed for a job's
-/// state ([`Removal::Stateful`]) and a job with state ended for a place it lost ([`Record::lost`]).
+/// state ([`Removal::Stateful`]) and a job with state ended for a place it lost ([`Record::lost`]);
+/// and the rates a chosen candidate promised ([`Candidate::rates`]).
 /// It is open, and closes at M-6's acceptance (Bayan, 2026-12-18).
 pub const LEDGER_VERSION: u64 = 4;
 
@@ -590,6 +591,31 @@ pub struct Candidate {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub shares: Vec<Share>,
+    /// On the candidate chosen only, each job it places, in the order of the pool's jobs, with
+    /// the rate the candidate's score was worked from: what was promised, which the job's later
+    /// steps are read against ([`Predicted`]). None on any other candidate, nor where none is
+    /// chosen (version 4; none before).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub rates: Vec<Predicted>,
+}
+
+/// A job's rate as the rate model predicts it under the candidate chosen, in items a second, with
+/// its band, relative: the same figure the candidate's score was worked from. Of a job with state
+/// ([`crate::Part::with`]) it is the serial rate: an item's seconds are the sum of its parts'
+/// steps, forward and back, and its crossings both ways, so its steps are read against it summed
+/// over an item, never one by one (version 4, M-6.4).
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+pub struct Predicted {
+    pub job: String,
+    pub rate: f64,
+    pub band: f64,
 }
 
 /// A job's parts on a device that parts of other jobs share under a candidate, and what the rate

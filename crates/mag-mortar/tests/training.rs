@@ -120,15 +120,20 @@ fn a_training_job_is_priced_at_the_sum_of_its_devices_and_its_crossings_both_way
         )
     };
     let mut trained = pool();
-    trained
+    let record = trained
         .apply(submit_items(training("t", &[6, 6]), 100), 0.0)
-        .unwrap();
+        .unwrap()
+        .clone();
     let places = &trained.arrangement("t").unwrap().places;
     assert_ne!(places[0], places[1], "{places:?}");
     let (rate, _) = trained.rate("t").unwrap();
     // 0.01 + 0.03 on one device, 0.02 + 0.04 on the other, and the cut crossed both ways.
     let serial = 1.0 / (0.01 + 0.03 + 0.02 + 0.04 + 2.0 * crossing());
     assert!(close(rate, serial), "{rate} against {serial}");
+    // What the chosen candidate promised, in the ledger, is that serial rate.
+    let promised = &record.candidates[record.chosen.unwrap()].rates;
+    assert_eq!(promised.len(), 1);
+    assert_eq!((promised[0].job.as_str(), promised[0].rate), ("t", rate));
 
     let mut forward = pool();
     forward
@@ -537,4 +542,50 @@ fn a_device_without_the_back_unit_neither_holds_a_chain_whole_nor_takes_a_pair()
     let places = &pool.arrangement("t").unwrap().places;
     assert!(places.iter().all(|p| *p != Place::Waiting), "{places:?}");
     assert!(places.iter().all(|p| *p != on("a")), "{places:?}");
+}
+
+/// The chosen candidate records each job it places with the rate its score was worked from: a
+/// job placed beside another lowers that other's too, and the score is the sum of each rate over
+/// its job's best alone. No other candidate records any.
+#[test]
+fn the_chosen_candidate_records_the_rates_its_score_was_worked_from() {
+    let mut pool = Pool::new(
+        vec![member("a", Owner)],
+        vec![offer(
+            device("a", 0),
+            Backend::Cuda,
+            16,
+            &[("u", 0.01), ("v", 0.03)],
+        )],
+    );
+    pool.apply(submit_items(one("x", 4), 100), 0.0).unwrap();
+    // One too large for the device waits, and is promised nothing.
+    pool.apply(submit_items(one("big", 20), 100), 0.0).unwrap();
+    let mut y = one("y", 4);
+    y.parts[0].unit.name = "v".into();
+    let record = pool.apply(submit_items(y, 100), 0.0).unwrap().clone();
+    let chosen = record.chosen.expect("y is placed");
+    let c = &record.candidates[chosen];
+    let promised: Vec<(&str, f64)> = c.rates.iter().map(|r| (r.job.as_str(), r.rate)).collect();
+    // Each a step in the device's turn of 0.04 s; `big` waits.
+    assert_eq!(promised.len(), 2, "{promised:?}");
+    assert_eq!((promised[0].0, promised[1].0), ("x", "y"));
+    assert!(
+        promised.iter().all(|&(_, r)| close(r, 25.0)),
+        "{promised:?}"
+    );
+    // Scored from them: each over its best alone, 1 / 0.01 and 1 / 0.03, at priority 1.
+    let score = promised[0].1 * 0.01 + promised[1].1 * 0.03;
+    assert!(
+        close(c.score.unwrap(), score),
+        "{:?} against {score}",
+        c.score
+    );
+    for r in &c.rates {
+        assert_eq!(pool.rate(&r.job).unwrap(), (r.rate, r.band));
+    }
+    assert!(
+        (record.candidates.iter().enumerate()).all(|(i, c)| i == chosen || c.rates.is_empty()),
+        "{record:#?}"
+    );
 }

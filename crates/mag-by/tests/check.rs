@@ -390,6 +390,13 @@ fn a_back_part_is_refused_unless_it_is_as_its_forward_part_s_back() {
         ),
         (Box::new(|g| back(g).memory_bytes = 1), WithFault::Memory),
         (
+            Box::new(|g| {
+                back(g).with = None;
+                back(g).memory_bytes = 1;
+            }),
+            WithFault::NoWith,
+        ),
+        (
             Box::new(|g| back(g).mark = Mark::Replicable),
             WithFault::Mark,
         ),
@@ -425,7 +432,7 @@ fn a_back_part_is_refused_unless_it_is_as_its_forward_part_s_back() {
         assert!(
             Refusal::BadWith { part, why }
                 .to_string()
-                .starts_with("the back part `f0.back`: "),
+                .starts_with("the part `f0.back`: "),
             "{what}"
         );
     }

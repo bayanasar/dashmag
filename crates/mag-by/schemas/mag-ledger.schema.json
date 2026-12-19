@@ -114,6 +114,13 @@
           },
           "type": "array"
         },
+        "rates": {
+          "description": "On the candidate chosen only, each job it places, in the order of the pool's jobs, with\nthe rate the candidate's score was worked from: what was promised, which the job's later\nsteps are read against ([`Predicted`]). None on any other candidate, nor where none is\nchosen (version 4; none before).",
+          "items": {
+            "$ref": "#/$defs/Predicted"
+          },
+          "type": "array"
+        },
         "removed": {
           "$ref": "#/$defs/Removal",
           "description": "Why it was removed, if it was."
@@ -2100,6 +2107,28 @@
           "type": "object"
         }
       ]
+    },
+    "Predicted": {
+      "description": "A job's rate as the rate model predicts it under the candidate chosen, in items a second, with\nits band, relative: the same figure the candidate's score was worked from. Of a job with state\n([`crate::Part::with`]) it is the serial rate: an item's seconds are the sum of its parts'\nsteps, forward and back, and its crossings both ways, so its steps are read against it summed\nover an item, never one by one (version 4, M-6.4).",
+      "properties": {
+        "band": {
+          "format": "double",
+          "type": "number"
+        },
+        "job": {
+          "type": "string"
+        },
+        "rate": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "job",
+        "rate",
+        "band"
+      ],
+      "type": "object"
     },
     "Record": {
       "additionalProperties": false,

@@ -90,6 +90,8 @@ fn a_ledger_loop_9_wrote_in_version_3_replays_but_for_the_candidates_no_longer_l
                 widened += 1;
             }
             c.shares.clear();
+            // Nor the rates a chosen candidate promised (M-6.4).
+            c.rates.clear();
         }
         now.trials.retain(|t| t.slowed.is_empty());
         assert_eq!(now, was, "entry {i}");

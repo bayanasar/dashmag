@@ -84,8 +84,8 @@ pub use link::{
 pub use pool::{
     Arrangement, Candidate, Change, CopyCount, Cost, Description, DeviceId, Entry, Event, Failure,
     FetchAhead, FetchRate, Figure, Format, Held, InputItems, LEDGER_FORMAT, LEDGER_VERSION, Ledger,
-    Lost, Measured, Member, Move, Moved, Offer, POOL_FORMAT, POOL_VERSION, Place, Record, Removal,
-    Share, Slowed, Trial, Weighed, is_member_name, kept_off,
+    Lost, Measured, Member, Move, Moved, Offer, POOL_FORMAT, POOL_VERSION, Place, Predicted,
+    Record, Removal, Share, Slowed, Trial, Weighed, is_member_name, kept_off,
 };
 
 /// Whether a flag written only when true is left unwritten.

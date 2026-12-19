@@ -120,6 +120,7 @@ fn sample() -> Ledger {
                             band: None,
                             moved: vec![],
                             shares: vec![],
+                            rates: Vec::new(),
                         },
                         Candidate {
                             arrangements: vec![placed],
@@ -144,6 +145,7 @@ fn sample() -> Ledger {
                             band: Some(0.05),
                             moved: vec![],
                             shares: vec![],
+                            rates: Vec::new(),
                         },
                     ],
                     Some(1),
@@ -1149,6 +1151,7 @@ fn copies_counted_on_a_device_are_written_only_above_one_and_are_version_4s() {
         band: Some(0.0),
         moved: vec![],
         shares: vec![],
+        rates: Vec::new(),
     };
     let event = || Event::Join {
         device: device("b", 0),
@@ -1504,6 +1507,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
         band: None,
         moved: vec![],
         shares: vec![],
+        rates: Vec::new(),
     }];
     // A join whose record moves a running job (J6): only that is.
     let mut moving = Entry {
@@ -1545,6 +1549,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
             trial_seconds: Some(5.0),
         }],
         shares: vec![],
+        rates: Vec::new(),
     }];
     // A join whose candidate is removed for a trial too dear, moving nothing: only that is.
     let mut dear = moving.clone();
@@ -1852,6 +1857,7 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
             band: None,
             moved: vec![],
             shares: vec![],
+            rates: Vec::new(),
         }],
         None,
     );
@@ -1860,6 +1866,18 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
     recorded.change = Change::Leave {
         device: device("b", 0),
     };
+    // The rates the candidate chosen promised.
+    let mut promised = stateful.clone();
+    if let Some(c) = promised.record.candidates.first_mut() {
+        c.removed = None;
+        c.score = Some(1.0);
+        c.rates = vec![mag_by::Predicted {
+            job: "label".into(),
+            rate: 2.5,
+            band: 0.1,
+        }];
+    }
+    promised.record.chosen = Some(0);
     // A job with state ended for the place its device's leave took.
     let mut lost = stateful.clone();
     lost.record = record(
@@ -1903,6 +1921,11 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
             &stateful,
             Some("a candidate removed for a job's state (`stateful`)"),
             r#""removed":{"stateful":{"job":"label"}}"#,
+        ),
+        (
+            &promised,
+            Some("the rates a chosen candidate promised (`rates`)"),
+            r#""rates":[{"job":"label","rate":2.5,"band":0.1}]"#,
         ),
         (
             &lost,

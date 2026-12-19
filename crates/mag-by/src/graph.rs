@@ -451,11 +451,12 @@ pub enum Refusal {
         from: String,
         to: String,
     },
-    /// A part with a `with` ([`Part::with`]) is not as such a part must be.
+    /// A part with a `with` ([`Part::with`]) is not as such a part must be, or a part without
+    /// one has a back part's unit.
     BadWith { part: String, why: WithFault },
 }
 
-/// Why a part with a `with` is refused ([`Refusal::BadWith`]).
+/// Why a part with a `with`, or one with a back part's unit, is refused ([`Refusal::BadWith`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WithFault {
     /// It names no part of the graph.
@@ -474,6 +475,9 @@ pub enum WithFault {
     Mark,
     /// It is in a chain.
     InChain,
+    /// It names no forward part, and its unit's name ends in `.back`: such a unit is a back
+    /// part's only, so that an offer's cost for it is read one way.
+    NoWith,
     /// It is pinned, or its tolerance is not the forward part's: it goes where its forward part
     /// goes.
     Placement,
@@ -500,6 +504,11 @@ impl fmt::Display for WithFault {
             ),
             WithFault::Mark => write!(f, "it or its forward part is not atomic"),
             WithFault::InChain => write!(f, "it is in a chain; it goes with its forward part"),
+            WithFault::NoWith => write!(
+                f,
+                "its unit's name ends in `.back` and it names no forward part; such a unit is a \
+                 back part's only"
+            ),
             WithFault::Placement => write!(
                 f,
                 "it is pinned, or its tolerance is not its forward part's; it goes with its \
@@ -566,7 +575,7 @@ impl fmt::Display for Refusal {
                 f,
                 "in the chain `{chain}`, no edge goes from `{from}` to the next part, `{to}`"
             ),
-            Refusal::BadWith { part, why } => write!(f, "the back part `{part}`: {why}"),
+            Refusal::BadWith { part, why } => write!(f, "the part `{part}`: {why}"),
         }
     }
 }
@@ -704,10 +713,15 @@ impl Graph {
     fn check_withs(&self, names: &BTreeMap<&str, Named>) -> Result<(), Refusal> {
         let mut named = BTreeMap::new();
         for back in &self.parts {
-            let Some(name) = &back.with else { continue };
             let bad = |why| Refusal::BadWith {
                 part: back.name.clone(),
                 why,
+            };
+            let Some(name) = &back.with else {
+                if back.unit.name.ends_with(".back") {
+                    return Err(bad(WithFault::NoWith));
+                }
+                continue;
             };
             let Some(&Named::Part(i)) = names.get(name.as_str()) else {
                 return Err(bad(WithFault::Unknown { name: name.clone() }));

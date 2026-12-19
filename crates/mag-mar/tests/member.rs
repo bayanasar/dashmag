@@ -4977,8 +4977,8 @@ fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goe
     let pool = Pool::new("rewrite-2");
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
     let (mut first, _) = coordinator_from(Program::command(Some(&start)));
-    let graph = two_parts_on(&pool, "two", ["workstation", "workstation"]);
-    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
+    // No job: a job placed records the rates its candidate promised, and one waiting why its
+    // parts are kept off devices, which only version 4 has. Its own member's join is enough.
     kill(&mut first);
     // Its header made version 2's, without the units its members carry, which version 2 does
     // not know: its lines are version 2's too, since it holds no data.
@@ -5012,7 +5012,6 @@ fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goe
         .0
         .entries
         .iter()
-        .skip(1)
         .map(|e| match &e.change {
             Change::Submit { graph, .. } => format!("submit {}", graph.job.name),
             Change::Join {
@@ -5041,8 +5040,8 @@ fn a_ledger_of_version_3_this_version_wrote_is_written_again_whole_as_version_4(
     let pool = Pool::new("rewrite-3");
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
     let (mut first, _) = coordinator_from(Program::command(Some(&start)));
-    let graph = two_parts_on(&pool, "two", ["workstation", "workstation"]);
-    assert_eq!(door(&start, &["submit", path(&graph)]).code, Some(0));
+    // No job: a job placed records the rates its candidate promised, and one waiting why its
+    // parts are kept off devices, which only version 4 has. Its own member's join is enough.
     kill(&mut first);
     let (_, text) = read_ledger(&pool);
     let three = text.replacen(r#""version":4"#, r#""version":3"#, 1);
