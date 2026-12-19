@@ -409,7 +409,16 @@ fn with_a_back_part() -> Graph {
         weights: vec![],
         with: Some(forward.name.clone()),
         note: None,
-        ..forward
+        ..forward.clone()
+    });
+    // Its state edge.
+    g.edges.push(Edge {
+        from: format!("{}.back", forward.name),
+        to: None,
+        dtype: Dtype::Bytes,
+        bytes: 0,
+        release: None,
+        note: None,
     });
     g.check().unwrap();
     g

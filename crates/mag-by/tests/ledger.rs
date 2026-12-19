@@ -1969,7 +1969,15 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
             weights: vec![],
             with: Some(forward.name.clone()),
             note: None,
-            ..forward
+            ..forward.clone()
+        });
+        graph.edges.push(mag_by::Edge {
+            from: format!("{}.back", forward.name),
+            to: None,
+            dtype: mag_by::Dtype::Bytes,
+            bytes: 0,
+            release: None,
+            note: None,
         });
         graph.check().unwrap();
     }

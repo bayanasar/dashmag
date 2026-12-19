@@ -314,10 +314,21 @@ fn training() -> Graph {
         edge("frames", Some("f0")),
         edge("f0", Some("f1")),
         edge("f1", Some("f1.back")),
+        edge("f1", None),
         edge("f1.back", Some("f0.back")),
-        edge("f0.back", None),
+        state("f1.back"),
+        state("f0.back"),
     ];
     g
+}
+
+/// The state edge of back part `from`: to no part, `bytes`, of no stated size.
+fn state(from: &str) -> Edge {
+    Edge {
+        dtype: Dtype::Bytes,
+        bytes: 0,
+        ..edge(from, None)
+    }
 }
 
 fn with_refused(change: impl FnOnce(&mut Graph)) -> (String, WithFault) {
@@ -396,6 +407,25 @@ fn a_back_part_is_refused_unless_it_is_as_its_forward_part_s_back() {
             }),
             WithFault::NoWith,
         ),
+        // `f0.back`'s state edge is the last.
+        (
+            Box::new(|g| {
+                g.edges.pop();
+            }),
+            WithFault::State,
+        ),
+        (
+            Box::new(|g| g.edges.push(state("f0.back"))),
+            WithFault::State,
+        ),
+        (
+            Box::new(|g| g.edges.last_mut().unwrap().dtype = Dtype::F32),
+            WithFault::State,
+        ),
+        (
+            Box::new(|g| g.edges.last_mut().unwrap().bytes = 1),
+            WithFault::State,
+        ),
         (
             Box::new(|g| back(g).mark = Mark::Replicable),
             WithFault::Mark,
@@ -448,4 +478,12 @@ fn a_back_part_needs_no_memory_and_its_forward_part_does() {
         g.check().unwrap_err(),
         Refusal::ZeroMemory { part: "f0".into() }
     );
+}
+
+#[test]
+fn a_back_part_s_state_edge_is_known_as_such() {
+    let g = training();
+    let states: Vec<usize> = (0..g.edges.len()).filter(|&k| g.is_state(k)).collect();
+    assert_eq!(states, [5, 6]);
+    assert!(!g.is_state(g.edges.len()));
 }

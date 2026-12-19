@@ -7,13 +7,17 @@ use common::*;
 use mag_by::{Backend, Change, Graph, Place, Removal, Stamp};
 use mag_mortar::{ChangeError, Pool};
 
-/// A chain of forward parts `p0`, `p1`, … of `gib` GiB each (as [`chain`]), and after it each
-/// one's back part, last first, `p1.back` then `p0.back`, the gradients running back: each the
-/// forward's unit's back, of no memory.
+/// A chain of forward parts `p0`, `p1`, … of `gib` GiB each (as [`chain`]), its result the last's,
+/// and after it each one's back part, last first, `p1.back` then `p0.back`, the gradients running
+/// back: each the forward's unit's back, of no memory, with its state edge.
 fn training(name: &str, gib: &[u64]) -> Graph {
     let mut g = chain(name, gib);
-    let result = g.edges.pop().expect("a chain's last edge is its result");
-    let mut from = result.from.clone();
+    let mut from = g
+        .edges
+        .last()
+        .expect("a chain's last edge is its result")
+        .from
+        .clone();
     for k in (0..gib.len()).rev() {
         let forward = g.parts[k].clone();
         let back = format!("{}.back", forward.name);
@@ -26,9 +30,14 @@ fn training(name: &str, gib: &[u64]) -> Graph {
             ..forward
         });
         g.edges.push(edge(&from, Some(&back)));
+        // Its state edge.
+        g.edges.push(mag_by::Edge {
+            dtype: mag_by::Dtype::Bytes,
+            bytes: 0,
+            ..edge(&back, None)
+        });
         from = back;
     }
-    g.edges.push(edge(&from, None));
     g.check().unwrap();
     g
 }

@@ -176,7 +176,10 @@ pub struct Part {
     /// builds one unit for both. Such a part is a training job's back half: its unit is the
     /// forward's [`Unit::back`], it holds no weights and needs no memory of its own (the forward
     /// part's `memory_bytes` is the pair's peak), both are [`Mark::Atomic`], and it is in no
-    /// chain, since a cut never parts it from its forward. [`Graph::check`] refuses it otherwise.
+    /// chain, since a cut never parts it from its forward. It has one edge to no part, its state
+    /// edge, of `bytes` and 0 bytes: the pair's state, weights and optimiser's, goes to the
+    /// coordinator on it once, after the job's last item, and no item's result does
+    /// ([`Graph::is_state`]). [`Graph::check`] refuses it otherwise.
     #[cfg_attr(
         feature = "graph",
         serde(
@@ -478,6 +481,10 @@ pub enum WithFault {
     /// It names no forward part, and its unit's name ends in `.back`: such a unit is a back
     /// part's only, so that an offer's cost for it is read one way.
     NoWith,
+    /// It has not one edge to no part, of `bytes` and no stated size: its state edge, which
+    /// carries the state of the pair to the coordinator at the job's end, its size the unit's
+    /// ([`Graph::is_state`]).
+    State,
     /// It is pinned, or its tolerance is not the forward part's: it goes where its forward part
     /// goes.
     Placement,
@@ -504,6 +511,11 @@ impl fmt::Display for WithFault {
             ),
             WithFault::Mark => write!(f, "it or its forward part is not atomic"),
             WithFault::InChain => write!(f, "it is in a chain; it goes with its forward part"),
+            WithFault::State => write!(
+                f,
+                "it has not one edge to no part of `bytes` and 0 bytes, its state edge; its state \
+                 is the unit's size"
+            ),
             WithFault::NoWith => write!(
                 f,
                 "its unit's name ends in `.back` and it names no forward part; such a unit is a \
@@ -751,8 +763,23 @@ impl Graph {
             if back.pin.is_some() || back.tolerance != forward.tolerance {
                 return Err(bad(WithFault::Placement));
             }
+            let results: Vec<&Edge> = (self.edges.iter())
+                .filter(|e| e.from == back.name && e.to.is_none())
+                .collect();
+            if !matches!(&results[..], [e] if e.dtype == Dtype::Bytes && e.bytes == 0) {
+                return Err(bad(WithFault::State));
+            }
         }
         Ok(())
+    }
+
+    /// Whether edge `k` is a back part's state edge ([`Part::with`]): its one edge to no part,
+    /// which carries its state once, at the job's end, and no item's result.
+    pub fn is_state(&self, k: usize) -> bool {
+        let Some(e) = self.edges.get(k) else {
+            return false;
+        };
+        e.to.is_none() && (self.parts.iter()).any(|p| p.name == e.from && p.with.is_some())
     }
 
     /// Every name, with what it refers to; refuses an empty or repeated one.

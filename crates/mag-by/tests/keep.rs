@@ -331,7 +331,8 @@ fn a_blob_s_level_is_the_level_of_the_part_that_holds_it() {
     assert_eq!(k.parts, [Outside, Outside, Outside]);
 }
 
-/// `parts` of `g` made back parts, each `(back, forward)`: the forward's unit's back, no memory.
+/// `parts` of `g` made back parts, each `(back, forward)`: the forward's unit's back, no memory;
+/// its result its state edge, or one added at the end where it has none.
 fn with_backs(mut g: Graph, backs: &[(&str, &str)]) -> Graph {
     for &(back, forward) in backs {
         let unit = g
@@ -345,6 +346,16 @@ fn with_backs(mut g: Graph, backs: &[(&str, &str)]) -> Graph {
         p.with = Some(forward.into());
         p.unit = unit;
         p.memory_bytes = 0;
+        let state = |e: &mut Edge| (e.dtype, e.bytes) = (Dtype::Bytes, 0);
+        match (g.edges.iter_mut()).find(|e| e.from == back && e.to.is_none()) {
+            Some(e) => state(e),
+            None => {
+                let mut e = g.edges.last().unwrap().clone();
+                (e.from, e.to) = (back.into(), None);
+                state(&mut e);
+                g.edges.push(e);
+            }
+        }
     }
     g.check().unwrap();
     g
@@ -371,8 +382,9 @@ fn a_back_part_s_level_is_its_forward_part_s_and_back() {
     );
     let k = g.keeps().unwrap();
     assert_eq!(k.parts, [Owner, Owner, Owner, Owner]);
-    // The edge between the forward parts carries what weights trained on the labels computed.
-    assert_eq!(k.edges, [Outside, Owner, Owner, Owner, Owner, Owner]);
+    // The edge between the forward parts carries what weights trained on the labels computed;
+    // `f1.back`'s state edge, added last, is kept as it is.
+    assert_eq!(k.edges, [Outside, Owner, Owner, Owner, Owner, Owner, Owner]);
 
     // The other way: a forward part that reads data kept at `owner` keeps its back part there,
     // though no edge joins them.

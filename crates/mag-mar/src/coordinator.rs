@@ -7118,6 +7118,7 @@ mod tests {
         g.edges.push(edge);
         let mut out = g.edges[2].clone();
         out.from = "sum.back".into();
+        (out.dtype, out.bytes) = (Dtype::Bytes, 0);
         g.edges.push(out);
         g.check().unwrap();
         let item = temp.item("a", b"aaaaaaaa");

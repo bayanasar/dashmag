@@ -2026,7 +2026,7 @@
           "type": "array"
         },
         "with": {
-          "description": "The forward part whose backward this part runs (version 3): it is placed on that part's\ndevice, with it, and shares its state there, the weights it updates included; the member\nbuilds one unit for both. Such a part is a training job's back half: its unit is the\nforward's [`Unit::back`], it holds no weights and needs no memory of its own (the forward\npart's `memory_bytes` is the pair's peak), both are [`Mark::Atomic`], and it is in no\nchain, since a cut never parts it from its forward. [`Graph::check`] refuses it otherwise.",
+          "description": "The forward part whose backward this part runs (version 3): it is placed on that part's\ndevice, with it, and shares its state there, the weights it updates included; the member\nbuilds one unit for both. Such a part is a training job's back half: its unit is the\nforward's [`Unit::back`], it holds no weights and needs no memory of its own (the forward\npart's `memory_bytes` is the pair's peak), both are [`Mark::Atomic`], and it is in no\nchain, since a cut never parts it from its forward. It has one edge to no part, its state\nedge, of `bytes` and 0 bytes: the pair's state, weights and optimiser's, goes to the\ncoordinator on it once, after the job's last item, and no item's result does\n([`Graph::is_state`]). [`Graph::check`] refuses it otherwise.",
           "type": "string"
         }
       },
