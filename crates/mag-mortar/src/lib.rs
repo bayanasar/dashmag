@@ -322,6 +322,14 @@
 //! the others holding its memory. A job runs at its slowest part's rate. Edges are not timed,
 //! so a part others wait on is placed for its own time, not for theirs.
 //!
+//! A job with state, one with a back part ([`mag_by::Part::with`], M-6.4), runs one item at a
+//! time, forward through every pair and back, so that its stages overlap nothing: its seconds an
+//! item are the sum of each device's time an item of it, and every edge of its chain that
+//! crosses between members crosses twice, its tensor forward and its gradient back, of the same
+//! bytes. Such a job holds each of its devices for only part of each item, so a job beside it is
+//! priced by the devices' summed time as if it took turns with a part that is mostly idle; what
+//! a share measures corrects that, and nothing else does.
+//!
 //! An author asks the pool two things before submitting: [`Pool::describe`], the pool as one
 //! virtual device, and [`Pool::plan`], the record a graph's arrival would make, with the pool
 //! left as it is.
@@ -2260,6 +2268,13 @@ impl Pool {
         let j = self.jobs.iter().find(|j| j.graph.job.name == job)?;
         let a = j.asks.get(key)?;
         Some((a.first, &a.items, a.interactive, a.entry))
+    }
+
+    /// The rate the pool predicts for `job` as it is placed now, in items a second, with its band:
+    /// the rate model's, on the costs stated, estimated or measured ([`Pool::describe`] has the
+    /// arrangement it is of). 0 for a job that waits; none for a job the pool does not hold.
+    pub fn rate(&self, job: &str) -> Option<(f64, f64)> {
+        self.rates(&self.jobs).get(job).copied()
     }
 
     /// Whether the pool holds `job` as a service.
@@ -5138,7 +5153,10 @@ impl Pool {
     /// taken once it has `least` steps ([`Pool::shared_seconds`]).
     /// Each device gives what runs on it a step each in turn, so a part runs one step in the
     /// device's load; copies that share the items run at the sum of their copies' rates; a job
-    /// at its slowest part's rate.
+    /// at its slowest part's rate. A job with state ([`stateful`]) runs one item at a time, so it
+    /// overlaps nothing: its seconds an item are the sum of each device's time an item of it,
+    /// forward and back together, and its crossings twice, each edge's tensor back as its
+    /// gradient.
     fn rates_by<'a>(
         &self,
         jobs: &'a [Live],
@@ -5158,6 +5176,9 @@ impl Pool {
                 // load, or the spread measured where that stands for the load.
                 let given = over.is_some_and(|(o, _)| o == k);
                 let mut band: f64 = 0.0;
+                // Each device's time an item of the job, for a job with state, which runs one item
+                // at a time and overlaps nothing.
+                let mut seconds_on: BTreeMap<&DeviceId, f64> = BTreeMap::new();
                 let rate = j
                     .arrangement
                     .places
@@ -5180,14 +5201,26 @@ impl Pool {
                                     .or_else(|| load.get(*d).copied())
                                     .unwrap_or((0.0, 0.0));
                                 band = band.max(b);
+                                seconds_on.insert(*d, seconds);
                                 if seconds > 0.0 { 1.0 / seconds } else { 0.0 }
                             })
                             .sum::<f64>()
                     })
                     .fold(f64::INFINITY, f64::min);
+                // A job with state runs an item through every device it holds in turn, forward and
+                // back: its seconds an item are the sum of theirs.
+                let serial = stateful(j);
+                let rate = if serial {
+                    let sum: f64 = seconds_on.values().sum();
+                    if sum > 0.0 { 1.0 / sum } else { 0.0 }
+                } else {
+                    rate
+                };
                 // A divided chain's items spend the time of its edges that cross between members
-                // besides its parts' steps.
-                let crossing = self.crossing_seconds(j, &j.arrangement.places);
+                // besides its parts' steps; a job with state's cross again back, its gradients the
+                // bytes of the tensors forward.
+                let crossing = self.crossing_seconds(j, &j.arrangement.places)
+                    * if serial { 2.0 } else { 1.0 };
                 let rate = if crossing > 0.0 && rate > 0.0 && rate.is_finite() {
                     1.0 / (1.0 / rate + crossing)
                 } else {
@@ -5854,6 +5887,12 @@ fn leave_outs(contended: &[DeviceId]) -> Vec<Vec<DeviceId>> {
         ways.push(contended.to_vec());
     }
     ways
+}
+
+/// Whether job `j` has state: a back part ([`mag_by::Part::with`]) that updates its forward
+/// part's weights, so that it runs one item at a time (M-6.4).
+fn stateful(j: &Live) -> bool {
+    j.graph.parts.iter().any(|p| p.with.is_some())
 }
 
 /// The memory the placed parts of `jobs` use on `device`.
