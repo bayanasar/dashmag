@@ -1,0 +1,30 @@
+[package]
+name = "train-resnet"
+description = "ResNet-18 trained as a job with state over mag-mar: a member program carrying a unit that holds one of its pieces and AdamW, the files a run reads, and the comparison of two runs' states."
+# Never published: it is where dash-models meets mag-mar, so that no mag- crate depends on
+# dash-models, as the list-of-machines recipe's program is.
+publish = false
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mag-mar = { workspace = true }
+mag-by = { workspace = true, features = ["graph"] }
+# The model's pieces, which train.
+dash-models = { workspace = true }
+# Without its default device: the backend features below choose it, through mag-mar. AdamW, the
+# loss and the vjp are its.
+dash-mag = { path = "../../crates/dash-mag", version = "0.0.1", default-features = false }
+safetensors = "0.8"
+serde_json = "1"
+
+[features]
+# The backend the program runs on, one a build, passed through to mag-mar and so to dash-mag:
+# `cuda` over `rocm` over Flex, and MLX on macOS alone. Without one it compares only.
+flex = ["mag-mar/flex"]
+cuda = ["mag-mar/cuda"]
+rocm = ["mag-mar/rocm"]
+mlx = ["mag-mar/mlx"]

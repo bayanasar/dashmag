@@ -7024,6 +7024,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "train-resnet"
+version = "0.0.1"
+dependencies = [
+ "dash-mag",
+ "dash-models",
+ "mag-by",
+ "mag-mar",
+ "safetensors 0.8.0",
+ "serde_json",
+]
+
+[[package]]
 name = "transpose"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
