@@ -67,6 +67,7 @@ pub fn part(name: &str, unit_name: &str, mark: Mark, memory_gib: u64) -> Part {
         tolerance: Tolerance::Bf16,
         pin: None,
         note: None,
+        with: None,
     }
 }
 
@@ -255,6 +256,7 @@ pub fn tried_and_sent_back(
                 seconds,
                 settled: true,
                 copy: 0,
+                sent: 0,
             };
             let record = pool.apply(step, at).unwrap();
             if let Some(t) = record.trials.first() {

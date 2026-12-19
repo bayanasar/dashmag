@@ -165,6 +165,7 @@ fn written() -> Pool {
             seconds: 0.02,
             settled: true,
             copy: 0,
+            sent: 0,
         },
     );
     next(
@@ -269,6 +270,7 @@ fn written() -> Pool {
                 seconds: 0.05,
                 settled: true,
                 copy: 0,
+                sent: 0,
             },
         );
     }

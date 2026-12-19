@@ -543,6 +543,7 @@ fn a_jobs_arrangement_is_the_entry_that_last_placed_it_and_replays_the_same() {
             seconds: 0.5,
             settled: true,
             copy: 0,
+            sent: 0,
         },
         Change::Result {
             job: "j0".into(),

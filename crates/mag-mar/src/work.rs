@@ -1816,6 +1816,7 @@ fn step_part(
         seconds,
         settled,
         copy,
+        sent: 0,
     });
     match made {
         Ok((made, _)) => Some(made),

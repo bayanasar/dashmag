@@ -397,6 +397,26 @@ fn version_4(entry: &Entry) -> Option<&'static str> {
     if matches!(entry.change, crate::Change::Step { copy: 1.., .. }) {
         return Some("a step of a copy after the first on its device (`copy`)");
     }
+    if matches!(entry.change, crate::Change::Step { sent: 1.., .. }) {
+        return Some("the bytes a step sent to other members (`sent`)");
+    }
+    if let crate::Change::Submit { graph, .. } = &entry.change
+        && graph.parts.iter().any(|p| p.with.is_some())
+    {
+        return Some("a job with state, a part with a `with` (`with`)");
+    }
+    if matches!(entry.change, crate::Change::State { .. }) {
+        return Some("a part's state written (`state`)");
+    }
+    if matches!(entry.record.event, crate::Event::State { .. }) {
+        return Some("a record of a part's state written (`state`)");
+    }
+    let stateful = |r: &crate::Removal| matches!(r, crate::Removal::Stateful { .. });
+    if (entry.record.candidates.iter()).any(|c| {
+        c.removed.as_ref().is_some_and(stateful) || c.left_out.iter().any(|(_, r)| stateful(r))
+    }) {
+        return Some("a candidate removed for a job's state (`stateful`)");
+    }
     None
 }
 

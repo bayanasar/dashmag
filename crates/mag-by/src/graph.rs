@@ -17,7 +17,11 @@ pub const GRAPH_FORMAT: &str = "mag-graph";
 ///
 /// Version 2 states trust as a level: an input's and a blob's `keep`, and the level an edge's
 /// `release` releases to, where version 1 had `local_only` and a `release` of true or false.
-pub const GRAPH_VERSION: u64 = 2;
+///
+/// Version 3 only adds to version 2, so that every file of version 2 is one of version 3: a part
+/// that runs a forward part's backward on its device and shares its state ([`Part::with`]), as a
+/// training job's graph has (M-6.4). It is open.
+pub const GRAPH_VERSION: u64 = 3;
 
 /// One submitted job.
 ///
@@ -167,6 +171,21 @@ pub struct Part {
         )
     )]
     pub pin: Option<Pin>,
+    /// The forward part whose backward this part runs (version 3): it is placed on that part's
+    /// device, with it, and shares its state there, the weights it updates included; the member
+    /// builds one unit for both. Such a part is a training job's back half: its unit is the
+    /// forward's [`Unit::back`], it holds no weights and needs no memory of its own (the forward
+    /// part's `memory_bytes` is the pair's peak), both are [`Mark::Atomic`], and it is in no
+    /// chain, since a cut never parts it from its forward. [`Graph::check`] refuses it otherwise.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub with: Option<String>,
     /// Free text: the author's reasons. mag never reads it.
     #[cfg_attr(
         feature = "graph",
@@ -189,6 +208,18 @@ pub struct Part {
 pub struct Unit {
     pub name: String,
     pub version: u32,
+}
+
+impl Unit {
+    /// The unit that runs this one's backward and its update, for a part with a `with`
+    /// ([`Part::with`]): its name with `.back` added, of the same version. An offer states its
+    /// cost as any unit's, so that a back step is priced and measured apart from the forward's.
+    pub fn back(&self) -> Unit {
+        Unit {
+            name: alloc::format!("{}.back", self.name),
+            version: self.version,
+        }
+    }
 }
 
 /// Data named by its content's hash, such as weights a part holds.
@@ -420,6 +451,62 @@ pub enum Refusal {
         from: String,
         to: String,
     },
+    /// A part with a `with` ([`Part::with`]) is not as such a part must be.
+    BadWith { part: String, why: WithFault },
+}
+
+/// Why a part with a `with` is refused ([`Refusal::BadWith`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WithFault {
+    /// It names no part of the graph.
+    Unknown { name: String },
+    /// It names itself, or a part that has a `with` too.
+    NamesBack { name: String },
+    /// Another part names the same forward part.
+    NamedTwice { name: String },
+    /// Its unit is not the forward part's [`Unit::back`].
+    Unit,
+    /// It holds weights: a back part updates its forward part's.
+    Weights,
+    /// It needs memory: the forward part's is the pair's peak.
+    Memory,
+    /// It, or the part it names, is not atomic.
+    Mark,
+    /// It is in a chain.
+    InChain,
+    /// It is pinned, or its tolerance is not the forward part's: it goes where its forward part
+    /// goes.
+    Placement,
+}
+
+impl fmt::Display for WithFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WithFault::Unknown { name } => write!(f, "it names `{name}`, which is no part"),
+            WithFault::NamesBack { name } => {
+                write!(f, "it names `{name}`, which is a back part itself")
+            }
+            WithFault::NamedTwice { name } => {
+                write!(
+                    f,
+                    "another part names `{name}` too; a forward part has one back"
+                )
+            }
+            WithFault::Unit => write!(f, "its unit is not its forward part's back"),
+            WithFault::Weights => write!(f, "it holds weights; it updates its forward part's"),
+            WithFault::Memory => write!(
+                f,
+                "it needs memory; its forward part's memory is the pair's peak, and its own is 0"
+            ),
+            WithFault::Mark => write!(f, "it or its forward part is not atomic"),
+            WithFault::InChain => write!(f, "it is in a chain; it goes with its forward part"),
+            WithFault::Placement => write!(
+                f,
+                "it is pinned, or its tolerance is not its forward part's; it goes with its \
+                 forward part"
+            ),
+        }
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -479,6 +566,7 @@ impl fmt::Display for Refusal {
                 f,
                 "in the chain `{chain}`, no edge goes from `{from}` to the next part, `{to}`"
             ),
+            Refusal::BadWith { part, why } => write!(f, "the back part `{part}`: {why}"),
         }
     }
 }
@@ -533,11 +621,11 @@ impl Graph {
     }
 
     /// Whether the graph is well formed: names unique and not empty, at least one part, each part
-    /// needing some memory, a priority of at least 1, a need that is finite and above 0, edges
+    /// but a back part needing some memory, a priority of at least 1, a need that is finite and above 0, edges
     /// that leave an input or a part and enter a part (or leave the job), no input released,
     /// every replicable part fed by an edge, and chains of at least 2 parts that exist, are not
-    /// replicable, appear in one chain only and are joined by edges in order. The first problem
-    /// found is returned.
+    /// replicable, appear in one chain only and are joined by edges in order, and each back part
+    /// as [`Part::with`] says. The first problem found is returned.
     ///
     /// Cycles are allowed: a loop is one.
     pub fn check(&self) -> Result<(), Refusal> {
@@ -548,7 +636,7 @@ impl Graph {
         if self.job.priority == 0 {
             return Err(Refusal::ZeroPriority);
         }
-        if let Some(p) = self.parts.iter().find(|p| p.memory_bytes == 0) {
+        if let Some(p) = (self.parts.iter()).find(|p| p.memory_bytes == 0 && p.with.is_none()) {
             return Err(Refusal::ZeroMemory {
                 part: p.name.clone(),
             });
@@ -608,7 +696,49 @@ impl Graph {
                 });
             }
         }
-        self.check_chains(&names)
+        self.check_chains(&names)?;
+        self.check_withs(&names)
+    }
+
+    /// Refuses a part with a `with` that is not as [`Part::with`] says.
+    fn check_withs(&self, names: &BTreeMap<&str, Named>) -> Result<(), Refusal> {
+        let mut named = BTreeMap::new();
+        for back in &self.parts {
+            let Some(name) = &back.with else { continue };
+            let bad = |why| Refusal::BadWith {
+                part: back.name.clone(),
+                why,
+            };
+            let Some(&Named::Part(i)) = names.get(name.as_str()) else {
+                return Err(bad(WithFault::Unknown { name: name.clone() }));
+            };
+            let forward = &self.parts[i];
+            if forward.with.is_some() || forward.name == back.name {
+                return Err(bad(WithFault::NamesBack { name: name.clone() }));
+            }
+            if named.insert(name.as_str(), ()).is_some() {
+                return Err(bad(WithFault::NamedTwice { name: name.clone() }));
+            }
+            if back.unit != forward.unit.back() {
+                return Err(bad(WithFault::Unit));
+            }
+            if !back.weights.is_empty() {
+                return Err(bad(WithFault::Weights));
+            }
+            if back.memory_bytes != 0 {
+                return Err(bad(WithFault::Memory));
+            }
+            if back.mark != Mark::Atomic || forward.mark != Mark::Atomic {
+                return Err(bad(WithFault::Mark));
+            }
+            if self.chains.iter().any(|c| c.parts.contains(&back.name)) {
+                return Err(bad(WithFault::InChain));
+            }
+            if back.pin.is_some() || back.tolerance != forward.tolerance {
+                return Err(bad(WithFault::Placement));
+            }
+        }
+        Ok(())
     }
 
     /// Every name, with what it refers to; refuses an empty or repeated one.

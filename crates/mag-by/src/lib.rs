@@ -69,7 +69,7 @@ mod v1;
 pub use door::{DoorAnswer, DoorRefusal, DoorRequest, Items, Progress, ResultFile};
 pub use graph::{
     Backend, Blob, Chain, Dtype, Edge, GRAPH_FORMAT, GRAPH_VERSION, Graph, Input, Job, Mark, Need,
-    Part, Pin, Refusal, Step, Tolerance, Unit,
+    Part, Pin, Refusal, Step, Tolerance, Unit, WithFault,
 };
 pub use host::{Asks, DeviceKind, Peer, START_FORMAT, START_VERSION, Stamp, Start, TakeBack};
 #[cfg(feature = "graph")]
@@ -112,4 +112,9 @@ fn is_settled(settled: &bool) -> bool {
 #[cfg(feature = "graph")]
 fn is_first_copy(copy: &u32) -> bool {
     *copy == 0
+}
+
+#[cfg(feature = "graph")]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }

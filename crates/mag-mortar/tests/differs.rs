@@ -61,6 +61,7 @@ impl Run {
                 seconds: 0.1,
                 settled: true,
                 copy: 0,
+                sent: 0,
             });
         }
     }

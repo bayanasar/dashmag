@@ -591,6 +591,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             seconds: 0.25,
             settled: true,
             copy: 0,
+            sent: 0,
         },
         json!({ "stepped": {
             "job": "tally",
@@ -615,6 +616,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             seconds: 0.125,
             settled: false,
             copy: 0,
+            sent: 0,
         },
         json!({ "stepped": {
             "job": "tally",
@@ -624,6 +626,32 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             "arrangement": 7,
             "seconds": 0.125,
             "settled": false,
+        } }),
+    );
+    // Bytes sent to other members: said when not 0.
+    round_trip(
+        &Control::Stepped {
+            job: "tally".into(),
+            part: "total".into(),
+            item: 4,
+            device: DeviceId {
+                member: "laptop".into(),
+                index: 1,
+            },
+            arrangement: 7,
+            seconds: 0.125,
+            settled: true,
+            copy: 0,
+            sent: 602_112,
+        },
+        json!({ "stepped": {
+            "job": "tally",
+            "part": "total",
+            "item": 4,
+            "device": { "member": "laptop", "index": 1 },
+            "arrangement": 7,
+            "seconds": 0.125,
+            "sent": 602_112,
         } }),
     );
     assert!(
@@ -763,6 +791,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             seconds: 0.25,
             settled: true,
             copy: 1,
+            sent: 0,
         },
         json!({ "stepped": {
             "job": "tally", "part": "total", "item": 2, "device": device, "arrangement": 9,

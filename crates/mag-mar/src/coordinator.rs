@@ -901,6 +901,7 @@ fn runs_loop(change: &Change) -> bool {
     match change {
         Change::Step { .. }
         | Change::Result { .. }
+        | Change::State { .. }
         | Change::Dropped { .. }
         | Change::Differs { .. }
         | Change::Ended { .. }
@@ -3203,6 +3204,7 @@ impl Keeper {
             seconds,
             settled,
             copy,
+            sent,
         } = word
         else {
             return Ok(());
@@ -3255,6 +3257,7 @@ impl Keeper {
             seconds,
             settled,
             copy,
+            sent,
         }]);
         Ok(())
     }
@@ -3943,6 +3946,7 @@ fn describe(change: &Change) -> String {
         Change::Result {
             job, part, item, ..
         } => format!("the result of `{part}` for item {item} of `{job}`"),
+        Change::State { job, part, .. } => format!("the state of `{part}` of `{job}`"),
         Change::Done { job } => format!("`{job}` done"),
         Change::Ask { job, key, .. } => format!("the ask `{key}` of `{job}`"),
         Change::Failed { job, failure } => format!("`{job}` failed: {failure}"),
@@ -5863,6 +5867,7 @@ mod tests {
             seconds: 0.5,
             settled: true,
             copy: 0,
+            sent: 0,
         }]);
         keeper.record(vec![]).unwrap();
         assert_eq!(keeper.len(), decided + 1);
@@ -5917,6 +5922,7 @@ mod tests {
             seconds: 0.5,
             settled: true,
             copy: 0,
+            sent: 0,
         }]);
         let lines = || std::fs::read_to_string(path).unwrap().lines().count();
         assert_eq!(lines(), 2, "a step noted is not written by itself");
@@ -5983,6 +5989,7 @@ mod tests {
             seconds,
             settled: true,
             copy: 0,
+            sent: 0,
         };
         // The same word twice, as a member says again a step it was not told is recorded.
         keeper.stepped("laptop", step("laptop", 0, 7, 0.5)).unwrap();
@@ -6147,6 +6154,7 @@ mod tests {
             seconds: 0.5,
             settled: true,
             copy: 0,
+            sent: 0,
         };
         pool.apply(step, 105.0).unwrap();
         timer.look(&pool, 105.0, at(105.0));

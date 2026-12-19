@@ -198,7 +198,7 @@ fn kept_off(graph: &Graph, record: &Record) -> Vec<Removal> {
             Removal::NoDevice { device }
             | Removal::Memory { device }
             | Removal::Stamp { device, .. } => (None, Some(device)),
-            Removal::Need { .. } | Removal::Trial { .. } => (None, None),
+            Removal::Need { .. } | Removal::Trial { .. } | Removal::Stateful { .. } => (None, None),
         };
         let p = part
             .and_then(|n| graph.parts.iter().position(|p| &p.name == n))

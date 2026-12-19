@@ -264,6 +264,10 @@
       "version": 2
     },
     {
+      "name": "mag-graph",
+      "version": 3
+    },
+    {
       "name": "mag-ledger",
       "version": 1
     },

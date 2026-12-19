@@ -1,6 +1,6 @@
 {
   "format": "mag-graph",
-  "version": 2,
+  "version": 3,
   "job": {
     "name": "label-frames",
     "priority": 2,

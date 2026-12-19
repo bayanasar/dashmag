@@ -215,6 +215,7 @@ fn a_job_done_ends_and_its_steps_and_results_change_no_arrangement() {
             seconds: 0.5,
             settled: true,
             copy: 0,
+            sent: 0,
         },
         2.0,
     )
@@ -372,6 +373,7 @@ fn a_step_is_measured_on_the_device_that_ran_it_and_only_where_its_part_is_place
         seconds: 0.5,
         settled: true,
         copy: 0,
+        sent: 0,
     };
     // A step said of the member's other device, where the part is not placed, as one of an
     // arrangement before would be: not this placement's rate.

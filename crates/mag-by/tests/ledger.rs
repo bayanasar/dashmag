@@ -869,6 +869,7 @@ fn a_step_not_settled_is_written_so_and_is_version_4s() {
             seconds: 0.25,
             settled,
             copy: 0,
+            sent: 0,
         },
         record: record(
             Event::Step {
@@ -1062,6 +1063,7 @@ fn a_step_of_a_copy_after_the_first_names_it_and_is_version_4s() {
             seconds: 0.25,
             settled: true,
             copy,
+            sent: 0,
         },
         record: record(
             Event::Step {
@@ -1356,6 +1358,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
                 seconds: 0.25,
                 settled: true,
                 copy: 0,
+                sent: 0,
             },
             quiet(Event::Step {
                 job: "label".into(),
@@ -1779,4 +1782,149 @@ fn a_last_line_cut_short_is_dropped_and_its_number_given() {
             Err(LedgerError::Torn { line: 1 })
         ));
     }
+}
+
+/// A step that sent bytes, a back part's state written and a candidate removed for a job's state
+/// are written and read back, and each is refused under a header of version 3; so is a submission
+/// of a job with a back part.
+#[test]
+fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s() {
+    let step = Entry {
+        at: 13.0,
+        change: Change::Step {
+            job: "label".into(),
+            part: "b0".into(),
+            item: 2,
+            device: device("b", 0),
+            arrangement: 0,
+            seconds: 0.25,
+            settled: true,
+            copy: 0,
+            sent: 4096,
+        },
+        record: record(
+            Event::Step {
+                job: "label".into(),
+                part: "b0".into(),
+                item: 2,
+            },
+            vec![],
+            None,
+        ),
+    };
+    let state = Entry {
+        at: 14.0,
+        change: Change::State {
+            job: "label".into(),
+            part: "b0.back".into(),
+            hash: format!("sha256:{}", "c".repeat(64)),
+        },
+        record: record(
+            Event::State {
+                job: "label".into(),
+                part: "b0.back".into(),
+            },
+            vec![],
+            None,
+        ),
+    };
+    let mut stateful = step.clone();
+    stateful.change = Change::Leave {
+        device: device("b", 0),
+    };
+    stateful.record = record(
+        Event::Leave {
+            device: device("b", 0),
+        },
+        vec![Candidate {
+            arrangements: vec![],
+            moves: vec![Move::Wait],
+            removed: Some(Removal::Stateful {
+                job: "label".into(),
+            }),
+            left_out: vec![],
+            score: None,
+            band: None,
+            moved: vec![],
+            shares: vec![],
+        }],
+        None,
+    );
+    let mut unsent = step.clone();
+    if let Change::Step { sent, .. } = &mut unsent.change {
+        *sent = 0;
+    }
+    for (entry, what, text) in [
+        (
+            &step,
+            Some("the bytes a step sent to other members (`sent`)"),
+            r#""sent":4096"#,
+        ),
+        (&unsent, None, r#""seconds":0.25}"#),
+        (
+            &state,
+            Some("a part's state written (`state`)"),
+            r#""change":{"state":{"job":"label","part":"b0.back","hash":"#,
+        ),
+        (
+            &stateful,
+            Some("a candidate removed for a job's state (`stateful`)"),
+            r#""removed":{"stateful":{"job":"label"}}"#,
+        ),
+    ] {
+        let mut ledger = sample();
+        ledger.entries.push(entry.clone());
+        let lines = ledger.to_lines();
+        let last = lines.lines().last().unwrap();
+        assert!(last.contains(text), "{last}");
+        assert!(!(what.is_none() && last.contains("\"sent\"")), "{last}");
+        assert_eq!(Ledger::from_lines(&lines).unwrap().ledger, ledger);
+        let line: Value = serde_json::from_str(last).unwrap();
+        assert!(validator().is_valid(&line), "{last}");
+        let three = lines.replacen(r#""version":4"#, r#""version":3"#, 1);
+        match what {
+            None => assert_eq!(Ledger::from_lines(&three).unwrap().ledger, ledger),
+            Some(what) => {
+                let err = Ledger::from_lines(&three).unwrap_err();
+                let line = 1 + ledger.entries.len();
+                assert!(
+                    matches!(err, LedgerError::Later { line: l, what: w, version: 4 } if l == line && w == what),
+                    "{err:?}"
+                );
+            }
+        }
+    }
+    // A submission of a job with a back part.
+    let mut ledger = sample();
+    if let Change::Submit { graph, .. } = &mut ledger.entries[0].change {
+        let forward = (graph.parts.iter())
+            .find(|p| p.mark == mag_by::Mark::Atomic && p.pin.is_none())
+            .unwrap()
+            .clone();
+        graph.parts.push(mag_by::Part {
+            name: format!("{}.back", forward.name),
+            unit: forward.unit.back(),
+            memory_bytes: 0,
+            weights: vec![],
+            with: Some(forward.name.clone()),
+            note: None,
+            ..forward
+        });
+        graph.check().unwrap();
+    }
+    let lines = ledger.to_lines();
+    assert_eq!(Ledger::from_lines(&lines).unwrap().ledger, ledger);
+    let three = lines.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let err = Ledger::from_lines(&three).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LedgerError::Later {
+                line: 2,
+                what: "a job with state, a part with a `with` (`with`)",
+                version: 4
+            }
+        ),
+        "{err:?}"
+    );
 }

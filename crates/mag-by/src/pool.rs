@@ -47,7 +47,10 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// share their device ([`Candidate::shares`]) and a share's trial ([`Trial::slowed`]); a fetch
 /// ahead of a move asked ([`Record::fetch_ahead`]) and answered ([`Change::Fetched`]); and the
 /// count of a part's copies on a device ([`Arrangement::counts`]) and the copy that ran a step
-/// ([`Change::Step`]'s `copy`). It is open, and closes at M-6's acceptance (Bayan, 2026-12-18).
+/// ([`Change::Step`]'s `copy`); for a job with state (M-6.4), its submission's graph of version 3
+/// with back parts ([`crate::Part::with`]), the bytes a step sent ([`Change::Step`]'s `sent`), a
+/// part's state written ([`Change::State`], [`Event::State`]) and a candidate removed for a job's
+/// state ([`Removal::Stateful`]). It is open, and closes at M-6's acceptance (Bayan, 2026-12-18).
 pub const LEDGER_VERSION: u64 = 4;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -335,6 +338,9 @@ pub enum Event {
         part: String,
         item: u64,
     },
+    /// A part of a job with state wrote its state ([`Change::State`]): the loop does not run on
+    /// it (version 4).
+    State { job: String, part: String },
     /// Items were asked of a service ([`Change::Ask`]): their numbers are `first` and the
     /// `count - 1` after it. The loop does not run on it (version 4).
     Asked {
@@ -457,6 +463,11 @@ pub enum Removal {
     /// stops, there and back, are more than its trial may take (`Moved::trial_seconds`): where the
     /// prediction cannot say that the move pays and a trial is too dear, the job stays (version 3).
     Trial { job: String },
+    /// The candidate moves, stops or sends back to waiting a running job with state, one with a
+    /// back part ([`crate::Part::with`]), or places one from waiting beside another job's part:
+    /// its state is on its devices and is not moved, and a share's trial could send it back
+    /// (version 4, M-6.4).
+    Stateful { job: String },
 }
 
 /// The reason in words, for a person reading a plan.
@@ -510,6 +521,11 @@ impl fmt::Display for Removal {
                 f,
                 "{job}'s move may or may not pay, and trying it would cost more than its trial may \
                  take"
+            ),
+            Removal::Stateful { job } => write!(
+                f,
+                "{job} has state on its devices, which is not moved, and it runs alone where it is \
+                 placed"
             ),
         }
     }
@@ -1082,6 +1098,11 @@ pub enum Change {
     ///
     /// `copy`: which of the part's copies on `device` ran it, counted from 0, as the member said
     /// ([`crate::Control::Stepped`]). Written only when not 0 (version 4).
+    ///
+    /// `sent`: the bytes the step's outputs sent to other members, as the member said
+    /// ([`crate::Control::Stepped`]): at a division of a training job, a forward part's are the
+    /// activations forward and a back part's the gradients back. Written only when not 0
+    /// (version 4).
     Step {
         job: String,
         part: String,
@@ -1099,6 +1120,11 @@ pub enum Change {
             serde(default, skip_serializing_if = "crate::is_first_copy")
         )]
         copy: u32,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_zero")
+        )]
+        sent: u64,
     },
     /// The result of `part` for the item `item` of `job`, from `member`, kept by `hash`: written
     /// once for each part and item, before it is counted, so that a coordinator that takes up the
@@ -1128,6 +1154,15 @@ pub enum Change {
             serde(default, skip_serializing_if = "crate::is_false")
         )]
         interactive: bool,
+    },
+    /// The state of `part`, a back part of a job with state ([`crate::Part::with`]), and of its
+    /// forward part, kept by `hash`: the weights they updated and the optimiser's state, written
+    /// once at the job's end, before its [`Change::Done`], so that the door gives it with the
+    /// results (version 4, M-6.4). The pool's arrangement is unchanged.
+    State {
+        job: String,
+        part: String,
+        hash: String,
     },
     /// A job is done, every result of every item in, and ends by itself: as [`Change::End`],
     /// with its reason (version 3).

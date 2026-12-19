@@ -2,7 +2,7 @@
 
 use mag_by::{
     Backend, Blob, Chain, Dtype, Edge, Graph, Input, Job, Mark, Need, Part, Pin, Refusal, Step,
-    Tolerance, Trust, Unit,
+    Tolerance, Trust, Unit, WithFault,
 };
 
 fn part(name: &str, mark: Mark) -> Part {
@@ -23,6 +23,7 @@ fn part(name: &str, mark: Mark) -> Part {
         tolerance: Tolerance::F32,
         pin: None,
         note: None,
+        with: None,
     }
 }
 
@@ -287,5 +288,157 @@ fn refusals_say_what_is_wrong() {
     assert_eq!(
         text,
         "in the chain `model`, no edge goes from `b1` to the next part, `b2`"
+    );
+}
+
+/// A training job's graph, unrolled: the forward chain `f0`, `f1`, then each back part on its
+/// forward part's device, `f1.back` (the loss in it) and `f0.back`, the gradients running back.
+fn training() -> Graph {
+    let mut g = valid();
+    let forward = |name: &str| part(name, Mark::Atomic);
+    let back = |of: &Part| Part {
+        name: format!("{}.back", of.name),
+        unit: of.unit.back(),
+        memory_bytes: 0,
+        weights: vec![],
+        with: Some(of.name.clone()),
+        ..of.clone()
+    };
+    let (f0, f1) = (forward("f0"), forward("f1"));
+    g.parts = vec![back(&f1), back(&f0), f0, f1];
+    g.chains = vec![Chain {
+        name: "forward".into(),
+        parts: vec!["f0".into(), "f1".into()],
+    }];
+    g.edges = vec![
+        edge("frames", Some("f0")),
+        edge("f0", Some("f1")),
+        edge("f1", Some("f1.back")),
+        edge("f1.back", Some("f0.back")),
+        edge("f0.back", None),
+    ];
+    g
+}
+
+fn with_refused(change: impl FnOnce(&mut Graph)) -> (String, WithFault) {
+    let mut g = training();
+    change(&mut g);
+    match g.check().expect_err("the change should be refused") {
+        Refusal::BadWith { part, why } => (part, why),
+        other => panic!("refused for another reason: {other}"),
+    }
+}
+
+#[test]
+fn a_training_graph_with_back_parts_passes() {
+    let g = training();
+    g.check().unwrap();
+    assert_eq!(
+        g.parts[0].unit,
+        Unit {
+            name: "block.back".into(),
+            version: 1
+        }
+    );
+}
+
+/// A change made to a graph.
+type Change = Box<dyn FnOnce(&mut Graph)>;
+
+/// The second back part of [`training`], `f0.back`.
+fn back(g: &mut Graph) -> &mut Part {
+    &mut g.parts[1]
+}
+
+#[test]
+fn a_back_part_is_refused_unless_it_is_as_its_forward_part_s_back() {
+    let cases: Vec<(Change, WithFault)> = vec![
+        (
+            Box::new(|g| back(g).with = Some("f9".into())),
+            WithFault::Unknown { name: "f9".into() },
+        ),
+        (
+            Box::new(|g| back(g).with = Some("f0.back".into())),
+            WithFault::NamesBack {
+                name: "f0.back".into(),
+            },
+        ),
+        (
+            Box::new(|g| back(g).with = Some("f1.back".into())),
+            WithFault::NamesBack {
+                name: "f1.back".into(),
+            },
+        ),
+        (
+            Box::new(|g| back(g).with = Some("f1".into())),
+            WithFault::NamedTwice { name: "f1".into() },
+        ),
+        (
+            Box::new(|g| back(g).unit.name = "block".into()),
+            WithFault::Unit,
+        ),
+        (Box::new(|g| back(g).unit.version = 2), WithFault::Unit),
+        (
+            Box::new(|g| {
+                back(g).weights = vec![Blob {
+                    hash: "h".into(),
+                    bytes: 4,
+                    keep: Trust::Outside,
+                }]
+            }),
+            WithFault::Weights,
+        ),
+        (Box::new(|g| back(g).memory_bytes = 1), WithFault::Memory),
+        (
+            Box::new(|g| back(g).mark = Mark::Replicable),
+            WithFault::Mark,
+        ),
+        (
+            Box::new(|g| {
+                // Out of its chain, which refuses a replicable part first.
+                g.chains.clear();
+                g.parts[2].mark = Mark::Replicable;
+            }),
+            WithFault::Mark,
+        ),
+        (
+            Box::new(|g| {
+                g.chains[0].parts.push("f0.back".into());
+                g.edges.push(edge("f1", Some("f0.back")));
+            }),
+            WithFault::InChain,
+        ),
+        (
+            Box::new(|g| back(g).pin = Some(Pin::Backend(Backend::Cuda))),
+            WithFault::Placement,
+        ),
+        (
+            Box::new(|g| back(g).tolerance = Tolerance::Bf16),
+            WithFault::Placement,
+        ),
+    ];
+    for (change, fault) in cases {
+        let what = format!("{fault:?}");
+        let (part, why) = with_refused(change);
+        assert_eq!(part, "f0.back", "{what}");
+        assert_eq!(why, fault, "{what}");
+        assert!(
+            Refusal::BadWith { part, why }
+                .to_string()
+                .starts_with("the back part `f0.back`: "),
+            "{what}"
+        );
+    }
+}
+
+/// A back part needs no memory of its own; a forward part still needs some.
+#[test]
+fn a_back_part_needs_no_memory_and_its_forward_part_does() {
+    training().check().unwrap();
+    let mut g = training();
+    g.parts[2].memory_bytes = 0;
+    assert_eq!(
+        g.check().unwrap_err(),
+        Refusal::ZeroMemory { part: "f0".into() }
     );
 }

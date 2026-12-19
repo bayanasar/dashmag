@@ -82,6 +82,7 @@ impl Run {
                     seconds,
                     settled,
                     copy: 0,
+                    sent: 0,
                 })
             })
             .collect()
@@ -617,6 +618,7 @@ fn pair_step_on(
         seconds,
         settled,
         copy: 0,
+        sent: 0,
     });
 }
 
@@ -755,6 +757,7 @@ fn pair_runs(
                 seconds,
                 settled: s,
                 copy: 0,
+                sent: 0,
             }));
         }
     }

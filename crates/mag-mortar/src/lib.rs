@@ -1375,6 +1375,7 @@ impl Pool {
                 // What ran of a job is this coordinator's to know, not the pool's.
                 Change::Step { .. }
                 | Change::Result { .. }
+                | Change::State { .. }
                 | Change::Dropped { .. }
                 | Change::Fetched { .. }
                 | Change::Differs { .. } => {}
@@ -1903,6 +1904,7 @@ impl Pool {
                 seconds,
                 settled,
                 copy,
+                ..
             } => {
                 self.advance(at);
                 if let Some(i) = self.jobs.iter().position(|j| &j.graph.job.name == job) {
@@ -1995,6 +1997,24 @@ impl Pool {
                         job: job.clone(),
                         part: part.clone(),
                         item: *item,
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                    trials: vec![],
+                    kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
+                }
+            }
+            // A part's state is the coordinator's to keep and the door's to give: the pool records
+            // it, and nothing else changes.
+            Change::State { job, part, .. } => {
+                self.advance(at);
+                Record {
+                    event: Event::State {
+                        job: job.clone(),
+                        part: part.clone(),
                     },
                     candidates: vec![],
                     chosen: None,

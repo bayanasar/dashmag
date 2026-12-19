@@ -245,6 +245,10 @@
             "$ref": "#/$defs/Blob"
           },
           "type": "array"
+        },
+        "with": {
+          "description": "The forward part whose backward this part runs (version 3): it is placed on that part's\ndevice, with it, and shares its state there, the weights it updates included; the member\nbuilds one unit for both. Such a part is a training job's back half: its unit is the\nforward's [`Unit::back`], it holds no weights and needs no memory of its own (the forward\npart's `memory_bytes` is the pair's peak), both are [`Mark::Atomic`], and it is in no\nchain, since a cut never parts it from its forward. [`Graph::check`] refuses it otherwise.",
+          "type": "string"
         }
       },
       "required": [
@@ -417,7 +421,7 @@
       "type": "array"
     },
     "version": {
-      "const": 2
+      "const": 3
     }
   },
   "required": [
@@ -426,6 +430,6 @@
     "job",
     "parts"
   ],
-  "title": "mag-graph, version 2",
+  "title": "mag-graph, version 3",
   "type": "object"
 }

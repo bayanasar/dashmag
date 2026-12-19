@@ -144,6 +144,7 @@ fn judged_at_the_sum(
                 seconds: *seconds,
                 settled: true,
                 copy: 0,
+                sent: 0,
             };
             let record = pool.apply(step, at).unwrap();
             if let Some(t) = record.trials.first() {

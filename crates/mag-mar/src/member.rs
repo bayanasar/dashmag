@@ -1807,6 +1807,7 @@ mod tests {
             seconds: 0.5,
             settled: true,
             copy: 0,
+            sent: 0,
         }
     }
 

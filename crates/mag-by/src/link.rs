@@ -25,7 +25,8 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// (`copy` on [`Control::Pull`], [`Control::Given`] and [`Control::Stepped`]), and the count of a
 /// part's copies on a device in [`Control::Placed`]'s arrangements
 /// ([`crate::Arrangement::counts`]); and the arrangement a part failed under ([`Control::Failed`]'s
-/// `arrangement`). It closes at M-6's acceptance (Bayan, 2026-12-18).
+/// `arrangement`); and the bytes a step's outputs sent to other members ([`Control::Stepped`]'s
+/// `sent`, M-6.4). It closes at M-6's acceptance (Bayan, 2026-12-18).
 pub const WIRE_VERSION: u64 = 3;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may
@@ -232,6 +233,9 @@ pub enum Control {
     /// `copy`: for a part whose copies share the job's items, which of its copies on `device`
     /// ran the step, counted from 0 ([`crate::Arrangement::counts`]); 0 for any other part.
     /// Written only when not 0 (version 3).
+    ///
+    /// `sent`: the bytes the step's outputs sent to other members, on the job's channels to them;
+    /// 0 when none crossed. Written only when not 0 (version 3).
     Stepped {
         job: String,
         part: String,
@@ -249,6 +253,11 @@ pub enum Control {
             serde(default, skip_serializing_if = "crate::is_first_copy")
         )]
         copy: u32,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_zero")
+        )]
+        sent: u64,
     },
     /// The coordinator's word: the first `steps` [`Control::Stepped`] the member said on this
     /// control channel are in the ledger, written and synced. A member keeps each step it has not

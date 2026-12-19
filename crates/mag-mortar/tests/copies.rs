@@ -77,6 +77,7 @@ impl Run {
             seconds,
             settled: true,
             copy,
+            sent: 0,
         });
         let result = self.apply(Change::Result {
             job: job.into(),
@@ -691,6 +692,7 @@ fn a_copy_s_steps_are_kept_once_every_copy_is_past_its_window_beside_the_others(
             seconds: 0.02,
             settled: true,
             copy,
+            sent: 0,
         });
     };
     let now = run.pool.arranged("one").unwrap();

@@ -36,6 +36,7 @@ fn graph(inputs: &[(&str, Trust)], parts: &[&str], edges: &[(&str, &str, Option<
                 tolerance: Tolerance::F32,
                 pin: None,
                 note: None,
+                with: None,
             })
             .collect(),
         chains: vec![],

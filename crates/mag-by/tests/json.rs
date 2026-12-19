@@ -57,14 +57,14 @@ fn a_wrong_format_is_refused_first() {
 #[test]
 fn a_newer_version_is_refused_as_newer_not_for_its_fields() {
     let newer = changed(|v| {
-        v["version"] = 3.into();
+        v["version"] = 4.into();
         v["objective"] = "makespan".into();
     });
     let err = Graph::from_json(&newer).unwrap_err();
-    assert!(matches!(&err, ReadError::Version { found: Some(f) } if f == "3"));
+    assert!(matches!(&err, ReadError::Version { found: Some(f) } if f == "4"));
     assert_eq!(
         err.to_string(),
-        "the version is 3; this reader reads versions 1 to 2"
+        "the version is 4; this reader reads versions 1 to 3"
     );
     let zero = changed(|v| v["version"] = 0.into());
     assert!(matches!(
@@ -208,6 +208,7 @@ fn everything() -> Graph {
             tolerance: tolerances[i % 4],
             pin,
             note: (i % 2 == 0).then(|| format!("part {i}: why it is here")),
+            with: None,
         })
         .collect();
     Graph {
@@ -360,7 +361,7 @@ fn a_repeated_key_is_refused_wherever_it_stands() {
             with_text("\"release\": \"outside\"", ", \"release\": \"owner\""),
             "edges[7].release",
         ),
-        (with_text("\"version\": 2", ", \"version\": 2"), "version"),
+        (with_text("\"version\": 3", ", \"version\": 3"), "version"),
     ];
     for (text, at) in cases {
         let err = Graph::from_json(&text).unwrap_err();
@@ -374,7 +375,7 @@ fn a_repeated_key_is_refused_wherever_it_stands() {
 #[test]
 fn format_and_version_are_still_checked_before_a_repeated_key() {
     let text = with_text("\"keep\": \"owner\"", ", \"keep\": \"outside\"")
-        .replace("\"version\": 2", "\"version\": 3");
+        .replace("\"version\": 3", "\"version\": 4");
     assert!(matches!(
         Graph::from_json(&text),
         Err(ReadError::Version { .. })
@@ -391,4 +392,50 @@ fn a_weights_blob_without_its_level_is_refused() {
     });
     let err = Graph::from_json(&missing).unwrap_err();
     assert!(err.to_string().contains("keep"), "{err}");
+}
+
+/// The example with a back part added to its first atomic part with no pin, as a training job's
+/// graph has: a graph of version 3.
+fn with_a_back_part() -> Graph {
+    let mut g = Graph::from_json(EXAMPLE).unwrap();
+    let forward = (g.parts.iter())
+        .find(|p| p.mark == Mark::Atomic && p.pin.is_none())
+        .expect("the example has an atomic part")
+        .clone();
+    g.parts.push(Part {
+        name: format!("{}.back", forward.name),
+        unit: forward.unit.back(),
+        memory_bytes: 0,
+        weights: vec![],
+        with: Some(forward.name.clone()),
+        note: None,
+        ..forward
+    });
+    g.check().unwrap();
+    g
+}
+
+#[test]
+fn a_back_part_reads_and_writes_back_and_is_version_3s() {
+    let g = with_a_back_part();
+    let text = g.to_json();
+    let forward = g.parts.last().unwrap().with.clone().unwrap();
+    assert!(text.contains(&format!("\"with\": \"{forward}\"")), "{text}");
+    assert_eq!(Graph::from_json(&text).unwrap(), g);
+    assert_eq!(Graph::from_json(&text).unwrap().to_json(), text);
+    // A part with no `with` writes none.
+    assert!(!EXAMPLE.contains("\"with\""));
+    // A file of version 2 has no `with`: one that has is refused for it.
+    let two = text.replacen("\"version\": 3", "\"version\": 2", 1);
+    let err = Graph::from_json(&two).unwrap_err();
+    assert!(
+        matches!(&err, ReadError::Json(_)) && err.to_string().contains("version 3"),
+        "{err}"
+    );
+    // And one of version 2 without it is read as it was.
+    let example_two = EXAMPLE.replacen("\"version\": 3", "\"version\": 2", 1);
+    assert_eq!(
+        Graph::from_json(&example_two).unwrap(),
+        Graph::from_json(EXAMPLE).unwrap()
+    );
 }

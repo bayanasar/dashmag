@@ -356,7 +356,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The part `part` of `job` ran a step on the item `item` on `device`, under the arrangement\n`arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the\ndevice's member said: one entry for each step attempted, a step run again after its part\nwas placed again included (version 3). The pool's arrangement is unchanged.\n\n`settled`: whether the seconds are the part's own, the device having had nothing of its\nrunner's work queued when the step began and having finished what the step made when it\nended\n([`crate::Control::Stepped`]). Written only when false; a step without it is settled, as\nevery step before it was, its outputs read back in host memory (version 4).\n\n`copy`: which of the part's copies on `device` ran it, counted from 0, as the member said\n([`crate::Control::Stepped`]). Written only when not 0 (version 4).",
+          "description": "The part `part` of `job` ran a step on the item `item` on `device`, under the arrangement\n`arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the\ndevice's member said: one entry for each step attempted, a step run again after its part\nwas placed again included (version 3). The pool's arrangement is unchanged.\n\n`settled`: whether the seconds are the part's own, the device having had nothing of its\nrunner's work queued when the step began and having finished what the step made when it\nended\n([`crate::Control::Stepped`]). Written only when false; a step without it is settled, as\nevery step before it was, its outputs read back in host memory (version 4).\n\n`copy`: which of the part's copies on `device` ran it, counted from 0, as the member said\n([`crate::Control::Stepped`]). Written only when not 0 (version 4).\n\n`sent`: the bytes the step's outputs sent to other members, as the member said\n([`crate::Control::Stepped`]): at a division of a training job, a forward part's are the\nactivations forward and a back part's the gradients back. Written only when not 0\n(version 4).",
           "properties": {
             "step": {
               "additionalProperties": false,
@@ -388,6 +388,11 @@
                 "seconds": {
                   "format": "double",
                   "type": "number"
+                },
+                "sent": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
                 },
                 "settled": {
                   "type": "boolean"
@@ -495,6 +500,36 @@
           },
           "required": [
             "ask"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The state of `part`, a back part of a job with state ([`crate::Part::with`]), and of its\nforward part, kept by `hash`: the weights they updated and the optimiser's state, written\nonce at the job's end, before its [`Change::Done`], so that the door gives it with the\nresults (version 4, M-6.4). The pool's arrangement is unchanged.",
+          "properties": {
+            "state": {
+              "additionalProperties": false,
+              "properties": {
+                "hash": {
+                  "type": "string"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "hash"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "state"
           ],
           "type": "object"
         },
@@ -1130,6 +1165,32 @@
           },
           "required": [
             "result"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A part of a job with state wrote its state ([`Change::State`]): the loop does not run on\nit (version 4).",
+          "properties": {
+            "state": {
+              "additionalProperties": false,
+              "properties": {
+                "job": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job",
+                "part"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "state"
           ],
           "type": "object"
         },
@@ -1938,6 +1999,10 @@
             "$ref": "#/$defs/Blob"
           },
           "type": "array"
+        },
+        "with": {
+          "description": "The forward part whose backward this part runs (version 3): it is placed on that part's\ndevice, with it, and shares its state there, the weights it updates included; the member\nbuilds one unit for both. Such a part is a training job's back half: its unit is the\nforward's [`Unit::back`], it holds no weights and needs no memory of its own (the forward\npart's `memory_bytes` is the pair's peak), both are [`Mark::Atomic`], and it is in no\nchain, since a cut never parts it from its forward. [`Graph::check`] refuses it otherwise.",
+          "type": "string"
         }
       },
       "required": [
@@ -2363,6 +2428,28 @@
           },
           "required": [
             "trial"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The candidate moves, stops or sends back to waiting a running job with state, one with a\nback part ([`crate::Part::with`]), or places one from waiting beside another job's part:\nits state is on its devices and is not moved, and a share's trial could send it back\n(version 4, M-6.4).",
+          "properties": {
+            "stateful": {
+              "additionalProperties": false,
+              "properties": {
+                "job": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "stateful"
           ],
           "type": "object"
         }

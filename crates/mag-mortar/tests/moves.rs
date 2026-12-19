@@ -71,6 +71,7 @@ impl Run {
                 seconds: s,
                 settled: true,
                 copy: 0,
+                sent: 0,
             });
         }
     }
@@ -173,6 +174,7 @@ fn a_step_said_under_another_arrangement_is_not_charged_to_run_again() {
         seconds: 0.1,
         settled: true,
         copy: 0,
+        sent: 0,
     });
     let r = run.join("b", &[("u", 0.01)]);
     let m = &r.candidates[r.chosen.expect("the move is made")].moved[0];
