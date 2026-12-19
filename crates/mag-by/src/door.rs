@@ -255,7 +255,9 @@ impl Progress {
 }
 
 /// One result of a job, written to a file: the part that made it, its item, its hash, the
-/// tensor it is, and the file.
+/// tensor it is, and the file. Or a back part's state ([`crate::Graph::is_state`]), `state`
+/// set: a safetensors file of its own, its tensors by the unit's names, `item` 0, `dtype`
+/// `bytes` and `shape` empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(
     feature = "graph",
@@ -269,6 +271,13 @@ pub struct ResultFile {
     pub dtype: Dtype,
     pub shape: Vec<u64>,
     pub path: String,
+    /// The file is a back part's state, `<part>-state.safetensors`, written as its member made
+    /// it. Written only when true (M-6.4).
+    #[cfg_attr(
+        feature = "graph",
+        serde(default, skip_serializing_if = "crate::is_false")
+    )]
+    pub state: bool,
 }
 
 /// Why the door refused a request. Nothing it refuses is in the ledger.

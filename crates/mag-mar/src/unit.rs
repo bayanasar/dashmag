@@ -166,6 +166,24 @@ pub trait Unit {
     fn takes_device(&self) -> bool {
         false
     }
+
+    /// Runs the step back of the item its last [`Unit::step`] ran, for its part's back part
+    /// (`mag_by::Part::with`), and updates its state from it: the cotangents in, in the order of
+    /// the back part's edges into it, to the cotangents out, in the order of its edges out but
+    /// its state edge. The runner calls it after the step of the same item, once each item, so a
+    /// unit keeps one item's inputs for it. The optimiser is the unit's own. A unit that does not
+    /// train, as by default, refuses it.
+    fn back(&mut self, cotangents: &[Value]) -> Result<Vec<Value>, UnitError> {
+        let _ = cotangents;
+        Err(UnitError::NoBack)
+    }
+
+    /// Its state once the job's items are run, each tensor by name: its weights as they now are
+    /// and its optimiser's state, written as one safetensors file on its back part's state edge.
+    /// A unit that does not train, as by default, refuses it.
+    fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
+        Err(UnitError::NoBack)
+    }
 }
 
 /// Makes a unit with the part's weights.
@@ -175,6 +193,8 @@ pub type Make = fn(&[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError>;
 #[derive(Clone, Default)]
 pub struct Registry {
     units: BTreeMap<(String, u32), Make>,
+    /// The units carried that train: each also carried as its back ([`mag_by::Unit::back`]).
+    trained: std::collections::BTreeSet<(String, u32)>,
 }
 
 impl Registry {
@@ -196,7 +216,17 @@ impl Registry {
 
     /// Carries `make` as the unit `name` at `version`, in place of one already carried there.
     pub fn register(&mut self, name: &str, version: u32, make: Make) {
+        self.trained.remove(&(name.to_string(), version));
         self.units.insert((name.to_string(), version), make);
+    }
+
+    /// Carries `make` as [`Registry::register`] does, as a unit that trains: its back,
+    /// `name.back` at `version`, is carried too, so that the pool places a back part that names
+    /// it here. The back part runs on the unit its forward part's is made as ([`Unit::back`]),
+    /// never on a unit of its own.
+    pub fn register_trained(&mut self, name: &str, version: u32, make: Make) {
+        self.units.insert((name.to_string(), version), make);
+        self.trained.insert((name.to_string(), version));
     }
 
     /// Makes the unit the graph names, with the part's weights.
@@ -212,15 +242,22 @@ impl Registry {
         make(weights)
     }
 
-    /// The units it carries, in order of name, then version.
+    /// The units it carries, in order of name, then version: a unit that trains followed by its
+    /// back.
     pub fn carried(&self) -> Vec<mag_by::Unit> {
-        self.units
-            .keys()
-            .map(|(name, version)| mag_by::Unit {
-                name: name.clone(),
-                version: *version,
+        let mut carried: Vec<mag_by::Unit> = (self.units.keys())
+            .flat_map(|key| {
+                let unit = mag_by::Unit {
+                    name: key.0.clone(),
+                    version: key.1,
+                };
+                let back = self.trained.contains(key).then(|| unit.back());
+                std::iter::once(unit).chain(back)
             })
-            .collect()
+            .collect();
+        carried.sort_by(|a, b| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
+        carried.dedup();
+        carried
     }
 }
 
@@ -262,6 +299,8 @@ pub enum UnitError {
     },
     /// The device refused or failed what the unit asked of it.
     Device { unit: &'static str, why: String },
+    /// It does not train: it has no step back and no state ([`Unit::back`]).
+    NoBack,
 }
 
 impl fmt::Display for UnitError {
@@ -285,6 +324,7 @@ impl fmt::Display for UnitError {
                 write!(f, "`{unit}`'s weight {index}: {why}")
             }
             UnitError::Device { unit, why } => write!(f, "`{unit}` on its device: {why}"),
+            UnitError::NoBack => write!(f, "the unit does not train: it has no step back"),
         }
     }
 }
@@ -604,5 +644,31 @@ mod tests {
         assert_eq!(registry.carried(), Registry::builtin().carried());
         assert!(registry.make(&unit("sum", 1), &[]).is_err());
         assert!(registry.make(&unit("split", 1), &[]).is_ok());
+    }
+
+    #[test]
+    fn a_unit_that_trains_is_carried_with_its_back_and_one_that_does_not_refuses_a_step_back() {
+        let mut registry = Registry::new();
+        registry.register_trained("sum", 1, Sum::make);
+        registry.register("split", 1, Split::make);
+        let names = |r: &Registry| -> Vec<String> {
+            r.carried()
+                .iter()
+                .map(|u| format!("{}@{}", u.name, u.version))
+                .collect()
+        };
+        assert_eq!(names(&registry), ["split@1", "sum@1", "sum.back@1"]);
+        // A back is never made as a unit of its own: its part runs on its forward's.
+        assert!(matches!(
+            registry.make(&unit("sum.back", 1), &[]),
+            Err(UnitError::NotCarried(_))
+        ));
+        // Registered again as a unit that does not train, it is carried without its back.
+        registry.register("sum", 1, Sum::make);
+        assert_eq!(names(&registry), ["split", "sum"].map(|n| format!("{n}@1")));
+        // A unit that does not train has no step back and no state.
+        let mut sum = registry.make(&unit("sum", 1), &[]).unwrap();
+        assert_eq!(sum.back(&[]).err(), Some(UnitError::NoBack));
+        assert_eq!(sum.state().err(), Some(UnitError::NoBack));
     }
 }

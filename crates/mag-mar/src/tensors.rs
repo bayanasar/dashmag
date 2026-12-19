@@ -90,6 +90,27 @@ pub(crate) fn file(
     safetensors::serialize([(name, view)], None).map_err(|e| e.to_string())
 }
 
+/// A safetensors file of the tensors `named`, each by its name: a unit's state
+/// ([`crate::unit::Unit::state`]). Or why not: two of one name, or a tensor its bytes do not fill.
+pub(crate) fn files(named: &[(String, crate::unit::HostTensor)]) -> Result<Vec<u8>, String> {
+    let mut views = Vec::with_capacity(named.len());
+    for (name, t) in named {
+        let shape: Vec<usize> = (t.shape.iter())
+            .map(|&n| {
+                usize::try_from(n).map_err(|_| format!("a dimension of {n} is too long here"))
+            })
+            .collect::<Result<_, _>>()?;
+        let view = TensorView::new(stored(t.dtype), shape, &t.bytes)
+            .map_err(|e| format!("`{name}`: {e}"))?;
+        views.push((name.as_str(), view));
+    }
+    let names: std::collections::BTreeSet<&str> = views.iter().map(|(n, _)| *n).collect();
+    if names.len() != views.len() {
+        return Err("two of its tensors have one name".into());
+    }
+    safetensors::serialize(views, None).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

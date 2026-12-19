@@ -647,11 +647,8 @@ impl Placed {
         let work = self
             .work(job)
             .ok_or_else(|| NotReceived::until_told(format!("the job `{job}` has no work here")))?;
-        let edge = work
-            .graph
-            .edges
-            .iter()
-            .find(|e| e.from == tensor.from && e.to == tensor.to)
+        let k = (work.graph.edges.iter())
+            .position(|e| e.from == tensor.from && e.to == tensor.to)
             .ok_or_else(|| {
                 NotReceived::for_good(format!(
                     "the job `{job}` has no edge from `{}` to {}",
@@ -659,6 +656,7 @@ impl Placed {
                     to_name(tensor.to.as_deref())
                 ))
             })?;
+        let edge = &work.graph.edges[k];
         if !work.graph.parts.iter().any(|p| p.name == tensor.from) {
             return Err(NotReceived::for_good(format!(
                 "`{}` is an input of `{job}`, which no member sends",
@@ -693,7 +691,9 @@ impl Placed {
                 NotReceived::for_good(why)
             });
         }
-        if tensor.dtype != edge.dtype || tensor.bytes != edge.bytes {
+        // A state edge states no size: a state is as large as its unit makes it.
+        let size = work.graph.is_state(k) || tensor.bytes == edge.bytes;
+        if tensor.dtype != edge.dtype || !size {
             return Err(NotReceived::for_good(format!(
                 "it is {:?} of {} bytes, and the edge carries {:?} of {}",
                 tensor.dtype, tensor.bytes, edge.dtype, edge.bytes

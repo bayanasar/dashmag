@@ -124,7 +124,13 @@
 //!    a part of failed (`mag_by::Control::Failed`) ends as failed (`mag_by::Change::Failed`), with
 //!    why, its results so far kept and none written at the door. A coordinator
 //!    that takes up the ledger counts the results in it, and runs their items no more. The parts
-//!    placed on its own devices it runs as any member does (the `work` module).
+//!    placed on its own devices it runs as any member does (the `work` module). A job with
+//!    state, of forward and back parts (`mag_by::Part::with`), is done only once each back part's
+//!    state is in too, sent on its state edge after the last item (`mag_by::Graph::is_state`)
+//!    and written as `mag_by::Change::State` before the job's `done`; the door writes each as
+//!    `<part>-state.safetensors` beside the results. A coordinator that takes up the ledger ends
+//!    every such job as failed: which items its pairs applied on their members is not known to it
+//!    then, and one applied twice or skipped would go unseen.
 //! 10. **On its own notice** it records its own devices' leave the same way, and returns. Its
 //!     members' channels end without a close: their leave is not recorded by this coordinator,
 //!     and a coordinator that takes up its ledger awaits them.
@@ -1675,6 +1681,11 @@ struct Run {
     of: u64,
     /// How many of its parts have a result: each item's results.
     parts: u64,
+    /// Its states, by the back part that sent each ([`Change::State`]): the shape of each a
+    /// file's length, as its member said.
+    states: BTreeMap<String, Kept>,
+    /// How many states it has when done: one for each back part, each sent after its last item.
+    states_of: u64,
     /// Each part's steps: how many, and their seconds in all. A step run again counts again.
     steps: BTreeMap<String, (u64, f64)>,
     /// Each step recorded, by its part, item, copy, arrangement and the bits of its seconds: one
@@ -1709,12 +1720,23 @@ struct Kept {
 
 /// The parts of `graph` with an edge to a result: one each, as `work::order` allows.
 fn result_parts(graph: &Graph) -> Vec<String> {
-    graph
-        .edges
-        .iter()
-        .filter(|e| e.to.is_none())
-        .map(|e| e.from.clone())
+    (0..graph.edges.len())
+        .filter(|&k| graph.edges[k].to.is_none() && !graph.is_state(k))
+        .map(|k| graph.edges[k].from.clone())
         .collect()
+}
+
+/// How many states a job of `graph` has when done: one for each back part, on its state edge
+/// ([`Graph::is_state`]).
+fn states_of(graph: &Graph) -> u64 {
+    (0..graph.edges.len())
+        .filter(|&k| graph.is_state(k))
+        .count() as u64
+}
+
+/// Whether `part` of `graph` sends its state to no part: the tensor it sends there is its state.
+fn sends_state(graph: &Graph, part: &str) -> bool {
+    (0..graph.edges.len()).any(|k| graph.is_state(k) && graph.edges[k].from == part)
 }
 
 /// How many items a job's data gives each input.
@@ -2140,6 +2162,54 @@ fn write_files<'a>(
             dtype: kept.dtype,
             shape: kept.shape.clone(),
             path: path.display().to_string(),
+            state: false,
+        });
+    }
+    Ok(files)
+}
+
+/// Writes each state of `states` as its own file in `directory`, `<part>-state.safetensors`,
+/// its bytes from the store as its member made them, never over a file there already: after
+/// [`write_files`], which makes `directory` and refuses a part that names no plain file.
+fn write_states<'a>(
+    store: &Store,
+    directory: &str,
+    states: impl IntoIterator<Item = (&'a String, &'a Kept)>,
+) -> Result<Vec<ResultFile>, DoorRefusal> {
+    let unwritten = |reason: String| DoorRefusal::Unwritten { reason };
+    let mut files = Vec::new();
+    for (part, kept) in states {
+        if !plain_name(part) {
+            return Err(unwritten(format!(
+                "the part `{part}` names no plain file: its state would be written outside \
+                 {directory}"
+            )));
+        }
+        std::fs::create_dir_all(directory).map_err(|e| unwritten(format!("{directory}: {e}")))?;
+        let path = Path::new(directory).join(format!("{part}-state.safetensors"));
+        store
+            .path(&kept.hash)
+            .ok_or_else(|| format!("{} is not in the store", kept.hash))
+            .and_then(|from| {
+                let bytes = std::fs::read(&from).map_err(|e| format!("{}: {e}", from.display()))?;
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                file.write_all(&bytes)
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            })
+            .map_err(unwritten)?;
+        files.push(ResultFile {
+            part: part.clone(),
+            item: 0,
+            hash: kept.hash.clone(),
+            dtype: kept.dtype,
+            shape: Vec::new(),
+            path: path.display().to_string(),
+            state: true,
         });
     }
     Ok(files)
@@ -2263,7 +2333,8 @@ fn levels_of(ledger: &Ledger) -> BTreeMap<String, Trust> {
             }
             Change::Result {
                 job, part, hash, ..
-            } => {
+            }
+            | Change::State { job, part, hash } => {
                 if let Some(keep) = graphs.get(job.as_str()).and_then(|g| result_level(g, part)) {
                     raise(&mut levels, hash, keep);
                 }
@@ -2333,6 +2404,7 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                     Run {
                         of,
                         parts,
+                        states_of: states_of(graph),
                         ..Run::default()
                     },
                 );
@@ -2387,12 +2459,19 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                     );
                 }
             }
+            Change::State { job, part, hash } => {
+                if let Some(run) = runs.get_mut(job) {
+                    run.states
+                        .insert(part.clone(), Kept::state(hash.clone(), 0));
+                }
+            }
             Change::End { job } => {
                 runs.remove(job);
             }
             Change::Done { job } => {
                 if let Some(mut run) = runs.remove(job) {
                     run.of = run.results.len() as u64;
+                    run.states_of = run.states.len() as u64;
                     done.insert(job.clone(), run);
                 }
             }
@@ -2424,6 +2503,30 @@ impl Run {
             recent.pop_front();
         }
         recent.push_back(seconds);
+    }
+
+    /// What it has of what it has when done: its results and its states.
+    fn have(&self) -> u64 {
+        (self.results.len() + self.states.len()) as u64
+    }
+
+    /// What it has when done: a result for each item and each part with one, and a state for
+    /// each back part.
+    fn wanted(&self) -> u64 {
+        self.of + self.states_of
+    }
+}
+
+impl Kept {
+    /// A state kept by `hash`, its line taken at `at`: one safetensors file of its own, kept as
+    /// its bytes.
+    fn state(hash: String, at: usize) -> Kept {
+        Kept {
+            hash,
+            dtype: Dtype::Bytes,
+            shape: Vec::new(),
+            at,
+        }
     }
 }
 
@@ -2741,6 +2844,7 @@ impl Keeper {
             let results = result_parts(graph);
             run.parts = results.len() as u64;
             run.of = results.len() as u64 * item_count(data);
+            run.states_of = states_of(graph);
             run.pending = (0..item_count(data))
                 .filter(|&i| {
                     results
@@ -2930,8 +3034,8 @@ impl Keeper {
             .chain(&self.done)
             .map(|(job, run)| Progress {
                 job: job.clone(),
-                results: run.results.len() as u64,
-                of: run.of,
+                results: run.have(),
+                of: run.wanted(),
                 failed: run.failed.clone(),
                 service: self.pool.is_service(job),
             })
@@ -2946,8 +3050,8 @@ impl Keeper {
         if let Some(run) = self.runs.get(job) {
             return Err(DoorRefusal::NotDone {
                 job: job.into(),
-                results: run.results.len() as u64,
-                of: run.of,
+                results: run.have(),
+                of: run.wanted(),
             });
         }
         let Some(run) = self.done.get(job) else {
@@ -2960,8 +3064,8 @@ impl Keeper {
         if self.synced < run.ended_at {
             return Err(DoorRefusal::NotDone {
                 job: job.into(),
-                results: run.results.len() as u64,
-                of: run.of,
+                results: run.have(),
+                of: run.wanted(),
             });
         }
         if let Some(failure) = &run.failed {
@@ -2971,13 +3075,15 @@ impl Keeper {
             });
         }
         let store = self.store.as_ref().ok_or(DoorRefusal::NoStore)?;
-        write_files(
+        let mut files = write_files(
             store,
             directory,
             run.results
                 .iter()
                 .map(|((part, item), kept)| (part, *item, kept)),
-        )
+        )?;
+        files.extend(write_states(store, directory, &run.states)?);
+        Ok(files)
     }
 
     /// Takes the items `inputs` asked of the service `job` under `key` ([`DoorRequest::Ask`]):
@@ -3552,6 +3658,35 @@ impl Keeper {
             member: who.into(),
             reason,
         };
+        self.end_failed(job, failure)
+    }
+
+    /// Ends as failed every live job with state ([`mag_by::Part::with`]) when the coordinator
+    /// `name` takes up its ledger: at its first back part, no item, for the restart.
+    fn end_with_state(&mut self, name: &str) -> Result<(), MemberError> {
+        let with_state: Vec<(String, String)> = (self.runs.keys())
+            .filter_map(|job| {
+                let graph = self.data.get(job)?.graph.as_ref()?;
+                let back = graph.parts.iter().find(|p| p.with.is_some())?;
+                Some((job.clone(), back.name.clone()))
+            })
+            .collect();
+        for (job, part) in with_state {
+            let failure = Failure {
+                part,
+                item: None,
+                member: name.into(),
+                reason: "the coordinator began again, and a job with state does not run on \
+                         across that: which items its pairs applied is not known"
+                    .into(),
+            };
+            self.end_failed(&job, failure)?;
+        }
+        Ok(())
+    }
+
+    /// Ends `job` as failed for `failure`: written, its run kept done with why.
+    fn end_failed(&mut self, job: &str, failure: Failure) -> Result<(), MemberError> {
         match self.take(Change::Failed {
             job: job.into(),
             failure: failure.clone(),
@@ -3643,6 +3778,55 @@ impl Keeper {
             );
             return Ok(());
         };
+        // What a back part sends to no part is its state, sent once, after its last item.
+        let graph = self.data.get(&job).and_then(|d| d.graph.as_ref());
+        let state = graph.is_some_and(|g| sends_state(g, &from));
+        if state && run.states.contains_key(&from) {
+            say(
+                &self.name,
+                format_args!(
+                    "has the state of `{from}` of `{job}` already: the one `{peer}` sent again is \
+                     not taken again"
+                ),
+            );
+            return Ok(());
+        }
+        if state {
+            let hash = match store.put_unsynced(&mut &bytes[..]) {
+                Ok((_, hash, _)) => hash,
+                Err(e) => {
+                    say(
+                        &self.name,
+                        format_args!("did not keep the state of `{from}` of `{job}` ({e})"),
+                    );
+                    return Ok(());
+                }
+            };
+            // Synced with what follows it, at the latest with the job's `done`, which waits for it.
+            self.note(vec![Change::State {
+                job: job.clone(),
+                part: from.clone(),
+                hash: hash.clone(),
+            }]);
+            if let Some(keep) = (self.data.get(&job).and_then(|d| d.graph.as_ref()))
+                .and_then(|g| result_level(g, &from))
+            {
+                raise(&mut self.levels, &hash, keep);
+            }
+            let at = self.len();
+            let run = self.runs.get_mut(&job).expect("found above");
+            run.states.insert(from.clone(), Kept::state(hash, at));
+            say(
+                &self.name,
+                format_args!(
+                    "takes the state of `{from}` of `{job}` from `{peer}`, after item {item}: {} \
+                     of {}",
+                    run.have(),
+                    run.wanted()
+                ),
+            );
+            return self.done_if_all_in(&job);
+        }
         if run.results.contains_key(&(from.clone(), item)) {
             say(
                 &self.name,
@@ -3698,8 +3882,7 @@ impl Keeper {
                 at,
             },
         );
-        let wanted = run.of;
-        let have = run.results.len() as u64;
+        let (have, wanted) = (run.have(), run.wanted());
         say(
             &self.name,
             format_args!(
@@ -3711,11 +3894,21 @@ impl Keeper {
         if shared.is_some() {
             self.answer_held(&job, &from, Vec::new());
         }
+        self.done_if_all_in(&job)
+    }
+
+    /// Ends `job` as done once every result and every state is in: a job with state is done only
+    /// with its states, which its members send after its last item. A service is never done.
+    fn done_if_all_in(&mut self, job: &str) -> Result<(), MemberError> {
+        let job = job.to_string();
+        let Some(run) = self.runs.get(&job) else {
+            return Ok(());
+        };
+        let wanted = run.wanted();
         // A service is never done: it runs until it is ended, and more may be asked of it.
-        if have < wanted || self.pool.is_service(&job) {
+        if run.have() < wanted || self.pool.is_service(&job) {
             return Ok(());
         }
-        let run = self.runs.get(&job).expect("found above");
         let steps = run
             .steps
             .iter()
@@ -4230,6 +4423,11 @@ pub(crate) fn run(
             ),
         );
     }
+    // A job with state ends as failed: what its pairs hold on their members, and which items
+    // they applied, is not what the ledger says of it once the coordinator begins again, its
+    // results not yet synced lost, an item in flight perhaps applied, and none is known to be
+    // run on rightly. So a coordinator's restart ends every job with state (M-6.4).
+    keeper.end_with_state(&name)?;
     // Its own devices join again, as a member's do: nothing is written for a device the pool holds
     // as offered. Its runners are all new: a job with a part on its own devices begins its runners
     // again, on every member, as one whose member's program was started again does.

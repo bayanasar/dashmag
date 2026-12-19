@@ -402,11 +402,31 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
                 dtype: Dtype::F32,
                 shape: vec![],
                 path: "/out/sum-0".into(),
+                state: false,
             }],
         },
         json!({ "results": { "job": "tally", "files": [
             { "part": "sum", "item": 0, "hash": "sha256:00", "dtype": "f32", "shape": [],
               "path": "/out/sum-0" }
+        ] } }),
+    );
+    // A back part's state, written as a file of its own.
+    round_trip(
+        &DoorAnswer::Results {
+            job: "train".into(),
+            files: vec![ResultFile {
+                part: "f.back".into(),
+                item: 0,
+                hash: "sha256:0b".into(),
+                dtype: Dtype::Bytes,
+                shape: vec![],
+                path: "/out/f.back-state.safetensors".into(),
+                state: true,
+            }],
+        },
+        json!({ "results": { "job": "train", "files": [
+            { "part": "f.back", "item": 0, "hash": "sha256:0b", "dtype": "bytes", "shape": [],
+              "path": "/out/f.back-state.safetensors", "state": true }
         ] } }),
     );
     // Items asked, their numbers; said again, the same numbers.
@@ -440,6 +460,7 @@ fn an_answer_carries_the_record_and_where_the_job_is_or_the_pool_or_a_typed_refu
                 dtype: Dtype::F32,
                 shape: vec![10],
                 path: "/out/f-12.safetensors".into(),
+                state: false,
             }],
         },
         json!({ "answered": { "job": "serve", "item": 12, "files": [

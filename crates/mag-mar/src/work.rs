@@ -1081,10 +1081,31 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
             }
         }
     }
+    // A back part runs on its forward part's unit, here with it: by its index, the forward's.
+    let mut pairs: BTreeMap<usize, usize> = BTreeMap::new();
+    for &p in &mine {
+        let part = &graph.parts[p];
+        let Some(forward) = &part.with else { continue };
+        match (graph.parts.iter()).position(|q| &q.name == forward) {
+            Some(f) if mine.contains(&f) => {
+                pairs.insert(p, f);
+            }
+            _ => {
+                return failed(
+                    &part.name,
+                    None,
+                    format!("its forward part `{forward}` is not run on this member"),
+                );
+            }
+        }
+    }
     // Each part's unit, made with its weights once they are fetched.
     let mut units: BTreeMap<usize, Box<dyn Unit>> = BTreeMap::new();
     for &p in &mine {
         let part = &graph.parts[p];
+        if pairs.contains_key(&p) {
+            continue;
+        }
         match make_unit(context, part, stop) {
             Some(Ok(unit)) => {
                 units.insert(p, unit);
@@ -1119,6 +1140,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
         .collect();
     let mut pending: BTreeSet<u64> = work.pending.iter().copied().collect();
     let mut held = work.items.first().map_or(0, |i| i.items.len() as u64);
+    // The last item it ran: where a pair's state is sent from, after it.
+    let mut last: Option<u64> = None;
     loop {
         let item = if !work.service {
             match pending.pop_first() {
@@ -1211,7 +1234,8 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 };
                 inputs.push(Value::Host(value));
             }
-            let unit = units.get_mut(&p).expect("made above");
+            let back = pairs.get(&p).copied();
+            let unit = units.get_mut(&back.unwrap_or(p)).expect("made above");
             let device = devices[&p];
             let here = |k: usize| {
                 (graph.edges[k].to.as_deref())
@@ -1222,7 +1246,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 work,
                 places,
                 (p, device, 0),
-                (unit.as_mut(), &here),
+                (unit.as_mut(), &here, back.is_some()),
                 (&mut settling, turn),
                 item,
                 inputs,
@@ -1257,6 +1281,57 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                     return;
                 }
             }
+        }
+        last = Some(item);
+    }
+    // Its items run, each pair's state goes to the coordinator on its back part's state edge,
+    // once, at the step of the last item it ran.
+    if let Some(item) = last.filter(|_| !work.service) {
+        for (&b, &f) in &pairs {
+            let part = &graph.parts[b].name;
+            let Some(k) =
+                (0..graph.edges.len()).find(|&k| graph.is_state(k) && &graph.edges[k].from == part)
+            else {
+                return failed(part, None, "it has no state edge".into());
+            };
+            let unit = units.get(&f).expect("made above");
+            let bytes = match unit.state() {
+                Ok(named) => match crate::tensors::files(&named) {
+                    Ok(bytes) => bytes,
+                    Err(why) => {
+                        return failed(
+                            part,
+                            None,
+                            format!("its state could not be written: {why}"),
+                        );
+                    }
+                },
+                Err(e) => return failed(part, None, format!("its unit gave no state: {e}")),
+            };
+            let tensor = Tensor {
+                from: part.clone(),
+                to: None,
+                step: item,
+                arrangement: work.arrangement,
+                dtype: Dtype::Bytes,
+                shape: vec![bytes.len() as u64],
+                bytes: bytes.len() as u64,
+            };
+            if !send(
+                context,
+                stop,
+                &mut outboxes.0,
+                (job, (work.submission, work.arrangement), places),
+                k,
+                tensor,
+                bytes,
+            ) {
+                return;
+            }
+            say(
+                me,
+                format_args!("sent the state of `{part}` of `{job}`, after item {item}"),
+            );
         }
     }
     // All its items run: whatever still comes for them is counted at once, and dropped.
@@ -1517,7 +1592,7 @@ fn run_copy(
                 work,
                 places,
                 (p, device, copy),
-                (unit.as_mut(), &|_| false),
+                (unit.as_mut(), &|_| false, false),
                 (&mut settling, turn),
                 item,
                 inputs,
@@ -1754,7 +1829,7 @@ fn step_part(
     work: &Work,
     places: &[Place],
     (p, device, copy): (usize, &DeviceId, u32),
-    (unit, kept): (&mut dyn Unit, &dyn Fn(usize) -> bool),
+    (unit, kept, back): (&mut dyn Unit, &dyn Fn(usize) -> bool, bool),
     (settling, turn): (&mut Settling, Turn),
     item: u64,
     mut inputs: Vec<Value>,
@@ -1787,10 +1862,16 @@ fn step_part(
         failed(why);
         return None;
     }
-    let outputs = match unit.step(&inputs) {
+    // A back part's step is its forward part's unit's step back.
+    let stepped = match back {
+        true => unit.back(&inputs),
+        false => unit.step(&inputs),
+    };
+    let outputs = match stepped {
         Ok(outputs) => outputs,
         Err(e) => {
-            failed(format!("its unit refused the step: {e}"));
+            let what = if back { "step back" } else { "step" };
+            failed(format!("its unit refused the {what}: {e}"));
             return None;
         }
     };
@@ -1799,6 +1880,18 @@ fn step_part(
         Ok((made, waited))
     });
     let seconds = began.elapsed().as_secs_f64();
+    // The bytes it sends to parts on other members: every output not kept here but a result.
+    let sent: u64 = match &made {
+        Ok((made, _)) => (made.iter())
+            .filter(|(k, _)| !kept(*k) && graph.edges[*k].to.is_some())
+            .map(|(_, v)| match v {
+                Value::Host(t) => t.bytes.len() as u64,
+                #[allow(unreachable_patterns)]
+                _ => 0,
+            })
+            .sum(),
+        Err(_) => 0,
+    };
     let settled = match &made {
         Ok((made, waited)) => {
             let queues = keeps_device(made) && !waited;
@@ -1816,7 +1909,7 @@ fn step_part(
         seconds,
         settled,
         copy,
-        sent: 0,
+        sent,
     });
     match made {
         Ok((made, _)) => Some(made),
@@ -1855,8 +1948,9 @@ fn hand_out(
     outputs: Vec<Value>,
     kept: &dyn Fn(usize) -> bool,
 ) -> Result<Vec<(usize, Value)>, String> {
+    // A back part's state edge is not a step's: its state goes on it once, after the items.
     let out: Vec<usize> = (0..graph.edges.len())
-        .filter(|&k| graph.edges[k].from == part)
+        .filter(|&k| graph.edges[k].from == part && !graph.is_state(k))
         .collect();
     if outputs.len() != out.len() {
         return Err(format!(
