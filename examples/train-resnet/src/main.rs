@@ -351,7 +351,8 @@ fn prepare(dir: &Path) -> Result<(), String> {
     let (images, labels) = first.expect("there are items");
     // Each piece: its file, its output's shape, and its pair's peak over one item, read as the
     // device's live bytes after the forward, after the step back and after the update: CubeCL
-    // keeps no peak of its own.
+    // keeps no peak of its own, so this is the floor of the peak between them. Where the side
+    // keeps one (MLX), its own peak over the pair is said beside it; the graph states the first.
     let mut pieces = Vec::new();
     let mut x = images;
     for p in Depth::R18.pieces() {
@@ -362,6 +363,7 @@ fn prepare(dir: &Path) -> Result<(), String> {
         let live = || dash_mag::memory().map_or(0, |m| m.active as u64);
         dash_mag::synchronize().map_err(e)?;
         let before = live();
+        dash_mag::reset_peak_memory();
         let mut pair = pair::Pair::new(piece);
         let y = pair.forward(x.clone(), labels.clone()).map_err(e)?;
         dash_mag::eval(&[&y]).map_err(e)?;
@@ -376,6 +378,9 @@ fn prepare(dir: &Path) -> Result<(), String> {
         }
         high = high.max(live());
         let peak = high.saturating_sub(before).max(file.len() as u64);
+        let kept = dash_mag::memory()
+            .and_then(|m| m.peak)
+            .map(|p| (p as u64).saturating_sub(before));
         pieces.push((
             p.name(),
             path,
@@ -383,6 +388,7 @@ fn prepare(dir: &Path) -> Result<(), String> {
             x.shape(),
             y.shape(),
             peak,
+            kept,
         ));
         x = y;
     }
@@ -391,10 +397,13 @@ fn prepare(dir: &Path) -> Result<(), String> {
         std::fs::write(dir.join(format!("train-{length}.json")), graph)
             .map_err(|e| e.to_string())?;
     }
-    for (name, _, bytes, input, output, peak) in &pieces {
+    for (name, _, bytes, input, output, peak, kept) in &pieces {
+        let kept = kept.map_or(String::new(), |k| {
+            format!(", the side's own peak {k} bytes")
+        });
         println!(
             "{name}: weights {bytes} bytes, in {input:?}, out {output:?}, the pair's peak read \
-             {peak} bytes"
+             {peak} bytes{kept}"
         );
     }
     Ok(())
@@ -405,9 +414,17 @@ fn unit_of(piece: &str) -> String {
     format!("resnet18.{piece}")
 }
 
-/// A piece of the run: its name, its file, the file's size, its input's and output's shapes, and
-/// its pair's peak.
-type Prepared = (String, PathBuf, u64, Vec<usize>, Vec<usize>, u64);
+/// A piece of the run: its name, its file, the file's size, its input's and output's shapes, its
+/// pair's peak read, and the side's own peak over the pair where it keeps one.
+type Prepared = (
+    String,
+    PathBuf,
+    u64,
+    Vec<usize>,
+    Vec<usize>,
+    u64,
+    Option<u64>,
+);
 
 /// The graph of the job `job`: each piece a forward part of its unit, its weight its file,
 /// in one chain, and its back part after; the heads reading the labels, its loss the result.
@@ -422,7 +439,7 @@ fn graph(job: &str, pieces: &[Prepared]) -> Result<String, String> {
     let mut backs = Vec::new();
     let mut edges = vec![];
     let names: Vec<&str> = pieces.iter().map(|p| p.0.as_str()).collect();
-    for (k, (name, path, size, input, _, peak)) in pieces.iter().enumerate() {
+    for (k, (name, path, size, input, _, peak, _)) in pieces.iter().enumerate() {
         let (hash, _) = mag_mar::store::hash_file(path).map_err(|e| e.to_string())?;
         parts.push(json!({
             "name": name,
