@@ -3,7 +3,7 @@
 //! sent once after the last item, and written at the door beside the results. Whole on one member,
 //! and divided across two, the weights are the same, bit for bit, as the same arithmetic run here
 //! in order, so that no item is applied twice or skipped. A coordinator begun again while such a
-//! job runs ends it as failed.
+//! job runs ends it as failed, as does a member of it let go for its silence, heard again.
 //!
 //! The members are this test's binary as a program of one's own, carrying `scale` and `first`,
 //! units that train; the test runs without libtest's harness, so that its binary is also that
@@ -28,6 +28,10 @@ fn main() -> std::process::ExitCode {
             (
                 "a_coordinator_begun_again_while_a_job_with_state_runs_ends_it",
                 test::a_coordinator_begun_again_while_a_job_with_state_runs_ends_it,
+            ),
+            (
+                "a_member_let_go_for_its_silence_ends_its_job_with_state_and_joins_again",
+                test::a_member_let_go_for_its_silence_ends_its_job_with_state_and_joins_again,
             ),
         ],
     );
@@ -477,5 +481,91 @@ mod test {
         assert!(said.contains("began again"), "{said}");
         assert!(again.terminate().success(), "{:#?}", again.said);
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
+    }
+
+    /// The case J5 holds for a service, for a job with state: a member silent past its grace, its
+    /// connections open, is let go; its device leaves and the job ends as failed, for the state
+    /// that left with it, said a grace after the coordinator said why, the silence; its results
+    /// are refused at the door with why. The member heard again joins again, and runs nothing of
+    /// the job.
+    pub fn a_member_let_go_for_its_silence_ends_its_job_with_state_and_joins_again() {
+        let files = Files::new("train", "silent");
+        // The workstation's device holds no part, so that the job runs on the laptop alone.
+        let pool = pool(1 << 10);
+        let start = files.start(&pool, "workstation", "127.0.0.1:0", None);
+        let mut workstation = Program::start(&start, true, &[]);
+        let line = workstation.says("answers at ");
+        let at = line.rsplit("answers at ").next().unwrap().to_string();
+        workstation.says("serves the door");
+        let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
+        let mut laptop = Program::start(&laptop_start, true, &[(STEP_MS, "200")]);
+        laptop.says("joined the pool");
+        let (code, said, _) = submit(&files, &start, &graph(&files, [None, None]), &items());
+        assert_eq!(code, Some(0), "{said}");
+        laptop.says("of the job `train` on");
+
+        // Silent among its items.
+        laptop.signal(libc::SIGSTOP);
+        let silent = Instant::now();
+        workstation.says("`laptop` went without leaving (nothing came from the other end");
+        let lost = |files: &Files| -> Vec<serde_json::Value> {
+            (files.ledger().iter())
+                .filter_map(|e| {
+                    e.pointer("/record/lost")
+                        .and_then(|l| l.as_array())
+                        .cloned()
+                })
+                .flatten()
+                .collect()
+        };
+        let limit = Instant::now() + Duration::from_secs(60);
+        while lost(&files).is_empty() {
+            assert!(
+                Instant::now() < limit,
+                "never lost: {:#?}",
+                workstation.all_said()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        let lost = lost(&files);
+        assert_eq!(lost.len(), 1, "{lost:#?}");
+        assert_eq!(lost[0]["job"], "train");
+        let reason = lost[0]["failure"]["reason"].as_str().unwrap();
+        assert!(reason.contains("left the pool"), "{reason}");
+        // Let go no sooner than its grace's silence: half the grace, then the grace.
+        assert!(
+            silent.elapsed() >= Duration::from_secs(10),
+            "{:?}",
+            silent.elapsed()
+        );
+        workstation.says("`train` failed: the part `s0` failed on `laptop`");
+        let dir = files.dir.join("results-train");
+        let (code, said, _) = door(&start, &["result", "train", &path(&dir)]);
+        assert_ne!(code, Some(0), "{said}");
+        assert!(said.contains("left the pool"), "{said}");
+
+        // Heard again, it joins again, and nothing of the job runs after: no step of it is
+        // written once the laptop has joined again.
+        laptop.signal(libc::SIGCONT);
+        let joined = |w: &mut Program| {
+            (w.all_said().iter())
+                .filter(|l| l.contains("`laptop` joined with 1 devices"))
+                .count()
+        };
+        let limit = Instant::now() + Duration::from_secs(60);
+        while joined(&mut workstation) < 2 {
+            assert!(Instant::now() < limit, "{:#?}", workstation.said);
+            thread::sleep(Duration::from_millis(20));
+        }
+        let at_join = steps(&files).len();
+        thread::sleep(Duration::from_secs(1));
+        let (ledger, steps_after) = (files.ledger(), steps(&files).len());
+        assert_eq!(steps_after, at_join, "{ledger:#?}");
+        assert!(
+            ledger.iter().all(|e| e.pointer("/change/state").is_none()),
+            "{ledger:#?}"
+        );
+        assert!(laptop.terminate().success(), "{:#?}", laptop.said);
+        assert!(workstation.terminate().success(), "{:#?}", workstation.said);
     }
 }

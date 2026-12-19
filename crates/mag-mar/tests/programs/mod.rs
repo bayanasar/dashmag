@@ -423,6 +423,16 @@ impl Program {
         }
     }
 
+    /// `signal` sent to it: SIGSTOP to make it silent, its connections open, as a member whose
+    /// machine stalls; SIGCONT to have it heard again.
+    pub fn signal(&self, signal: libc::c_int) {
+        // SAFETY: kill(2) on the child this test started and has not waited for.
+        assert_eq!(
+            unsafe { libc::kill(self.child.id() as libc::pid_t, signal) },
+            0
+        );
+    }
+
     /// SIGKILL: no notice, nothing more written.
     pub fn kill(&mut self) {
         self.child.kill().unwrap();
