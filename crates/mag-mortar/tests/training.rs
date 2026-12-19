@@ -276,6 +276,19 @@ fn a_running_training_job_is_not_moved_on_a_join() {
     );
     pool.apply(submit_items(training("t", &[6, 6]), 1000), 0.0)
         .unwrap();
+    // 990 items' results in: a back part's state edge is no item's result, so 10 are left.
+    for item in 0..990 {
+        let result = Change::Result {
+            job: "t".into(),
+            part: "p1".into(),
+            item,
+            member: "a".into(),
+            hash: format!("sha256:{item:064x}"),
+            dtype: mag_by::Dtype::F32,
+            shape: vec![1],
+        };
+        pool.apply(result, 0.5).unwrap();
+    }
     let before = pool.arrangement("t").unwrap().places.clone();
     let r = pool
         .join(
@@ -300,6 +313,15 @@ fn a_running_training_job_is_not_moved_on_a_join() {
         moving.iter().all(|c| c.removed.as_ref() == Some(&stateful)),
         "{r:#?}"
     );
+    let left: Vec<u64> = (moving.iter())
+        .flat_map(|c| {
+            c.moved
+                .iter()
+                .filter(|m| m.job == "t")
+                .map(|m| m.items_left)
+        })
+        .collect();
+    assert!(left.iter().all(|&n| n == 10), "{left:?}");
 }
 
 /// A job of one atomic part `p` of the unit `u`, of `gib` GiB.
@@ -626,9 +648,9 @@ fn uncarried() -> Pool {
     )
 }
 
-/// Past the bound the loop places greedily, and keeps a job with state apart there too: it and
-/// three jobs with none, all waiting when the devices come, are all placed, and none of the
-/// others beside it.
+/// Past the bound the loop places greedily, and keeps a job with state apart there too: it,
+/// three jobs with none and one whose part's copies share the items, all waiting when the
+/// devices come, are all placed, and none of the others beside it, no copy among them.
 #[test]
 fn a_greedy_placement_keeps_a_job_with_state_apart() {
     let mut pool = uncarried();
@@ -641,6 +663,10 @@ fn a_greedy_placement_keeps_a_job_with_state_apart() {
     for w in ["w1", "w2", "w3"] {
         pool.apply(submit_items(one(w, 2), 100), 0.0).unwrap();
     }
+    let mut r = one("r", 2);
+    r.parts[0].mark = mag_by::Mark::Replicable;
+    assert!(r.shares(0, &Place::Copies(vec![])));
+    pool.apply(submit_items(r, 100), 0.0).unwrap();
     let record = pool
         .apply(
             Change::Report {
@@ -655,7 +681,7 @@ fn a_greedy_placement_keeps_a_job_with_state_apart() {
         .clone();
     assert!(record.greedy, "{record:#?}");
     let t_on = device_of(&pool, "t", 0);
-    for job in ["t", "w1", "w2", "w3"] {
+    for job in ["t", "w1", "w2", "w3", "r"] {
         let places = &pool.arrangement(job).unwrap().places;
         assert!(
             places.iter().all(|p| *p != Place::Waiting),
@@ -664,6 +690,10 @@ fn a_greedy_placement_keeps_a_job_with_state_apart() {
         if job != "t" {
             assert_ne!(places[0], Place::On(t_on.clone()), "{job}");
         }
+    }
+    match &pool.arrangement("r").unwrap().places[0] {
+        Place::Copies(on) => assert!(!on.is_empty() && !on.contains(&t_on), "{on:?}"),
+        other => panic!("`r` is not copied: {other:?}"),
     }
 }
 
@@ -701,6 +731,11 @@ fn a_graph_with_state_is_planned() {
             .all(|p| *p != Place::Waiting)
     );
     assert!(pool.arrangement("t").is_none());
+    // Its time is checked as a submission's is.
+    for at in [f64::NAN, f64::INFINITY] {
+        let planned = pool.plan(&training("t", &[6, 6]), &Stamp::default(), at);
+        assert!(matches!(planned, Err(ChangeError::Time)), "{planned:?}");
+    }
 }
 
 /// A device offered again with less memory than a job with state holds there ends the job, its

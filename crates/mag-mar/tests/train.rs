@@ -352,6 +352,19 @@ mod test {
             .collect()
     }
 
+    /// The steps, once the ledger holds `n`: a member says its steps on its control channel,
+    /// apart from its results and states, so the last may be written after the job's `done`.
+    fn steps_when(files: &Files, n: usize) -> Vec<(String, u64, u64, String)> {
+        let limit = Instant::now() + Duration::from_secs(20);
+        loop {
+            let ran = steps(files);
+            if ran.len() >= n || Instant::now() > limit {
+                return ran;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn a_job_with_state_trains_on_one_member_and_its_states_are_written() {
         let files = Files::new("train", "whole");
         let start = files.start(&pool(1 << 30), "workstation", "127.0.0.1:0", None);
@@ -362,7 +375,7 @@ mod test {
         trained_as_worked_out(&files, &start);
         states_before_done(&files);
         // Every part ran each item once, on the one member, sending nothing to another.
-        let mut ran = steps(&files);
+        let mut ran = steps_when(&files, 4 * ITEMS);
         ran.sort_unstable();
         let mut want: Vec<(String, u64, u64, String)> = ["s0", "s0.back", "s1", "s1.back"]
             .iter()
@@ -395,7 +408,7 @@ mod test {
         // `s0`'s output to `s1`, `s1.back`'s to `s0.back`. A result and a back part's own
         // cotangent, on its member, are not.
         let bytes = (ELEMENTS * 4) as u64;
-        let mut ran = steps(&files);
+        let mut ran = steps_when(&files, 4 * ITEMS);
         ran.sort_unstable();
         let mut want: Vec<(String, u64, u64, String)> = [
             ("s0", bytes, "workstation"),

@@ -1120,11 +1120,10 @@ impl Live {
 
     /// The parts with an edge out of the job: an item is done once each has its result.
     fn result_parts(&self) -> Vec<&str> {
-        self.graph
-            .edges
-            .iter()
-            .filter(|e| e.to.is_none())
-            .map(|e| e.from.as_str())
+        // A back part's state edge carries no item's result: its state comes once, at the end.
+        (0..self.graph.edges.len())
+            .filter(|&k| self.graph.edges[k].to.is_none() && !self.graph.is_state(k))
+            .map(|k| self.graph.edges[k].from.as_str())
             .collect()
     }
 
@@ -1583,10 +1582,28 @@ impl Pool {
             kept: self.kept.clone(),
             losing: Vec::new(),
         };
-        if graph.parts.iter().any(|p| p.with.is_some()) {
-            return trial.arrive(graph.clone(), stamp.clone(), (Some(1), false), at);
-        }
-        trial.submit(graph.clone(), stamp.clone(), at).cloned()
+        // A job with state must have an end: it is planned as submitted with one item of each
+        // input, as a submission is taken, its time checked and the trials it ends ended.
+        let items = match graph.parts.iter().any(|p| p.with.is_some()) {
+            true => (graph.inputs.iter())
+                .map(|input| mag_by::InputItems {
+                    input: input.name.clone(),
+                    dtype: (graph.edges.iter())
+                        .find(|e| e.from == input.name)
+                        .map_or(mag_by::Dtype::Bytes, |e| e.dtype),
+                    shape: Vec::new(),
+                    items: vec![String::new()],
+                })
+                .collect(),
+            false => Vec::new(),
+        };
+        let submit = Change::Submit {
+            service: false,
+            graph: graph.clone(),
+            stamp: stamp.clone(),
+            items,
+        };
+        trial.apply(submit, at).cloned()
     }
 
     /// What the pool asks of its host at `at` seconds: the kind of device it most wants
@@ -5062,20 +5079,25 @@ impl Pool {
                 migrated: Vec::new(),
                 raise_seconds: None,
             };
+            // A job with state placed from waiting shares no device with another job's part, as
+            // the candidates' removal holds ([`Removal::Stateful`]): neither it beside another,
+            // nor another beside it. Its groups and its copies are kept off such a device.
+            let placing = |x: usize| stateful(&trial.jobs[x]) && self.jobs[x].waiting();
+            let apart: Vec<DeviceId> = (self.offers.iter())
+                .filter(|o| {
+                    let on = |j: &Live| {
+                        (j.arrangement.places.iter()).any(|p| devices_of(p).contains(&&o.device))
+                    };
+                    (trial.jobs.iter().enumerate())
+                        .any(|(x, j)| x != i && on(j) && (placing(i) || placing(x)))
+                })
+                .map(|o| o.device.clone())
+                .collect();
             let mut devices = Vec::new();
             for group in trial.jobs[i].groups() {
                 let mut best: Option<(usize, f64)> = None;
                 for (d, o) in self.offers.iter().enumerate() {
-                    // A job with state placed from waiting shares no device with another job's
-                    // part, as the candidates' removal holds ([`Removal::Stateful`]): neither it
-                    // beside another, nor another beside it.
-                    let placing = |x: usize| stateful(&trial.jobs[x]) && self.jobs[x].waiting();
-                    let on = |j: &Live| {
-                        (j.arrangement.places.iter()).any(|p| devices_of(p).contains(&&o.device))
-                    };
-                    let apart = (trial.jobs.iter().enumerate())
-                        .all(|(x, j)| x == i || !on(j) || !(placing(i) || placing(x)));
-                    let fits = apart
+                    let fits = !apart.contains(&o.device)
                         && group
                             .iter()
                             .all(|&p| self.eligibility(&trial.jobs[i], p, &o.device).is_none())
@@ -5109,7 +5131,7 @@ impl Pool {
             if devices.len() != trial.jobs[i].groups().len() {
                 continue;
             }
-            self.place(&mut trial, i, &devices, &[]);
+            self.place(&mut trial, i, &devices, &apart);
             if trial.no_copy.is_none()
                 && self.stateful_removal(&trial, touched).is_none()
                 && self.removal(&trial.jobs).is_none()

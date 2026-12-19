@@ -70,15 +70,17 @@ pub(crate) const LOOK: Duration = Duration::from_millis(50);
 const RESEND: Duration = Duration::from_millis(250);
 
 /// The order a step runs a job's parts in, by their index in the graph: each after every part
-/// with an edge into it, and otherwise in the graph's order. Or why the job cannot be run so: its
-/// edges between parts make a cycle, two edges join the same two parts, a part has two results, or
-/// its inputs have different numbers of items (`items`, each input's count, if known).
+/// with an edge into it, a back part after its forward part (`mag_by::Part::with`), and otherwise
+/// in the graph's order. Or why the job cannot be run so: its edges between parts make a cycle,
+/// two edges join the same two parts, it has no result but its states (a back part's state edge
+/// is no item's: [`Graph::is_state`]), or its inputs have different numbers of items (`items`,
+/// each input's count, if known).
 pub fn order(graph: &Graph, items: Option<&[usize]>) -> Result<Vec<usize>, String> {
     let index = |name: &str| graph.parts.iter().position(|p| p.name == name);
     let mut pairs = BTreeSet::new();
     let mut results = BTreeSet::new();
     let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); graph.parts.len()];
-    for edge in &graph.edges {
+    for (k, edge) in graph.edges.iter().enumerate() {
         let pair = (edge.from.as_str(), edge.to.as_deref());
         if !pairs.insert(pair) {
             return Err(format!(
@@ -88,6 +90,7 @@ pub fn order(graph: &Graph, items: Option<&[usize]>) -> Result<Vec<usize>, Strin
             ));
         }
         match (&edge.to, index(&edge.from)) {
+            (None, Some(_)) if graph.is_state(k) => {}
             (None, Some(from)) => {
                 results.insert(from);
             }
@@ -107,6 +110,12 @@ pub fn order(graph: &Graph, items: Option<&[usize]>) -> Result<Vec<usize>, Strin
     }
     if results.is_empty() {
         return Err("it has no result, so no item would ever be done".into());
+    }
+    // A back part steps back the item its forward part just ran.
+    for (b, part) in graph.parts.iter().enumerate() {
+        if let Some(f) = part.with.as_deref().and_then(index) {
+            before[b].insert(f);
+        }
     }
     if let Some(counts) = items
         && counts.windows(2).any(|w| w[0] != w[1])
@@ -1875,8 +1884,16 @@ fn step_part(
             return None;
         }
     };
+    // A unit over the device's tensors may leave work queued there though it keeps nothing on
+    // it, as a back part's step that sends only its state later: its step waits for the device
+    // on a settled turn all the same, and otherwise leaves that work to the next.
+    let device_work = unit.takes_device();
     let made = hand_out(graph, &part.name, outputs, kept).and_then(|made| {
-        let waited = turn.settle && settle(&made)?;
+        let mut waited = turn.settle && settle(&made)?;
+        if turn.settle && !waited && device_work {
+            synchronize()?;
+            waited = true;
+        }
         Ok((made, waited))
     });
     let seconds = began.elapsed().as_secs_f64();
@@ -1894,7 +1911,7 @@ fn step_part(
     };
     let settled = match &made {
         Ok((made, waited)) => {
-            let queues = keeps_device(made) && !waited;
+            let queues = (keeps_device(made) || device_work) && !waited;
             settling.queued |= queues;
             !turn.first && clear && !queues
         }
@@ -2359,6 +2376,19 @@ mod tests {
                 .contains("numbers of items")
         );
         assert!(order(&ok, Some(&[3, 3])).is_ok());
+    }
+
+    #[test]
+    fn a_back_part_runs_after_its_forward_part_and_its_state_is_no_result() {
+        // `a` is `c`'s back part, listed first, with no edge from `c`: it runs after `c`.
+        let mut g = graph(&[("numbers", Some("c")), ("c", None), ("a", None)]);
+        g.parts[0].with = Some("c".into());
+        assert!(g.is_state(2));
+        assert_eq!(order(&g, None), Ok(vec![1, 2, 0]));
+        // A job whose only result is a state has no item that would ever be done.
+        let mut g = graph(&[("numbers", Some("c")), ("c", Some("a")), ("a", None)]);
+        g.parts[0].with = Some("c".into());
+        assert!(order(&g, None).unwrap_err().contains("no result"));
     }
 
     /// What is placed on a member: the job of [`graph`], at `submission`.
