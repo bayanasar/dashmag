@@ -3,10 +3,12 @@
 //! of one's own that carries the pair's unit, the files a run reads, and the comparison of two
 //! runs' states.
 //!
-//!     cargo build --release -p train-resnet --features cuda
-//!     train-resnet prepare DIR            # the pieces, the items and the graphs, in DIR
-//!     MAG_START=start.json train-resnet   # a member, as `mag-mar` is started
-//!     train-resnet compare REF RUN        # two runs' states and losses, written out at the door
+//! ```text
+//! cargo build --release -p train-resnet --features cuda
+//! train-resnet prepare DIR            # the pieces, the items and the graphs, in DIR
+//! MAG_START=start.json train-resnet   # a member, as `mag-mar` is started
+//! train-resnet compare REF RUN        # two runs' states and losses, written out at the door
+//! ```
 //!
 //! The unit, `resnet18.PIECE` at version 1 for each piece (`resnet18.conv1`, `resnet18.layer1.0`,
 //! …, `resnet18.heads`, so that an offer prices each apart), holds one piece of ResNet-18
@@ -21,6 +23,13 @@
 //!
 //! An item is a batch of [`BATCH`] images of 3 × [`SIDE`] × [`SIDE`] with their labels, of
 //! [`CLASSES`] classes, drawn once from a seed, as the initial weights are.
+
+// Built with no backend, as a workspace without features builds it, the program compares only:
+// what prepares and trains is there, unused.
+#![cfg_attr(
+    not(any(feature = "flex", feature = "cuda", feature = "rocm", feature = "mlx")),
+    allow(dead_code)
+)]
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
