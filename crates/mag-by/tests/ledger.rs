@@ -1850,6 +1850,11 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
         }],
         None,
     );
+    // The record alone, under a change of version 3, so that its own guard is what refuses it.
+    let mut recorded = state.clone();
+    recorded.change = Change::Leave {
+        device: device("b", 0),
+    };
     let mut unsent = step.clone();
     if let Change::Step { sent, .. } = &mut unsent.change {
         *sent = 0;
@@ -1865,6 +1870,11 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
             &state,
             Some("a part's state written (`state`)"),
             r#""change":{"state":{"job":"label","part":"b0.back","hash":"#,
+        ),
+        (
+            &recorded,
+            Some("a record of a part's state written (`state`)"),
+            r#""event":{"state":{"job":"label","part":"b0.back"}}"#,
         ),
         (
             &stateful,

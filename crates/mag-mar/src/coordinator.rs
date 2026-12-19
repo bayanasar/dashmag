@@ -6008,10 +6008,25 @@ mod tests {
         // A step said of a device its member does not hold is not recorded.
         keeper.stepped("laptop", step("phone", 0, 7, 0.25)).unwrap();
         assert_eq!(steps(&keeper), 5);
+        // The bytes a step sent to other members go into the ledger as the member said them.
+        let mut word = step("laptop", 0, 7, 0.5);
+        if let Control::Stepped { item, sent, .. } = &mut word {
+            (*item, *sent) = (1, 602_112);
+        }
+        keeper.stepped("laptop", word).unwrap();
+        assert_eq!(steps(&keeper), 6);
+        assert!(matches!(
+            keeper.pool.ledger().entries.last().unwrap().change,
+            Change::Step {
+                item: 1,
+                sent: 602_112,
+                ..
+            }
+        ));
         // Taken up from the ledger, a coordinator started again knows them all.
         keeper.record(vec![]).unwrap();
         let (runs, _) = runs_of(keeper.pool.ledger());
-        assert_eq!(runs["tally"].recorded.len(), 5);
+        assert_eq!(runs["tally"].recorded.len(), 6);
     }
 
     #[test]

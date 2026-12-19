@@ -573,3 +573,35 @@ fn a_jobs_arrangement_is_the_entry_that_last_placed_it_and_replays_the_same() {
         pool.arranged("j0")
     );
 }
+
+/// A part's state written is recorded as such at its time, changes no job's place, and replays.
+#[test]
+fn a_part_s_state_is_recorded_at_its_time_and_changes_nothing_else() {
+    let mut pool = three_cards();
+    pool.apply(submit(one_part("j", 3)), 10.0).unwrap();
+    let before = pool.arrangement("j").cloned();
+    let arranged = pool.arranged("j");
+    let r = pool
+        .apply(
+            Change::State {
+                job: "j".into(),
+                part: "p".into(),
+                hash: "sha256:state".into(),
+            },
+            50.0,
+        )
+        .unwrap()
+        .clone();
+    assert_eq!(
+        r.event,
+        Event::State {
+            job: "j".into(),
+            part: "p".into()
+        }
+    );
+    assert!(r.candidates.is_empty() && r.chosen.is_none());
+    assert_eq!(pool.describe().at, 50.0);
+    assert_eq!(pool.arrangement("j").cloned(), before);
+    assert_eq!(pool.arranged("j"), arranged);
+    assert_eq!(state(&Pool::replay(pool.ledger()).unwrap()), state(&pool));
+}

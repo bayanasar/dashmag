@@ -330,3 +330,65 @@ fn a_blob_s_level_is_the_level_of_the_part_that_holds_it() {
     let k = g.keeps().unwrap();
     assert_eq!(k.parts, [Outside, Outside, Outside]);
 }
+
+/// `parts` of `g` made back parts, each `(back, forward)`: the forward's unit's back, no memory.
+fn with_backs(mut g: Graph, backs: &[(&str, &str)]) -> Graph {
+    for &(back, forward) in backs {
+        let unit = g
+            .parts
+            .iter()
+            .find(|p| p.name == forward)
+            .unwrap()
+            .unit
+            .back();
+        let p = g.parts.iter_mut().find(|p| p.name == back).unwrap();
+        p.with = Some(forward.into());
+        p.unit = unit;
+        p.memory_bytes = 0;
+    }
+    g.check().unwrap();
+    g
+}
+
+/// A back part updates its forward part's weights from what it reads: labels kept at `owner`
+/// read by the back parts raise the forward parts too, and what they compute after.
+#[test]
+fn a_back_part_s_level_is_its_forward_part_s_and_back() {
+    let g = with_backs(
+        graph(
+            &[("images", Outside), ("labels", Owner)],
+            &["f0", "f1", "f1.back", "f0.back"],
+            &[
+                ("images", "f0", None),
+                ("f0", "f1", None),
+                ("f1", "f1.back", None),
+                ("labels", "f1.back", None),
+                ("f1.back", "f0.back", None),
+                ("f0.back", "", None),
+            ],
+        ),
+        &[("f1.back", "f1"), ("f0.back", "f0")],
+    );
+    let k = g.keeps().unwrap();
+    assert_eq!(k.parts, [Owner, Owner, Owner, Owner]);
+    // The edge between the forward parts carries what weights trained on the labels computed.
+    assert_eq!(k.edges, [Outside, Owner, Owner, Owner, Owner, Owner]);
+
+    // The other way: a forward part that reads data kept at `owner` keeps its back part there,
+    // though no edge joins them.
+    let g = with_backs(
+        graph(
+            &[("frames", Owner)],
+            &["f0", "f0.back"],
+            &[
+                ("frames", "f0", None),
+                ("f0", "", None),
+                ("f0.back", "", None),
+            ],
+        ),
+        &[("f0.back", "f0")],
+    );
+    let k = g.keeps().unwrap();
+    assert_eq!(k.parts, [Owner, Owner]);
+    assert_eq!(k.edges, [Owner, Owner, Owner]);
+}

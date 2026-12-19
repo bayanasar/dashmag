@@ -1139,7 +1139,8 @@ impl Live {
     }
 
     /// The groups placed as one: each chain's parts, or each run of them between its cuts where
-    /// it is divided ([`Live::cuts`]), and each atomic part outside a chain.
+    /// it is divided ([`Live::cuts`]), and each atomic part outside a chain, each back part
+    /// ([`mag_by::Part::with`]) in its forward part's group.
     fn groups(&self) -> Vec<Vec<usize>> {
         let g = &self.graph;
         let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -1155,8 +1156,23 @@ impl Live {
             groups.push(parts[begin..].to_vec());
         }
         for i in 0..g.parts.len() {
-            if !copied(g, i) && !groups.iter().any(|gr| gr.contains(&i)) {
+            if !copied(g, i)
+                && g.parts[i].with.is_none()
+                && !groups.iter().any(|gr| gr.contains(&i))
+            {
                 groups.push(vec![i]);
+            }
+        }
+        // A back part goes where its forward part goes, in its group: a pair is one group.
+        for (i, part) in g.parts.iter().enumerate() {
+            let Some(forward) = &part.with else { continue };
+            let f = g.parts.iter().position(|p| &p.name == forward);
+            match groups
+                .iter_mut()
+                .find(|gr| f.is_some_and(|f| gr.contains(&f)))
+            {
+                Some(group) => group.push(i),
+                None => groups.push(vec![i]),
             }
         }
         groups
@@ -2428,8 +2444,10 @@ impl Pool {
             if memory >= most {
                 return None;
             }
-            // At least a byte, since the graph's check refuses a part of none: doubling ends.
-            kind.memory_bytes = Some(memory.saturating_mul(2).min(most));
+            // From a byte at least, so that doubling ends: a group's memory is above 0, since the
+            // graph's check refuses a part of none but a back part, which is in its forward part's
+            // group.
+            kind.memory_bytes = Some(memory.saturating_mul(2).max(1).min(most));
         }
     }
 

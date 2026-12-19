@@ -119,7 +119,7 @@ def graph(name, layers, pinned):
 
     return {
         "format": "mag-graph",
-        "version": 2,
+        "version": 3,
         "job": {"name": name, "priority": 1},
         "inputs": [{"name": "numbers", "bytes": bytes, "keep": "site"}],
         "parts": [part(*p) for p in parts],

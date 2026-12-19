@@ -420,7 +420,7 @@ pub mod chain {
         }
         serde_json::json!({
             "format": "mag-graph",
-            "version": 2,
+            "version": 3,
             "job": { "name": job, "priority": 1 },
             "inputs": [{ "name": "images", "bytes": bytes(&[n, 3, h, w]), "keep": "site" }],
             "parts": parts,
@@ -452,7 +452,7 @@ pub fn blob(bytes: &[u8]) -> Blob {
 pub fn graph(job: &str, weight: &Blob, item_bytes: u64) -> serde_json::Value {
     serde_json::json!({
         "format": "mag-graph",
-        "version": 2,
+        "version": 3,
         "job": { "name": job, "priority": 1 },
         "inputs": [{ "name": "images", "bytes": item_bytes, "keep": "site" }],
         "parts": [{

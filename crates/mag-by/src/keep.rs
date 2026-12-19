@@ -9,8 +9,10 @@
 //! leaving an input at the input's level; and an edge leaving a part at the part's level, or,
 //! where the part releases it, at the lower of that and the release's level. A release never
 //! makes data stricter than it is. A part reached both through a release and directly keeps the
-//! direct level. Loops make the graph cyclic, so levels are raised to a fixed point rather than
-//! set in one pass.
+//! direct level. A back part and its forward part ([`crate::Part::with`]) share their state, the
+//! weights the back part updates from what it reads included, so each is kept at the higher of
+//! the two. Loops make the graph cyclic, so levels are raised to a fixed point rather than set in
+//! one pass.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -64,7 +66,8 @@ pub struct Keeps {
 
 impl Graph {
     /// The level each part and edge is kept at: the highest among what it reads, unless
-    /// released.
+    /// released; a back part and its forward part ([`crate::Part::with`]) each at the higher of
+    /// the two, since they share their state.
     ///
     /// The graph is checked first, and a graph [`Graph::check`] refuses gets its refusal, not
     /// levels: on a malformed graph the levels would say less than the author meant, and a level
@@ -126,6 +129,26 @@ impl Graph {
                 {
                     keeps.parts[p] = keeps.edges[i];
                     changed = true;
+                }
+            }
+            // A back part and its forward part share their state: the back part updates the
+            // weights the forward part runs, from what it reads, and reads what the forward part
+            // kept. Each is kept at the higher of the two; a `with` that names nothing known is
+            // kept at `owner`.
+            for (b, part) in self.parts.iter().enumerate() {
+                let Some(forward) = &part.with else { continue };
+                let level = match parts.get(forward.as_str()) {
+                    Some(&f) => keeps.parts[f].max(keeps.parts[b]),
+                    None => Trust::Owner,
+                };
+                for p in [Some(b), parts.get(forward.as_str()).copied()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if level > keeps.parts[p] {
+                        keeps.parts[p] = level;
+                        changed = true;
+                    }
                 }
             }
             if !changed {

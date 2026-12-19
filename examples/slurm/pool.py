@@ -128,7 +128,7 @@ def graph(name, priority, bytes):
     }
     return {
         "format": "mag-graph",
-        "version": 2,
+        "version": 3,
         "job": {"name": name, "priority": priority},
         "inputs": [{"name": "numbers", "bytes": bytes, "keep": "site"}],
         "parts": [part("split"), part("sum")],

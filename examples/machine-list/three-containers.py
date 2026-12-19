@@ -159,7 +159,7 @@ def write_mlp(dir, items):
     edges.append({"from": "sum", "dtype": "f32", "bytes": 4})
     graph = {
         "format": "mag-graph",
-        "version": 2,
+        "version": 3,
         "job": {"name": "mlp", "priority": 1},
         "inputs": [{"name": "numbers", "bytes": bytes, "keep": "site"}],
         "parts": [
@@ -239,7 +239,7 @@ def write(dir, items, elements):
         }
         graph = {
             "format": "mag-graph",
-            "version": 2,
+            "version": 3,
             "job": {"name": f"tally-{job}", "priority": 1},
             "inputs": [{"name": "numbers", "bytes": bytes, "keep": "site"}],
             "parts": [part("split"), part("sum")],
@@ -276,7 +276,7 @@ def write_release(dir, elements):
     }
     release = {
         "format": "mag-graph",
-        "version": 2,
+        "version": 3,
         "job": {"name": "release", "priority": 1},
         "inputs": [{"name": "numbers", "bytes": bytes, "keep": "site"}],
         "parts": [part("split", "split", [], None), part("sum", "sum", [], RENTED)],
@@ -297,7 +297,7 @@ def write_release(dir, elements):
     }
     reuse = {
         "format": "mag-graph",
-        "version": 2,
+        "version": 3,
         "job": {"name": "reuse", "priority": 1},
         "inputs": [{"name": "numbers", "bytes": bytes, "keep": "outside"}],
         "parts": [part("use", "sum", [weight], RENTED)],
