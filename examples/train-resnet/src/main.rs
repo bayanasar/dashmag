@@ -311,7 +311,7 @@ mod pair {
 fn prepare(dir: &Path) -> Result<(), String> {
     use dash_mag::random::Rng;
     use dash_mag::{DType, Tensor};
-    use dash_models::resnet::{Depth, ResNet};
+    use dash_models::resnet::{Depth, ResNet, ResNetPiece};
 
     let e = |e: dash_mag::Error| e.0;
     std::fs::create_dir_all(dir.join("items")).map_err(|e| e.to_string())?;
@@ -358,19 +358,26 @@ fn prepare(dir: &Path) -> Result<(), String> {
     // device's live bytes after the forward, after the step back and after the update: CubeCL
     // keeps no peak of its own, so this is the floor of the peak between them. Where the side
     // keeps one (MLX), its own peak over the pair is said beside it; the graph states the first.
+    // Both count what a member running the pair holds: its piece read from its file and its
+    // input, made after the bytes before are read, as the model holds the pieces' weights and
+    // the input is the piece before's output.
     let mut pieces = Vec::new();
     let mut x = images;
     for p in Depth::R18.pieces() {
-        let piece = model.piece(p).map_err(e)?;
-        let file = piece.to_safetensors().map_err(e)?;
+        let file = model.piece(p).map_err(e)?.to_safetensors().map_err(e)?;
         let path = dir.join(format!("pieces/{}.safetensors", p.name()));
         std::fs::write(&path, &file).map_err(|e| e.to_string())?;
         let live = || dash_mag::memory().map_or(0, |m| m.active as u64);
         dash_mag::synchronize().map_err(e)?;
+        // MLX frees a buffer once Metal says its work is done, after the queue is: a little
+        // later, so that a buffer of the piece before is not read as there before this one.
+        std::thread::sleep(std::time::Duration::from_millis(100));
         let before = live();
         dash_mag::reset_peak_memory();
+        let piece = ResNetPiece::from_safetensors(Depth::R18, &[CLASSES], &file).map_err(e)?;
+        let input = Tensor::from_f32(&x.to_f32().map_err(e)?, &x.shape()).map_err(e)?;
         let mut pair = pair::Pair::new(piece);
-        let y = pair.forward(x.clone(), labels.clone()).map_err(e)?;
+        let y = pair.forward(input, labels.clone()).map_err(e)?;
         dash_mag::eval(&[&y]).map_err(e)?;
         let mut high = live();
         let g = (p != dash_models::resnet::Piece::Heads)
@@ -594,8 +601,21 @@ fn number(g: f64) -> serde_json::Value {
 }
 
 /// Each family's gap between the runs written out in `reference` and `other`, the largest of its
-/// tensors', and the losses', as JSON.
+/// tensors', and the losses', said as JSON; a run gone to NaN or infinity is said, and fails.
 fn compare(reference: &Path, other: &Path) -> Result<(), String> {
+    let (answer, finite) = comparison(reference, other)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?
+    );
+    match finite {
+        true => Ok(()),
+        false => Err("a value of one run is not finite where the other's is not the same".into()),
+    }
+}
+
+/// [`compare`]'s answer, and whether every family's gap and the losses' are finite.
+fn comparison(reference: &Path, other: &Path) -> Result<(serde_json::Value, bool), String> {
     let (a, la) = read_run(reference)?;
     let (b, lb) = read_run(other)?;
     let names = |t: &[(String, Vec<f32>)]| t.iter().map(|t| t.0.clone()).collect::<Vec<_>>();
@@ -630,15 +650,8 @@ fn compare(reference: &Path, other: &Path) -> Result<(), String> {
         "tensors": a.len(),
         "worst": worst.iter().map(|(name, g)| (name, number(*g))).collect::<Vec<_>>(),
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&answer).map_err(|e| e.to_string())?
-    );
-    // A run gone to NaN or infinity is said, and fails.
-    match families.values().chain([&loss]).all(|g| g.is_finite()) {
-        true => Ok(()),
-        false => Err("a value of one run is not finite where the other's is not the same".into()),
-    }
+    let finite = families.values().chain([&loss]).all(|g| g.is_finite());
+    Ok((answer, finite))
 }
 
 fn main() -> ExitCode {
@@ -671,7 +684,8 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::gap;
+    use super::{comparison, gap, number};
+    use std::path::Path;
 
     #[test]
     fn a_gap_is_relative_and_infinite_where_a_value_is_not_finite() {
@@ -684,5 +698,44 @@ mod tests {
         // The same bits in both are no difference, whatever they are.
         assert_eq!(gap(&[1.0, f32::INFINITY], &[1.0, f32::INFINITY]), 0.0);
         assert_eq!(gap(&[1.0, 3.0], &[1.0, 3.0]), 0.0);
+        // The scale is the reference's largest finite value.
+        assert_eq!(gap(&[f32::INFINITY, 1.0], &[f32::INFINITY, 2.0]), 1.0);
+        assert_eq!(number(0.5), serde_json::json!(0.5));
+        assert_eq!(number(f64::INFINITY), serde_json::json!("inf"));
+    }
+
+    /// A run as the door writes one in `dir`: a pair's state of the two weights `w0` and `w1`, and
+    /// one item's loss.
+    fn run(dir: &Path, w0: [f32; 2], w1: [f32; 2], loss: f32) {
+        std::fs::create_dir_all(dir).unwrap();
+        let bytes = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        let (b0, b1, bl) = (bytes(&w0), bytes(&w1), bytes(&[loss]));
+        use safetensors::{Dtype, tensor::TensorView};
+        let state = [
+            ("s.w0", TensorView::new(Dtype::F32, vec![2], &b0).unwrap()),
+            ("s.w1", TensorView::new(Dtype::F32, vec![2], &b1).unwrap()),
+        ];
+        let file = safetensors::serialize(state, None).unwrap();
+        std::fs::write(dir.join("s.back-state.safetensors"), file).unwrap();
+        let loss = [("loss", TensorView::new(Dtype::F32, vec![1], &bl).unwrap())];
+        let file = safetensors::serialize(loss, None).unwrap();
+        std::fs::write(dir.join("heads-0.safetensors"), file).unwrap();
+    }
+
+    #[test]
+    fn a_family_keeps_its_infinite_gap_and_the_comparison_fails_on_it() {
+        let dir = std::env::temp_dir().join(format!("train-resnet-{}", std::process::id()));
+        run(&dir.join("a"), [1.0, 2.0], [1.0, 2.0], 0.5);
+        // A NaN in the first tensor, a finite gap in the one after.
+        run(&dir.join("b"), [1.0, f32::NAN], [1.0, 2.5], 0.5);
+        run(&dir.join("c"), [1.0, 2.0], [1.0, 3.0], 0.5);
+        let (answer, finite) = comparison(&dir.join("a"), &dir.join("b")).unwrap();
+        assert_eq!(answer["families"]["weights"], "inf", "{answer}");
+        assert!(!finite);
+        let (answer, finite) = comparison(&dir.join("a"), &dir.join("c")).unwrap();
+        assert_eq!(answer["families"]["weights"], 0.5, "{answer}");
+        assert_eq!(answer["loss"], 0.0, "{answer}");
+        assert!(finite);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -560,8 +560,9 @@ mod test {
 
         // Heard again, it joins again and is told the job is not placed on it, and nothing of
         // the job runs after. A step it held across the silence, or ran before it was told, may
-        // be said late, as J5 has it; a step in flight when it is told ends within its 200 ms,
-        // well inside the second given it.
+        // be said late, as J5 has it: a step in flight when it is told ends within its 200 ms,
+        // and its runner then waits up to `FLUSH` (1 s) for its outboxes before the member's
+        // loop says the step, so three seconds are given it.
         let told = |l: &mut Program| {
             (l.all_said().iter())
                 .filter(|l| l.contains("is told what is placed on it: 0 jobs"))
@@ -574,11 +575,13 @@ mod test {
             assert!(Instant::now() < limit, "{:#?}", laptop.said);
             thread::sleep(Duration::from_millis(20));
         }
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(Duration::from_secs(3));
         let at_join = steps(&files).len();
         thread::sleep(Duration::from_secs(1));
         let (ledger, steps_after) = (files.ledger(), steps(&files).len());
         assert_eq!(steps_after, at_join, "{ledger:#?}");
+        // Not all of them: else a member that ran on would pass.
+        assert!(at_join < 4 * ITEMS, "{ledger:#?}");
         assert!(
             ledger.iter().all(|e| e.pointer("/change/state").is_none()),
             "{ledger:#?}"
