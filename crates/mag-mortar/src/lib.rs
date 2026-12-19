@@ -536,6 +536,9 @@ pub enum ChangeError {
     Asked { reason: String },
     /// The time is not finite.
     Time,
+    /// A job with state ([`mag_by::Part::with`]) submitted as a service or with no items: it
+    /// runs its items one at a time to an end, where its state is written (M-6.4).
+    StatefulWithoutEnd { job: String },
 }
 
 impl fmt::Display for ChangeError {
@@ -564,6 +567,11 @@ impl fmt::Display for ChangeError {
             }
             ChangeError::Asked { reason } => write!(f, "the items asked are refused: {reason}"),
             ChangeError::Time => write!(f, "the time is not finite"),
+            ChangeError::StatefulWithoutEnd { job } => write!(
+                f,
+                "the job `{job}` has state and no end: a job with a back part is submitted with \
+                 its items, not as a service"
+            ),
         }
     }
 }
@@ -2179,6 +2187,9 @@ impl Pool {
         if self.jobs.iter().any(|j| j.graph.job.name == name) {
             return Err(ChangeError::Duplicate { job: name });
         }
+        if graph.parts.iter().any(|p| p.with.is_some()) && (service || items.is_none()) {
+            return Err(ChangeError::StatefulWithoutEnd { job: name });
+        }
         let parts = graph.parts.len();
         let mut live = Live {
             graph,
@@ -2268,6 +2279,30 @@ impl Pool {
         let j = self.jobs.iter().find(|j| j.graph.job.name == job)?;
         let a = j.asks.get(key)?;
         Some((a.first, &a.items, a.interactive, a.entry))
+    }
+
+    /// Why candidate `b` is removed for a job's state, if it is ([`Removal::Stateful`]): it moves,
+    /// spreads or stops a running job with state, whose state is on its devices and is not moved;
+    /// or it places one of `touched` from waiting where another job's part runs, so that a share's
+    /// trial is never one of a job with state.
+    fn stateful_removal(&self, b: &Built, touched: &[usize]) -> Option<Removal> {
+        let moved = (b.migrated.iter()).find(|(i, _)| stateful(&self.jobs[*i]));
+        if let Some((i, _)) = moved {
+            return Some(Removal::Stateful {
+                job: self.jobs[*i].graph.job.name.clone(),
+            });
+        }
+        touched.iter().find_map(|&i| {
+            let j = &b.jobs[i];
+            let beside = (j.arrangement.places.iter().enumerate()).any(|(p, place)| {
+                runs_on(j, p, place)
+                    .into_iter()
+                    .any(|d| others_on(&b.jobs, i, d))
+            });
+            (stateful(j) && self.jobs[i].waiting() && beside).then(|| Removal::Stateful {
+                job: j.graph.job.name.clone(),
+            })
+        })
     }
 
     /// The rate the pool predicts for `job` as it is placed now, in items a second, with its band:
@@ -2707,6 +2742,7 @@ impl Pool {
         // A candidate as the record lists it, the jobs it moves and their rates as predicted; or
         // none, where it would stop a job and that is no stop.
         let weigh = |b: Built| -> Option<Listed> {
+            let stateful_removed = self.stateful_removal(&b, &touched);
             let mut arrangements: Vec<Arrangement> = touched
                 .iter()
                 .map(|&i| b.jobs[i].arrangement.clone())
@@ -2768,6 +2804,7 @@ impl Pool {
             let removed = b
                 .no_copy
                 .clone()
+                .or_else(|| stateful_removed.clone())
                 .or_else(|| self.removal(&b.jobs))
                 .or(too_dear);
             let (score, band, shares) = match removed {
@@ -2784,8 +2821,10 @@ impl Pool {
                 true => {
                     let too_dear = (unfetched.iter())
                         .any(|m| m.trial_seconds.is_some_and(|s| 2.0 * m.stop_seconds > s));
-                    let removed =
-                        b.no_copy.is_some() || self.removal(&b.jobs).is_some() || too_dear;
+                    let removed = b.no_copy.is_some()
+                        || stateful_removed.is_some()
+                        || self.removal(&b.jobs).is_some()
+                        || too_dear;
                     (!removed).then(|| self.score_moved(&b.jobs, &unfetched).0)
                 }
             };
