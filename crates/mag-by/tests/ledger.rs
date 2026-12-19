@@ -1988,4 +1988,16 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
         ),
         "{err:?}"
     );
+    // A field neither a lost job nor a promised rate has is refused, as anywhere in a line.
+    for (entry, field) in [(&lost, r#""failure":"#), (&promised, r#""band":0.1"#)] {
+        let mut ledger = sample();
+        ledger.entries.push(entry.clone());
+        let lines = ledger.to_lines();
+        let extra = lines.replacen(field, &format!(r#""extra":1,{field}"#), 1);
+        assert_ne!(extra, lines);
+        assert!(
+            matches!(Ledger::from_lines(&extra), Err(LedgerError::Json { .. })),
+            "{field}"
+        );
+    }
 }

@@ -1632,6 +1632,7 @@
       "type": "object"
     },
     "Lost": {
+      "additionalProperties": false,
       "description": "A job with state ([`crate::Part::with`]) that a change took a place from, and that ended for\nit as failed: its device left or was given back, a part of it is no longer eligible where it\nis or its device holds more than it offers, or its member began its runners again. A job with\nstate holds its state on its devices, which the pool does not move, so it is not placed\nagain; the coordinator ends it as it ends a job a part of which failed (version 4, M-6.4).",
       "properties": {
         "failure": {
@@ -2109,6 +2110,7 @@
       ]
     },
     "Predicted": {
+      "additionalProperties": false,
       "description": "A job's rate as the rate model predicts it under the candidate chosen, in items a second, with\nits band, relative: the same figure the candidate's score was worked from. Of a job with state\n([`crate::Part::with`]) it is the serial rate: an item's seconds are the sum of its parts'\nsteps, forward and back, and its crossings both ways, so its steps are read against it summed\nover an item, never one by one (version 4, M-6.4).",
       "properties": {
         "band": {

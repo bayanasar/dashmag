@@ -2452,16 +2452,40 @@ impl Keeper {
     /// be acknowledged.
     fn record(&mut self, changes: Vec<Change>) -> Result<(), MemberError> {
         let before = self.len();
+        let mut lost = Vec::new();
         for change in changes {
             let what = describe(&change);
-            if let Err(e) = self.pool.apply(change, now()) {
-                say(&self.name, format_args!("the pool refused {what} ({e})"));
+            match self.pool.apply(change, now()) {
+                Ok(record) => lost.extend(record.lost.iter().cloned()),
+                Err(e) => say(&self.name, format_args!("the pool refused {what} ({e})")),
             }
         }
         if self.len() > before {
             self.decided = self.len();
         }
-        self.sync()
+        self.sync()?;
+        self.end_lost(&lost);
+        Ok(())
+    }
+
+    /// Each job with state a change ended for a place it lost ([`mag_by::Record::lost`]) ends as
+    /// failed, as one a part of which failed does: said once its line is synced, its results so
+    /// far kept for the door, which refuses the rest with its failure.
+    fn end_lost(&mut self, lost: &[mag_by::Lost]) {
+        for lost in lost {
+            let job = &lost.job;
+            self.says_written(format_args!(
+                "`{job}` failed: {}. It has state, which is not moved; it ends, written",
+                lost.failure
+            ));
+            if let Some(mut run) = self.runs.remove(job) {
+                run.failed = Some(lost.failure.clone());
+                run.ended_at = self.len();
+                self.done.insert(job.clone(), run);
+            }
+            self.finished += 1;
+            self.data.remove(job);
+        }
     }
 
     /// How many entries the ledger holds: what a word made now waits to be synced.
@@ -2597,22 +2621,7 @@ impl Keeper {
         };
         self.decided = self.len();
         self.sync()?;
-        // A job with state the change ended for a place it lost ends as failed, as one a part of
-        // which failed does: written with the change, and said.
-        for lost in &record.lost {
-            let job = &lost.job;
-            self.says_written(format_args!(
-                "`{job}` failed: {}. It has state, which is not moved; it ends, written",
-                lost.failure
-            ));
-            if let Some(mut run) = self.runs.remove(job) {
-                run.failed = Some(lost.failure.clone());
-                run.ended_at = self.len();
-                self.done.insert(job.clone(), run);
-            }
-            self.finished += 1;
-            self.data.remove(job);
-        }
+        self.end_lost(&record.lost);
         Ok(Ok(record))
     }
 
@@ -7030,6 +7039,115 @@ mod tests {
         );
         let (runs, done) = runs_of(&ledger);
         assert!(runs["tally"].failed.is_none() && done.is_empty());
+    }
+
+    /// A device that leaves takes a place of a job with state: the job ends as failed as the
+    /// coordinator takes the leave, its run with the door's failed ones and its data dropped,
+    /// before any restart.
+    #[test]
+    fn a_job_with_state_whose_device_leaves_ends_as_failed_at_once() {
+        let temp = Temp::new("lost");
+        let path = temp.0.join("ledger.jsonl");
+        let store = Arc::new(temp.store());
+        let unit = |name: &str| mag_by::Unit {
+            name: name.into(),
+            version: 1,
+        };
+        let device = mag_by::DeviceId {
+            member: "server".into(),
+            index: 0,
+        };
+        let offer = mag_by::Offer {
+            device: device.clone(),
+            backend: mag_by::Backend::Flex,
+            memory_bytes: 1 << 30,
+            tolerances: vec![mag_by::Tolerance::Exact],
+            dtypes: vec![Dtype::F32],
+            costs: ["split", "sum", "sum.back"]
+                .map(|u| mag_by::Cost {
+                    unit: unit(u),
+                    seconds_per_step: 0.01,
+                    band: 0.0,
+                    estimate: false,
+                })
+                .to_vec(),
+        };
+        let pool = Pool::new(
+            vec![mag_by::Member {
+                name: "server".into(),
+                trust: Trust::Owner,
+                give_back_seconds: 5.0,
+                units: None,
+                fetch_bytes_per_second: None,
+            }],
+            vec![offer],
+        );
+        let ledger = LedgerFile::create(path.to_str().unwrap(), pool.ledger()).unwrap();
+        let mut keeper = Keeper {
+            name: "workstation".into(),
+            pool,
+            handed: ledger.written,
+            synced: ledger.written,
+            decided: ledger.written,
+            ledger: Writing::Here(ledger),
+            idle_seconds: 900.0,
+            trust: Trust::Owner,
+            store: Some(store),
+            data: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            done: BTreeMap::new(),
+            finished: 0,
+            moved: 0,
+            submissions: BTreeMap::new(),
+            levels: BTreeMap::new(),
+            levels_lost: BTreeSet::new(),
+            answers: Vec::new(),
+            written: Vec::new(),
+            said: Vec::new(),
+        };
+        // `sum` trains: its back part updates it from the result's cotangent.
+        let mut g = graph(Trust::Site, None, None);
+        let mut back = g.parts[1].clone();
+        back.name = "sum.back".into();
+        back.unit = back.unit.back();
+        back.memory_bytes = 0;
+        back.with = Some("sum".into());
+        g.parts.push(back);
+        let mut edge = g.edges[2].clone();
+        edge.to = Some("sum.back".into());
+        g.edges.push(edge);
+        let mut out = g.edges[2].clone();
+        out.from = "sum.back".into();
+        g.edges.push(out);
+        g.check().unwrap();
+        let item = temp.item("a", b"aaaaaaaa");
+        let request = DoorRequest::Submit {
+            graph: g,
+            stamp: Default::default(),
+            inputs: vec![items("numbers", &[&item])],
+            weights: vec![],
+            service: false,
+        };
+        assert!(matches!(
+            keeper.door(request, None).unwrap(),
+            Answering::Now(DoorAnswer::Submitted { .. })
+        ));
+        keeper.refresh();
+        assert!(keeper.pool.arrangement("tally").is_some());
+        assert!(keeper.runs.contains_key("tally"));
+        keeper.record(vec![Change::Leave { device }]).unwrap();
+        assert!(!keeper.runs.contains_key("tally"));
+        assert!(!keeper.data.contains_key("tally"));
+        let failure = keeper.done["tally"].failed.clone().expect("failed");
+        assert_eq!(
+            (failure.part.as_str(), failure.member.as_str()),
+            ("split", "server")
+        );
+        assert!(
+            failure.reason.contains("left the pool"),
+            "{}",
+            failure.reason
+        );
     }
 
     /// A coordinator begun again from a ledger in which a change ended a job with state for a

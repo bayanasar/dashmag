@@ -470,6 +470,9 @@ fn a_training_job_is_not_taken_off_for_its_need_and_is_kept_at_it() {
         .map(|_| 0.99 / (0.06 + 2.0 * crossing()))
         .unwrap();
     assert!(pool.rate("t").unwrap().0 < need);
+    // Below it, it is left as slow, and no slower: a job beside it waits still.
+    pool.apply(submit_items(one("x", 1), 100), 4.0).unwrap();
+    assert_eq!(pool.arrangement("x").unwrap().places[0], Place::Waiting);
 }
 
 /// Asked to give a device up, the pool gives up one no job with state holds before one that
@@ -588,4 +591,131 @@ fn the_chosen_candidate_records_the_rates_its_score_was_worked_from() {
         (record.candidates.iter().enumerate()).all(|(i, c)| i == chosen || c.rates.is_empty()),
         "{record:#?}"
     );
+}
+
+/// Four devices of one member, `a/0` ten times faster than the rest, and units its member carries
+/// only once it says so: before, nothing may be placed.
+fn uncarried() -> Pool {
+    let fast = [("block", 0.001), ("block.back", 0.002), ("u", 0.001)];
+    let slow = [("block", 0.01), ("block.back", 0.02), ("u", 0.01)];
+    let offers = (0..4)
+        .map(|k| {
+            offer(
+                device("a", k),
+                Backend::Cuda,
+                16,
+                if k == 0 { &fast } else { &slow },
+            )
+        })
+        .collect();
+    Pool::new(
+        vec![mag_by::Member {
+            units: Some(vec![]),
+            ..member("a", Owner)
+        }],
+        offers,
+    )
+}
+
+/// Past the bound the loop places greedily, and keeps a job with state apart there too: it and
+/// three jobs with none, all waiting when the devices come, are all placed, and none of the
+/// others beside it.
+#[test]
+fn a_greedy_placement_keeps_a_job_with_state_apart() {
+    let mut pool = uncarried();
+    let mut t = training("t", &[3, 3]);
+    t.job.priority = 2;
+    let units: Vec<mag_by::Unit> = (t.parts.iter().map(|p| p.unit.clone()))
+        .chain([one("w", 2).parts[0].unit.clone()])
+        .collect();
+    pool.apply(submit_items(t, 100), 0.0).unwrap();
+    for w in ["w1", "w2", "w3"] {
+        pool.apply(submit_items(one(w, 2), 100), 0.0).unwrap();
+    }
+    let record = pool
+        .apply(
+            Change::Report {
+                member: mag_by::Member {
+                    units: Some(units),
+                    ..member("a", Owner)
+                },
+            },
+            1.0,
+        )
+        .unwrap()
+        .clone();
+    assert!(record.greedy, "{record:#?}");
+    let t_on = device_of(&pool, "t", 0);
+    for job in ["t", "w1", "w2", "w3"] {
+        let places = &pool.arrangement(job).unwrap().places;
+        assert!(
+            places.iter().all(|p| *p != Place::Waiting),
+            "{job}: {places:?}"
+        );
+        if job != "t" {
+            assert_ne!(places[0], Place::On(t_on.clone()), "{job}");
+        }
+    }
+}
+
+/// A job with state that would fit beside a service, but may not share its device, is starved
+/// as one that would not fit is: the service is stopped for it.
+#[test]
+fn a_job_with_state_kept_from_a_shared_device_stops_a_service_for_it() {
+    let mut pool = pool_of(1, 16);
+    let mut serve = submit_items(one("serve", 4), 0);
+    if let Change::Submit { service, .. } = &mut serve {
+        *service = true;
+    }
+    pool.apply(serve, 0.0).unwrap();
+    assert_ne!(pool.arrangement("serve").unwrap().places[0], Place::Waiting);
+    let mut t = training("t", &[6, 6]);
+    t.job.priority = 3;
+    pool.apply(submit_items(t, 100), 1.0).unwrap();
+    let places = &pool.arrangement("t").unwrap().places;
+    assert!(places.iter().all(|p| *p != Place::Waiting), "{places:?}");
+    assert_eq!(pool.arrangement("serve").unwrap().places[0], Place::Waiting);
+}
+
+/// A graph with state is planned as submitted with its items, and the pool is left as it is.
+#[test]
+fn a_graph_with_state_is_planned() {
+    let pool = pool_of(2, 8);
+    let record = pool
+        .plan(&training("t", &[6, 6]), &Stamp::default(), 0.0)
+        .unwrap();
+    let chosen = &record.candidates[record.chosen.expect("it is placed")];
+    assert!(
+        chosen.arrangements[0]
+            .places
+            .iter()
+            .all(|p| *p != Place::Waiting)
+    );
+    assert!(pool.arrangement("t").is_none());
+}
+
+/// A device offered again with less memory than a job with state holds there ends the job, its
+/// reason the device's memory.
+#[test]
+fn a_training_job_ends_when_its_device_offers_less_than_it_holds() {
+    let mut pool = pool_of(2, 8);
+    pool.apply(submit_items(training("t", &[6, 6]), 100), 0.0)
+        .unwrap();
+    let on = device_of(&pool, "t", 1);
+    let costs = [("block", 0.01), ("block.back", 0.02), ("u", 0.01)];
+    let record = pool
+        .join(None, offer(on.clone(), Backend::Cuda, 4, &costs), 1.0)
+        .unwrap()
+        .clone();
+    let [lost] = &record.lost[..] else {
+        panic!("{record:#?}")
+    };
+    assert_eq!((lost.job.as_str(), lost.failure.part.as_str()), ("t", "p1"));
+    let memory = Removal::Memory { device: on }.to_string();
+    assert!(
+        lost.failure.reason.starts_with(&memory),
+        "{} against {memory}",
+        lost.failure.reason
+    );
+    assert!(pool.arrangement("t").is_none());
 }

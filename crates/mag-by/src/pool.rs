@@ -612,6 +612,7 @@ pub struct Candidate {
     feature = "graph",
     derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
 )]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
 pub struct Predicted {
     pub job: String,
     pub rate: f64,
@@ -980,6 +981,7 @@ pub struct Record {
     feature = "graph",
     derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
 )]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
 pub struct Lost {
     pub job: String,
     /// Why, as a failure: the part that lost its place, its member, and the reason.

@@ -1561,7 +1561,8 @@ impl Pool {
 
     /// The record [`Pool::submit`] would make of this graph and stamp at `at` seconds, or its
     /// refusal. The pool is left as it is: it holds no new job, keeps no record and does not move
-    /// its time.
+    /// its time. A graph with state ([`mag_by::Part::with`]), which is submitted with its items,
+    /// is planned as one with an end: where it goes does not depend on how many.
     pub fn plan(&self, graph: &Graph, stamp: &Stamp, at: f64) -> Result<Record, ChangeError> {
         let mut trial = Pool {
             members: self.members.clone(),
@@ -1582,6 +1583,9 @@ impl Pool {
             kept: self.kept.clone(),
             losing: Vec::new(),
         };
+        if graph.parts.iter().any(|p| p.with.is_some()) {
+            return trial.arrive(graph.clone(), stamp.clone(), (Some(1), false), at);
+        }
         trial.submit(graph.clone(), stamp.clone(), at).cloned()
     }
 
@@ -3677,10 +3681,12 @@ impl Pool {
             return None;
         }
         let alone = self.every_candidate(&[i], lists, &[], true);
-        if alone
-            .iter()
-            .any(|b| !b.jobs[i].waiting() && b.no_copy.is_none() && self.removal(&b.jobs).is_none())
-        {
+        if alone.iter().any(|b| {
+            !b.jobs[i].waiting()
+                && b.no_copy.is_none()
+                && self.stateful_removal(b, &[i]).is_none()
+                && self.removal(&b.jobs).is_none()
+        }) {
             return None;
         }
         let j = &self.jobs[i];
@@ -3698,11 +3704,14 @@ impl Pool {
         };
         let mut sets: Vec<BTreeSet<DeviceId>> = Vec::new();
         let mut push = |need: BTreeMap<&DeviceId, u64>| {
-            // Only the devices where what it puts there does not fit beside what is held there.
+            // Only the devices where what it puts there does not fit beside what is held there; for
+            // a job with state, which shares no device from waiting, every device another job's
+            // part is on too.
             let set: BTreeSet<DeviceId> = (need.into_iter())
                 .filter(|(d, bytes)| {
                     let memory = self.offer(d).map_or(0, |o| o.memory_bytes);
                     *bytes > memory.saturating_sub(memory_used(&self.jobs, d))
+                        || (stateful(j) && others_on(&self.jobs, i, d))
                 })
                 .map(|(d, _)| d.clone())
                 .collect();
@@ -5057,9 +5066,19 @@ impl Pool {
             for group in trial.jobs[i].groups() {
                 let mut best: Option<(usize, f64)> = None;
                 for (d, o) in self.offers.iter().enumerate() {
-                    let fits = group
-                        .iter()
-                        .all(|&p| self.eligibility(&trial.jobs[i], p, &o.device).is_none())
+                    // A job with state placed from waiting shares no device with another job's
+                    // part, as the candidates' removal holds ([`Removal::Stateful`]): neither it
+                    // beside another, nor another beside it.
+                    let placing = |x: usize| stateful(&trial.jobs[x]) && self.jobs[x].waiting();
+                    let on = |j: &Live| {
+                        (j.arrangement.places.iter()).any(|p| devices_of(p).contains(&&o.device))
+                    };
+                    let apart = (trial.jobs.iter().enumerate())
+                        .all(|(x, j)| x == i || !on(j) || !(placing(i) || placing(x)));
+                    let fits = apart
+                        && group
+                            .iter()
+                            .all(|&p| self.eligibility(&trial.jobs[i], p, &o.device).is_none())
                         && memory_used(&trial.jobs, &o.device)
                             + group
                                 .iter()
@@ -5091,7 +5110,10 @@ impl Pool {
                 continue;
             }
             self.place(&mut trial, i, &devices, &[]);
-            if trial.no_copy.is_none() && self.removal(&trial.jobs).is_none() {
+            if trial.no_copy.is_none()
+                && self.stateful_removal(&trial, touched).is_none()
+                && self.removal(&trial.jobs).is_none()
+            {
                 built.jobs = trial.jobs;
                 built.left_out.extend(trial.left_out);
                 built.moves[k] = Move::Fit;
@@ -5248,17 +5270,17 @@ impl Pool {
         let rates = self.rates(jobs);
         // A job with state that runs below its need as the pool now is, its costs having risen
         // since it was placed, is not taken off for it, nor does every candidate fall for it: it
-        // was weighed against its need when it was placed. One at its need is kept at it.
+        // was weighed against its need when it was placed. A candidate may leave it as slow as it
+        // is, and no slower; one at its need is kept at it.
         let below = |j: &Live| {
-            let need = j.graph.job.need.rate_per_second;
-            let k = self
-                .jobs
-                .iter()
-                .position(|o| o.graph.job.name == j.graph.job.name);
+            let name = j.graph.job.name.as_str();
+            let running = (self.jobs.iter()).any(|o| o.graph.job.name == name && !o.waiting());
             stateful(j)
-                && k.is_some_and(|k| !self.jobs[k].waiting())
-                && need
-                    .is_some_and(|need| self.rates(&self.jobs)[j.graph.job.name.as_str()].0 < need)
+                && running
+                && j.graph.job.need.rate_per_second.is_some_and(|need| {
+                    let now = self.rates(&self.jobs)[name].0;
+                    now < need && rates[name].0 >= now
+                })
         };
         for j in jobs {
             if let Some(need) = j.graph.job.need.rate_per_second
