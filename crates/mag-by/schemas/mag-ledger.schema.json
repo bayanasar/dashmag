@@ -581,7 +581,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The member of `device` fetched `blobs` ahead of a move onto it ([`FetchAhead`]), and holds\nthem: the pool counts them held, so that a move onto the member fetches them no more; each\nfetch ahead asked of the device that names one of them, or whose blobs the member now holds\nevery one of, is answered; and the loop runs (version 4), asking no fetch ahead. Blobs it\ncould not fetch are not among them, and are priced as before.",
+          "description": "The member of `device` fetched `blobs` ahead of a move onto it ([`FetchAhead`]), and holds\nthem: the pool counts them held, so that a move onto the member fetches them no more; each\nfetch ahead asked of the device is answered once the member holds every blob of it, and not\nbefore; and the loop runs (version 4), asking no fetch ahead. Blobs it\ncould not fetch are not among them, and are priced as before.",
           "properties": {
             "fetched": {
               "additionalProperties": false,

@@ -20,8 +20,11 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// 3, open: a step's `settled` ([`Control::Stepped`]); items asked of a service
 /// ([`Control::Asked`]), and a work's `service` and `interactive` ([`Work`]); a channel's word
 /// that it is there ([`Control::Alive`]); the time a member's join is held to
-/// ([`Control::Joined`]'s `give_back_seconds`); and a fetch ahead of a move
-/// ([`Control::FetchAhead`], [`Control::FetchedAhead`]).
+/// ([`Control::Joined`]'s `give_back_seconds`); a fetch ahead of a move
+/// ([`Control::FetchAhead`], [`Control::FetchedAhead`]); which of a part's copies on a device
+/// pulled, was given or stepped (`copy` on [`Control::Pull`], [`Control::Given`] and
+/// [`Control::Stepped`]); and the arrangement a part failed under ([`Control::Failed`]'s
+/// `arrangement`). It closes at M-6's acceptance (Bayan, 2026-12-18).
 pub const WIRE_VERSION: u64 = 3;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may

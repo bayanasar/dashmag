@@ -1479,3 +1479,58 @@ fn d_a_copy_of_a_job_with_no_end_onto_a_device_that_joins_is_not_asked_ahead() {
     let r = run.join("b", &[("u", 0.1)]);
     assert!(r.fetch_ahead.is_empty(), "{r:#?}");
 }
+
+/// What a join asks ahead is asked of the device that joined alone: a spread onto a device freed
+/// by the run before, weighed on the join's run, that its fetch alone keeps from paying, has
+/// nothing asked ahead.
+#[test]
+fn d_a_spread_onto_a_device_freed_before_a_join_is_not_asked_ahead_on_the_join() {
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|m| member(m, Owner))
+            .collect(),
+        vec![
+            offer(device("a", 0), Backend::Cuda, 4, &[("u", 0.1)]),
+            offer(device("c", 0), Backend::Cuda, 16, &[("u", 0.1), ("m", 0.1)]),
+        ],
+    );
+    // `m` holds 15 GiB of `c/0`, and does not fit in `a/0`'s 4; `copies`, of 2 GiB, fits only on
+    // `a/0`, its weights 8 s to fetch to another member.
+    run.submit(
+        job(
+            "m",
+            1,
+            vec![input("x", Outside)],
+            vec![part("f", "m", Mark::Atomic, 15)],
+            vec![edge("x", Some("f")), edge("f", None)],
+        ),
+        Some(1000),
+    );
+    assert_eq!(run.places("m"), [on("c")]);
+    let mut graph = map(Some(fetched_in(8.0)));
+    graph.job.name = "copies".into();
+    graph.parts[0].mark = Mark::Replicable;
+    graph.parts[0].memory_bytes = 2 << 30;
+    run.submit(graph, Some(50));
+    assert_eq!(run.places("copies"), [Place::Copies(vec![device("a", 0)])]);
+    // `b` joins, where `m` runs ten times as fast: `m` moves there, and `c/0` is freed for the
+    // next run to weigh.
+    let r = run.join("b", &[("m", 0.01)]);
+    assert!(r.chosen.is_some(), "{r:#?}");
+    assert_eq!(run.places("m"), [on("b")]);
+    assert!(r.fetch_ahead.is_empty());
+    // `d` joins, of 1 GiB, where nothing of either fits: its run weighs a copy of `copies` on
+    // `c/0`, which would pay with its fetch at no seconds and does not with it. `c/0` did not
+    // join.
+    let r = run.apply(Change::Join {
+        member: None,
+        offer: offer(device("d", 0), Backend::Cuda, 1, &[("u", 0.1)]),
+    });
+    let spread = moving(&r, "copies");
+    assert!(spread.iter().any(|(_, m)| m.fetch_seconds > 0.0), "{r:#?}");
+    assert_eq!(r.chosen, None, "{r:#?}");
+    assert!(r.fetch_ahead.is_empty(), "{r:#?}");
+    assert_eq!(run.places("copies"), [Place::Copies(vec![device("a", 0)])]);
+}

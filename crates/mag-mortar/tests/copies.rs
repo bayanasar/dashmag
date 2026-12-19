@@ -716,3 +716,87 @@ fn a_copy_s_steps_are_kept_once_every_copy_is_past_its_window_beside_the_others(
     // The pool's tally of the unit there takes no step of two copies: each is two copies' turn.
     assert_eq!(run.pool.measured()[0].count, unit);
 }
+
+/// A raise is judged at the top of its mean's band, a step's spread over the root of the steps'
+/// count, not at the top of one step's spread: copies that run a tenth under the count before, in
+/// a spread of 0.3 a step, go back.
+#[test]
+fn a_raise_that_loses_a_tenth_goes_back_though_inside_its_steps_spread() {
+    let mut run = measured_alone();
+    run.tick();
+    assert_eq!(run.counts("one"), count(2));
+    // Each copy's item in 0.7 and 1.3 times 2 / 90 s by turns, both copies alike: 90 items a
+    // second against 100, a spread of 0.3 a step, its mean's under 0.06.
+    let mean = 2.0 / 90.0;
+    let records: Vec<Record> = (0..2 * (TRIAL_STEPS + SHARE_STEPS))
+        .map(|k| {
+            run.step(
+                "one",
+                100 + k,
+                mean * [0.7, 0.7, 1.3, 1.3][(k % 4) as usize],
+            )
+        })
+        .collect();
+    let ended: Vec<_> = records.iter().flat_map(|r| &r.trials).collect();
+    assert_eq!(ended.len(), 1);
+    assert!(
+        (ended[0].rate_measured - 90.0).abs() < 1.0,
+        "{:?}",
+        ended[0]
+    );
+    assert!(ended[0].went_back);
+    assert!(run.counts("one").is_empty());
+}
+
+/// A part's memory on a device is counted once a copy: a job that fits beside one copy of `one`
+/// and not beside two waits while `one` holds two.
+#[test]
+fn a_job_that_fits_beside_one_copy_and_not_beside_two_waits_while_two_are_held() {
+    let mut run = Run::new();
+    run.apply(single("one", 1, 5));
+    run.steps("one", 0, TRIAL_STEPS + SHARE_STEPS, 0.010);
+    run.tick();
+    assert_eq!(run.counts("one"), count(2));
+    // 8 GiB beside two copies of 5 is 18 GiB, more than 16; beside one, 13.
+    let r = run.apply(single("two", 1, 8));
+    assert_eq!(
+        run.pool.arrangement("two").unwrap().places,
+        [Place::Waiting],
+        "{r:#?}"
+    );
+    assert_eq!(run.counts("one"), count(2));
+}
+
+/// A raise whose copies run more items a second, within its band, but leave the job below its
+/// need, goes back.
+#[test]
+fn a_raise_that_leaves_the_job_below_its_need_goes_back() {
+    let mut run = Run::new();
+    run.apply(needing("one", 99.5));
+    run.steps("one", 0, TRIAL_STEPS + SHARE_STEPS, 0.010);
+    run.tick();
+    assert_eq!(run.counts("one"), count(2));
+    // As in the raise that stays within its band: 99.0 items a second, under the need's 99.5.
+    let records: Vec<Record> = (0..2 * (TRIAL_STEPS + SHARE_STEPS))
+        .map(|k| run.step("one", 100 + k, if k % 2 == 0 { 0.018 } else { 0.0224 }))
+        .collect();
+    let ended: Vec<_> = records.iter().flat_map(|r| &r.trials).collect();
+    assert_eq!(ended.len(), 1);
+    assert!(ended[0].rate_measured < 99.5 && ended[0].rate_measured > 98.0);
+    assert!(ended[0].went_back, "{:?}", ended[0]);
+    assert!(run.counts("one").is_empty());
+}
+
+/// A job ended takes its own figures with it: one submitted again under its name is not measured
+/// by the first's steps, and no raise is weighed for it before its own.
+#[test]
+fn a_job_submitted_again_under_its_name_is_not_measured_by_the_one_that_ended() {
+    let mut run = measured_alone();
+    assert!(run.pool.raise_due());
+    run.apply(Change::End { job: "one".into() });
+    run.apply(single("one", 1, 1));
+    assert!(!run.pool.raise_due());
+    let r = run.tick();
+    assert!(no_raise(&r), "{r:#?}");
+    assert!(run.counts("one").is_empty());
+}

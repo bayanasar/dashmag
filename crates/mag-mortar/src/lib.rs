@@ -283,12 +283,14 @@
 //!    score and whatever its score, as a share is, the part beside its own copies, for a share's
 //!    seconds, so that both its counts are measured where it is judged: one copy is priced at its
 //!    stated cost and a count raised that ran before at what it measured, which no bar between the
-//!    two scores could weigh. It is judged by a share's rule, on what the copies raised run there
-//!    alone: their items a second at the top of their mean's band against what they ran at the
-//!    count before, measured. It goes back to the count before where that is less, or the job's
-//!    need breaks, and its steps at the count raised go with it. Where another job's part comes
-//!    beside them, or they tell fewer than two steps each by its deadline, it is not judged and the
-//!    count stays. A count judged is not raised to again. A count's figure, as its trial, takes
+//!    two scores could weigh. A raise costs a restart of the job's runners, about 0.43 s with no
+//!    step on one CUDA card, and a job is raised twice at most. It is judged by a share's rule, on
+//!    what the copies raised run there alone: their items a second at the top of their mean's band
+//!    against what they ran at the count before, measured. It goes back to the count before where
+//!    that is less, or the job's need breaks, and its steps at the count raised go with it. Where
+//!    another job's part comes beside them, or they tell fewer than two steps each by its deadline,
+//!    it is not judged and the count stays. A count judged is not raised to again. A count's
+//!    figure, as its trial, takes
 //!    [`SHARE_STEPS`] of each copy: on one CUDA card, four copies judged on 32 steps of all four
 //!    went back in three runs of five from a count that ran 22% faster; on 32 of each, in one; with
 //!    the rules after, in none of five. A copy's step is measured only under the arrangement that
@@ -305,7 +307,7 @@
 //!    with an end that candidate moves onto the device, and that the committed one does not move
 //!    ([`mag_by::FetchAhead`], [`Record::fetch_ahead`]). The job stays where it is meanwhile. The
 //!    member says what it fetched ([`Change::Fetched`]), which answers each fetch asked of the
-//!    device that names a blob of it or all of whose blobs it now holds, and the loop weighs the
+//!    device once the member holds every blob of it, and not before, and the loop weighs the
 //!    moves onto its device again, as at its join, with those held; it asks nothing then. A job
 //!    has one fetch ahead at a time, until its member answers it, the job ends, the device leaves
 //!    or no part of the job may go there any more, as when the member's trust falls below the

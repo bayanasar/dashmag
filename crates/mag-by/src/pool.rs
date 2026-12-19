@@ -44,7 +44,10 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// ([`Record::kept_off`]) and a group too large for a device alone ([`Removal::Alone`]); the
 /// copies a candidate takes off a running job ([`Move::Squeeze`]); and a running job stopped
 /// ([`Move::Stop`]); and the figure a candidate priced a job's parts at where other jobs' parts
-/// share their device ([`Candidate::shares`]) and a share's trial ([`Trial::slowed`]). It is open.
+/// share their device ([`Candidate::shares`]) and a share's trial ([`Trial::slowed`]); a fetch
+/// ahead of a move asked ([`Record::fetch_ahead`]) and answered ([`Change::Fetched`]); and the
+/// count of a part's copies on a device ([`Arrangement::counts`]) and the copy that ran a step
+/// ([`Change::Step`]'s `copy`). It is open, and closes at M-6's acceptance (Bayan, 2026-12-18).
 pub const LEDGER_VERSION: u64 = 4;
 
 /// The pool file's `format`: a pool's [`Description`].
@@ -1144,8 +1147,8 @@ pub enum Change {
     },
     /// The member of `device` fetched `blobs` ahead of a move onto it ([`FetchAhead`]), and holds
     /// them: the pool counts them held, so that a move onto the member fetches them no more; each
-    /// fetch ahead asked of the device that names one of them, or whose blobs the member now holds
-    /// every one of, is answered; and the loop runs (version 4), asking no fetch ahead. Blobs it
+    /// fetch ahead asked of the device is answered once the member holds every blob of it, and not
+    /// before; and the loop runs (version 4), asking no fetch ahead. Blobs it
     /// could not fetch are not among them, and are priced as before.
     Fetched {
         device: DeviceId,
