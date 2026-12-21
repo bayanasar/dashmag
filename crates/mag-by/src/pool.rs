@@ -618,9 +618,11 @@ pub struct Candidate {
 ///
 /// A job with state is weighed against its need when it is placed, from these costs, and is not
 /// taken off for its need once it runs. Divided across members it may run slower than that, and it
-/// keeps its place: other jobs' candidates keep it at its need, or no slower than it runs, but
-/// nothing moves it to meet it. So a need on such a job is a floor the pool aimed at, not one it
-/// holds.
+/// keeps its place. Its need then only guards it against other jobs: a candidate that would take
+/// its rate as modelled below its need is removed, unless it is below it already and the candidate
+/// leaves it no slower, and a share's trial beside it that finds its measured rate below its need
+/// sends the newcomer back. Nothing moves it to meet its need, so a need on such a job is a floor
+/// the pool aimed at, not one it holds.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",
