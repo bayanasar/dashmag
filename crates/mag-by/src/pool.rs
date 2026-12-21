@@ -607,6 +607,12 @@ pub struct Candidate {
 /// ([`crate::Part::with`]) it is the serial rate: an item's seconds are the sum of its parts'
 /// steps, forward and back, and its crossings both ways, so its steps are read against it summed
 /// over an item, never one by one (version 4, M-6.4).
+///
+/// The costs it is worked from are of steps run back to back. A member that waits between a
+/// serial job's steps, for another member's part and the link, can run them slower than that:
+/// on the Mac a member whose thread slept 36 ms between items ran an item's steps 3.2 times
+/// their back-to-back seconds. How long a member waits is the arrangement's, not the device's,
+/// so no offer states it; the job's own steps, read against this rate, are what show it.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",

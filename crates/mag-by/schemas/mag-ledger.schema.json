@@ -2111,7 +2111,7 @@
     },
     "Predicted": {
       "additionalProperties": false,
-      "description": "A job's rate as the rate model predicts it under the candidate chosen, in items a second, with\nits band, relative: the same figure the candidate's score was worked from. Of a job with state\n([`crate::Part::with`]) it is the serial rate: an item's seconds are the sum of its parts'\nsteps, forward and back, and its crossings both ways, so its steps are read against it summed\nover an item, never one by one (version 4, M-6.4).",
+      "description": "A job's rate as the rate model predicts it under the candidate chosen, in items a second, with\nits band, relative: the same figure the candidate's score was worked from. Of a job with state\n([`crate::Part::with`]) it is the serial rate: an item's seconds are the sum of its parts'\nsteps, forward and back, and its crossings both ways, so its steps are read against it summed\nover an item, never one by one (version 4, M-6.4).\n\nThe costs it is worked from are of steps run back to back. A member that waits between a\nserial job's steps, for another member's part and the link, can run them slower than that:\non the Mac a member whose thread slept 36 ms between items ran an item's steps 3.2 times\ntheir back-to-back seconds. How long a member waits is the arrangement's, not the device's,\nso no offer states it; the job's own steps, read against this rate, are what show it.",
       "properties": {
         "band": {
           "format": "double",
