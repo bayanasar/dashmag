@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-20
+updated: 2026-12-21
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -2432,20 +2432,23 @@ On `main`, and re-runnable by anyone who checks it out.
   optimiser); the card against itself is 0; and `mag-mar`'s `train` test trains a job with state
   divided across two members to the weights of the whole, bit for bit, on one backend. The division
   sent 32,768 bytes each way an item. One run on a quiet machine of each.
-  An item took 93.3 ms against 29.0 predicted, the 64 ms over in three parts. The Mac's steps, about
-  30 ms over (46.5 against 16.6): its member's thread asleep while it waits for the card, measured
-  on the Mac alone with a sleep between items (3.2 times after 36 ms, 1.38 after a spin as long, the
-  device idle in both; the issue on a divided training job's steps on the Mac). The crossings, about
-  21 ms over (23.8 between the members against about 3 priced): about 10 ms each way against
-  `CROSSING_SECONDS`'s 1 ms, a stated estimate (a link's latency is measured after M-6). The card's
-  steps, about 10 ms over (19.3 against 9.4 at train-100, where at train-10 they met their costs,
-  8.1): no cause named. The designer ruled that the pool takes nothing new from it now (2026-12-19,
-  narrowed on 2026-12-21): the costs are of steps run back to back, and `Predicted`'s doc says so; a
-  job with state is judged against its need once, when placed, from those costs, and keeps its
-  place, so a need on it is a floor the pool aimed at, not one it holds. A band on a divided serial
-  job's rate, measured per device, comes back to the designer if the miss is still over 1.5 times
-  once the member's thread is kept awake and a link's latency is measured; the member keeping its
-  thread awake is tested next.
+  An item took 93.3 ms against 29.0 predicted, 64 ms over, of which about 61 are in three parts; the
+  other 4 are not attributed, the parts' medians being taken apart and not adding to the item's. The
+  Mac's steps, about 30 ms over (46.5 against 16.6): its member's thread asleep while it waits for
+  the card, measured on the Mac alone with a sleep between items (3.2 times after 36 ms, 1.38 after
+  a spin as long, the device idle in both; the issue on a divided training job's steps on the Mac).
+  The crossings, about 21 ms over (23.8 between the members against about 3 priced): about 10 ms
+  each way against `CROSSING_SECONDS`'s 1 ms, a stated estimate (a link's latency is measured after
+  M-6). The card's steps, about 10 ms over (19.3 against 9.4 at train-100, where at train-10 they
+  met their costs, 8.1): no cause named. The designer ruled that the pool takes nothing new from it
+  now (2026-12-19, narrowed on 2026-12-21): the costs are of steps run back to back, and
+  `Predicted`'s doc says so; a job with state is weighed against its need when placed, from those
+  costs, and is not taken off for it once it runs: other jobs' candidates keep it at its need, or no
+  slower than it runs, but nothing moves it to meet it, so a need on it is a floor the pool aimed
+  at, not one it holds (the designer's sentence, made to say what `mag-mortar` does). A band on a
+  divided serial job's rate, measured per device, comes back to the designer if the miss is still
+  over 1.5 times once the member's thread is kept awake and a link's latency is measured; the member
+  keeping its thread awake is tested next.
   J3 and J5 ran with the R9700 as the ROCm device (M-6.2's ran with the CPU), and D between the CUDA
   machine's CPU and the Mac: the fetch ahead asked at the Mac's join, fetched 10.53 s later, the
   move chosen (0.72 against 0.34), 4000 results with none counted twice. Of the three stalls of

@@ -616,9 +616,11 @@ pub struct Candidate {
 /// their back-to-back seconds. How long a member waits is the arrangement's, not the device's,
 /// so no offer states it; the job's own steps, read against this rate, are what show it.
 ///
-/// A job with state is judged against its need once, when it is placed, from these costs.
-/// Divided across members it may run slower than that, and it keeps its place, so a need on such
-/// a job is a floor the pool aimed at, not one it holds.
+/// A job with state is weighed against its need when it is placed, from these costs, and is not
+/// taken off for its need once it runs. Divided across members it may run slower than that, and it
+/// keeps its place: other jobs' candidates keep it at its need, or no slower than it runs, but
+/// nothing moves it to meet it. So a need on such a job is a floor the pool aimed at, not one it
+/// holds.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",
