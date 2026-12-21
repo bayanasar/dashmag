@@ -2412,7 +2412,7 @@ On `main`, and re-runnable by anyone who checks it out.
   median step of 7.53 ms, and the time between them is 3.5% of a run; ten launches for one, the
   runner's work around each, and Burn's fusion stopping at each part's edge are each possible,
   and none is measured (mag.md's accept item asks for the gap's mechanism, so it is owed).
-- J2's gap per device pair: one pair is run, the RTX 5070 Ti with the Radeon 890M, whose logits
+- J2's gap per device pair: first run on the RTX 5070 Ti with the Radeon 890M, whose logits
   are bit for bit the whole model's (and the 890M's whole model gives the 5070 Ti's bits on 20
   items, so the pair does not exercise the cross-backend bound). The pairs with the Mac were owed
   before M-6 was put to Bayan: "bit for bit on this pair" is not J2 done. The CUDA card with the

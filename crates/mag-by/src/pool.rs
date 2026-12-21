@@ -39,19 +39,21 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// runs at its join, where it differs from the ledger ([`Change::Differs`]). It closed with M-1's
 /// acceptance on 2026-12-11: a record added after it is version 4.
 ///
-/// Version 4 only adds to version 3: a run of the loop on the coordinator's timer while a job waits
-/// ([`Change::Tick`], [`Event::Tick`]); the parts kept off devices before listing
-/// ([`Record::kept_off`]) and a group too large for a device alone ([`Removal::Alone`]); the copies
-/// a candidate takes off a running job ([`Move::Squeeze`]); and a running job stopped
-/// ([`Move::Stop`]); and the figure a candidate priced a job's parts at where other jobs' parts
-/// share their device ([`Candidate::shares`]) and a share's trial ([`Trial::slowed`]); a fetch
-/// ahead of a move asked ([`Record::fetch_ahead`]) and answered ([`Change::Fetched`]); and the
-/// count of a part's copies on a device ([`Arrangement::counts`]) and the copy that ran a step
-/// ([`Change::Step`]'s `copy`); for a job with state (M-6.4), its submission's graph of version 3
-/// with back parts ([`crate::Part::with`]), the bytes a step sent ([`Change::Step`]'s `sent`), a
-/// part's state written ([`Change::State`], [`Event::State`]), a candidate removed for a job's
-/// state ([`Removal::Stateful`]) and a job with state ended for a place it lost ([`Record::lost`]);
-/// and the rates a chosen candidate promised ([`Candidate::rates`]).
+/// Version 4 only adds to version 3: a step not settled ([`Change::Step`]'s `settled`); a service
+/// ([`Change::Submit`]'s `service`) and items asked of it ([`Change::Ask`], [`Event::Asked`]); a
+/// run of the loop on the coordinator's timer while a job waits ([`Change::Tick`],
+/// [`Event::Tick`]); the parts kept off devices before listing ([`Record::kept_off`]) and a group
+/// too large for a device alone ([`Removal::Alone`]); the copies a candidate takes off a running
+/// job ([`Move::Squeeze`]); and a running job stopped ([`Move::Stop`]); and the figure a candidate
+/// priced a job's parts at where other jobs' parts share their device ([`Candidate::shares`]) and a
+/// share's trial ([`Trial::slowed`]); a fetch ahead of a move asked ([`Record::fetch_ahead`]) and
+/// answered ([`Change::Fetched`]); and the count of a part's copies on a device
+/// ([`Arrangement::counts`]) and the copy that ran a step ([`Change::Step`]'s `copy`); for a job
+/// with state (M-6.4), its submission's graph of version 3 with back parts ([`crate::Part::with`]),
+/// the bytes a step sent ([`Change::Step`]'s `sent`), a part's state written ([`Change::State`],
+/// [`Event::State`]), a candidate removed for a job's state ([`Removal::Stateful`]) and a job with
+/// state ended for a place it lost ([`Record::lost`]); and the rates a chosen candidate promised
+/// ([`Candidate::rates`]).
 /// It closed, as it is, with M-6's acceptance on 2026-12-20, as Bayan ruled on 2026-12-18.
 pub const LEDGER_VERSION: u64 = 4;
 

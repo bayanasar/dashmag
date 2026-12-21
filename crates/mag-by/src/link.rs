@@ -25,9 +25,10 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// (`copy` on [`Control::Pull`], [`Control::Given`] and [`Control::Stepped`]), and the count of a
 /// part's copies on a device in [`Control::Placed`]'s arrangements
 /// ([`crate::Arrangement::counts`]); and the arrangement a part failed under ([`Control::Failed`]'s
-/// `arrangement`); and the bytes a step's outputs sent to other members ([`Control::Stepped`]'s
-/// `sent`, M-6.4). It closed, as it is, with M-6's acceptance on 2026-12-20, as Bayan ruled on
-/// 2026-12-18.
+/// `arrangement`); and for a job with state (M-6.4), a work's graph of version 3 with back parts
+/// ([`crate::Part::with`], in [`Work`] and [`WorkTold`]) and the bytes a step's outputs sent to
+/// other members ([`Control::Stepped`]'s `sent`). It closed, as it is, with M-6's acceptance on
+/// 2026-12-20, as Bayan ruled on 2026-12-18.
 pub const WIRE_VERSION: u64 = 3;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may
