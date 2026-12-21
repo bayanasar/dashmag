@@ -16,8 +16,8 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 
 /// The version of the words members send each other on a link. Its own, apart from each file's
 /// version and from the crate's.
-/// Version 2 closed, as the ledger's version 3 did, with M-1's acceptance on 2026-12-11. Version 3,
-/// open: a step's `settled` ([`Control::Stepped`]); items asked of a service ([`Control::Asked`]),
+/// Version 2 closed, as the ledger's version 3 did, with M-1's acceptance on 2026-12-11. Version 3
+/// adds: a step's `settled` ([`Control::Stepped`]); items asked of a service ([`Control::Asked`]),
 /// and a work's `service` and `interactive` ([`Work`]); a channel's word that it is there
 /// ([`Control::Alive`]); the time a member's join is held to ([`Control::Joined`]'s
 /// `give_back_seconds`); a fetch ahead of a move ([`Control::FetchAhead`],
@@ -26,7 +26,8 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// part's copies on a device in [`Control::Placed`]'s arrangements
 /// ([`crate::Arrangement::counts`]); and the arrangement a part failed under ([`Control::Failed`]'s
 /// `arrangement`); and the bytes a step's outputs sent to other members ([`Control::Stepped`]'s
-/// `sent`, M-6.4). It closes at M-6's acceptance (Bayan, 2026-12-18).
+/// `sent`, M-6.4). It closed, as it is, with M-6's acceptance on 2026-12-20, as Bayan ruled on
+/// 2026-12-18.
 pub const WIRE_VERSION: u64 = 3;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may

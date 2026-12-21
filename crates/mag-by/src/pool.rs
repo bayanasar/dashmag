@@ -52,7 +52,7 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// part's state written ([`Change::State`], [`Event::State`]), a candidate removed for a job's
 /// state ([`Removal::Stateful`]) and a job with state ended for a place it lost ([`Record::lost`]);
 /// and the rates a chosen candidate promised ([`Candidate::rates`]).
-/// It is open, and closes at M-6's acceptance (Bayan, 2026-12-18).
+/// It closed, as it is, with M-6's acceptance on 2026-12-20, as Bayan ruled on 2026-12-18.
 pub const LEDGER_VERSION: u64 = 4;
 
 /// The pool file's `format`: a pool's [`Description`].

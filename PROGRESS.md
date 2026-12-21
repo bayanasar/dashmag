@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-17
+updated: 2026-12-20
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -902,11 +902,11 @@ On `main`, and re-runnable by anyone who checks it out.
   copies' leave-outs not counting a device the job's own group is on) all 5 were caught.
 - The coordinator runs the loop on a timer while a job waits (2026-12-12, the owner's decision and
   the designer's answers on the issue on the timer): `mag_by::Change::Tick`, recorded as
-  `Event::Tick`, in ledger version 4, which only adds it to version 3 and is open; the loop's
-  number does not move, no ledger before holding a tick. `mag-mortar` takes a tick as a report
-  with no member: the time advanced, the trials past their deadline ended, what is unsound taken
-  off, and a run that weighs no move of a running job onto another device (a spread onto a device
-  freed and not yet weighed it weighs, as any run does). `mag-mar`'s `TICK_SECONDS`, 10 s
+  `Event::Tick`, in ledger version 4, an addition to version 3 (version 4 closed with M-6); the
+  loop's number does not move, no ledger before holding a tick. `mag-mortar` takes a tick as a
+  report with no member: the time advanced, the trials past their deadline ended, what is unsound
+  taken off, and a run that weighs no move of a running job onto another device (a spread onto a
+  device freed and not yet weighed it weighs, as any run does). `mag-mar`'s `TICK_SECONDS`, 10 s
   (proposed), counts from the last change that ran the loop, a tick among them; a step, a result,
   a member's drop or what it runs, and the end of a lease run none, so a job stepping without pause
   does not hold a tick off, the count checked on every pass of the coordinator's loop. It counts
@@ -952,7 +952,7 @@ On `main`, and re-runnable by anyone who checks it out.
   bound, so its scores fall where it was greedy before: in `asks.rs` a candidate with three parts
   on one device scores 0.6778 where it scored 1.0167, the best alone 1.5 times the greedy one. J6
   weighs onto a device that joins only the groups and copies that may go there, the rest in
-  `kept_off`. `kept_off` and `alone` join ledger version 4, still open, and are refused under a
+  `kept_off`. `kept_off` and `alone` join ledger version 4, closed with M-6, and are refused under a
   header of version 3; a ledger loop 9 wrote is followed under loop 10 as a ledger of another
   loop, as before.
   Sizes (`mag plan --json`, compact): the example's record falls from 93,704 bytes (257
@@ -2414,8 +2414,37 @@ On `main`, and re-runnable by anyone who checks it out.
   and none is measured (mag.md's accept item asks for the gap's mechanism, so it is owed).
 - J2's gap per device pair: one pair is run, the RTX 5070 Ti with the Radeon 890M, whose logits
   are bit for bit the whole model's (and the 890M's whole model gives the 5070 Ti's bits on 20
-  items, so the pair does not exercise the cross-backend bound). The pairs with the Mac are owed
-  before M-6 is put to Bayan: "bit for bit on this pair" is not J2 done.
+  items, so the pair does not exercise the cross-backend bound). The pairs with the Mac were owed
+  before M-6 was put to Bayan: "bit for bit on this pair" is not J2 done. The CUDA card with the
+  Mac ran the same chain on 2026-12-17 (`examples/machine-list`'s README): every logit within
+  2.1e-5 of the whole model alone on the CUDA card, against the bound of 2e-4 between two
+  backends; and it trained in M-6.4 (the job with state divided, below). No run of the ROCm card
+  with the Mac is recorded.
+- A job with state divided across members (M-6.4; ledger version 4, wire version 3 and graph file
+  version 3, closed with M-6) — ResNet-18 trained in ten pairs of a forward part and its back part,
+  each pair on one member, batches of 16 images of 3 x 32 x 32, AdamW, 100 items, over the Mac
+  (eight pairs) and the CUDA card (two), built from M-6.4's branch. The bound said before the run,
+  the divided run against the card whole within twice the Mac whole against the card whole at step
+  100, holds, and because the second gap is large: the weights' gaps 1.36 and 1.50, the optimiser's
+  4.72 and 2.62, AdamW making a last-bit difference in a small gradient a step of the full learning
+  rate. What shows the division right: at step 1 the divided run is as far from the card whole as
+  the Mac whole is (0.1229 against 0.1225 for the weights, 1.86e-5 against 1.82e-5 for the
+  optimiser); the card against itself is 0; and `mag-mar`'s `train` test trains a job with state
+  divided across two members to the weights of the whole, bit for bit, on one backend. The division
+  sent 32,768 bytes each way an item. One run on a quiet machine of each.
+  An item took 93.3 ms against 29.0 predicted. The crossings took about 10 ms each way against
+  `CROSSING_SECONDS`'s 1 ms, a stated estimate (a link's latency is measured after M-6). The Mac's
+  steps took 2.8 times their costs: its member's thread asleep while it waits for the card, measured
+  on the Mac alone with a sleep between items (3.2 times after 36 ms, 1.38 after a spin as long, the
+  device idle in both; the issue on a divided training job's steps on the Mac). The designer ruled
+  that the pool takes nothing new from it, `Predicted`'s doc saying the rate is of steps run back to
+  back; what is open there is that a job with state is placed from waiting by those costs alone, and
+  the member keeping its thread awake is tested next.
+  J3 and J5 ran with the R9700 as the ROCm device (M-6.2's ran with the CPU), and D between the CUDA
+  machine's CPU and the Mac: the fetch ahead asked at the Mac's join, fetched 10.53 s later, the
+  move chosen (0.72 against 0.34), 4000 results with none counted twice. The three stalls of M-6.3's
+  share are cubecl's queue wait on a loaded CPU and the driver's pinned allocations (the issue on
+  the stalls), reported upstream on 2026-12-20 on https://github.com/tracel-ai/cubecl/issues/2066.
 - Reading `dash_mag::memory()` on CUDA (an RTX 5070 Ti) costs 0.7 µs with nothing queued, 0.3 ms
   right after queued products (against their 59 ms: it waits for CubeCL's server thread to take
   the queued launches, not for the device), and waits for kernels being compiled too (335 ms in
@@ -3992,6 +4021,23 @@ On `main`, and re-runnable by anyone who checks it out.
   share the items); a stopped service that was running, a job with no end at the door being one
   handed no data (M-6); costs measured; the members' names from the allocation; GPUs (GRES); the
   recipe in CI.
+- 2026-12-20 M-6 is accepted — Bayanasar's acceptance, 「都好，報吧」, given to the two questions put to
+  him that day, whether M-6 is accepted and whether the stalls are reported upstream, on M-6 as it
+  stands on main `4deb24a5` after M-6.4's pull request (the issue on M-6), with the designer's
+  review of it. M-6.1 to M-6.4 divided a chain over members and measured it, ran a service with its
+  asks, shared a device, fetched a move's weights ahead and copied parts, and trained a job with
+  state divided across the CUDA card and the Mac (Not sealed, a job with state divided across
+  members).
+  Accepted with: the three limits of a job with state, each to be looked at again when a state can
+  be moved: it is never placed from waiting beside another job's part, it is not taken off for its
+  need while it runs, and a coordinator begun again ends it. The step time's prediction missed by
+  3.2 times, its cause measured since and the designer's ruling on it open on one point; a crossing
+  priced at a stated 1 ms where the link took about 10; and the stalls reported upstream that day,
+  not fixed.
+  With it ledger version 4 and wire version 3 close as they are (Bayan, 2026-12-18), and the graph
+  file's version 3 with them, since both carry a graph: a record added after it is ledger version
+  5, a word added on a link wire version 4, a word added to a graph its version 4, each with its
+  behaviour.
 ## Open
 - The chunked gated delta rule's time with f32 inputs against bf16, at 16384 tokens on an idle RTX
   5070 Ti (2026-11-23 the card was in use by another process when it was taken, so nothing is

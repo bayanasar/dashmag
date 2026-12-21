@@ -20,7 +20,8 @@ pub const GRAPH_FORMAT: &str = "mag-graph";
 ///
 /// Version 3 only adds to version 2, so that every file of version 2 is one of version 3: a part
 /// that runs a forward part's backward on its device and shares its state ([`Part::with`]), as a
-/// training job's graph has (M-6.4). It is open.
+/// training job's graph has (M-6.4). It closed with M-6's acceptance on 2026-12-20, with the
+/// ledger's version 4 and the wire's version 3, which carry a graph.
 pub const GRAPH_VERSION: u64 = 3;
 
 /// One submitted job.
