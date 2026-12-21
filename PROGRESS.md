@@ -2432,19 +2432,28 @@ On `main`, and re-runnable by anyone who checks it out.
   optimiser); the card against itself is 0; and `mag-mar`'s `train` test trains a job with state
   divided across two members to the weights of the whole, bit for bit, on one backend. The division
   sent 32,768 bytes each way an item. One run on a quiet machine of each.
-  An item took 93.3 ms against 29.0 predicted. The crossings took about 10 ms each way against
-  `CROSSING_SECONDS`'s 1 ms, a stated estimate (a link's latency is measured after M-6). The Mac's
-  steps took 2.8 times their costs: its member's thread asleep while it waits for the card, measured
+  An item took 93.3 ms against 29.0 predicted, the 64 ms over in three parts. The Mac's steps, about
+  30 ms over (46.5 against 16.6): its member's thread asleep while it waits for the card, measured
   on the Mac alone with a sleep between items (3.2 times after 36 ms, 1.38 after a spin as long, the
-  device idle in both; the issue on a divided training job's steps on the Mac). The designer ruled
-  that the pool takes nothing new from it, `Predicted`'s doc saying the rate is of steps run back to
-  back; what is open there is that a job with state is placed from waiting by those costs alone, and
-  the member keeping its thread awake is tested next.
+  device idle in both; the issue on a divided training job's steps on the Mac). The crossings, about
+  21 ms over (23.8 between the members against about 3 priced): about 10 ms each way against
+  `CROSSING_SECONDS`'s 1 ms, a stated estimate (a link's latency is measured after M-6). The card's
+  steps, about 10 ms over (19.3 against 9.4 at train-100, where at train-10 they met their costs,
+  8.1): no cause named. The designer ruled that the pool takes nothing new from it now (2026-12-19,
+  narrowed on 2026-12-21): the costs are of steps run back to back, and `Predicted`'s doc says so; a
+  job with state is judged against its need once, when placed, from those costs, and keeps its
+  place, so a need on it is a floor the pool aimed at, not one it holds. A band on a divided serial
+  job's rate, measured per device, comes back to the designer if the miss is still over 1.5 times
+  once the member's thread is kept awake and a link's latency is measured; the member keeping its
+  thread awake is tested next.
   J3 and J5 ran with the R9700 as the ROCm device (M-6.2's ran with the CPU), and D between the CUDA
   machine's CPU and the Mac: the fetch ahead asked at the Mac's join, fetched 10.53 s later, the
-  move chosen (0.72 against 0.34), 4000 results with none counted twice. The three stalls of M-6.3's
-  share are cubecl's queue wait on a loaded CPU and the driver's pinned allocations (the issue on
-  the stalls), reported upstream on 2026-12-20 on https://github.com/tracel-ai/cubecl/issues/2066.
+  move chosen (0.72 against 0.34), 4000 results with none counted twice. Of the three stalls of
+  M-6.3's share, two have a cause: the long steps are cubecl's queue wait on a loaded CPU, measured,
+  and the gaps at a share's start the driver's pinned allocations, observed (the issue on the
+  stalls). The 11.7 s pause did not come back in ten runs and has no cause, and the 282 ms step of
+  both jobs at once was not read. The queue wait is reported upstream, on 2026-12-20, on
+  https://github.com/tracel-ai/cubecl/issues/2066.
 - Reading `dash_mag::memory()` on CUDA (an RTX 5070 Ti) costs 0.7 µs with nothing queued, 0.3 ms
   right after queued products (against their 59 ms: it waits for CubeCL's server thread to take
   the queued launches, not for the device), and waits for kernels being compiled too (335 ms in
@@ -4021,19 +4030,22 @@ On `main`, and re-runnable by anyone who checks it out.
   share the items); a stopped service that was running, a job with no end at the door being one
   handed no data (M-6); costs measured; the members' names from the allocation; GPUs (GRES); the
   recipe in CI.
-- 2026-12-20 M-6 is accepted — Bayanasar's acceptance, 「都好，報吧」, given to the two questions put to
-  him that day, whether M-6 is accepted and whether the stalls are reported upstream, on M-6 as it
-  stands on main `4deb24a5` after M-6.4's pull request (the issue on M-6), with the designer's
-  review of it. M-6.1 to M-6.4 divided a chain over members and measured it, ran a service with its
-  asks, shared a device, fetched a move's weights ahead and copied parts, and trained a job with
-  state divided across the CUDA card and the Mac (Not sealed, a job with state divided across
-  members).
-  Accepted with: the three limits of a job with state, each to be looked at again when a state can
-  be moved: it is never placed from waiting beside another job's part, it is not taken off for its
-  need while it runs, and a coordinator begun again ends it. The step time's prediction missed by
-  3.2 times, its cause measured since and the designer's ruling on it open on one point; a crossing
-  priced at a stated 1 ms where the link took about 10; and the stalls reported upstream that day,
-  not fixed.
+- 2026-12-20 M-6 is accepted — Bayanasar's acceptance, 「驗收」 to the designer (the issue on M-6) and
+  「都好，報吧」 to the two questions put to him that day, whether M-6 is accepted and whether the stalls
+  are reported upstream: one decision said twice, on M-6 as it stands on main `4deb24a5` after
+  M-6.4's pull request, with the designer's review of it. M-6.1 to M-6.4 divided a chain over
+  members and measured it, ran a service with its asks, shared a device, fetched a move's weights
+  ahead and copied parts, and trained a job with state divided across the CUDA card and the Mac (Not
+  sealed, a job with state divided across members).
+  Accepted with the list put to him: the three limits of a job with state, each to be looked at
+  again when a state can be moved: it is never placed from waiting beside another job's part, it is
+  not taken off for its need while it runs, and a coordinator begun again ends it. The step time's
+  prediction missed by 3.2 times, in three parts: the Mac's part explained since and not yet
+  remedied, the crossings' the stated estimate, the card's with no cause named. A crossing priced at
+  a stated 1 ms where the link took about 10. The bound at step 100 holding only because the two
+  backends differ that much, the division shown right by step 1's gaps, the card against itself at 0
+  and the bit-for-bit test on one backend. J3 and J5 run on the R9700, not the integrated GPU. And
+  the stalls' queue wait reported upstream that day, not fixed.
   With it ledger version 4 and wire version 3 close as they are (Bayan, 2026-12-18), and the graph
   file's version 3 with them, since both carry a graph: a record added after it is ledger version
   5, a word added on a link wire version 4, a word added to a graph its version 4, each with its

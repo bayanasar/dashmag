@@ -615,6 +615,10 @@ pub struct Candidate {
 /// on the Mac a member whose thread slept 36 ms between items ran an item's steps 3.2 times
 /// their back-to-back seconds. How long a member waits is the arrangement's, not the device's,
 /// so no offer states it; the job's own steps, read against this rate, are what show it.
+///
+/// A job with state is judged against its need once, when it is placed, from these costs.
+/// Divided across members it may run slower than that, and it keeps its place, so a need on such
+/// a job is a floor the pool aimed at, not one it holds.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     feature = "graph",
