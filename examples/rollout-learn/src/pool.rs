@@ -8,8 +8,8 @@
 //!   samples the problem's group of `group` rollouts from the item's seed (`Unit::seed`) under
 //!   the adapter it holds, scores each, and gives them as one row of [`Rolled`]: the problem,
 //!   the version it ran under, the seed, the prompt, each sample's tokens, its log-probability
-//!   of each token on the device that drew it, and its reward. The device is the ledger's: the
-//!   step's line names it.
+//!   of each token on the device that drew it, and its reward, with the seconds the step waited
+//!   for the device and those it worked. The device is the ledger's: the step's line names it.
 //! - `rollout-learn.learn`, version 1, the part `learn`, atomic and holding state: its weights the
 //!   snapshot's three files, the settings and the adapter's first version. Its step takes the K
 //!   rows of a batch, and makes the next version: each group's advantages from its rewards, the
@@ -145,8 +145,8 @@ pub struct Layout {
 }
 
 /// The `f32`s before a [`Rolled`] row's lists, and before a [`Learned`] row's gaps.
-const ROLLED_HEAD: usize = 8;
-pub const LEARNED_HEAD: usize = 20;
+const ROLLED_HEAD: usize = 10;
+pub const LEARNED_HEAD: usize = 25;
 
 impl Layout {
     pub fn of(run: &Run, capacity: usize) -> Result<Layout, String> {
@@ -196,6 +196,10 @@ pub struct Rolled {
     pub prompt: Vec<i32>,
     pub samples: Vec<Sampled>,
     pub rewards: Vec<f32>,
+    /// The seconds its step stood waiting for the device, another unit's work on it, and those of
+    /// its own work after that ([`Turn`]). Two runs of one item differ here, whatever they sampled.
+    pub waited: f32,
+    pub worked: f32,
 }
 
 impl PartialEq for Sampled {
@@ -207,9 +211,10 @@ impl PartialEq for Sampled {
 }
 
 impl Rolled {
-    /// Its row: the problem, the version, the seed's four pieces, the prompt's length and the
-    /// tokens sampled; each sample's length, whether it finished, its reward; the prompt; each
-    /// sample's tokens, then each one's log-probabilities, `max_new` a sample, the rest 0.
+    /// Its row: the problem, the version, the seed's four pieces, the prompt's length, the tokens
+    /// sampled, the seconds waited and those worked; each sample's length, whether it finished,
+    /// its reward; the prompt; each sample's tokens, then each one's log-probabilities, `max_new`
+    /// a sample, the rest 0.
     pub fn row(&self, at: Layout) -> Result<Vec<f32>, String> {
         let (g, m) = (at.group, at.max_new);
         if self.samples.len() != g || self.rewards.len() != g || self.prompt.len() > at.prompt {
@@ -226,6 +231,8 @@ impl Rolled {
         row[2..6].copy_from_slice(&seed_f32s(self.seed));
         row[6] = self.prompt.len() as f32;
         row[7] = self.samples.iter().map(|s| s.tokens.len()).sum::<usize>() as f32;
+        row[8] = self.waited;
+        row[9] = self.worked;
         let lists = ROLLED_HEAD + 3 * g;
         for (k, s) in self.samples.iter().enumerate() {
             if s.tokens.len() > m || s.logprobs.len() != s.tokens.len() {
@@ -282,6 +289,8 @@ impl Rolled {
                 .collect(),
             samples,
             rewards: row[ROLLED_HEAD + 2 * g..ROLLED_HEAD + 3 * g].to_vec(),
+            waited: row[8],
+            worked: row[9],
         })
     }
 }
@@ -308,14 +317,19 @@ pub struct Learned {
     pub step: u64,
     /// The tokens sampled, and so scored.
     pub tokens: usize,
-    /// Whether the group had an advantage, and so a gradient.
+    /// Whether this group had an advantage, and so a gradient.
+    pub group_learned: bool,
+    /// Whether the step learned: whether any of its groups had an advantage. Where none had, the
+    /// next version's factors are the last one's.
     pub learned: bool,
     /// The group's mean reward.
     pub reward: f32,
-    /// The group's loss and its share of tokens clipped: NaN where it had no gradient.
+    /// The group's loss and its share of tokens clipped: 0 where it had no gradient, which
+    /// `group_learned` says.
     pub loss: f32,
     pub clipped: f32,
-    /// The step's mean loss over its groups with a gradient (NaN with none) and its mean reward.
+    /// The step's mean loss over its groups with a gradient, 0 with none, which `learned` says,
+    /// and its mean reward.
     pub step_loss: f32,
     pub step_reward: f32,
     /// The mean and the largest of the gaps; NaN if a gap is.
@@ -327,6 +341,12 @@ pub struct Learned {
     pub older_seconds: f32,
     pub older_groups: usize,
     pub held_seconds: f32,
+    /// The seconds the learner's step stood waiting for the device and those of its own work
+    /// after that, the same in each row of a step; and the rollout's two, as its row said them.
+    pub waited: f32,
+    pub worked: f32,
+    pub rollout_waited: f32,
+    pub rollout_worked: f32,
     /// Each sampled token's gap, `|rollout's - learner's|`, in the samples' order.
     pub gaps: Vec<f32>,
 }
@@ -346,7 +366,7 @@ impl Learned {
         row[2..6].copy_from_slice(&seed_f32s(self.seed));
         row[6] = self.step as f32;
         row[7] = self.tokens as f32;
-        row[8] = f32::from(self.learned);
+        row[8] = f32::from(self.group_learned);
         row[9] = self.reward;
         row[10] = self.loss;
         row[11] = self.clipped;
@@ -358,6 +378,11 @@ impl Learned {
         row[17] = self.older_seconds;
         row[18] = self.older_groups as f32;
         row[19] = self.held_seconds;
+        row[20] = f32::from(self.learned);
+        row[21] = self.waited;
+        row[22] = self.worked;
+        row[23] = self.rollout_waited;
+        row[24] = self.rollout_worked;
         row[LEARNED_HEAD..LEARNED_HEAD + self.tokens].copy_from_slice(&self.gaps);
         Ok(row)
     }
@@ -384,7 +409,8 @@ impl Learned {
             seed: seed_of(&row[2..6]),
             step: row[6] as u64,
             tokens,
-            learned: row[8] != 0.0,
+            group_learned: row[8] != 0.0,
+            learned: row[20] != 0.0,
             reward: row[9],
             loss: row[10],
             clipped: row[11],
@@ -396,6 +422,10 @@ impl Learned {
             older_seconds: row[17],
             older_groups: row[18] as usize,
             held_seconds: row[19],
+            waited: row[21],
+            worked: row[22],
+            rollout_waited: row[23],
+            rollout_worked: row[24],
             gaps: row[LEARNED_HEAD..LEARNED_HEAD + tokens].to_vec(),
         })
     }
@@ -472,8 +502,30 @@ pub fn rewards(
 /// a version and gives its state.
 static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn turn() -> std::sync::MutexGuard<'static, ()> {
-    DEVICE.lock().unwrap_or_else(|e| e.into_inner())
+/// A unit's turn on the device, held until it is dropped.
+struct Turn {
+    _held: std::sync::MutexGuard<'static, ()>,
+    /// The seconds it was waited for: another unit's work.
+    waited: f32,
+    began: Instant,
+}
+
+impl Turn {
+    /// The seconds since it was had: the unit's own work.
+    fn worked(&self) -> f32 {
+        self.began.elapsed().as_secs_f32()
+    }
+}
+
+fn turn() -> Turn {
+    let asked = Instant::now();
+    let held = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let began = Instant::now();
+    Turn {
+        _held: held,
+        waited: (began - asked).as_secs_f32(),
+        began,
+    }
 }
 
 fn device(unit: &'static str) -> impl Fn(String) -> UnitError {
@@ -561,7 +613,7 @@ impl Rollout {
         })
     }
 
-    /// The group of the problem `index`, sampled from `seed`.
+    /// The group of the problem `index`, sampled from `seed`. Its seconds are the step's to say.
     pub fn roll(&mut self, index: u64, seed: u64) -> Result<Rolled, String> {
         let problem = (self.problems.get(index as usize))
             .ok_or_else(|| format!("problem {index} of {}", self.problems.len()))?;
@@ -578,6 +630,8 @@ impl Rollout {
             prompt,
             samples,
             rewards,
+            waited: 0.0,
+            worked: 0.0,
         })
     }
 }
@@ -593,13 +647,13 @@ impl Unit for Rollout {
             });
         };
         let on = device(ROLLOUT);
-        let _turn = turn();
         let seed =
             (self.seed.take()).ok_or_else(|| on("no seed said: the job states none".into()))?;
-        let row = (self
-            .roll(index as u64, seed)
-            .and_then(|r| r.row(self.layout)))
-        .map_err(&on)?;
+        let turn = turn();
+        let mut rolled = self.roll(index as u64, seed).map_err(&on)?;
+        (rolled.waited, rolled.worked) = (turn.waited, turn.worked());
+        drop(turn);
+        let row = rolled.row(self.layout).map_err(&on)?;
         Ok(vec![host(
             Dtype::F32,
             vec![row.len() as u64],
@@ -656,7 +710,8 @@ impl Learn {
         })
     }
 
-    /// One step on `batch`, the groups taken: each item's row, and the next version's file.
+    /// One step on `batch`, the groups taken: each item's row, and the next version's file. The
+    /// seconds it waited and worked are the unit's step's to say.
     pub fn learn(&mut self, batch: &[Rolled]) -> Result<(Vec<Learned>, Vec<u8>), String> {
         let e = |e: dash_mag::Error| e.0;
         let (clip, rate) = (self.run.clip, self.run.rate);
@@ -669,10 +724,10 @@ impl Learn {
             let tokens: Vec<&[i32]> = r.samples.iter().map(|s| s.tokens.as_slice()).collect();
             let old: Vec<Vec<f32>> = r.samples.iter().map(|s| s.logprobs.clone()).collect();
             let advantage = advantages(&r.rewards);
-            let learned = advantage.iter().any(|&a| a != 0.0);
             let n: usize = tokens.iter().map(|t| t.len()).sum();
-            let (mut loss, mut clipped, mut now) = (f32::NAN, f32::NAN, None);
-            if learned && n > 0 {
+            let group_learned = n > 0 && advantage.iter().any(|&a| a != 0.0);
+            let (mut loss, mut clipped, mut now) = (0f32, 0f32, None);
+            if group_learned {
                 let g = (self
                     .policy
                     .gradient(&r.prompt, &tokens, &old, &advantage, clip))
@@ -734,18 +789,23 @@ impl Learn {
                 seed: r.seed,
                 step: held,
                 tokens: n,
-                learned,
+                group_learned,
+                learned: false,
                 reward: r.rewards.iter().sum::<f32>() / r.rewards.len().max(1) as f32,
                 loss,
                 clipped,
-                step_loss: f32::NAN,
-                step_reward: f32::NAN,
+                step_loss: 0.0,
+                step_reward: 0.0,
                 gap_mean: gap_mean as f32,
                 gap_max,
                 under,
                 older_seconds: 0.0,
                 older_groups: 0,
                 held_seconds: 0.0,
+                waited: 0.0,
+                worked: 0.0,
+                rollout_waited: r.waited,
+                rollout_worked: r.worked,
                 gaps,
             });
         }
@@ -756,16 +816,14 @@ impl Learn {
                 .map_err(e)?;
             self.policy.apply(&grads, rate, &[]).map_err(e)?;
         }
-        let step_loss = match losses.is_empty() {
-            true => f32::NAN,
-            false => losses.iter().sum::<f32>() / losses.len() as f32,
-        };
+        let step_loss = losses.iter().sum::<f32>() / losses.len().max(1) as f32;
         let rewards: Vec<f32> = batch
             .iter()
             .flat_map(|r| r.rewards.iter().copied())
             .collect();
         let step_reward = rewards.iter().sum::<f32>() / rewards.len().max(1) as f32;
         for row in &mut rows {
+            row.learned = !losses.is_empty();
             row.step_loss = step_loss;
             row.step_reward = step_reward;
             row.older_seconds = older_seconds as f32;
@@ -846,10 +904,13 @@ impl Unit for Learn {
             .map(|row| Rolled::from_row(row, self.layout))
             .collect::<Result<_, _>>()
             .map_err(&on)?;
-        let (rows, blob) = {
-            let _turn = turn();
-            self.learn(&batch).map_err(&on)?
-        };
+        let turn = turn();
+        let (mut rows, blob) = self.learn(&batch).map_err(&on)?;
+        let (waited, worked) = (turn.waited, turn.worked());
+        drop(turn);
+        for row in &mut rows {
+            (row.waited, row.worked) = (waited, worked);
+        }
         let mut flat = Vec::with_capacity(rows.len() * self.layout.learned());
         for row in &rows {
             flat.extend(row.row(self.layout).map_err(&on)?);
@@ -1058,6 +1119,8 @@ mod tests {
                 },
             ],
             rewards: vec![0.0, 1.0],
+            waited: 1.5,
+            worked: 0.75,
         };
         let row = rolled.row(layout()).unwrap();
         assert_eq!(row.len(), layout().rolled());
@@ -1081,6 +1144,7 @@ mod tests {
             seed: u64::MAX,
             step: 5,
             tokens: 4,
+            group_learned: false,
             learned: true,
             reward: 0.5,
             loss: -0.25,
@@ -1093,6 +1157,10 @@ mod tests {
             older_seconds: 0.5,
             older_groups: 1,
             held_seconds: 0.25,
+            waited: 2.5,
+            worked: 1.25,
+            rollout_waited: 0.125,
+            rollout_worked: 3.5,
             gaps: vec![0.0, 0.5, 1.0, 0.0],
         };
         let row = learned.row(layout()).unwrap();
@@ -1122,14 +1190,10 @@ mod tests {
     /// forward's size, and a log-probability is a logit less their log-sum-exp.
     const TOLERANCE: f32 = 1e-4;
 
-    #[test]
-    fn the_units_roll_learn_and_score_each_group_under_its_version() {
-        let dir = std::env::temp_dir().join(format!("rollout-learn-units-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let snap = dir.join("snapshot");
-        tiny::snapshot(&snap);
-        tiny::problems(&dir.join("train.jsonl"), 6);
-        let run = Run {
+    /// The run the tests make their units of: groups of 4 samples of up to 8 tokens, in f32, at a
+    /// `stale` of 2, AdamW's rate `rate`.
+    fn small(rate: f64) -> Run {
+        Run {
             group: 4,
             max_new: 8,
             positions: 64,
@@ -1137,42 +1201,133 @@ mod tests {
             rank: 4,
             alpha: 8.0,
             clip: 0.2,
-            rate: 1e-2,
+            rate,
             replay: false,
             stale: 2,
-        };
-        std::fs::write(dir.join("run.json"), run.to_json()).unwrap();
-        let first = Policy::load(&snap, DType::F32, 64, run.shape(), 3, false).unwrap();
-        std::fs::write(dir.join("adapter-0"), adapter_blob(&first, 0).unwrap()).unwrap();
-        let files = [
-            snap.join("model.safetensors"),
-            snap.join("config.json"),
-            snap.join("tokenizer.json"),
-            dir.join("train.jsonl"),
-            dir.join("run.json"),
-            dir.join("adapter-0"),
-        ];
-        let blob = mag_by::Blob {
-            hash: "00".into(),
-            bytes: 1,
-            keep: mag_by::Trust::Site,
-        };
-        let weight = |path| Weight { blob: &blob, path };
-        let given: Vec<Weight<'_>> = files.iter().map(|f| weight(f.as_path())).collect();
-        let mut rollout = Rollout::new(&given).unwrap();
-        let learner: Vec<Weight<'_>> = [0, 1, 2, 4, 5].iter().map(|&i| given[i]).collect();
-        let mut learn = Learn::new(&learner).unwrap();
-        let seed = |i: u64| mag_by::item_seed(9, i);
+        }
+    }
+
+    /// The seed of the item `i` in the tests.
+    fn seed(i: u64) -> u64 {
+        mag_by::item_seed(9, i)
+    }
+
+    /// The files of a run's units, over [`tiny`]'s decoder and six problems, in a directory of
+    /// their own, removed when dropped.
+    struct Files {
+        dir: std::path::PathBuf,
+        blob: mag_by::Blob,
+        layout: Layout,
+    }
+
+    impl Files {
+        fn new(test: &str, run: &Run) -> Files {
+            let dir =
+                std::env::temp_dir().join(format!("rollout-learn-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let snap = dir.join("snapshot");
+            tiny::snapshot(&snap);
+            tiny::problems(&dir.join("problems"), 6);
+            std::fs::write(dir.join("run"), run.to_json()).unwrap();
+            let shape = run.shape();
+            let first = Policy::load(&snap, run.dtype, run.positions, shape, 3, false).unwrap();
+            std::fs::write(dir.join("adapter"), adapter_blob(&first, 0).unwrap()).unwrap();
+            for (name, file) in [
+                ("model", "model.safetensors"),
+                ("config", "config.json"),
+                ("tokenizer", "tokenizer.json"),
+            ] {
+                std::fs::rename(snap.join(file), dir.join(name)).unwrap();
+            }
+            Files {
+                dir,
+                blob: mag_by::Blob {
+                    hash: "00".into(),
+                    bytes: 1,
+                    keep: mag_by::Trust::Site,
+                },
+                layout: Layout::of(run, run.positions).unwrap(),
+            }
+        }
+
+        /// The unit `make` makes of its weights, `names`.
+        fn unit<T>(&self, names: &[&str], make: fn(&[Weight<'_>]) -> Result<T, UnitError>) -> T {
+            let paths: Vec<_> = names.iter().map(|n| self.dir.join(n)).collect();
+            let given: Vec<Weight<'_>> = (paths.iter())
+                .map(|path| Weight {
+                    blob: &self.blob,
+                    path,
+                })
+                .collect();
+            make(&given).unwrap()
+        }
+
+        fn rollout(&self) -> Rollout {
+            self.unit(&ROLLOUT_WEIGHTS, Rollout::new)
+        }
+
+        fn learner(&self) -> Learn {
+            self.unit(&LEARN_WEIGHTS, Learn::new)
+        }
+
+        /// Gives `rollout` the adapter's version whose file is `bytes`, as a member does between
+        /// two items.
+        fn give(&self, rollout: &mut Rollout, bytes: &[u8]) {
+            let path = &self.dir.join("version");
+            std::fs::write(path, bytes).unwrap();
+            let weight = Weight {
+                blob: &self.blob,
+                path,
+            };
+            assert!(rollout.weight(ADAPTER, weight).unwrap());
+        }
+
+        /// A learner's batch of `groups`.
+        fn batch(&self, groups: &[Rolled]) -> Value {
+            let rows: Vec<f32> = (groups.iter())
+                .flat_map(|r| r.row(self.layout).unwrap())
+                .collect();
+            let shape = vec![groups.len() as u64, self.layout.rolled() as u64];
+            host(Dtype::F32, shape, f32_bytes(&rows))
+        }
+
+        /// What a learner's step gave: the next version's file and its rows.
+        fn learned(&self, out: &[Value]) -> (Vec<u8>, Vec<Learned>) {
+            let [Value::Host(version), rows] = out else {
+                panic!("{out:?}");
+            };
+            assert_eq!(version.dtype, Dtype::Bytes);
+            let (shape, values) = f32s(LEARN, std::slice::from_ref(rows)).unwrap();
+            assert_eq!(shape[1], self.layout.learned() as u64);
+            let rows: Vec<Learned> = (values.chunks(self.layout.learned()))
+                .map(|r| Learned::from_row(r).unwrap())
+                .collect();
+            assert_eq!(rows.len() as u64, shape[0]);
+            (version.bytes.clone(), rows)
+        }
+    }
+
+    impl Drop for Files {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn the_units_roll_learn_and_score_each_group_under_its_version() {
+        let files = Files::new("units", &small(1e-2));
+        let (mut rollout, mut learn) = (files.rollout(), files.learner());
         let rolled: Vec<Rolled> = (0..4).map(|i| rollout.roll(i, seed(i)).unwrap()).collect();
         let worst = |rows: &[Learned]| rows.iter().map(|r| r.gap_max).fold(0f32, f32::max);
         // Step 0, under version 0, as the groups were sampled: each gap from the gradient's
         // forward or a score under the version held.
-        let (rows, blob1) = learn.learn(&rolled[..2]).unwrap();
+        let (rows, version_1) = learn.learn(&rolled[..2]).unwrap();
         assert!(
             rows.iter().all(|r| r.step == 0 && r.under != Under::Older),
             "{rows:?}"
         );
-        assert!(rows.iter().any(|r| r.learned), "no group had an advantage");
+        assert!(rows.iter().all(|r| r.learned), "no group had an advantage");
+        assert!(rows.iter().any(|r| r.group_learned), "{rows:?}");
         let gaps = [worst(&rows), 0.0, 0.0];
         // Step 1, under version 1, of groups sampled under 0: each scored under version 0, kept.
         let (rows, _) = learn.learn(&rolled[2..]).unwrap();
@@ -1182,12 +1337,7 @@ mod tests {
         );
         let gaps = [gaps[0], worst(&rows), 0.0];
         // The rollout takes version 1 at its item's boundary.
-        std::fs::write(dir.join("adapter-1"), &blob1).unwrap();
-        assert!(
-            rollout
-                .weight(ADAPTER, weight(&dir.join("adapter-1")))
-                .unwrap()
-        );
+        files.give(&mut rollout, &version_1);
         let again = rollout.roll(0, seed(0)).unwrap();
         assert_eq!(again.version, 1);
         assert_ne!(
@@ -1207,21 +1357,13 @@ mod tests {
         );
         // Through the unit: a batch of two rows, the next version and a row an item.
         let mut unit: Box<dyn Unit> = Box::new(learn);
-        let layout = Layout::of(&run, 64).unwrap();
         let held = [again, rollout.roll(1, seed(1)).unwrap()];
-        let batch: Vec<f32> = (held.iter()).flat_map(|r| r.row(layout).unwrap()).collect();
-        let out = unit
-            .step(&[host(
-                Dtype::F32,
-                vec![2, layout.rolled() as u64],
-                f32_bytes(&batch),
-            )])
-            .unwrap();
-        let [Value::Host(version), Value::Host(result)] = &out[..] else {
-            panic!("{out:?}");
-        };
-        assert_eq!(version.dtype, Dtype::Bytes);
-        assert_eq!(result.shape, [2, layout.learned() as u64]);
+        let out = unit.step(&[files.batch(&held)]).unwrap();
+        let (_, rows) = files.learned(&out);
+        assert!(
+            rows.len() == 2 && rows.iter().all(|r| r.step == 3),
+            "{rows:?}"
+        );
         let state = unit.state().unwrap();
         let names: Vec<&str> = state.iter().map(|(n, _)| n.as_str()).collect();
         assert!(
@@ -1232,6 +1374,78 @@ mod tests {
             names.iter().any(|n| n.ends_with("q_proj.lora_A.weight")),
             "{names:?}"
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A group all of whose samples score alike has no advantage: a step on such groups alone
+    /// learned nothing, which each row says, with no figure that is not a number, and its version
+    /// is the last one's factors. Beside a group that has one, its row says that the step learned
+    /// and that this group did not.
+    #[test]
+    fn a_step_with_nothing_to_learn_says_so() {
+        let files = Files::new("alike", &small(1e-2));
+        let (mut rollout, mut learn) = (files.rollout(), files.learner());
+        let mut groups: Vec<Rolled> = (0..2).map(|i| rollout.roll(i, seed(i)).unwrap()).collect();
+        for r in &mut groups {
+            r.rewards = vec![1.0; r.rewards.len()];
+        }
+        let factors = |learn: &Learn| -> Vec<Vec<f32>> {
+            let held = learn.policy.factors();
+            held.iter().map(|f| f.to_f32().unwrap()).collect()
+        };
+        let before = factors(&learn);
+        let (rows, _) = learn.learn(&groups).unwrap();
+        for r in &rows {
+            assert!(!r.learned && !r.group_learned, "{r:?}");
+            assert_eq!((r.loss, r.step_loss, r.clipped), (0.0, 0.0, 0.0));
+            assert_eq!(r.step_reward, 1.0);
+        }
+        assert_eq!((learn.version, factors(&learn)), (1, before));
+        groups[1].rewards[0] = 0.0;
+        let (rows, _) = learn.learn(&groups).unwrap();
+        assert!(rows.iter().all(|r| r.learned), "{rows:?}");
+        assert_eq!([0, 1].map(|i| rows[i].group_learned), [false, true]);
+        assert_eq!((rows[0].loss, rows[0].step_loss), (0.0, rows[1].loss));
+    }
+
+    /// Each step says what it waited for the device, here another unit's for a second, apart from
+    /// what it worked, and the learner's row carries its rollout's two figures.
+    #[test]
+    fn a_step_says_what_it_waited_and_what_it_worked() {
+        let files = Files::new("turns", &small(1e-2));
+        // The step's outputs, and the most seconds of its own it can have worked: those from the
+        // other unit's letting go to the step's end.
+        let behind_another = |unit: &mut dyn Unit, input: Value| -> (Vec<Value>, f32) {
+            let (had, is_had) = std::sync::mpsc::channel();
+            let other = std::thread::spawn(move || {
+                let turn = turn();
+                had.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let let_go = Instant::now();
+                drop(turn);
+                let_go
+            });
+            is_had.recv().unwrap();
+            let out = unit.step(&[input]).unwrap();
+            let end = Instant::now();
+            (out, (end - other.join().unwrap()).as_secs_f32())
+        };
+        let mut rollout = files.rollout();
+        rollout.seed(seed(2));
+        let item = host(Dtype::F32, vec![1], f32_bytes(&[2.0]));
+        let (out, most) = behind_another(&mut rollout, item);
+        let (_, row) = f32s(ROLLOUT, &out).unwrap();
+        let rolled = Rolled::from_row(&row, files.layout).unwrap();
+        assert!(rolled.waited > 0.5, "{} s waited", rolled.waited);
+        assert!(rolled.worked > 0.0 && rolled.worked <= most, "{rolled:?}");
+        let batch = files.batch(std::slice::from_ref(&rolled));
+        let (out, most) = behind_another(&mut files.learner(), batch);
+        let (_, rows) = files.learned(&out);
+        let row = &rows[0];
+        assert!(row.waited > 0.5, "{} s waited", row.waited);
+        assert!(row.worked > 0.0 && row.worked <= most, "{row:?}");
+        assert_eq!(
+            (row.rollout_waited, row.rollout_worked),
+            (rolled.waited, rolled.worked)
+        );
     }
 }
