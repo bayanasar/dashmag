@@ -48,6 +48,10 @@ fn main() -> std::process::ExitCode {
                 test::a_learner_that_failed_before_an_arrangement_says_so_again_under_it,
             ),
             (
+                "a_learner_runs_on_when_the_device_of_a_copy_beside_it_is_given_back",
+                test::a_learner_runs_on_when_the_device_of_a_copy_beside_it_is_given_back,
+            ),
+            (
                 "a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole",
                 test::a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole,
             ),
@@ -223,6 +227,14 @@ mod test {
         }
     }
 
+    /// The laptop's other device, which a stand alone has.
+    fn second() -> DeviceId {
+        DeviceId {
+            index: 1,
+            ..device("laptop")
+        }
+    }
+
     fn copies(members: &[&str]) -> Place {
         Place::Copies(members.iter().map(|m| device(m)).collect())
     }
@@ -329,7 +341,12 @@ mod test {
             let link = TlsLink::bind(files.credentials("workstation"), "127.0.0.1:0").unwrap();
             let link = Arc::new(link.with_silence(Some(PATIENCE)));
             let at = link.local_addr().unwrap().to_string();
-            let start = files.start(&pool(1 << 30), "laptop", "127.0.0.1:0", Some(&at));
+            let mut pool = pool(1 << 30);
+            let mut offer = pool.offers.last().unwrap().clone();
+            assert_eq!(offer.device, device("laptop"));
+            offer.device = second();
+            pool.offers.push(offer);
+            let start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
             let hold = files.dir.join("hold");
             let env = [(HOLD, hold.to_str().unwrap())];
             let mut laptop = Program::start(&start, true, &env);
@@ -453,12 +470,24 @@ mod test {
         /// Gives its runner of `part` the items `items` under `arrangement`: a copy, or, with the
         /// hash of a batch, the learner.
         fn gives(&mut self, part: &str, arrangement: u64, items: [u64; 2], batch: Option<String>) {
+            self.gives_on(device("laptop"), part, arrangement, items, batch);
+        }
+
+        /// [`Stand::gives`], to a runner on its device `device`.
+        fn gives_on(
+            &mut self,
+            device: DeviceId,
+            part: &str,
+            arrangement: u64,
+            items: [u64; 2],
+            batch: Option<String>,
+        ) {
             let word = Control::Given {
                 job: "picked".into(),
                 submission: 1,
                 arrangement,
                 part: part.into(),
-                device: device("laptop"),
+                device,
                 copy: 0,
                 items: vec![items],
                 batch,
@@ -830,6 +859,33 @@ mod test {
         assert_eq!(again, reason);
         let said = stand.laptop.all_said().join("\n");
         assert_eq!(said.matches("runs `learn`").count(), 1, "{said}");
+    }
+
+    /// A copy on one of the laptop's devices, the first of the part's, and the learner on the
+    /// other. The copy's device is given back: the learner's runner, whose device it is not, goes
+    /// on from the step it was at, with the state it has, under the arrangement that follows.
+    pub fn a_learner_runs_on_when_the_device_of_a_copy_beside_it_is_given_back() {
+        let mut stand = Stand::new("beside", graph(true), &[0.0, 1.0, 2.0, 3.0]);
+        let zero = stand.holds(version_bytes(0));
+        let [first, next] = [[0.0, 1.0], [2.0, 3.0]].map(|numbers| stand.batch(numbers));
+        let blobs = [zero, first.clone(), next.clone()];
+        let on = |members: &[&str]| [copies(members), Place::On(second())];
+        // The copy pulls too, and is given nothing.
+        stand.placed(1, &on(&["laptop", "phone"]), [0, 4], (0, &blobs));
+        stand.pulls();
+        stand.pulls();
+        stand.gives_on(second(), "learn", 1, [0, 2], Some(first));
+        assert_eq!(stand.steps(), (0, 1, false));
+        stand.pulls();
+        let word = Control::GiveBack {
+            device: device("laptop"),
+            deadline_seconds: 10.0,
+        };
+        stand.control.lock().unwrap().send_word(&word).unwrap();
+        stand.laptop.says("gives laptop/0 back");
+        stand.placed(2, &on(&["phone"]), [2, 4], (0, &blobs));
+        stand.gives_on(second(), "learn", 2, [2, 4], Some(next));
+        assert_eq!(stand.steps(), (1, 2, true));
     }
 
     /// The loop's copy on the laptop, its learner elsewhere, its weight's version 0 held: it is

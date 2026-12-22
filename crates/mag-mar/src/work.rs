@@ -1189,17 +1189,18 @@ impl Runners {
     /// coordinator writes the device's leave as it tells this member, so the job is placed again
     /// under a new arrangement. The jobs stopped.
     pub(crate) fn stop_on(&mut self, device: &mag_by::DeviceId) -> Vec<String> {
-        let on = |places: &[Place]| {
-            places.iter().any(|place| match place {
+        // Copies that share the items are no part of the job's runner here: each has its own.
+        let on = |r: &Running| {
+            (r.places.iter().enumerate()).any(|(p, place)| match place {
                 Place::On(d) => d == device,
-                Place::Copies(ds) => ds.first() == Some(device),
+                Place::Copies(ds) => !r.work.graph.shares(p, place) && ds.first() == Some(device),
                 Place::Waiting => false,
             })
         };
         let jobs: Vec<String> = self
             .running
             .iter()
-            .filter(|(_, r)| on(&r.places))
+            .filter(|(_, r)| on(r))
             .map(|(job, _)| job.clone())
             .collect();
         let copies: Vec<CopyOf> = self
@@ -1217,7 +1218,7 @@ impl Runners {
         stopped.dedup();
         let before = std::mem::take(&mut self.stopping);
         let (here, elsewhere): (Vec<_>, Vec<_>) = (before.into_iter())
-            .partition(|(d, r)| d.as_ref().map_or_else(|| on(&r.places), |d| d == device));
+            .partition(|(d, r)| d.as_ref().map_or_else(|| on(r), |d| d == device));
         self.stopping = elsewhere;
         let stopping: Vec<Running> = jobs
             .iter()
