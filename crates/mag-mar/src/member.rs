@@ -1298,10 +1298,13 @@ pub fn run(
                         }
                     }
                 }
-                // The versions of a job no longer placed here are forgotten.
-                versions.keep_jobs(&now.work.iter().map(|w| w.graph.job.name.as_str()).collect());
                 // Stored first: a fetch that fails looks at it, under the lock this one takes.
-                *placed.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
+                let before = std::mem::replace(
+                    &mut *placed.lock().unwrap_or_else(|e| e.into_inner()),
+                    now.clone(),
+                );
+                // The versions of a job submitted anew are told after this word.
+                versions.placed(&before, &now);
                 match &fetcher {
                     Some(fetcher) => crate::fetch::fetch(fetcher),
                     None if now.blobs.iter().any(|b| b.reader == name) => say(

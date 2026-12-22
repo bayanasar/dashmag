@@ -53,6 +53,8 @@ use std::time::{Duration, SystemTime};
 
 use mag_by::{Dtype, Graph, Mark};
 
+use crate::placed::Placed;
+
 /// The part of index `part` takes results K at a time: an edge with a `take` enters it.
 pub(crate) fn takes(graph: &Graph, part: usize) -> bool {
     let Some(name) = graph.parts.get(part).map(|p| p.name.as_str()) else {
@@ -263,7 +265,9 @@ struct Told {
 }
 
 /// The versions of each weight a member was told ([`mag_by::Control::Weights`]), by the weight:
-/// what its copies switch to. Shared by its runners.
+/// what its copies switch to. Shared by its runners. They are of the submission of each job it
+/// was told is placed here last: a job submitted again under its name begins at version 0, the
+/// weight it was submitted with.
 #[derive(Debug, Default)]
 pub(crate) struct Versions(Mutex<BTreeMap<Weighed, BTreeMap<u64, Told>>>);
 
@@ -313,10 +317,20 @@ impl Versions {
             .collect()
     }
 
-    /// Forgets every version of a job not in `jobs`.
-    pub(crate) fn keep_jobs(&self, jobs: &BTreeSet<&str>) {
+    /// Takes that `now` is placed on this member in place of `before`: forgets the versions of a
+    /// job no longer placed here, and of one submitted again under its name since, which are of
+    /// another weight. The two may come in one word, as to a member away meanwhile.
+    pub(crate) fn placed(&self, before: &Placed, now: &Placed) {
+        self.keep_jobs(|job| {
+            let here = now.submission(job);
+            here.is_some() && here == before.submission(job)
+        });
+    }
+
+    /// Forgets every version of a job not `kept`, by its name.
+    pub(crate) fn keep_jobs(&self, kept: impl Fn(&str) -> bool) {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|(job, ..), _| jobs.contains(job.as_str()));
+        all.retain(|(job, ..), _| kept(job));
     }
 }
 
@@ -1317,6 +1331,46 @@ pub(crate) mod tests {
         assert_eq!(v.latest(&w, 0, |_| then), Some((2, "a2".into())));
         assert_eq!(v.latest(&w, 2, |_| then), None);
         assert_eq!(v.forget_before(&w, 2), vec!["a1".to_string()]);
+    }
+
+    /// The versions a member keeps are of the submission they were told for, however its job is
+    /// arranged since: a version is told under the job's name alone, and one told already is not
+    /// told over. A job may end and be submitted again between two words of what is placed.
+    #[test]
+    fn a_member_forgets_the_versions_of_a_job_submitted_again_under_its_name() {
+        let placed = |jobs: &[(&str, u64, u64)]| {
+            let work = |&(job, submission, arrangement): &(&str, u64, u64)| {
+                let mut graph = graph(1, true);
+                graph.job.name = job.into();
+                mag_by::Work {
+                    submission,
+                    arrangement,
+                    graph,
+                    items: vec![],
+                    pending: vec![],
+                    service: false,
+                    interactive: vec![],
+                }
+            };
+            Placed {
+                work: jobs.iter().map(work).collect(),
+                ..Placed::default()
+            }
+        };
+        let v = Versions::default();
+        let of = |job: &str| (job.to_string(), "r".to_string(), 0);
+        v.told(of("j"), 1, "a1".into());
+        v.told(of("k"), 1, "b1".into());
+        let held = |_: &str| Some(SystemTime::UNIX_EPOCH);
+        let first = placed(&[("j", 0, 0), ("k", 3, 3)]);
+        let second = placed(&[("j", 5, 5), ("k", 3, 6)]);
+        v.placed(&first, &second);
+        assert_eq!(v.latest(&of("j"), 0, held), None);
+        assert_eq!(v.latest(&of("k"), 0, held), Some((1, "b1".into())));
+        v.told(of("j"), 1, "c1".into());
+        v.placed(&second, &placed(&[("j", 5, 7)]));
+        assert_eq!(v.latest(&of("j"), 0, held), Some((1, "c1".into())));
+        assert_eq!(v.latest(&of("k"), 0, held), None);
     }
 
     /// A step of the learner that changes nothing makes a version of the bytes of the one before.

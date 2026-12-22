@@ -1076,8 +1076,9 @@ struct Attached {
     /// The fetches ahead of a move asked of it on this channel ([`Control::FetchAhead`]), while
     /// the pool asks them: one asked again, after a join, is said again.
     ahead: Vec<FetchAhead>,
-    /// The latest version of each job's weight told on this channel ([`Control::Weights`]).
-    versions: BTreeMap<String, u64>,
+    /// The latest version of each job's weight told on this channel ([`Control::Weights`]), with
+    /// the job's submission, while its copies are placed there.
+    versions: BTreeMap<String, (u64, u64)>,
 }
 
 /// A word held for a member's channel until what it rests on is synced.
@@ -1559,14 +1560,17 @@ fn give(members: &mut BTreeMap<u64, Attached>, holding: &mut Holding, keeper: &m
 
 /// Tells each member running a copy of a part whose weight a loop's learner gives versions of
 /// the latest version it was not told on its channel ([`Control::Weights`]): it fetches it, as
-/// what is placed on it names it a reader of it, and its copies switch to it.
+/// what is placed on it names it a reader of it, and its copies switch to it. Told after the word
+/// that places the job's submission there ([`tell`]), at which the member forgets the versions of
+/// a job of that name before: so called after each such word is.
 fn tell_versions(members: &mut BTreeMap<u64, Attached>, keeper: &Keeper) {
     let described = keeper.pool.describe();
     for (job, run) in &keeper.runs {
         let current = run.rollouts.current();
-        if current == 0 {
+        let submission = keeper.submissions.get(job).copied();
+        let Some(submission) = submission.filter(|_| current > 0) else {
             continue;
-        }
+        };
         let Some(graph) = keeper.data.get(job).and_then(|d| d.graph.as_ref()) else {
             continue;
         };
@@ -1581,10 +1585,16 @@ fn tell_versions(members: &mut BTreeMap<u64, Attached>, keeper: &Keeper) {
         };
         for m in members.values_mut().filter(|m| m.joined.is_some()) {
             let runs = crate::placed::devices(place).any(|d| d.member == m.peer.member);
-            if !runs || m.versions.get(job).is_some_and(|&v| v >= current) {
+            let placed = m.told.as_ref().and_then(|placed| placed.submission(job));
+            if !runs || placed != Some(submission) {
+                m.versions.remove(job);
                 continue;
             }
-            m.versions.insert(job.clone(), current);
+            let told = m.versions.get(job);
+            if told.is_some_and(|&(of, version)| of == submission && version >= current) {
+                continue;
+            }
+            m.versions.insert(job.clone(), (submission, current));
             let word = Control::Weights {
                 job: job.clone(),
                 part: graph.parts[q].name.clone(),
@@ -3630,6 +3640,17 @@ impl Keeper {
             );
             return Ok(());
         }
+        // Of a job of the name that ended before this one was submitted: not this one's.
+        if (self.submissions.get(job)).is_some_and(|&submitted| arrangement < submitted) {
+            say(
+                &self.name,
+                format_args!(
+                    "drops a step of `{part}` on item {item} of `{job}` from `{who}`: run for an \
+                     earlier job of that name"
+                ),
+            );
+            return Ok(());
+        }
         // A step said after its job's end, on another channel than what ended it, is written as
         // one before it is: the job's data is gone, and the run has kept the graph.
         let Some(run) = self.runs.get_mut(job).or_else(|| self.done.get_mut(job)) else {
@@ -4777,8 +4798,10 @@ impl Keeper {
                     items,
                 })? {
                     Ok(record) => {
-                        // The results of a job of this name done before are not this one's.
+                        // The results of a job of this name done before are not this one's, nor
+                        // the versions of its weight.
                         self.done.remove(&job);
+                        self.rollouts.versions.keep_jobs(|other| other != job);
                         let at = self.pool.ledger().entries.len() as u64 - 1;
                         self.submissions.insert(job.clone(), at);
                         for (hash, keep) in &given {
@@ -5481,6 +5504,7 @@ pub(crate) fn run(
                 need,
                 &ahead,
             );
+            tell_versions(&mut members, &keeper);
         }
         // What waits on nothing unsynced goes now; a member that could not take a word is told
         // everything again on the next pass.
@@ -6120,10 +6144,9 @@ pub(crate) fn run(
                 away.insert(who, by);
             }
         }
-        // Each member running a loop's copy is told its weight's latest version, and the members
-        // are told again what is placed on them if a batch's blob or a version is new: before
-        // the answers, which a learner's batch is among.
-        tell_versions(&mut members, &keeper);
+        // The members are told again what is placed on them if a batch's blob or a version is new,
+        // and each running a loop's copy its weight's latest version: before the answers, which a
+        // learner's batch is among.
         if std::mem::take(&mut keeper.rollouts.retell) {
             let ahead: Vec<FetchAhead> = keeper.pool.fetching_ahead().cloned().collect();
             tell(
@@ -6137,6 +6160,7 @@ pub(crate) fn run(
                 &ahead,
             );
         }
+        tell_versions(&mut members, &keeper);
         // The answers to the copies' pulls this event made, or a result it took.
         give(&mut members, &mut holding, &mut keeper);
         // A step or a result that moved a job is handed to be synced at once: its members are
@@ -9405,6 +9429,105 @@ mod tests {
             Vec::from_iter(given),
             [("phone", 2), ("laptop", 1), ("phone", 2)]
         );
+    }
+
+    /// A member forgets the versions of a job once another of its name is placed on it, or none.
+    /// It is told the version current after the word that places the job, and each job's anew:
+    /// told before that word, or not told as the job before had come further, it would run its
+    /// copies under the submitted weight, their results too old for ever.
+    #[test]
+    fn a_member_is_told_the_version_current_once_the_job_s_submission_is_placed_on_it() {
+        let mut l = Looped::new("versions-told", 4, 1, true);
+        l.at_version(3);
+        let graph = crate::rollouts::tests::graph(1, true);
+        let mut members = BTreeMap::from([(
+            1,
+            Attached {
+                peer: Identity {
+                    member: "phone".into(),
+                    serial: vec![1],
+                },
+                sending: None,
+                joined: Some(vec![Looped::device(PHONE)]),
+                address: None,
+                came_from: None,
+                reached: None,
+                told: None,
+                steps: 0,
+                recorded: 0,
+                steps_at: VecDeque::new(),
+                held: VecDeque::new(),
+                gone: false,
+                ahead: Vec::new(),
+                versions: BTreeMap::new(),
+            },
+        )]);
+        let placed = |members: &mut BTreeMap<u64, Attached>, submission| {
+            let work = Work {
+                submission,
+                arrangement: submission,
+                graph: graph.clone(),
+                items: vec![],
+                pending: vec![],
+                service: false,
+                interactive: vec![],
+            };
+            members.get_mut(&1).unwrap().told = Some(Placed {
+                work: vec![work],
+                ..Placed::default()
+            });
+        };
+        let told = |members: &mut BTreeMap<u64, Attached>, keeper: &Keeper| {
+            tell_versions(members, keeper);
+            let held = std::mem::take(&mut members.get_mut(&1).unwrap().held);
+            let version = |(_, held)| match held {
+                Held::Word(Control::Weights { version, .. }, _) => version,
+                _ => panic!("another word"),
+            };
+            Vec::from_iter(held.into_iter().map(version))
+        };
+        // It has joined, and is not told what is placed on it yet.
+        assert_eq!(told(&mut members, &l.keeper), [0; 0]);
+        placed(&mut members, 0);
+        assert_eq!(told(&mut members, &l.keeper), [3]);
+        assert_eq!(told(&mut members, &l.keeper), [0; 0]);
+        l.at_version(4);
+        assert_eq!(told(&mut members, &l.keeper), [4]);
+        // Another job of the name, at its version 1.
+        l.keeper.submissions.insert("loop".into(), 9);
+        let versions = &mut l.keeper.runs.get_mut("loop").unwrap().rollouts.versions;
+        versions.truncate(2);
+        assert_eq!(told(&mut members, &l.keeper), [0; 0]);
+        placed(&mut members, 9);
+        assert_eq!(told(&mut members, &l.keeper), [1]);
+        // And another, placed in the same pass of the coordinator's loop as it was submitted in.
+        l.keeper.submissions.insert("loop".into(), 12);
+        placed(&mut members, 12);
+        assert_eq!(told(&mut members, &l.keeper), [1]);
+        // Its copy leaves it: told anew if one comes again.
+        assert!(members[&1].versions.contains_key("loop"));
+        let device = Looped::device(PHONE);
+        l.keeper.record(vec![Change::Leave { device }]).unwrap();
+        assert_eq!(told(&mut members, &l.keeper), [0; 0]);
+        assert!(!members[&1].versions.contains_key("loop"));
+    }
+
+    /// The last steps of a job that ended may be heard once another of its name was submitted.
+    /// They are not that one's: a learner's would be written as having taken its batch.
+    #[test]
+    fn a_step_run_for_an_earlier_job_of_its_name_is_not_written_as_this_one_s() {
+        let mut l = Looped::new("earlier-job", 2, 1, true);
+        l.runs(PHONE, 0, 0);
+        assert_eq!(l.learner_pulls(), [[0]]);
+        let entries = l.keeper.len();
+        l.keeper.submissions.insert("loop".into(), 1);
+        l.learned(0);
+        l.ran(PHONE, 1, 0);
+        assert_eq!(l.keeper.len(), entries);
+        assert!(l.keeper.runs["loop"].rollouts.steps.is_empty());
+        l.keeper.submissions.insert("loop".into(), 0);
+        l.learned(0);
+        assert_eq!(l.keeper.len(), entries + 1);
     }
 
     /// A version the coordinator cannot keep is lost, as its sender is told it came: the job

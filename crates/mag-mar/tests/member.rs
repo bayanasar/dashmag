@@ -6137,6 +6137,8 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
     let graph = two_parts_on(&pool, "two", ["laptop", "server"]);
     let taken = submit_with(&start, &graph, &items);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
+    // Said under the arrangement it is told, as its runner would.
+    let arrangement = work_placed(&mut server).work[0].arrangement;
     let on = |member: &str| mag_by::DeviceId {
         member: member.into(),
         index: 0,
@@ -6146,7 +6148,7 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
         part: "sum".into(),
         item,
         device: on("server"),
-        arrangement: 0,
+        arrangement,
         seconds,
         settled: true,
         copy: 0,
@@ -6185,7 +6187,7 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
         part,
         item: 2,
         device: on("laptop"),
-        arrangement: 0,
+        arrangement,
         seconds: 0.25,
         settled: true,
         copy: 0,
