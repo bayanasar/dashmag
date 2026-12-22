@@ -166,6 +166,9 @@ fn written() -> Pool {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         },
     );
     next(
@@ -271,6 +274,9 @@ fn written() -> Pool {
                 settled: true,
                 copy: 0,
                 sent: 0,
+                version: 0,
+                seed: None,
+                took: vec![],
             },
         );
     }

@@ -223,7 +223,7 @@ fn a_ledger_written_as_lines_reads_back_and_writes_back_byte_for_byte() {
     let text = ledger.to_lines();
     assert_eq!(text.lines().count(), 1 + ledger.entries.len());
     assert!(text.starts_with(
-        r#"{"format":"mag-ledger","version":4,"at":0.0,"written_by":"0.0.1","follows":"the ledger before","members":"#
+        r#"{"format":"mag-ledger","version":5,"at":0.0,"written_by":"0.0.1","follows":"the ledger before","members":"#
     ));
     assert!(text.contains(r#""stamp":{"by":"someone","devices":"#));
     assert!(
@@ -269,11 +269,11 @@ fn a_ledger_written_as_lines_reads_back_and_writes_back_byte_for_byte() {
     // A submission that handed in no data writes no `items`.
     assert!(!line.contains("items"), "{line}");
     let read = Ledger::from_lines(&unstamped.to_lines()).unwrap();
-    assert_eq!((read.ledger, read.version), (unstamped.clone(), 4));
+    assert_eq!((read.ledger, read.version), (unstamped.clone(), 5));
     // Its lines under a header of version 2 are read as they are: version 3 only adds to 2.
     let two = unstamped
         .to_lines()
-        .replacen(r#""version":4"#, r#""version":2"#, 1);
+        .replacen(r#""version":5"#, r#""version":2"#, 1);
     let read = Ledger::from_lines(&two).unwrap();
     assert_eq!((read.ledger, read.version), (unstamped, 2));
 }
@@ -318,7 +318,7 @@ fn the_end_of_a_lease_is_written_and_read_back() {
     two.entries.push(ledger.entries.last().unwrap().clone());
     let lines = two
         .to_lines()
-        .replacen(r#""version":4"#, r#""version":2"#, 1);
+        .replacen(r#""version":5"#, r#""version":2"#, 1);
     let err = Ledger::from_lines(&lines).unwrap_err();
     assert!(
         matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + two.entries.len()),
@@ -393,7 +393,7 @@ fn a_device_given_up_for_a_need_is_written_and_read_back() {
         two.entries.push(entry);
         let lines = two
             .to_lines()
-            .replacen(r#""version":4"#, r#""version":2"#, 1);
+            .replacen(r#""version":5"#, r#""version":2"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         let line = 1 + two.entries.len();
         assert!(
@@ -445,7 +445,7 @@ fn a_members_report_with_no_device_is_written_and_read_back() {
         two.entries.push(entry);
         let lines = two
             .to_lines()
-            .replacen(r#""version":4"#, r#""version":2"#, 1);
+            .replacen(r#""version":5"#, r#""version":2"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         let line = 1 + two.entries.len();
         assert!(
@@ -510,7 +510,7 @@ fn parts_kept_off_before_listing_are_written_and_read_back_and_are_version_4s() 
         });
         let lines = three
             .to_lines()
-            .replacen(r#""version":4"#, r#""version":3"#, 1);
+            .replacen(r#""version":5"#, r#""version":3"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         let line = 1 + three.entries.len();
         assert!(
@@ -541,7 +541,7 @@ fn a_stop_is_written_as_its_name_and_is_version_4s() {
     let line: Value = serde_json::from_str(last).unwrap();
     assert!(validator().is_valid(&line), "{last}");
 
-    let lines = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let lines = text.replacen(r#""version":5"#, r#""version":3"#, 1);
     let err = Ledger::from_lines(&lines).unwrap_err();
     let line = ledger.entries.len() + 1;
     assert!(
@@ -592,7 +592,7 @@ fn a_squeeze_is_written_with_the_copies_it_takes_and_is_version_4s() {
     let lines = text.replacen(last, &unknown, 1);
     assert!(Ledger::from_lines(&lines).is_err());
 
-    let lines = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let lines = text.replacen(r#""version":5"#, r#""version":3"#, 1);
     let err = Ledger::from_lines(&lines).unwrap_err();
     let line = ledger.entries.len() + 1;
     assert!(
@@ -656,7 +656,7 @@ fn a_candidate_s_shares_are_written_with_their_figures_and_are_version_4s() {
     let lines = text.replacen(last, &unknown, 1);
     assert!(Ledger::from_lines(&lines).is_err());
 
-    let lines = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let lines = text.replacen(r#""version":5"#, r#""version":3"#, 1);
     let err = Ledger::from_lines(&lines).unwrap_err();
     let line = ledger.entries.len() + 1;
     assert!(
@@ -726,7 +726,7 @@ fn a_share_s_trial_is_written_with_the_jobs_it_slowed_and_is_version_4s() {
     let lines = text.replacen(last, &null, 1);
     assert!(Ledger::from_lines(&lines).is_err());
 
-    let lines = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let lines = text.replacen(r#""version":5"#, r#""version":3"#, 1);
     let err = Ledger::from_lines(&lines).unwrap_err();
     let line = ledger.entries.len() + 1;
     assert!(
@@ -811,7 +811,7 @@ fn a_service_and_its_asks_are_written_so_and_are_version_4s() {
         Ledger::from_lines(
             &ledger
                 .to_lines()
-                .replacen(r#""version":4"#, r#""version":3"#, 1),
+                .replacen(r#""version":5"#, r#""version":3"#, 1),
         )
     };
     let err = three(&service).unwrap_err();
@@ -874,6 +874,9 @@ fn a_step_not_settled_is_written_so_and_is_version_4s() {
             settled,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         },
         record: record(
             Event::Step {
@@ -895,7 +898,7 @@ fn a_step_not_settled_is_written_so_and_is_version_4s() {
         assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
         let line: Value = serde_json::from_str(last).unwrap();
         assert!(validator().is_valid(&line), "{last}");
-        let three = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+        let three = text.replacen(r#""version":5"#, r#""version":3"#, 1);
         let read = Ledger::from_lines(&three);
         if settled {
             assert_eq!(read.unwrap().ledger, ledger);
@@ -946,7 +949,7 @@ fn a_run_on_the_timer_is_written_and_read_back_and_is_version_4s() {
         three.entries.push(entry);
         let lines = three
             .to_lines()
-            .replacen(r#""version":4"#, r#""version":3"#, 1);
+            .replacen(r#""version":5"#, r#""version":3"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         let line = 1 + three.entries.len();
         assert!(
@@ -956,7 +959,7 @@ fn a_run_on_the_timer_is_written_and_read_back_and_is_version_4s() {
     }
     let three = sample()
         .to_lines()
-        .replacen(r#""version":4"#, r#""version":3"#, 1);
+        .replacen(r#""version":5"#, r#""version":3"#, 1);
     let read = Ledger::from_lines(&three).unwrap();
     assert_eq!((read.ledger, read.version), (sample(), 3));
 }
@@ -1041,7 +1044,7 @@ fn a_fetch_ahead_and_its_end_are_written_and_read_back_and_are_version_4s() {
         three.entries.push(entry);
         let lines = three
             .to_lines()
-            .replacen(r#""version":4"#, r#""version":3"#, 1);
+            .replacen(r#""version":5"#, r#""version":3"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         let line = 1 + three.entries.len();
         assert!(
@@ -1068,6 +1071,9 @@ fn a_step_of_a_copy_after_the_first_names_it_and_is_version_4s() {
             settled: true,
             copy,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         },
         record: record(
             Event::Step {
@@ -1093,7 +1099,7 @@ fn a_step_of_a_copy_after_the_first_names_it_and_is_version_4s() {
         assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
         let line: Value = serde_json::from_str(last).unwrap();
         assert!(validator().is_valid(&line), "{last}");
-        let three = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+        let three = text.replacen(r#""version":5"#, r#""version":3"#, 1);
         let read = Ledger::from_lines(&three);
         if copy == 0 {
             assert_eq!(read.unwrap().ledger, ledger);
@@ -1185,7 +1191,7 @@ fn copies_counted_on_a_device_are_written_only_above_one_and_are_version_4s() {
         three.entries.push(ledger.entries[entry].clone());
         let lines = three
             .to_lines()
-            .replacen(r#""version":4"#, r#""version":3"#, 1);
+            .replacen(r#""version":5"#, r#""version":3"#, 1);
         let read = Ledger::from_lines(&lines);
         let line = 1 + three.entries.len();
         let what = "more than one copy of a part on a device (`counts`)";
@@ -1207,7 +1213,7 @@ fn copies_counted_on_a_device_are_written_only_above_one_and_are_version_4s() {
 fn what_version_3_adds_is_refused_under_an_earlier_header() {
     let two = sample()
         .to_lines()
-        .replacen(r#""version":4"#, r#""version":2"#, 1);
+        .replacen(r#""version":5"#, r#""version":2"#, 1);
     let err = Ledger::from_lines(&two).unwrap_err();
     assert!(
         matches!(
@@ -1234,14 +1240,14 @@ fn the_header_s_format_and_version_are_checked_first() {
         Err(LedgerError::Format { found: Some(f) }) if f == "\"mag-graph\""
     ));
     let newer = changed(1, |v| {
-        v["version"] = 5.into();
+        v["version"] = 6.into();
         v["checkpoints"] = Value::Array(vec![]);
     });
     let err = Ledger::from_lines(&newer).unwrap_err();
-    assert!(matches!(&err, LedgerError::Version { found: Some(f) } if f == "5"));
+    assert!(matches!(&err, LedgerError::Version { found: Some(f) } if f == "6"));
     assert_eq!(
         err.to_string(),
-        "the version is 5; this reader reads versions 1 to 4"
+        "the version is 6; this reader reads versions 1 to 5"
     );
     assert!(matches!(
         Ledger::from_lines(""),
@@ -1365,6 +1371,9 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
                 settled: true,
                 copy: 0,
                 sent: 0,
+                version: 0,
+                seed: None,
+                took: vec![],
             },
             quiet(Event::Step {
                 job: "label".into(),
@@ -1444,7 +1453,7 @@ fn each_step_each_result_counted_and_a_job_done_are_written_and_read_back() {
         two.entries.push(ledger.entries.last().unwrap().clone());
         let lines = two
             .to_lines()
-            .replacen(r#""version":4"#, r#""version":2"#, 1);
+            .replacen(r#""version":5"#, r#""version":2"#, 1);
         let err = Ledger::from_lines(&lines).unwrap_err();
         assert!(
             matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + two.entries.len()),
@@ -1603,7 +1612,7 @@ fn the_units_a_member_carries_a_removal_for_a_unit_a_job_moved_and_a_trial_are_v
         let text = ledger.to_lines();
         assert!(text.lines().last().unwrap().contains(written), "{text}");
         assert_eq!(Ledger::from_lines(&text).unwrap().ledger, ledger);
-        let two = text.replacen(r#""version":4"#, r#""version":2"#, 1);
+        let two = text.replacen(r#""version":5"#, r#""version":2"#, 1);
         let err = Ledger::from_lines(&two).unwrap_err();
         assert!(
             matches!(err, LedgerError::Later { line, version: 3, .. } if line == 1 + ledger.entries.len()),
@@ -1618,7 +1627,7 @@ fn a_header_member_carrying_units_and_a_version_3_record_are_refused_under_versi
     if let Change::Submit { items, .. } = &mut ledger.entries[0].change {
         items.clear();
     }
-    let at_2 = |l: &Ledger| l.to_lines().replacen(r#""version":4"#, r#""version":2"#, 1);
+    let at_2 = |l: &Ledger| l.to_lines().replacen(r#""version":5"#, r#""version":2"#, 1);
     assert!(Ledger::from_lines(&at_2(&ledger)).is_ok());
 
     // A member the pool began with, saying its units.
@@ -1716,7 +1725,7 @@ fn lines_the_reader_refuses_for_their_form_are_invalid() {
     let v = validator();
     let changes: [(&str, usize, Edit); 10] = [
         ("another format", 1, |v| v["format"] = "mag-graph".into()),
-        ("a newer version", 1, |v| v["version"] = 5.into()),
+        ("a newer version", 1, |v| v["version"] = 6.into()),
         ("a submission without its stamp", 2, |v| {
             v["change"]["submit"]
                 .as_object_mut()
@@ -1811,6 +1820,9 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
             settled: true,
             copy: 0,
             sent: 4096,
+            version: 0,
+            seed: None,
+            took: vec![],
         },
         record: record(
             Event::Step {
@@ -1952,7 +1964,7 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
         assert_eq!(Ledger::from_lines(&lines).unwrap().ledger, ledger);
         let line: Value = serde_json::from_str(last).unwrap();
         assert!(validator().is_valid(&line), "{last}");
-        let three = lines.replacen(r#""version":4"#, r#""version":3"#, 1);
+        let three = lines.replacen(r#""version":5"#, r#""version":3"#, 1);
         match what {
             None => assert_eq!(Ledger::from_lines(&three).unwrap().ledger, ledger),
             Some(what) => {
@@ -1996,7 +2008,7 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
     }
     let lines = ledger.to_lines();
     assert_eq!(Ledger::from_lines(&lines).unwrap().ledger, ledger);
-    let three = lines.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let three = lines.replacen(r#""version":5"#, r#""version":3"#, 1);
     let err = Ledger::from_lines(&three).unwrap_err();
     assert!(
         matches!(
@@ -2019,6 +2031,312 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
         assert!(
             matches!(Ledger::from_lines(&extra), Err(LedgerError::Json { .. })),
             "{field}"
+        );
+    }
+}
+
+/// M-2's loop as a graph of version 4, read from its file: `rollout`, replicable, holds an
+/// adapter; `learn` takes 4 of its results a step, at most 2 versions old, holds state, and gives
+/// the adapter's next version. The job states its seed.
+fn rollout_and_learn() -> Graph {
+    let part = |name: &str, mark: &str| {
+        serde_json::json!({
+            "name": name,
+            "unit": { "name": name, "version": 1 },
+            "mark": mark,
+            "step": "item",
+            "memory_bytes": 1024,
+            "weights": [{ "hash": format!("{name}-weights"), "bytes": 4, "keep": "outside" }],
+            "tolerance": "bf16"
+        })
+    };
+    let file = serde_json::json!({
+        "format": "mag-graph",
+        "version": 4,
+        "job": { "name": "loop", "priority": 1, "seed": 7 },
+        "inputs": [{ "name": "prompts", "bytes": 512, "keep": "owner" }],
+        "parts": [part("rollout", "replicable"), part("learn", "atomic")],
+        "edges": [
+            { "from": "prompts", "to": "rollout", "dtype": "bytes", "bytes": 512 },
+            {
+                "from": "rollout", "to": "learn", "dtype": "bytes", "bytes": 4096,
+                "take": 4, "stale": 2
+            },
+            { "from": "learn", "dtype": "bytes", "bytes": 0 },
+            {
+                "from": "learn", "dtype": "bytes", "bytes": 0,
+                "version_of": { "part": "rollout", "blob": 0 }
+            }
+        ]
+    });
+    Graph::from_json(&file.to_string()).unwrap()
+}
+
+/// A step of `part` of the loop on `item`, with none of version 5's fields.
+fn loop_step(part: &str, item: u64) -> Entry {
+    Entry {
+        at: 3.0,
+        change: Change::Step {
+            job: "loop".into(),
+            part: part.into(),
+            item,
+            device: device("a", 0),
+            arrangement: 1,
+            seconds: 0.5,
+            settled: true,
+            copy: 0,
+            sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
+        },
+        record: record(
+            Event::Step {
+                job: "loop".into(),
+                part: part.into(),
+                item,
+            },
+            vec![],
+            None,
+        ),
+    }
+}
+
+/// A loop's words, version 5's: a step's version, seed and the items it took, a weight's next
+/// version, a version given to a member, a result too old to be taken, and each one's record, are
+/// written, read back and valid by the schema. Under a header of version 4 each is refused at its
+/// line, the record alone under a change of version 4 too; a step with none of them reads as it
+/// did.
+#[test]
+fn a_loop_s_versions_seeds_takes_and_stale_results_are_written_and_are_version_5s() {
+    let plain = loop_step("rollout", 9);
+    let set = |change: fn(&mut Change)| {
+        let mut e = plain.clone();
+        change(&mut e.change);
+        e
+    };
+    let versioned = set(|c| {
+        if let Change::Step { version, .. } = c {
+            *version = 3;
+        }
+    });
+    let seeded = set(|c| {
+        if let Change::Step { seed, .. } = c {
+            *seed = Some(mag_by::item_seed(7, 9));
+        }
+    });
+    let mut took = loop_step("learn", 2);
+    if let Change::Step { took: t, .. } = &mut took.change {
+        *t = vec![8, 9, 10, 11];
+    }
+    let weights = Entry {
+        at: 4.0,
+        change: Change::Weights {
+            job: "loop".into(),
+            part: "rollout".into(),
+            blob: 0,
+            version: 3,
+            hash: format!("sha256:{}", "d".repeat(64)),
+        },
+        record: record(
+            Event::Weights {
+                job: "loop".into(),
+                part: "rollout".into(),
+                blob: 0,
+                version: 3,
+            },
+            vec![],
+            None,
+        ),
+    };
+    let given = Entry {
+        at: 5.0,
+        change: Change::WeightsGiven {
+            job: "loop".into(),
+            part: "rollout".into(),
+            blob: 0,
+            version: 3,
+            member: "b".into(),
+        },
+        record: record(
+            Event::WeightsGiven {
+                job: "loop".into(),
+                part: "rollout".into(),
+                blob: 0,
+                version: 3,
+                member: "b".into(),
+            },
+            vec![],
+            None,
+        ),
+    };
+    let stale = Entry {
+        at: 6.0,
+        change: Change::Stale {
+            job: "loop".into(),
+            part: "rollout".into(),
+            item: 9,
+            version: 0,
+            current: 3,
+        },
+        record: record(
+            Event::Stale {
+                job: "loop".into(),
+                part: "rollout".into(),
+                item: 9,
+            },
+            vec![],
+            None,
+        ),
+    };
+    // Each record alone, under a change of version 4, so that its own guard is what refuses it.
+    let alone = |e: &Entry| Entry {
+        change: Change::Leave {
+            device: device("b", 0),
+        },
+        ..e.clone()
+    };
+    let cases = [
+        (
+            &versioned,
+            Some("the version of the weights a step began under (`version`)"),
+            r#""version":3}"#.to_string(),
+        ),
+        (
+            &seeded,
+            Some("a step's item's seed (`seed`)"),
+            format!(r#""seed":{}"#, mag_by::item_seed(7, 9)),
+        ),
+        (
+            &took,
+            Some("the items whose results a step took (`took`)"),
+            r#""took":[8,9,10,11]"#.to_string(),
+        ),
+        (&plain, None, r#""seconds":0.5}"#.to_string()),
+        (
+            &weights,
+            Some("a weight's next version (`weights`)"),
+            r#""change":{"weights":{"job":"loop","part":"rollout","blob":0,"version":3,"hash":"#
+                .to_string(),
+        ),
+        (
+            &alone(&weights),
+            Some("a record of a weight's next version (`weights`)"),
+            r#""event":{"weights":{"job":"loop","part":"rollout","blob":0,"version":3}}"#
+                .to_string(),
+        ),
+        (
+            &given,
+            Some("a weight's version given to a member (`weights_given`)"),
+            r#""change":{"weights_given":{"job":"loop","part":"rollout","blob":0,"version":3,"#
+                .to_string(),
+        ),
+        (
+            &alone(&given),
+            Some("a record of a weight's version given to a member (`weights_given`)"),
+            r#""event":{"weights_given":{"job":"loop","part":"rollout","blob":0,"version":3,"#
+                .to_string(),
+        ),
+        (
+            &stale,
+            Some("a result too old to be taken (`stale`)"),
+            r#""change":{"stale":{"job":"loop","part":"rollout","item":9,"version":0,"current":3}}"#
+                .to_string(),
+        ),
+        (
+            &alone(&stale),
+            Some("a record of a result too old to be taken (`stale`)"),
+            r#""event":{"stale":{"job":"loop","part":"rollout","item":9}}"#.to_string(),
+        ),
+    ];
+    for (entry, what, text) in cases {
+        let mut ledger = sample();
+        ledger.entries.push(entry.clone());
+        let lines = ledger.to_lines();
+        let last = lines.lines().last().unwrap();
+        assert!(last.contains(&text), "{last}");
+        // A step writes none of version 5's fields it does not have.
+        if what.is_none() {
+            assert!(
+                !last.contains("\"version\"") && !last.contains("\"seed\""),
+                "{last}"
+            );
+            assert!(!last.contains("\"took\""), "{last}");
+        }
+        assert_eq!(Ledger::from_lines(&lines).unwrap().ledger, ledger);
+        let line: Value = serde_json::from_str(last).unwrap();
+        assert!(validator().is_valid(&line), "{last}");
+        let four = lines.replacen(r#""version":5"#, r#""version":4"#, 1);
+        assert_ne!(four, lines);
+        match what {
+            None => assert_eq!(Ledger::from_lines(&four).unwrap().ledger, ledger),
+            Some(what) => {
+                let err = Ledger::from_lines(&four).unwrap_err();
+                let line = 1 + ledger.entries.len();
+                assert!(
+                    matches!(err, LedgerError::Later { line: l, what: w, version: 5 } if l == line && w == what),
+                    "{what}: {err:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A submission of a job whose graph has any of graph version 4's words is version 5's, each
+/// refused under a header of version 4 for its own; the loop's graph is written and read back.
+#[test]
+fn a_submission_of_a_graph_of_version_4_is_version_5s() {
+    let looped = rollout_and_learn();
+    let with = |change: fn(&mut Graph)| {
+        let mut g = sample()
+            .entries
+            .iter()
+            .find_map(|e| match &e.change {
+                Change::Submit { graph, .. } => Some(graph.clone()),
+                _ => None,
+            })
+            .unwrap();
+        change(&mut g);
+        g
+    };
+    // The reader does not check a graph, so each word is refused alone, as it is written.
+    let cases = [
+        (
+            looped,
+            "a job's graph of version 4, an edge's `take` (`take`)",
+        ),
+        (
+            with(|g| g.edges[0].stale = Some(2)),
+            "a job's graph of version 4, an edge's staleness (`stale`)",
+        ),
+        (
+            with(|g| {
+                g.edges.last_mut().unwrap().version_of = Some(mag_by::VersionOf {
+                    part: "b0".into(),
+                    blob: 0,
+                })
+            }),
+            "a job's graph of version 4, an edge of a weight's versions (`version_of`)",
+        ),
+        (
+            with(|g| g.job.seed = Some(7)),
+            "a job's graph of version 4, the job's seed (`seed`)",
+        ),
+    ];
+    for (graph, what) in cases {
+        let mut ledger = sample();
+        if let Change::Submit { graph: g, .. } = &mut ledger.entries[0].change {
+            *g = graph;
+        }
+        let lines = ledger.to_lines();
+        assert_eq!(Ledger::from_lines(&lines).unwrap().ledger, ledger);
+        let first: Value = serde_json::from_str(lines.lines().nth(1).unwrap()).unwrap();
+        assert!(validator().is_valid(&first), "{what}");
+        let four = lines.replacen(r#""version":5"#, r#""version":4"#, 1);
+        let err = Ledger::from_lines(&four).unwrap_err();
+        assert!(
+            matches!(err, LedgerError::Later { line: 2, what: w, version: 5 } if w == what),
+            "{what}: {err:?}"
         );
     }
 }

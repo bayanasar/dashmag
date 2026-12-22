@@ -37,7 +37,7 @@
 //!   graph in JSON, as an agent writes, reads back and edits it (`format` `"mag-graph"`,
 //!   `version` 4); `graph_schema`, its JSON Schema; `Graph::to_dot`, the graph as Graphviz DOT
 //!   for a person to look at; `Ledger::header_line`, `Ledger::line` and `Ledger::from_lines`,
-//!   the ledger as JSON Lines (`format` `"mag-ledger"`, `version` 2), for the host of a pool to
+//!   the ledger as JSON Lines (`format` `"mag-ledger"`, `version` 5), for the host of a pool to
 //!   append and read back, with `ledger_schema`, the schema of a line; `Description::from_json`
 //!   and `Description::to_json`, the pool file (`format` `"mag-pool"`, `version` 2), with
 //!   `pool_schema`; and `Start::from_json` and `Start::to_json`, the start file (`format`

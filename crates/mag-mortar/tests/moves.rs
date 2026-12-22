@@ -72,6 +72,9 @@ impl Run {
                 settled: true,
                 copy: 0,
                 sent: 0,
+                version: 0,
+                seed: None,
+                took: vec![],
             });
         }
     }
@@ -175,6 +178,9 @@ fn a_step_said_under_another_arrangement_is_not_charged_to_run_again() {
         settled: true,
         copy: 0,
         sent: 0,
+        version: 0,
+        seed: None,
+        took: vec![],
     });
     let r = run.join("b", &[("u", 0.01)]);
     let m = &r.candidates[r.chosen.expect("the move is made")].moved[0];

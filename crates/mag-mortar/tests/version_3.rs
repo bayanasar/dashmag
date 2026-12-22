@@ -147,6 +147,9 @@ fn judged_at_the_sum(
                 settled: true,
                 copy: 0,
                 sent: 0,
+                version: 0,
+                seed: None,
+                took: vec![],
             };
             let record = pool.apply(step, at).unwrap();
             if let Some(t) = record.trials.first() {

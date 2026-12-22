@@ -153,6 +153,10 @@
       "version": 4
     },
     {
+      "name": "mag-ledger",
+      "version": 5
+    },
+    {
       "name": "mag-pool",
       "version": 1
     },

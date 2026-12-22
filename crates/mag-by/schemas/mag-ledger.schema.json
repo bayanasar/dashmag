@@ -363,7 +363,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The part `part` of `job` ran a step on the item `item` on `device`, under the arrangement\n`arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the\ndevice's member said: one entry for each step attempted, a step run again after its part\nwas placed again included (version 3). The pool's arrangement is unchanged.\n\n`settled`: whether the seconds are the part's own, the device having had nothing of its\nrunner's work queued when the step began and having finished what the step made when it\nended\n([`crate::Control::Stepped`]). Written only when false; a step without it is settled, as\nevery step before it was, its outputs read back in host memory (version 4).\n\n`copy`: which of the part's copies on `device` ran it, counted from 0, as the member said\n([`crate::Control::Stepped`]). Written only when not 0 (version 4).\n\n`sent`: the bytes the step's outputs sent to other members, as the member said\n([`crate::Control::Stepped`]): at a division of a training job, a forward part's are the\nactivations forward and a back part's the gradients back. Written only when not 0\n(version 4).",
+          "description": "The part `part` of `job` ran a step on the item `item` on `device`, under the arrangement\n`arrangement` of the job's work ([`crate::Work::arrangement`]), in `seconds`, as the\ndevice's member said: one entry for each step attempted, a step run again after its part\nwas placed again included (version 3). The pool's arrangement is unchanged.\n\n`settled`: whether the seconds are the part's own, the device having had nothing of its\nrunner's work queued when the step began and having finished what the step made when it\nended\n([`crate::Control::Stepped`]). Written only when false; a step without it is settled, as\nevery step before it was, its outputs read back in host memory (version 4).\n\n`copy`: which of the part's copies on `device` ran it, counted from 0, as the member said\n([`crate::Control::Stepped`]). Written only when not 0 (version 4).\n\n`sent`: the bytes the step's outputs sent to other members, as the member said\n([`crate::Control::Stepped`]): at a division of a training job, a forward part's are the\nactivations forward and a back part's the gradients back. Written only when not 0\n(version 4).\n\n`version`: the version of the part's weights its copy held when the step began, as the\nmember said ([`crate::Control::Stepped`]): of the blob an edge gives versions of\n([`crate::Edge::version_of`], [`Change::Weights`]). 0 is the submitted weights, and is a\nstep's of any other part. Written only when not 0 (version 5).\n\n`seed`: the item's seed, [`crate::item_seed`] of the job's seed and `item`, which the\ncoordinator computes and hands to the unit, the same on every run of the item. Written only\nfor a job that states a seed ([`crate::Job::seed`]; version 5).\n\n`took`: for a step of a part with a `take` edge into it ([`crate::Edge::take`]), the items\nof the edge's source whose results the step took, as the coordinator gave them, each with\na [`Change::Result`] and taken once. Such a step's `item` is its own number, from 0, and it\nmakes the version `item + 1` of what its `version_of` edge gives. Written only when not\nempty (version 5).",
           "properties": {
             "step": {
               "additionalProperties": false,
@@ -396,6 +396,11 @@
                   "format": "double",
                   "type": "number"
                 },
+                "seed": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "sent": {
                   "format": "uint64",
                   "minimum": 0,
@@ -403,6 +408,19 @@
                 },
                 "settled": {
                   "type": "boolean"
+                },
+                "took": {
+                  "items": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                },
+                "version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
                 }
               },
               "required": [
@@ -537,6 +555,134 @@
           },
           "required": [
             "state"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The next version, `version`, of the blob of index `blob` in the weights of `part` of `job`,\nkept by `hash`: the bytes a step of the part that takes `part`'s results sent on its\n`version_of` edge ([`crate::Edge::version_of`]), the step numbered `version - 1`. The\ncoordinator holds it and gives it, as it gives the job's submitted blobs, to each member\nrunning a copy of `part` ([`crate::Control::Weights`]). Version 0 is the submitted blob,\nand is not written (version 5). The pool's arrangement is unchanged.",
+          "properties": {
+            "weights": {
+              "additionalProperties": false,
+              "properties": {
+                "blob": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "hash": {
+                  "type": "string"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                },
+                "version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "blob",
+                "version",
+                "hash"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "weights"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The coordinator gave `member` every byte of the version `version` of the blob `blob` of\n`part`'s weights in `job` ([`Change::Weights`]): recorded by the end that sent the bytes,\nnot by the member's word that it holds them, so that each member is seen to be given each\nversion once while it is a member (version 5). The pool's arrangement is unchanged.",
+          "properties": {
+            "weights_given": {
+              "additionalProperties": false,
+              "properties": {
+                "blob": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "member": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                },
+                "version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "blob",
+                "version",
+                "member"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "weights_given"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The result of `part` for the item `item` of `job`, its step begun under the version\n`version`, was more versions old than its edge's `stale` when `current` was the current\nversion ([`crate::Edge::stale`]): it is not given to the part that would take it and has\nno [`Change::Result`], and its item runs again, under the same seed (version 5). The pool's\narrangement is unchanged.",
+          "properties": {
+            "stale": {
+              "additionalProperties": false,
+              "properties": {
+                "current": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "item": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                },
+                "version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "item",
+                "version",
+                "current"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "stale"
           ],
           "type": "object"
         },
@@ -1219,6 +1365,118 @@
         },
         {
           "additionalProperties": false,
+          "description": "The next version of a part's weight was written ([`Change::Weights`]): the loop does not\nrun on it (version 5).",
+          "properties": {
+            "weights": {
+              "additionalProperties": false,
+              "properties": {
+                "blob": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                },
+                "version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "blob",
+                "version"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "weights"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A version of a part's weight was given to a member ([`Change::WeightsGiven`]): the loop\ndoes not run on it (version 5).",
+          "properties": {
+            "weights_given": {
+              "additionalProperties": false,
+              "properties": {
+                "blob": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "member": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                },
+                "version": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "blob",
+                "version",
+                "member"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "weights_given"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A result too old to be taken was not ([`Change::Stale`]): the loop does not run on it\n(version 5).",
+          "properties": {
+            "stale": {
+              "additionalProperties": false,
+              "properties": {
+                "item": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "job": {
+                  "type": "string"
+                },
+                "part": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "job",
+                "part",
+                "item"
+              ],
+              "type": "object"
+            }
+          },
+          "required": [
+            "stale"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Items were asked of a service ([`Change::Ask`]): their numbers are `first` and the\n`count - 1` after it. The loop does not run on it (version 4).",
           "properties": {
             "asked": {
@@ -1545,7 +1803,7 @@
           "type": "array"
         },
         "version": {
-          "const": 4
+          "const": 5
         },
         "written_by": {
           "default": null,
@@ -2834,5 +3092,5 @@
     }
   ],
   "description": "One line of a ledger, for its schema.",
-  "title": "mag-ledger, version 4: one line"
+  "title": "mag-ledger, version 5: one line"
 }

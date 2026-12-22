@@ -33,6 +33,9 @@ impl Run {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         })
     }
 
@@ -54,6 +57,9 @@ impl Run {
                 settled: true,
                 copy: 0,
                 sent: 0,
+                version: 0,
+                seed: None,
+                took: vec![],
             })
         })
     }
@@ -678,6 +684,9 @@ fn a_move_s_trial_takes_its_rate_before_at_the_figure_measured_where_it_ran() {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         });
         if let Some(t) = r.trials.first() {
             ended = Some(t.clone());
@@ -866,6 +875,9 @@ fn a_share_that_breaks_a_need_goes_back_though_a_job_elsewhere_is_under_its_own(
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         })
         .trials
     };
@@ -1084,6 +1096,9 @@ fn a_share_s_trial_lasts_for_its_steps_on_each_device_however_many_copies_its_jo
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         })
         .trials
     };
@@ -1128,6 +1143,9 @@ fn step_on(run: &mut Run, job: &str, part: &str, item: u64, on: &str, seconds: f
         settled: true,
         copy: 0,
         sent: 0,
+        version: 0,
+        seed: None,
+        took: vec![],
     })
     .trials
 }

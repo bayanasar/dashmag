@@ -83,6 +83,9 @@ impl Run {
                     settled,
                     copy: 0,
                     sent: 0,
+                    version: 0,
+                    seed: None,
+                    took: vec![],
                 })
             })
             .collect()
@@ -619,6 +622,9 @@ fn pair_step_on(
         settled,
         copy: 0,
         sent: 0,
+        version: 0,
+        seed: None,
+        took: vec![],
     });
 }
 
@@ -758,6 +764,9 @@ fn pair_runs(
                 settled: s,
                 copy: 0,
                 sent: 0,
+                version: 0,
+                seed: None,
+                took: vec![],
             }));
         }
     }

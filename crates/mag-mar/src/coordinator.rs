@@ -908,6 +908,9 @@ fn runs_loop(change: &Change) -> bool {
         Change::Step { .. }
         | Change::Result { .. }
         | Change::State { .. }
+        | Change::Weights { .. }
+        | Change::WeightsGiven { .. }
+        | Change::Stale { .. }
         | Change::Dropped { .. }
         | Change::Differs { .. }
         | Change::Ended { .. }
@@ -3400,6 +3403,9 @@ impl Keeper {
             settled,
             copy,
             sent,
+            version: 0,
+            seed: None,
+            took: vec![],
         }]);
         Ok(())
     }
@@ -4176,6 +4182,23 @@ fn describe(change: &Change) -> String {
             job, part, item, ..
         } => format!("the result of `{part}` for item {item} of `{job}`"),
         Change::State { job, part, .. } => format!("the state of `{part}` of `{job}`"),
+        Change::Weights {
+            job,
+            part,
+            blob,
+            version,
+            ..
+        } => format!("version {version} of blob {blob} of `{part}` of `{job}`"),
+        Change::WeightsGiven {
+            job,
+            part,
+            blob,
+            version,
+            member,
+        } => format!("version {version} of blob {blob} of `{part}` of `{job}` given to `{member}`"),
+        Change::Stale {
+            job, part, item, ..
+        } => format!("the result of `{part}` for item {item} of `{job}`, too old to be taken"),
         Change::Done { job } => format!("`{job}` done"),
         Change::Ask { job, key, .. } => format!("the ask `{key}` of `{job}`"),
         Change::Failed { job, failure } => format!("`{job}` failed: {failure}"),
@@ -6103,6 +6126,9 @@ mod tests {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         }]);
         keeper.record(vec![]).unwrap();
         assert_eq!(keeper.len(), decided + 1);
@@ -6158,6 +6184,9 @@ mod tests {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         }]);
         let lines = || std::fs::read_to_string(path).unwrap().lines().count();
         assert_eq!(lines(), 2, "a step noted is not written by itself");
@@ -6405,6 +6434,9 @@ mod tests {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         };
         pool.apply(step, 105.0).unwrap();
         timer.look(&pool, 105.0, at(105.0));

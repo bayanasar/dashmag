@@ -55,7 +55,16 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// state ended for a place it lost ([`Record::lost`]); and the rates a chosen candidate promised
 /// ([`Candidate::rates`]).
 /// It closed, as it is, with M-6's acceptance on 2026-12-20, as Bayan ruled on 2026-12-18.
-pub const LEDGER_VERSION: u64 = 4;
+///
+/// Version 5 only adds to version 4, for a loop (M-2): its submission's graph of version 4, with
+/// an edge's `take`, `stale` and `version_of` and the job's `seed` ([`crate::Edge::take`],
+/// [`crate::Edge::stale`], [`crate::Edge::version_of`], [`crate::Job::seed`]); a weight's next
+/// version ([`Change::Weights`], [`Event::Weights`]) and each version given to a member
+/// ([`Change::WeightsGiven`], [`Event::WeightsGiven`]); the version a step began under, its item's
+/// seed and the items it took ([`Change::Step`]'s `version`, `seed` and `took`); and a result too
+/// old to be taken ([`Change::Stale`], [`Event::Stale`]). It is open until M-2's acceptance, with
+/// the graph file's version 4 and the wire's version 4.
+pub const LEDGER_VERSION: u64 = 5;
 
 /// The pool file's `format`: a pool's [`Description`].
 pub const POOL_FORMAT: &str = "mag-pool";
@@ -345,6 +354,30 @@ pub enum Event {
     /// A part of a job with state wrote its state ([`Change::State`]): the loop does not run on
     /// it (version 4).
     State { job: String, part: String },
+    /// The next version of a part's weight was written ([`Change::Weights`]): the loop does not
+    /// run on it (version 5).
+    Weights {
+        job: String,
+        part: String,
+        blob: usize,
+        version: u64,
+    },
+    /// A version of a part's weight was given to a member ([`Change::WeightsGiven`]): the loop
+    /// does not run on it (version 5).
+    WeightsGiven {
+        job: String,
+        part: String,
+        blob: usize,
+        version: u64,
+        member: String,
+    },
+    /// A result too old to be taken was not ([`Change::Stale`]): the loop does not run on it
+    /// (version 5).
+    Stale {
+        job: String,
+        part: String,
+        item: u64,
+    },
     /// Items were asked of a service ([`Change::Ask`]): their numbers are `first` and the
     /// `count - 1` after it. The loop does not run on it (version 4).
     Asked {
@@ -1172,6 +1205,21 @@ pub enum Change {
     /// ([`crate::Control::Stepped`]): at a division of a training job, a forward part's are the
     /// activations forward and a back part's the gradients back. Written only when not 0
     /// (version 4).
+    ///
+    /// `version`: the version of the part's weights its copy held when the step began, as the
+    /// member said ([`crate::Control::Stepped`]): of the blob an edge gives versions of
+    /// ([`crate::Edge::version_of`], [`Change::Weights`]). 0 is the submitted weights, and is a
+    /// step's of any other part. Written only when not 0 (version 5).
+    ///
+    /// `seed`: the item's seed, [`crate::item_seed`] of the job's seed and `item`, which the
+    /// coordinator computes and hands to the unit, the same on every run of the item. Written only
+    /// for a job that states a seed ([`crate::Job::seed`]; version 5).
+    ///
+    /// `took`: for a step of a part with a `take` edge into it ([`crate::Edge::take`]), the items
+    /// of the edge's source whose results the step took, as the coordinator gave them, each with
+    /// a [`Change::Result`] and taken once. Such a step's `item` is its own number, from 0, and it
+    /// makes the version `item + 1` of what its `version_of` edge gives. Written only when not
+    /// empty (version 5).
     Step {
         job: String,
         part: String,
@@ -1194,6 +1242,25 @@ pub enum Change {
             serde(default, skip_serializing_if = "crate::is_zero")
         )]
         sent: u64,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_zero")
+        )]
+        version: u64,
+        #[cfg_attr(
+            feature = "graph",
+            serde(
+                default,
+                deserialize_with = "present",
+                skip_serializing_if = "Option::is_none"
+            )
+        )]
+        seed: Option<u64>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        took: Vec<u64>,
     },
     /// The result of `part` for the item `item` of `job`, from `member`, kept by `hash`: written
     /// once for each part and item, before it is counted, so that a coordinator that takes up the
@@ -1232,6 +1299,42 @@ pub enum Change {
         job: String,
         part: String,
         hash: String,
+    },
+    /// The next version, `version`, of the blob of index `blob` in the weights of `part` of `job`,
+    /// kept by `hash`: the bytes a step of the part that takes `part`'s results sent on its
+    /// `version_of` edge ([`crate::Edge::version_of`]), the step numbered `version - 1`. The
+    /// coordinator holds it and gives it, as it gives the job's submitted blobs, to each member
+    /// running a copy of `part` ([`crate::Control::Weights`]). Version 0 is the submitted blob,
+    /// and is not written (version 5). The pool's arrangement is unchanged.
+    Weights {
+        job: String,
+        part: String,
+        blob: usize,
+        version: u64,
+        hash: String,
+    },
+    /// The coordinator gave `member` every byte of the version `version` of the blob `blob` of
+    /// `part`'s weights in `job` ([`Change::Weights`]): recorded by the end that sent the bytes,
+    /// not by the member's word that it holds them, so that each member is seen to be given each
+    /// version once while it is a member (version 5). The pool's arrangement is unchanged.
+    WeightsGiven {
+        job: String,
+        part: String,
+        blob: usize,
+        version: u64,
+        member: String,
+    },
+    /// The result of `part` for the item `item` of `job`, its step begun under the version
+    /// `version`, was more versions old than its edge's `stale` when `current` was the current
+    /// version ([`crate::Edge::stale`]): it is not given to the part that would take it and has
+    /// no [`Change::Result`], and its item runs again, under the same seed (version 5). The pool's
+    /// arrangement is unchanged.
+    Stale {
+        job: String,
+        part: String,
+        item: u64,
+        version: u64,
+        current: u64,
     },
     /// A job is done, every result of every item in, and ends by itself: as [`Change::End`],
     /// with its reason (version 3).

@@ -1426,6 +1426,9 @@ impl Pool {
                 Change::Step { .. }
                 | Change::Result { .. }
                 | Change::State { .. }
+                | Change::Weights { .. }
+                | Change::WeightsGiven { .. }
+                | Change::Stale { .. }
                 | Change::Dropped { .. }
                 | Change::Fetched { .. }
                 | Change::Differs { .. } => {}
@@ -2132,6 +2135,79 @@ impl Pool {
                     event: Event::State {
                         job: job.clone(),
                         part: part.clone(),
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                    trials: vec![],
+                    kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
+                }
+            }
+            // A weight's version, a version given and a result too old to be taken are the
+            // coordinator's to keep (version 5): the pool records each, and nothing else changes.
+            Change::Weights {
+                job,
+                part,
+                blob,
+                version,
+                ..
+            } => {
+                self.advance(at);
+                Record {
+                    event: Event::Weights {
+                        job: job.clone(),
+                        part: part.clone(),
+                        blob: *blob,
+                        version: *version,
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                    trials: vec![],
+                    kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
+                }
+            }
+            Change::WeightsGiven {
+                job,
+                part,
+                blob,
+                version,
+                member,
+            } => {
+                self.advance(at);
+                Record {
+                    event: Event::WeightsGiven {
+                        job: job.clone(),
+                        part: part.clone(),
+                        blob: *blob,
+                        version: *version,
+                        member: member.clone(),
+                    },
+                    candidates: vec![],
+                    chosen: None,
+                    greedy: false,
+                    lowered: vec![],
+                    trials: vec![],
+                    kept_off: Default::default(),
+                    fetch_ahead: Vec::new(),
+                    lost: Vec::new(),
+                }
+            }
+            Change::Stale {
+                job, part, item, ..
+            } => {
+                self.advance(at);
+                Record {
+                    event: Event::Stale {
+                        job: job.clone(),
+                        part: part.clone(),
+                        item: *item,
                     },
                     candidates: vec![],
                     chosen: None,

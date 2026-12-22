@@ -4990,18 +4990,18 @@ fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goe
         without.replace_range(at..end, "");
     }
     let text = format!("{without}\n{rest}");
-    let two = text.replacen(r#""version":4"#, r#""version":2"#, 1);
+    let two = text.replacen(r#""version":5"#, r#""version":2"#, 1);
     assert_ne!(two, text);
     std::fs::write(ledger_path(&pool), &two).unwrap();
 
     let (_again, _) = coordinator_from(Program::command(Some(&start)));
-    // Written again whole, as version 4: what follows it, its own member joining again, may be
+    // Written again whole, as version 5: what follows it, its own member joining again, may be
     // there already or not yet.
     let (_, now) = read_ledger(&pool);
     assert!(now.starts_with(&text), "{now}");
     let moved = format!("{}.1", path(&ledger_path(&pool)));
     assert_eq!(std::fs::read_to_string(&moved).unwrap(), two);
-    // And goes on in version 4: a second job, placed or waiting, in the ledger.
+    // And goes on in version 5: a second job, placed or waiting, in the ledger.
     let graph = two_parts_on(&pool, "three", ["workstation", "workstation"]);
     assert!(matches!(
         door(&start, &["submit", path(&graph)]).code,
@@ -5028,15 +5028,15 @@ fn a_ledger_of_version_2_this_version_wrote_is_written_again_whole_before_it_goe
     assert!(
         read_ledger(&pool)
             .1
-            .starts_with(r#"{"format":"mag-ledger","version":4,"#)
+            .starts_with(r#"{"format":"mag-ledger","version":5,"#)
     );
 }
 
-/// A ledger of version 3, as M-1 left them, is written again whole in version 4 as it is taken
-/// up, before any line of version 4 can follow, its lines of version 3 kept beside it: so a
+/// A ledger of version 3, as M-1 left them, is written again whole in version 5 as it is taken
+/// up, before any line of version 5 can follow, its lines of version 3 kept beside it: so a
 /// reader of version 3 refuses it at its header, never at a later line.
 #[test]
-fn a_ledger_of_version_3_this_version_wrote_is_written_again_whole_as_version_4() {
+fn a_ledger_of_version_3_this_version_wrote_is_written_again_whole_as_version_5() {
     let pool = Pool::new("rewrite-3");
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
     let (mut first, _) = coordinator_from(Program::command(Some(&start)));
@@ -5044,12 +5044,12 @@ fn a_ledger_of_version_3_this_version_wrote_is_written_again_whole_as_version_4(
     // parts are kept off devices, which only version 4 has. Its own member's join is enough.
     kill(&mut first);
     let (_, text) = read_ledger(&pool);
-    let three = text.replacen(r#""version":4"#, r#""version":3"#, 1);
+    let three = text.replacen(r#""version":5"#, r#""version":3"#, 1);
     assert_ne!(three, text);
     std::fs::write(ledger_path(&pool), &three).unwrap();
 
     let (_again, _) = coordinator_from(Program::command(Some(&start)));
-    // Its header is version 4 again, and its lines as they were: what follows, its own member
+    // Its header is version 5 again, and its lines as they were: what follows, its own member
     // joining again, may be there already or not yet.
     let (_, now) = read_ledger(&pool);
     assert!(now.starts_with(&text), "{now}");

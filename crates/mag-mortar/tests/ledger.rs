@@ -544,6 +544,9 @@ fn a_jobs_arrangement_is_the_entry_that_last_placed_it_and_replays_the_same() {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
         },
         Change::Result {
             job: "j0".into(),

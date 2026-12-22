@@ -1,7 +1,7 @@
 //! The ledger's lines: a [`Ledger`] in JSON Lines, as the host of a pool appends it and reads it
 //! back.
 //!
-//! The first line is the header: `format` `"mag-ledger"`, `version` 3, the time the pool began
+//! The first line is the header: `format` `"mag-ledger"`, `version` 5, the time the pool began
 //! at, the version of `mag-mortar` that wrote it and the ledger it follows, if those are known,
 //! and the members and offers the pool began with. Each line after it is one [`Entry`], written
 //! when the pool takes its change. A line is one JSON object and ends with its newline; JSON
@@ -16,10 +16,11 @@
 //! a key repeated in one object, a `null`.
 //!
 //! A ledger of version 1 is read to the same meaning, every line of it in version 1's words. A
-//! ledger of version 2 is read as it is: version 3 only adds to it, so its lines are version 3's,
-//! and what version 3 adds is refused under a header of version 2. So a host that goes on from a
-//! ledger of version 1 or 2 writes it again whole, as version 3, before it appends to it: a line
-//! of version 3 under an older header would not be read.
+//! ledger of version 2, 3 or 4 is read as it is: each version after it only adds to the one
+//! before, so its lines are version 5's, and what a later version adds is refused under the
+//! header of an earlier one. So a host that goes on from a ledger of an earlier version writes it
+//! again whole, as version 5, before it appends to it: a line of version 5 under an older header
+//! would not be read.
 //!
 //! Every `f64` is written in the shortest form that reads back to the same bits, and is read back
 //! to them, so that a replayed record can be compared with the one logged.
@@ -43,7 +44,7 @@ pub enum LedgerError {
     /// The first line's `format` is not `"mag-ledger"`, it is not an object, or there is no first
     /// line. The JSON found, if any.
     Format { found: Option<String> },
-    /// The header's `version` is not 1, 2 or 3. The JSON found, if any.
+    /// The header's `version` is not 1 to 5. The JSON found, if any.
     Version { found: Option<String> },
     /// A line is not JSON, or not a header or an entry: a field missing, unknown, `null` or of
     /// the wrong type.
@@ -195,7 +196,7 @@ impl Ledger {
         text
     }
 
-    /// Reads a ledger from its lines, of version 4, 3, 2 or 1, dropping a last line cut short.
+    /// Reads a ledger from its lines, of version 5, 4, 3, 2 or 1, dropping a last line cut short.
     pub fn from_lines(text: &str) -> Result<ReadLedger, LedgerError> {
         let mut lines: Vec<&str> = text.split('\n').collect();
         // What follows the last newline: nothing, when the last line is whole.
@@ -323,7 +324,70 @@ fn entry(text: &str, line: usize, version: u64) -> Result<Entry, LedgerError> {
             version: 4,
         });
     }
+    if version < 5
+        && let Some(what) = version_5(&entry)
+    {
+        return Err(LedgerError::Later {
+            line,
+            what,
+            version: 5,
+        });
+    }
     Ok(entry)
+}
+
+/// What in `entry` version 5 added, if anything: refused under an earlier header.
+fn version_5(entry: &Entry) -> Option<&'static str> {
+    if let crate::Change::Submit { graph, .. } = &entry.change {
+        if graph.edges.iter().any(|e| e.take.is_some()) {
+            return Some("a job's graph of version 4, an edge's `take` (`take`)");
+        }
+        if graph.edges.iter().any(|e| e.stale.is_some()) {
+            return Some("a job's graph of version 4, an edge's staleness (`stale`)");
+        }
+        if graph.edges.iter().any(|e| e.version_of.is_some()) {
+            return Some(
+                "a job's graph of version 4, an edge of a weight's versions (`version_of`)",
+            );
+        }
+        if graph.job.seed.is_some() {
+            return Some("a job's graph of version 4, the job's seed (`seed`)");
+        }
+    }
+    if let crate::Change::Step {
+        version,
+        seed,
+        took,
+        ..
+    } = &entry.change
+    {
+        if *version != 0 {
+            return Some("the version of the weights a step began under (`version`)");
+        }
+        if seed.is_some() {
+            return Some("a step's item's seed (`seed`)");
+        }
+        if !took.is_empty() {
+            return Some("the items whose results a step took (`took`)");
+        }
+    }
+    match (&entry.change, &entry.record.event) {
+        (crate::Change::Weights { .. }, _) => Some("a weight's next version (`weights`)"),
+        (crate::Change::WeightsGiven { .. }, _) => {
+            Some("a weight's version given to a member (`weights_given`)")
+        }
+        (crate::Change::Stale { .. }, _) => Some("a result too old to be taken (`stale`)"),
+        (_, crate::Event::Weights { .. }) => {
+            Some("a record of a weight's next version (`weights`)")
+        }
+        (_, crate::Event::WeightsGiven { .. }) => {
+            Some("a record of a weight's version given to a member (`weights_given`)")
+        }
+        (_, crate::Event::Stale { .. }) => {
+            Some("a record of a result too old to be taken (`stale`)")
+        }
+        _ => None,
+    }
 }
 
 /// What in `entry` version 4 added, if anything: refused under an earlier header.

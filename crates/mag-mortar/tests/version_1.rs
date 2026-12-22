@@ -140,9 +140,9 @@ fn a_ledger_of_version_1_replays_to_the_records_it_logged_until_a_member_is_lowe
         }),
         "{places:?}"
     );
-    // Written again whole as version 4, the entries it replays read back and replay the same.
+    // Written again whole as version 5, the entries it replays read back and replay the same.
     let again = Ledger::from_lines(&now.ledger().to_lines()).unwrap();
-    assert_eq!(again.version, 4);
+    assert_eq!(again.version, 5);
     assert_eq!(
         Pool::replay(&again.ledger).unwrap().describe(),
         now.describe()
@@ -164,6 +164,9 @@ fn judged_at_the_sum(pool: &mut Pool) {
                 settled: true,
                 copy: 0,
                 sent: 0,
+                version: 0,
+                seed: None,
+                took: vec![],
             };
             let record = pool.apply(step, 1.0).unwrap();
             if let Some(t) = record.trials.first() {
