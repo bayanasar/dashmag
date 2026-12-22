@@ -36,7 +36,7 @@
 //! result once, and a member counts at once, and drops, a tensor for a part its runner has taken
 //! or holds already.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -192,6 +192,11 @@ impl Outbox {
         self.shared.changed.notify_all();
         true
     }
+
+    /// What it holds, to be asked on another thread, for as long as it is held or after.
+    pub(crate) fn uncounted(&self) -> Uncounted {
+        Uncounted(self.shared.clone())
+    }
 }
 
 /// Hands each of `outboxes` nothing more, and waits until each has had all it was handed taken or
@@ -213,6 +218,21 @@ pub(crate) fn close_all(outboxes: impl IntoIterator<Item = Outbox>, until: Insta
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+    }
+}
+
+/// What an outbox holds, for another thread than the one that hands it its tensors to ask
+/// ([`Outbox::uncounted`]).
+pub(crate) struct Uncounted(Arc<Shared>);
+
+impl Uncounted {
+    /// The item of each tensor the outbox holds: sent or not, not counted by the receiver, and not
+    /// dropped. Of an item counted on a channel whose count was lost with it, too: it is sent
+    /// again.
+    pub(crate) fn items(&self) -> BTreeSet<u64> {
+        let state = self.0.lock();
+        let held = state.unsent.iter().chain(&state.held);
+        held.map(|h| h.tensor.step).collect()
     }
 }
 
@@ -841,6 +861,39 @@ mod tests {
         let dialling = thread::spawn(move || laptop.open("server", &at, "j").unwrap());
         let accepted = server.accept(&["laptop"]).unwrap();
         (accepted, dialling.join().unwrap())
+    }
+
+    /// The items of what an outbox holds, sent and not sent yet: each until its receiver has
+    /// counted all that was made at it.
+    #[test]
+    fn an_outbox_says_the_items_its_receiver_has_not_counted() {
+        let outbox = idle();
+        let uncounted = outbox.uncounted();
+        assert_eq!(uncounted.items(), BTreeSet::new());
+        let at = |step| {
+            let mut held = from_a();
+            held.tensor.step = step;
+            Arc::new(held)
+        };
+        {
+            // Two results of item 4, on two edges.
+            let mut state = outbox.shared.lock();
+            state.held.extend([3, 4, 4].map(at));
+            state.unsent.extend([6, 7].map(at));
+        }
+        let (mut server, laptop) = ends();
+        let (_sending, receiving) = laptop.split();
+        let shared = outbox.shared.clone();
+        thread::spawn(move || read_taken(&shared, 0, ("server", 1), receiving));
+        for (taken, left) in [(1, vec![4, 6, 7]), (2, vec![4, 6, 7]), (3, vec![6, 7])] {
+            server.send_word(&Taken { tensors: taken }).unwrap();
+            let mut state = outbox.shared.lock();
+            while state.taken < taken {
+                state = outbox.shared.changed.wait(state).unwrap();
+            }
+            drop(state);
+            assert_eq!(uncounted.items(), BTreeSet::from_iter(left));
+        }
     }
 
     #[test]

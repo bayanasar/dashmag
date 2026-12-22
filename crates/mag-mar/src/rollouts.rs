@@ -25,7 +25,9 @@
 //! - The coordinator gives a copy an item only while the results made and not yet taken and
 //!   those out to copies are together fewer than K while the learner steps, and than `stale`
 //!   times K while its pull waits for results: more would only make results older by the
-//!   time they are taken (the coordinator's `cap`).
+//!   time they are taken (the coordinator's `cap`). An item is out until its result is here, so
+//!   of several copies none is given one while it has its share of `stale` − 1 times K out, 2 at
+//!   least: one whose results are long on their way holds no other up (its `share`).
 //! - A batch is given on the channel its pull came on, and is lost with it if that is cut before
 //!   it comes. The learner pulls again once its member has joined again, and is given the same
 //!   batch while its step is not heard. Its member says the steps it ran before it pulls, so that

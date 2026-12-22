@@ -45,6 +45,10 @@ fn main() -> std::process::ExitCode {
                 "a_copy_raised_on_its_device_runs_beside_the_first_each_result_counted_once",
                 test::a_copy_raised_on_its_device_runs_beside_the_first_each_result_counted_once,
             ),
+            (
+                "a_copy_whose_results_are_on_their_way_is_given_none_of_their_items_again",
+                test::a_copy_whose_results_are_on_their_way_is_given_none_of_their_items_again,
+            ),
         ],
     );
     #[cfg(not(unix))]
@@ -62,7 +66,8 @@ mod test {
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
 
     use super::programs::{
-        Files, HUNG, Program, TURNS, door, free_address, path, patient, pool, step_ends, submit,
+        Files, HUNG, HeldUp, Program, TURNS, door, free_address, path, patient, pool, step_ends,
+        submit,
     };
 
     /// The file each step of `slow` is written down in, a line each: its item's first element,
@@ -352,6 +357,38 @@ mod test {
         (workstation, laptop, start)
     }
 
+    /// One copy, whose results are all on their way until it has run as many steps as there are
+    /// items: each is of an item of its own, and none is run again after.
+    pub fn a_copy_whose_results_are_on_their_way_is_given_none_of_their_items_again() {
+        let files = Files::new("copies", "on-their-way");
+        let n = 12;
+        let mut pool = patient(pool(1 << 30));
+        // The laptop's device alone, which holds the memory of one copy and not of two.
+        pool.offers.retain(|offer| offer.device.member == "laptop");
+        pool.offers[0].memory_bytes = 3 << 19;
+        let at = free_address();
+        let way = HeldUp::to(&at);
+        let start = files.start(&pool, "workstation", &at, None);
+        let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&way.at));
+        let mut workstation = member(&files, &start, "workstation", 0);
+        workstation.says("serves the door");
+        let mut laptop = member(&files, &laptop_start, "laptop", 1);
+        laptop.says("joined the pool");
+        for item in items(n) {
+            let bytes: Vec<u8> = item.iter().flat_map(|v| v.to_le_bytes()).collect();
+            files.keep("laptop", &bytes);
+        }
+        let job = graph(&files, "squares");
+        let (code, said, _) = submit(&files, &start, &job, &items(n));
+        assert_eq!(code, Some(0), "{said}");
+        files.ran("squares", "slow", n);
+        assert!(counted(&files, "squares").is_empty());
+        way.lets_go();
+        done(&files, &start, "squares", n);
+        let runs = files.runs("squares", "slow");
+        assert_eq!(runs, (0..n as u64).map(|item| (item, 1)).collect());
+    }
+
     pub fn copies_at_different_speeds_share_the_items_each_result_counted_once() {
         let files = Files::new("copies", "speeds");
         // The laptop's copy three times as fast as the workstation's: by turns, from the first
@@ -375,7 +412,7 @@ mod test {
         let turns = by_turns(&files, &mut workstation, "squares", n, fast);
         let by_item = done(&files, &start, "squares", n);
         // No copy ran an item twice: an item it finished, its result on the way, is named in
-        // its next pull and so not given back to it. (The end-game gives a copy only items it
+        // its pulls and so not given back to it. (The end-game gives a copy only items it
         // does not hold.)
         for member in ["workstation", "laptop"] {
             let mut ran: Vec<u64> = steps(&files, member).iter().map(|s| s.item).collect();

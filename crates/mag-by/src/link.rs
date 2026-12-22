@@ -296,9 +296,11 @@ pub enum Control {
     /// a pull under an arrangement not the job's now it drops at once. A runner whose pull was
     /// said on a channel that ended pulls again once it is told it joined again, and one that runs
     /// on under another arrangement once it is told that one. `holds` is what
-    /// the copy holds: the items given it that it has not finished, as runs `[first, end)`. An
-    /// item the coordinator gave the copy that `holds` does not name, and that has no result, is
-    /// given again; one it names is the copy's, the coordinator having given it or not.
+    /// the copy holds, as runs `[first, end)`: the items given it that it has not run, and, in
+    /// every pull until then, those it ran whose results the coordinator has not said taken
+    /// ([`crate::Taken`]). An item the coordinator gave the copy that `holds` does not name, and
+    /// that has no result, is given again; one it names that has none is the copy's, the
+    /// coordinator having given it or not.
     /// A learner ([`crate::Edge::take`]) pulls its next batch with the same word, and `holds` is
     /// then the steps its runner has run, `[0, n)`, none before its first: fewer than the
     /// coordinator knows of, and the learner has lost its state, for which its job ends as failed.

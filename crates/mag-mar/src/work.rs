@@ -74,7 +74,7 @@ use mag_by::{Control, DeviceId, Dtype, Graph, Peer, Place, Runs, Tensor, Work};
 
 use crate::TlsLink;
 use crate::member::say;
-use crate::outbox::{FLUSH, Outbox, close_all};
+use crate::outbox::{FLUSH, Outbox, Uncounted, close_all};
 use crate::placed::{Arrived, Deliver, Placed, to_name};
 use crate::store::Store;
 use crate::unit::{HostTensor, Registry, Unit, Value, Weight};
@@ -2040,24 +2040,17 @@ fn run_copy(
         Some(Err(why)) => return under.fail(context, job, &part.name, None, why),
         None => return,
     };
-    // Each pull says what the copy holds: the items given it that it has not finished, those it
-    // began since its last pull that was answered, those whose results its sender has not sent
-    // yet, and those whose results it sent since then, which may not have reached the coordinator
-    // yet (an outbox holds a result until its line is in the ledger, and then the item leaves the
-    // queue). Named, they are not given again, to it or to another copy, while their results are on
-    // the way: so a pull made again names what the one with no answer named, which nobody may have
-    // heard. The arrangement it is said under is given back.
+    // Each pull says what the copy holds: the items given it that it has not run, and those it ran
+    // whose results the coordinator has not said it has, however long they are on their way and
+    // however many pulls that takes ([`Sending::items`]). Named, they are not given again, to it or
+    // to another copy, and what it holds is all it names: an item whose result was dropped on its
+    // way comes free. One whose result was said taken needs no naming: the coordinator had it
+    // before this pull. The arrangement it is said under is given back.
     let sending = Mutex::new(Sending::default());
     let sending = &sending;
-    let pull = |batch: &VecDeque<u64>, next: &[u64], ran: &mut Vec<u64>, unheard: &mut Vec<u64>| {
-        unheard.append(ran);
+    let pull = |batch: &VecDeque<u64>, next: &[u64]| {
         let mut holds: Vec<u64> = batch.iter().chain(next).copied().collect();
-        {
-            let mut sending = sending.lock().unwrap_or_else(|e| e.into_inner());
-            holds.extend(sending.queued.iter().copied());
-            unheard.append(&mut sending.sent);
-        }
-        holds.extend(&*unheard);
+        holds.extend(sending.lock().unwrap_or_else(|e| e.into_inner()).items());
         holds.sort_unstable();
         holds.dedup();
         let arrangement = under.arrangement();
@@ -2081,11 +2074,8 @@ fn run_copy(
     );
     // The batch it runs, and the one given to it while it ran that one.
     let (mut batch, mut next): (VecDeque<u64>, Vec<u64>) = Default::default();
-    // The items it began since it last pulled, and those it ran that the pulls with no answer yet
-    // named.
-    let (mut ran, mut unheard): (Vec<u64>, Vec<u64>) = Default::default();
     // The arrangement its last pull was said under, while it has no answer.
-    let mut asked = Some(pull(&batch, &next, &mut ran, &mut unheard));
+    let mut asked = Some(pull(&batch, &next));
     // The device is kept fed: the next item's inputs are read, and each step's results sent, on
     // threads of their own while the unit steps. A device fed one step at a time with a pause
     // between them may run them at a lower clock: on an Apple M6, a pause of 0.3 ms after each
@@ -2142,7 +2132,7 @@ fn run_copy(
                 }
                 let mut sending = sending.lock().unwrap_or_else(|e| e.into_inner());
                 sending.queued.remove(&item);
-                sending.sent.push(item);
+                sending.outboxes = outboxes.0.values().map(Outbox::uncounted).collect();
             }
         });
         // The items whose inputs the reader was asked for, not yet taken: the first of the batch.
@@ -2159,7 +2149,7 @@ fn run_copy(
             // No batch after the one it runs: it pulls the next as soon as it begins this one; one
             // whose results are taken, once it has run what it holds.
             if next.is_empty() && asked.is_none() && (!one || batch.is_empty()) {
-                asked = Some(pull(&batch, &next, &mut ran, &mut unheard));
+                asked = Some(pull(&batch, &next));
             }
             let told = if batch.is_empty() {
                 match inbox.recv_timeout(LOOK) {
@@ -2176,7 +2166,6 @@ fn run_copy(
                     // answer came after all, are not taken twice: each would run twice.
                     Told::Given(items) => {
                         asked = None;
-                        unheard.clear();
                         for item in items {
                             if !batch.contains(&item) && !next.contains(&item) {
                                 next.push(item);
@@ -2185,14 +2174,14 @@ fn run_copy(
                     }
                     // Its pull may have been said on the channel that ended, or on none.
                     Told::Joined if asked.is_some() => {
-                        asked = Some(pull(&batch, &next, &mut ran, &mut unheard));
+                        asked = Some(pull(&batch, &next));
                     }
                     // It runs on, its settled window again. Its pull, said under an arrangement
                     // before, waits in no queue now; one it said under this one already does.
                     Told::Arranged => {
                         settling.begin_again();
                         if asked.is_some_and(|said| said != under.arrangement()) {
-                            asked = Some(pull(&batch, &next, &mut ran, &mut unheard));
+                            asked = Some(pull(&batch, &next));
                         }
                     }
                     Told::Joined | Told::Batch(..) => {}
@@ -2202,7 +2191,6 @@ fn run_copy(
             let Some(item) = batch.pop_front() else {
                 continue;
             };
-            ran.push(item);
             if reading.front() == Some(&item) {
                 reading.pop_front();
             } else {
@@ -2357,12 +2345,21 @@ fn to_read(batch: &VecDeque<u64>, reading: &mut VecDeque<u64>) -> Vec<u64> {
     more
 }
 
-/// A copy's results on the way to its sender: the items whose results it has not sent yet, and
-/// those whose results it sent since the copy last pulled.
+/// A copy's results on their way to the coordinator: the items whose results its sender has not
+/// handed on yet, and the outboxes that hold the others until they are counted. A copy on the
+/// coordinator's own member has none: what it hands on is there at once, before its next pull.
 #[derive(Default)]
 struct Sending {
     queued: BTreeSet<u64>,
-    sent: Vec<u64>,
+    outboxes: Vec<Uncounted>,
+}
+
+impl Sending {
+    /// The items whose results are on their way.
+    fn items(&self) -> impl Iterator<Item = u64> {
+        let held = self.outboxes.iter().flat_map(Uncounted::items);
+        self.queued.iter().copied().chain(held)
+    }
 }
 
 /// An item's inputs as [`read_inputs`] gives them.

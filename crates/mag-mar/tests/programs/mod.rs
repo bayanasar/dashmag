@@ -5,11 +5,12 @@
 
 #![allow(dead_code)] // Each test binary uses its own share of these.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -284,6 +285,39 @@ impl Files {
         .unwrap()
     }
 
+    /// Keeps the blob `bytes` in the store of `member`, whose program has started: it is not
+    /// fetched when a job reads it there.
+    pub fn keep(&self, member: &str, bytes: &[u8]) {
+        let hash = mag_mar::store::hash_of(bytes);
+        let blobs = self.dir.join(format!("state-{member}/blobs"));
+        std::fs::write(blobs.join(hash.strip_prefix("sha256:").unwrap()), bytes).unwrap();
+    }
+
+    /// How many steps of `part` of `job` the ledger holds, by item.
+    pub fn runs(&self, job: &str, part: &str) -> BTreeMap<u64, usize> {
+        let mut runs = BTreeMap::new();
+        for entry in self.ledger() {
+            let step = entry.pointer("/change/step");
+            if let Some(step) = step.filter(|s| s["job"] == job && s["part"] == part) {
+                *runs.entry(step["item"].as_u64().unwrap()).or_default() += 1;
+            }
+        }
+        runs
+    }
+
+    /// Waits until the ledger holds `n` steps of `part` of `job`, whichever items they are of.
+    pub fn ran(&self, job: &str, part: &str, n: usize) {
+        let limit = Instant::now() + HUNG;
+        loop {
+            let runs = self.runs(job, part);
+            if runs.values().sum::<usize>() >= n {
+                return;
+            }
+            assert!(Instant::now() < limit, "{n} steps never ran: {runs:?}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// A safetensors file of the one `f32` tensor `name` of `values`, in the directory.
     pub fn f32_file(&self, file: &str, name: &str, values: &[f32]) -> PathBuf {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -417,6 +451,56 @@ pub fn without_probe(to: &str) -> String {
         }
     });
     at
+}
+
+/// An address on loopback that passes each connection on to the coordinator, byte for byte both
+/// ways, but holds what a member sends on every one after its first two, which are its control
+/// channel's and its probe's ([`without_probe`]), until it is let go. So the member's words are
+/// heard and the coordinator's come to it, while its results are all on their way. Its asks for
+/// blobs are held too: it must have what it reads already ([`Files::keep`]).
+pub struct HeldUp {
+    pub at: String,
+    held: Arc<AtomicBool>,
+}
+
+impl HeldUp {
+    /// To the coordinator at `to`, holding from now on.
+    pub fn to(to: &str) -> HeldUp {
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap().to_string();
+        let to = to.to_string();
+        let held = Arc::new(AtomicBool::new(true));
+        let holds = held.clone();
+        let pass = |mut from: TcpStream, mut to: TcpStream, held: Option<Arc<AtomicBool>>| {
+            thread::spawn(move || {
+                while held.as_ref().is_some_and(|h| h.load(Ordering::SeqCst)) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let _ = std::io::copy(&mut from, &mut to);
+                let _ = to.shutdown(Shutdown::Write);
+            });
+        };
+        thread::spawn(move || {
+            for (n, taken) in listener.incoming().enumerate() {
+                let Ok(member) = taken else { continue };
+                let Ok(coordinator) = TcpStream::connect(&to) else {
+                    continue;
+                };
+                let (Ok(m), Ok(c)) = (member.try_clone(), coordinator.try_clone()) else {
+                    continue;
+                };
+                pass(member, coordinator, (n > 1).then(|| holds.clone()));
+                pass(c, m, None);
+            }
+        });
+        HeldUp { at, held }
+    }
+
+    /// Passes on what it held, and all that comes from now on.
+    pub fn lets_go(&self) {
+        self.held.store(false, Ordering::SeqCst);
+    }
 }
 
 /// A member's program, running, its standard error read a line at a time. Killed if dropped

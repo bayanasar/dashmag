@@ -222,10 +222,12 @@ and copy number are the same in both arrangements runs on: the queue made at a c
 keeps the items out to it that were, the item it runs ends, its result counts, and what it says from
 then on it says under the arrangement now, a pull not answered yet among it. So a member that leaves
 or joins costs the others' copies nothing. Each pull says what its
-copy holds: the items given it that it has not finished, and those it finished since its last
-pull, whose results may be on their way. An item the queue gave the copy that the pull does not
-name, and that has no result, comes free again, so a `Given` lost with a channel, or a batch a
-member's program started again no longer has, is given again; an item it names that is free is
+copy holds: the items given it that it has not run, and those it ran whose results the coordinator
+has not said taken, which its outbox still holds. So an item is not given again while its result is
+on its way, however many pulls that takes; only an idle copy, with no item free, runs one again that
+a slower copy has out, its result on its way or not. An item the queue gave the copy that the pull
+does not name, and that has no result, comes free again, so a `Given` lost with a channel, or a batch
+a member's program started again no longer has, is given again; an item it names that is free is
 out to it, so a coordinator started again learns from each copy's first pull what is still out.
 While the coordinator is down, or its control channel is, a copy finishes the batch it holds,
 about 2 s of its own steps, then stands idle until its member has joined again, when it pulls
@@ -352,8 +354,10 @@ takes K at a time, at most `stale` versions old, and gives a weight of the rollo
 each step. The rollouts' copies run their items one at a time, and send their results to the
 coordinator, which holds them. A copy is given an item only while the results held and those being
 made are together fewer than K while the learner steps, and than `stale` times K while it waits for
-results: more would only be older when they are taken. Two copies of one member are never both given
-the same item.
+results: more would only be older when they are taken. Those whose results are on their way count as
+being made, so with a staleness stated none of several copies is given one while it has its share
+out, (`stale` − 1) × K among the copies and 2 at least: a copy whose results are long on their way,
+or never come, holds no other up. Two copies of one member are never both given the same item.
 
 The learner pulls, and is given K results as one blob, the oldest version first, the
 `Control::Given` naming the blob by its hash (`batch`). The blob holds the results' bytes, one after

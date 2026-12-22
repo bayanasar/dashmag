@@ -22,6 +22,10 @@ fn main() -> std::process::ExitCode {
             test::a_copy_that_stays_ends_its_item_and_speaks_under_the_arrangement_now,
         ),
         (
+            "a_copy_names_an_item_until_its_result_is_said_taken",
+            test::a_copy_names_an_item_until_its_result_is_said_taken,
+        ),
+        (
             "an_item_given_before_an_arrangement_is_fetched_and_run_after_it",
             test::an_item_given_before_an_arrangement_is_fetched_and_run_after_it,
         ),
@@ -115,7 +119,7 @@ mod test {
         InputItems, PROBE, Place, Taken, Tensor, Trust, WorkTold,
     };
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
-    use mag_mar::{Channel, ChannelEnd, Link, Receiver, Sender, TlsLink, TlsSender};
+    use mag_mar::{Channel, ChannelEnd, Link, Receiver, Sender, TlsLink, TlsReceiver, TlsSender};
 
     use super::programs::{Files, Program, door, free_address, path, pool, submit};
 
@@ -340,6 +344,14 @@ mod test {
         asked: Vec<String>,
     }
 
+    /// How the tensors a member sends are said taken: each as it comes, or as the test says.
+    #[derive(Default)]
+    struct Counts {
+        by_test: bool,
+        /// Where the test says it: the last channel tensors came on.
+        on: Option<TlsSender>,
+    }
+
     /// The laptop's member running, and the test its coordinator.
     struct Stand {
         laptop: Program,
@@ -348,8 +360,9 @@ mod test {
         /// Said on by a thread of its own too: that its coordinator is there, however long a test
         /// has nothing else to say.
         control: Arc<Mutex<TlsSender>>,
-        /// The tensors it sent, each said taken.
+        /// The tensors it sent, each said taken as `counts` says.
         tensors: mpsc::Receiver<(Tensor, Vec<u8>)>,
+        counts: Arc<Mutex<Counts>>,
         graph: Graph,
         blobs: Arc<Mutex<Blobs>>,
         items: Vec<String>,
@@ -444,11 +457,12 @@ mod test {
                 .collect();
             let blobs = Arc::new(Mutex::new(blobs));
             let (sent, tensors) = mpsc::channel();
-            let serving = blobs.clone();
+            let counts: Arc<Mutex<Counts>> = Arc::default();
+            let (serving, counting) = (blobs.clone(), counts.clone());
             thread::spawn(move || {
                 while let Ok(channel) = link.accept(&["laptop"]) {
-                    let (blobs, sent) = (serving.clone(), sent.clone());
-                    thread::spawn(move || serve(channel, &blobs, &sent));
+                    let (blobs, sent, counts) = (serving.clone(), sent.clone(), counting.clone());
+                    thread::spawn(move || serve(channel.split(), &blobs, &sent, &counts));
                 }
             });
             Stand {
@@ -456,6 +470,7 @@ mod test {
                 words,
                 control,
                 tensors,
+                counts,
                 graph,
                 blobs,
                 items,
@@ -673,6 +688,18 @@ mod test {
             }
         }
 
+        /// Says no tensor taken from now on, but as the test does ([`Stand::says_taken`]).
+        fn counts_none(&self) {
+            self.counts.lock().unwrap().by_test = true;
+        }
+
+        /// Says the first `tensors` of the last channel tensors came on taken, and closes it.
+        fn says_taken(&self, tensors: u64) {
+            let mut on = self.counts.lock().unwrap().on.take().unwrap();
+            on.send_word(&Taken { tensors }).unwrap();
+            on.close().unwrap();
+        }
+
         /// What a step of its learner sent, in order of item and of number: the version it made,
         /// at the step, and its items' results.
         fn sends_batch(&mut self) -> [(u64, u64, f32); 3] {
@@ -704,13 +731,14 @@ mod test {
     }
 
     /// Serves what the member opened `channel` for: each blob it asks for, given, or each tensor
-    /// it sends, said taken and reported.
+    /// it sends, reported, and said taken as `counts` says.
     fn serve(
-        mut channel: impl Channel,
+        (back, mut channel): (TlsSender, TlsReceiver),
         blobs: &Mutex<Blobs>,
         sent: &mpsc::Sender<(Tensor, Vec<u8>)>,
+        counts: &Mutex<Counts>,
     ) {
-        let mut taken = 0;
+        let (mut back, mut taken) = (Some(back), 0);
         while let Ok(incoming) = channel.recv() {
             if let Ok(Fetch::Ask { hash }) = serde_json::from_slice(&incoming.header) {
                 blobs.lock().unwrap().asked.push(hash.clone());
@@ -722,7 +750,8 @@ mod test {
                     hash,
                     bytes: body.len() as u64,
                 };
-                if channel
+                let back = back.as_mut().unwrap();
+                if back
                     .send(&serde_json::to_vec(&word).unwrap(), &body)
                     .is_err()
                 {
@@ -739,8 +768,15 @@ mod test {
                 return;
             }
             taken += 1;
+            {
+                let mut counts = counts.lock().unwrap();
+                if counts.by_test {
+                    counts.on = back.take().or(counts.on.take());
+                }
+            }
             let _ = sent.send((tensor, bytes));
-            if channel.send_word(&Taken { tensors: taken }).is_err() {
+            let said = (back.as_mut()).map(|back| back.send_word(&Taken { tensors: taken }));
+            if said.is_some_and(|said| said.is_err()) {
                 return;
             }
         }
@@ -749,10 +785,11 @@ mod test {
     /// The phone's copy is taken away while the laptop's is in a step. The laptop's runs on: the
     /// step ends, once, said under the arrangement now and settled no more, its result is sent
     /// under the same number, and the pull that waited in the queue before is made again, naming
-    /// what the first one named and the item it ran since, whose results may be on their way.
-    /// Then it runs on what it is given under this arrangement.
+    /// what the first one named, whose results are on their way. Then it runs on what it is given
+    /// under this arrangement, and names what it ran under the one before still.
     pub fn a_copy_that_stays_ends_its_item_and_speaks_under_the_arrangement_now() {
         let mut stand = Stand::new("ends", graph(false), &[1.0, 2.0, 3.0]);
+        stand.counts_none();
         stand.placed(1, &[copies(&["laptop", "phone"])], [0, 3], (3, &[]));
         assert_eq!(stand.pulls(), (1, vec![]));
         // The first item: its runner's first, which is not settled.
@@ -765,28 +802,64 @@ mod test {
         stand.gives("pick", 1, [1, 2], None);
         assert_eq!(stand.pulls(), (1, vec![0, 1]));
         stand.in_step();
-        stand.placed(2, &[copies(&["laptop"])], [1, 3], (3, &[]));
+        stand.placed(2, &[copies(&["laptop"])], [0, 3], (3, &[]));
         stand.laptop.says("runs on under its arrangement 2");
         stand.release();
         assert_eq!(stand.steps(), (1, 2, false));
         assert_eq!(stand.sends(), (1, 2, 4.0));
         assert_eq!(stand.pulls(), (2, vec![0, 1]));
-        // Answered, that pull was heard with what it named: the next names no more what it ran
-        // before, unless it was sent since.
         stand.gives("pick", 2, [2, 3], None);
-        let (under, holds) = stand.pulls();
-        assert_eq!(under, 2);
-        assert!(holds.ends_with(&[2]) && !holds.contains(&0), "{holds:?}");
+        assert_eq!(stand.pulls(), (2, vec![0, 1, 2]));
         assert_eq!(stand.steps(), (2, 2, true));
         assert_eq!(stand.sends(), (2, 2, 9.0));
         let said = stand.laptop.all_said().join("\n");
         assert_eq!(said.matches("pulling its items").count(), 1, "{said}");
     }
 
+    /// An item is named in every pull until its result is said taken, however many are answered
+    /// meanwhile: the coordinator frees one that is not, and gives it again while its result is on
+    /// the way. So in a job with no loop, and in one, whose copy pulls once it has run what it
+    /// holds; and over the loss of a channel on which the first result was said taken and the
+    /// others were not: those are sent again, and named, and the first no more.
+    pub fn a_copy_names_an_item_until_its_result_is_said_taken() {
+        for of_loop in [false, true] {
+            let test = format!("named-{of_loop}");
+            let mut stand = Stand::new(&test, graph(of_loop), &[1.0, 2.0, 3.0, 4.0]);
+            stand.counts_none();
+            let weight = of_loop.then(|| stand.holds(version_bytes(0)));
+            let on = match of_loop {
+                true => vec![copies(&["laptop"]), Place::On(device("phone"))],
+                false => vec![copies(&["laptop"])],
+            };
+            stand.placed(1, &on, [0, 4], (4, weight.as_slice()));
+            assert_eq!(stand.pulls(), (1, vec![]));
+            // A loop's copy pulls after its step; another as it begins it.
+            let runs = |stand: &mut Stand, item: u64, named: &[u64]| {
+                stand.gives("pick", 1, [item, item + 1], None);
+                if of_loop {
+                    assert_eq!(stand.steps().0, item);
+                }
+                assert_eq!(stand.pulls(), (1, named.to_vec()), "{of_loop}");
+                if !of_loop {
+                    assert_eq!(stand.steps().0, item);
+                }
+            };
+            for item in 0..3 {
+                runs(&mut stand, item, &Vec::from_iter(0..=item));
+                assert_eq!(stand.sends().0, item);
+            }
+            stand.says_taken(1);
+            (stand.laptop).says("holds 2 tensors of `picked` for `workstation`: its channel ended");
+            runs(&mut stand, 3, &[1, 2, 3]);
+            assert_eq!([(); 3].map(|()| stand.sends().0), [1, 2, 3]);
+        }
+    }
+
     /// An item given under one arrangement, its blob not yet fetched when the next comes, is
     /// fetched all the same: the copy that holds it runs on, and waits for it.
     pub fn an_item_given_before_an_arrangement_is_fetched_and_run_after_it() {
         let mut stand = Stand::new("fetched", graph(false), &[1.0, 2.0]);
+        stand.counts_none();
         // Item 1's blob is told of only with the second arrangement.
         stand.placed(1, &[copies(&["laptop", "phone"])], [0, 2], (1, &[]));
         assert_eq!(stand.pulls(), (1, vec![]));
@@ -794,7 +867,7 @@ mod test {
         assert_eq!(stand.pulls(), (1, vec![0, 1]));
         assert_eq!(stand.steps(), (0, 1, false));
         assert_eq!(stand.sends(), (0, 1, 1.0));
-        stand.placed(2, &[copies(&["laptop"])], [1, 2], (2, &[]));
+        stand.placed(2, &[copies(&["laptop"])], [0, 2], (2, &[]));
         // Its step begins after the word, and so is settled as any but the first.
         assert_eq!(stand.steps(), (1, 2, true));
         assert_eq!(stand.sends(), (1, 2, 4.0));

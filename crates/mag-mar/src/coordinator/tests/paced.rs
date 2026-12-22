@@ -34,6 +34,8 @@ struct CopyOf {
     /// The seconds of its item, and of a version's way to its member.
     item: f64,
     lag: f64,
+    /// The seconds each of its results takes up its member's way, one after another.
+    up: f64,
 }
 
 /// Which the coordinator hears first of a copy that ended an item: they come on two channels, its
@@ -200,6 +202,7 @@ fn keeper(temp: &Temp) -> Keeper {
 /// Has `keeper` hold the job of the loop `graph` anew, of `items` items, all free, for the copies
 /// `copies`: its version is 0.
 fn begin(keeper: &mut Keeper, graph: Graph, items: u64, copies: Vec<CopyAt>) {
+    let each = share(&Shape::of(&graph).unwrap(), &graph, copies.len());
     let data = Data {
         inputs: vec![InputItems {
             input: "x".into(),
@@ -218,6 +221,7 @@ fn begin(keeper: &mut Keeper, graph: Graph, items: u64, copies: Vec<CopyAt>) {
         ..Run::default()
     };
     let queue = Queue::new(copies, 0..items).one_at_a_time();
+    let queue = queue.at_most_each(each);
     run.queues.insert("r".into(), queue);
     run.rollouts.versions = vec!["a0".into()];
     keeper.submissions.insert(JOB.into(), 0);
@@ -361,6 +365,10 @@ struct Clock<'a> {
     /// the turn of the event that ends it.
     pulled: Vec<Option<Micros>>,
     running: Vec<Option<(Ran, Micros, u64)>>,
+    /// The items of each copy whose results are on their way, which its pulls name; and when the
+    /// last of them is up its member's.
+    on_way: Vec<BTreeSet<u64>>,
+    up_until: Vec<Micros>,
     /// The results held, by item: what made each, when it came, and the batches given by then.
     held: BTreeMap<u64, (Ran, Micros, u64)>,
     /// How many items each copy, second, was given since the pull held of each, first, came.
@@ -386,6 +394,8 @@ impl<'a> Clock<'a> {
             steps_until: 0,
             pulled: vec![Some(0); copies],
             running: vec![None; copies],
+            on_way: vec![BTreeSet::new(); copies],
+            up_until: vec![0; copies],
             held: BTreeMap::new(),
             since: BTreeMap::new(),
             dice: Dice(7),
@@ -418,6 +428,7 @@ impl<'a> Clock<'a> {
     /// The result that `ran` made is heard.
     fn comes(&mut self, ran: Ran) {
         let given = self.shown.batches.len() as u64;
+        self.on_way[ran.copy].remove(&ran.item);
         self.held.insert(ran.item, (ran, self.now, given));
         let member = device(self.paced.copies[ran.copy].member).member;
         let result = sent(&member, "r", Some("l"), ran.item, Dtype::F32, ran.version);
@@ -438,10 +449,18 @@ impl<'a> Clock<'a> {
         }
         self.keeper.stepped(&at.0.member, word).unwrap();
         self.pulled[ran.copy] = Some(self.now);
-        let word = pull(at.clone(), vec![[ran.item, ran.item + 1]]);
+        self.on_way[ran.copy].insert(ran.item);
+        let holds = Vec::from_iter(self.on_way[ran.copy].iter().copied());
+        if self.paced.first == First::Result {
+            // Named all the same, its count not here yet.
+            self.on_way[ran.copy].remove(&ran.item);
+        }
+        let word = pull(at.clone(), crate::placed::runs(&holds));
         self.keeper.pull(&at.0.member, None, word);
         if let First::Pull(link) = self.paced.first {
-            self.set(self.now + micros(link), Event::Comes(ran));
+            let up = self.up_until[ran.copy].max(self.now) + micros(self.paced.copies[ran.copy].up);
+            self.up_until[ran.copy] = up;
+            self.set(up + micros(link), Event::Comes(ran));
         }
     }
 
@@ -518,6 +537,8 @@ impl<'a> Clock<'a> {
                 version: version.unwrap() as u64,
                 began,
             };
+            let on_way = self.on_way.iter().any(|items| items.contains(&item));
+            assert!(!on_way, "item {item} given again, its result on its way");
             let pulled = self.pulled[copy].take().unwrap();
             self.shown.gifts[copy] += 1;
             self.since.retain(|&(held, _), _| held != copy);
@@ -593,6 +614,7 @@ fn alike(first: usize, n: usize, item: f64, lag: f64) -> Vec<CopyOf> {
             number: 0,
             item,
             lag,
+            up: 0.0,
         })
         .collect()
 }
@@ -616,6 +638,7 @@ fn drawn(dice: &mut Dice, past: bool) -> Paced {
                 number,
                 item,
                 lag: 0.0,
+                up: 0.0,
             });
         }
     }
@@ -707,6 +730,7 @@ fn pool_test(fast: u32, first: First) -> Paced {
         number,
         item: 0.2,
         lag: 0.408,
+        up: 0.0,
     });
     Paced {
         take: 2,
@@ -776,6 +800,46 @@ fn the_pacing_takes_next_to_nothing_of_a_rate_its_copies_bound() {
             "{name}: {}, against {unheld:.3} s with none held",
             shown.said()
         );
+    }
+}
+
+/// A copy whose results take longer to come than its items to run, up to those of one that never
+/// come, holds the others up by next to nothing: the loop's period is the others' own, or shorter
+/// by what it adds. Its items on their way are out until their results are here, and with no share
+/// of its own ([`share`]) they came to be all the copies may have: the first loop's period was then
+/// 0.91 s with 0.4 s a result, and 2.28 s with 1 s, against 0.40 s without that copy; and the
+/// loops with a copy whose results never come stood still.
+#[test]
+fn a_copy_whose_results_are_long_on_their_way_holds_no_other_up() {
+    /// Longer than any of the runs.
+    const NEVER: f64 = 1e6;
+    let temp = Temp::new("paced-slow-way-up");
+    let mut keeper = keeper(&temp);
+    for (take, stale, others, step) in [
+        (4, 2, 1, 0.02),
+        (8, 2, 3, 0.1),
+        (4, 4, 1, 0.02),
+        (32, 2, 2, 0.5),
+    ] {
+        let of = |slow: Vec<CopyOf>| Paced {
+            take,
+            stale,
+            step,
+            copies: [alike(0, others, 0.1, 0.05), slow].concat(),
+            beside: None,
+            spread: 0.1,
+            first: First::Pull(0.002),
+            batches: 40,
+        };
+        let without = Clock::new(&mut keeper, &of(vec![])).run().period();
+        for up in [0.4, 1.0, NEVER] {
+            let mut slow = alike(others, 1, 0.1, 0.05);
+            slow[0].up = up;
+            let shown = Clock::new(&mut keeper, &of(slow)).run();
+            let name = format!("K {take}, s {stale}, {others} others, {up} s a result");
+            println!("{name}: {}; {without:.3} s without it", shown.said());
+            assert!(shown.period() < 1.01 * without, "{name}: {}", shown.said());
+        }
     }
 }
 

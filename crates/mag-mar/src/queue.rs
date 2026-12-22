@@ -23,11 +23,17 @@
 //! - A pull with nothing to give it is held, not answered empty: answered once its copy is idle
 //!   and items are out that it does not hold, or once items come free; dropped with the queue,
 //!   its copy pulling again if it runs on.
-//! - A pull says what its copy holds: the items given it that it has not finished. An item out
-//!   to the copy that the pull does not name comes free again: its `Given` was lost with a
-//!   channel, or the copy's program started again. An item it names that is free is out to it:
-//!   a coordinator started again learns so what is still out, and gives it to no other copy
-//!   before the end-game. The queue holds what the copies say, not what it said to them.
+//! - A pull says what its copy holds: the items given it that it has not run, and those it ran
+//!   whose results it has not been told are here, however many pulls ago. An item out to the copy
+//!   that the pull does not name comes free again: its `Given` was lost with a channel, its result
+//!   was dropped on its way, or the copy's program started again. An item it names that is free is
+//!   out to it: a coordinator started again learns so what is still out, and gives it to no other
+//!   copy before the end-game. One it names whose result came has left the queue, and is nobody's.
+//!   The queue holds what the copies say, not what it said to them.
+//! - So an item is out while its result is on its way, and is not given again for that, but in the
+//!   end-game, to an idle copy. A loop's copies are given an item only while few are out, and none
+//!   more than its share of them ([`Queue::at_most_each`]), so that one whose results are long on
+//!   their way holds no other up.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -95,6 +101,9 @@ pub(crate) struct Queue {
     /// held for that part; a copy that ran more would make results older by the time they are
     /// taken.
     cap: Option<usize>,
+    /// The most items one copy has out at once, if set: so that one whose results are long on
+    /// their way does not have all that `cap` lets out, and the others stand idle for it.
+    each: Option<usize>,
     /// It gives one item at a time: a part whose results are taken, each held by the copy that
     /// runs it until it is made, so that the copy is not given one more while the results
     /// already made wait to be taken.
@@ -112,6 +121,7 @@ impl Queue {
             held: Vec::new(),
             gifts: 0,
             cap: None,
+            each: None,
             one: false,
         }
     }
@@ -141,6 +151,13 @@ impl Queue {
         self
     }
 
+    /// The queue, no copy having more than `each` items out at once, if set: a pull of one that has
+    /// is held.
+    pub(crate) fn at_most_each(mut self, each: Option<usize>) -> Queue {
+        self.each = each;
+        self
+    }
+
     /// Has at most `cap` items out at once, if set, holding the pulls it would give more; none
     /// once it is not.
     pub(crate) fn cap(&mut self, cap: Option<usize>) {
@@ -150,6 +167,11 @@ impl Queue {
     /// Whether `copy` is one of its copies.
     pub(crate) fn has(&self, device: &CopyAt) -> bool {
         self.copies.contains(device)
+    }
+
+    /// How many copies it has.
+    pub(crate) fn copies(&self) -> usize {
+        self.copies.len()
     }
 
     /// How many items are free, and how many out.
@@ -196,7 +218,12 @@ impl Queue {
                 );
                 taken = true;
             } else if let Some(out) = self.out.get_mut(&item) {
-                out.holders.insert(device.clone());
+                // Of a loop, not one out to another copy of its member, to which it was given
+                // since: what this copy names is a run before that one's, its result let go.
+                let beside = |other: &CopyAt| other != device && other.0.member == device.0.member;
+                if !(self.one && out.holders.iter().any(beside)) {
+                    out.holders.insert(device.clone());
+                }
             }
         }
         if taken {
@@ -218,7 +245,10 @@ impl Queue {
 
     /// Gives the copy `device` a batch, if it has anything for it.
     fn give(&mut self, device: &CopyAt, step: Option<f64>) -> Option<Vec<u64>> {
-        if self.cap.is_some_and(|cap| self.out.len() >= cap) {
+        let has = |out: &&Out| out.holders.contains(device);
+        if self.cap.is_some_and(|cap| self.out.len() >= cap)
+            || (self.each).is_some_and(|each| self.out.values().filter(has).count() >= each)
+        {
             return None;
         }
         let step = if self.one { None } else { step };
@@ -525,6 +555,28 @@ mod tests {
         queue.result(1);
         assert_eq!(queue.counts(), (0, 0));
         assert!(queue.answer_held(|_| None).is_empty());
+    }
+
+    /// A copy that has as many items out as each may is given none until a result of its own is
+    /// here; the copy beside it is given what is free meanwhile.
+    #[test]
+    fn a_copy_with_as_many_items_out_as_each_may_have_is_given_no_more() {
+        let (slow, fast) = (device("laptop"), device("phone"));
+        let mut queue = Queue::new(vec![slow.clone(), fast.clone()], 0..6)
+            .one_at_a_time()
+            .at_most_each(Some(2));
+        assert_eq!(pull(&mut queue, &slow, &[], None), Some(vec![0]));
+        assert_eq!(pull(&mut queue, &slow, &[0], None), Some(vec![1]));
+        assert_eq!(pull(&mut queue, &slow, &[0, 1], None), None);
+        for item in 2..5 {
+            assert_eq!(pull(&mut queue, &fast, &[], None), Some(vec![item]));
+            queue.result(item);
+            assert!(queue.answer_held(|_| None).is_empty());
+        }
+        queue.result(0);
+        let given = queue.answer_held(|_| None);
+        assert_eq!(given, [(slow, Some(6), vec![5])]);
+        assert_eq!(queue.counts(), (0, 2));
     }
 
     #[test]

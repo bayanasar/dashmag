@@ -1861,6 +1861,24 @@ fn cap(shape: &Shape, graph: &Graph, rollouts: &crate::rollouts::Loop) -> Option
     Some(most.saturating_sub(untaken) as usize)
 }
 
+/// The most items one of the `copies` copies of a loop's source may have out
+/// ([`Queue::at_most_each`]): its share of the (s − 1) × K a batch may leave, and 2 at least, the
+/// one it runs and the one before, its result on its way. None for a copy alone, which holds no
+/// other up; nor where the edge states no staleness, as [`cap`] sets no bound then while the
+/// learner waits.
+///
+/// An item is out until its result is here, so those of a copy whose results take longer to come
+/// than its items to run add up, to all that [`cap`] lets out if nothing else holds them, and every
+/// other copy then waits for that one's results. A loop of two copies, K at 4 and the results of
+/// one of them 4 items' time each on their way, ran at 0.44 of the rate that the other gave it
+/// alone, and stood still where they never came (`tests/paced.rs`). With a share each, the others
+/// have K left to them while the learner waits, and a batch is filled without that copy.
+fn share(shape: &Shape, graph: &Graph, copies: usize) -> Option<usize> {
+    let (take, stale) = shape.take(graph);
+    let left = take.saturating_mul(stale?.saturating_sub(1)) as usize;
+    (copies > 1).then(|| (left / copies).max(2))
+}
+
 /// The version 0 of the weight the loop `shape` of `graph` makes versions of, if it does: the
 /// blob the job was submitted with.
 fn first_version(graph: &Graph, shape: &Shape) -> Option<String> {
@@ -3114,7 +3132,8 @@ impl Keeper {
                 }
                 let source = &graph.parts[shape.source].name;
                 if let Some(queue) = run.queues.remove(source) {
-                    let mut queue = queue.one_at_a_time();
+                    let each = share(&shape, graph, queue.copies());
+                    let mut queue = queue.one_at_a_time().at_most_each(each);
                     for &item in rollouts.held.keys() {
                         queue.result(item);
                     }
@@ -3230,8 +3249,8 @@ impl Keeper {
         };
         let mut given = Vec::new();
         let mut holds: BTreeSet<u64> = holds.iter().flat_map(|&[first, end]| first..end).collect();
-        // What a loop's source's copy ran is named by its next pull, its result being on the way.
-        // One already here and let go, as too old, is out to no copy: its item is free.
+        // What a loop's source's copy ran is named by its pulls until it is told that the result is
+        // here. One that is and was let go, as too old, is out to no copy: its item is free.
         if shape.as_ref().is_some_and(|shape| is(shape.source)) {
             holds.retain(|&item| !run.rollouts.over(item, who));
         }
@@ -9533,13 +9552,62 @@ mod tests {
         l.made("phone", 0, 1.0);
         assert_eq!(l.judged(), (vec![(0, 0, 3)], vec![]));
         assert_eq!(l.pull(PHONE, &[0]), [("phone/0".into(), 0)]);
-        // While the result is on its way, the item is the copy's: not given again to it, and no
-        // more free for another.
+        // While the result is on its way, the item is the copy's, however often it is named: not
+        // given again to it, and no more free for another.
         l.ran(PHONE, 0, 3);
-        assert_eq!(l.pull(PHONE, &[0]), []);
-        assert_eq!(l.counts(), (0, 1));
+        for _ in 0..3 {
+            assert_eq!(l.pull(PHONE, &[0]), []);
+            assert_eq!(l.counts(), (0, 1));
+        }
         l.made("phone", 0, 2.0);
         assert_eq!(l.batches(), [vec![0]]);
+    }
+
+    /// A copy names an item it ran for as long as its result's count has not come to it: let go
+    /// here meanwhile, the result, and the item run again by its member's other copy. The item is
+    /// that one's alone, before its step is heard and after, when it is the member's that waits for
+    /// a result: were it the first one's too, dropped by the other it would be given to neither.
+    #[test]
+    fn an_item_a_member_s_other_copy_runs_again_is_not_held_by_the_one_that_names_it() {
+        let mut l = Looped::new("run-again-beside", 1, 2, true);
+        assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+        assert_eq!(l.pull(LAPTOP, &[]), [("laptop/0".into(), 0)]);
+        l.at_version(3);
+        l.runs(LAPTOP, 0, 0);
+        assert_eq!(l.judged(), (vec![(0, 0, 3)], vec![]));
+        assert_eq!(l.pull(LAPTOP_2, &[]), [("laptop/1".into(), 0)]);
+        assert_eq!(l.pull(LAPTOP, &[0]), []);
+        l.ran(LAPTOP_2, 0, 3);
+        assert_eq!(l.pull(LAPTOP, &[0]), []);
+        // It drops it, as if its program had begun again.
+        assert_eq!(l.pull(LAPTOP_2, &[]), [("laptop/1".into(), 0)]);
+    }
+
+    /// A copy names an item in every pull until its result is counted to it, and the item may have
+    /// left the queue long before: held for the learner, or taken by it. It is not out to the copy
+    /// for that: the copy is idle, and at the end of the items takes over what another holds.
+    #[test]
+    fn a_copy_that_names_only_items_whose_results_are_here_is_idle() {
+        let mut l = Looped::new("named-and-here", 3, 2, true);
+        assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+        assert_eq!(l.pull(PHONE, &[]), [("phone/0".into(), 0)]);
+        assert_eq!(l.pull(LAPTOP, &[]), [("laptop/0".into(), 1)]);
+        l.runs(PHONE, 0, 0);
+        assert_eq!(l.pull(PHONE, &[0]), [("phone/0".into(), 2)]);
+        l.runs(PHONE, 2, 0);
+        // Taken by the learner, both.
+        assert_eq!(l.batches(), [[0, 2]]);
+        l.learned(0);
+        l.at_version(1);
+        assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+        assert_eq!(l.counts(), (0, 1));
+        assert_eq!(l.pull(PHONE, &[0, 2]), [("phone/0".into(), 1)]);
+        assert_eq!(l.counts(), (0, 1));
+        // Held for it.
+        l.runs(PHONE, 1, 1);
+        assert_eq!(l.batches(), [[1]]);
+        assert_eq!(l.pull(PHONE, &[0, 1, 2]), []);
+        assert_eq!(l.counts(), (0, 0));
     }
 
     /// So too where the result comes before its step, and has the bytes of one let go, as another

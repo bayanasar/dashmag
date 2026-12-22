@@ -40,6 +40,10 @@ fn main() -> std::process::ExitCode {
                 "a_loop_ends_as_failed_when_its_coordinator_begins_again",
                 test::a_loop_ends_as_failed_when_its_coordinator_begins_again,
             ),
+            (
+                "a_rollout_whose_result_is_on_its_way_is_not_run_again",
+                test::a_rollout_whose_result_is_on_its_way_is_not_run_again,
+            ),
         ],
     );
     #[cfg(not(unix))]
@@ -62,7 +66,7 @@ mod test {
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
     use mag_mar::{Channel, Link, Receiver, Sender, TlsLink, TlsSender};
 
-    use super::programs::{BACKEND, Files, HUNG, Program, door, free_address, path};
+    use super::programs::{BACKEND, Files, HUNG, HeldUp, Program, door, free_address, path};
 
     /// The adapter's bytes: each version of it is as many.
     const ADAPTER: u64 = 4096;
@@ -1215,6 +1219,31 @@ mod test {
         let times = said.iter().filter(|line| line.contains(&fetched)).count();
         assert_eq!(times, 1, "dropped, and fetched again: {said:#?}");
         assert!(keeps(&files, "laptop", &adapter), "dropped");
+    }
+
+    /// One copy, whose results are all on their way until it has run as many rollouts as there are
+    /// items: each is of an item of its own, and none is run again after.
+    pub fn a_rollout_whose_result_is_on_its_way_is_not_run_again() {
+        let files = Files::new("loops", "on-its-way");
+        let pool = pool(&[
+            ("workstation", &[(544, "learn")]),
+            ("laptop", &[(96, "roll")]),
+        ]);
+        let at = free_address();
+        let way = HeldUp::to(&at);
+        let start = start_of(&files, &pool, "workstation", &at);
+        let _workstation = started(&start, "workstation", &[]);
+        let laptop = start_of(&files, &pool, "laptop", &way.at);
+        let _laptop = started(&laptop, "laptop", &[]);
+        let (n, k) = (12, 2);
+        files.keep("laptop", &version_bytes(0, 0.0));
+        (0..n).for_each(|i| files.keep("laptop", &bytes_of(&[i as f32])));
+        submit(&files, &start, n, k);
+        files.ran("loop", "rollout", n as usize);
+        way.lets_go();
+        holds(&files, &start, n, k);
+        let runs = files.runs("loop", "rollout");
+        assert_eq!(runs, (0..n).map(|item| (item, 1)).collect());
     }
 
     /// The coordinator killed while its learner is inside its second step, and started again, the

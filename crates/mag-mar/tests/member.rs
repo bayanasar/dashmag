@@ -4447,7 +4447,7 @@ fn a_copy_fetches_only_the_items_it_is_given_in_order_and_pulls_again_as_it_begi
 }
 
 #[test]
-fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
+fn a_copy_names_in_its_pulls_the_items_whose_results_are_not_said_taken_yet() {
     let pool = Pool::new("pull-unsent");
     let (link, at, mut control, _laptop, state) = joined_to_stand_in(&pool, "laptop");
     let items: Vec<Vec<u8>> = (0..136u8).map(|i| vec![i + 1; 4096]).collect();
@@ -4504,19 +4504,12 @@ fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
     }
     assert_eq!(pull(&mut control), [[0, 129]]);
     control.send_word(&given([129, 130])).unwrap();
-    // Item 128's result waits for room in the outbox, at the copy's sender. (Each pull may also
-    // name items before it whose results were sent since the last one.)
-    let from_128 = |holds: Vec<[u64; 2]>, to: u64| {
-        assert!(
-            matches!(holds.as_slice(), [[from, end]] if *from <= 128 && *end == to),
-            "{holds:?}"
-        );
-    };
-    from_128(pull(&mut control), 130);
+    // Item 128's result waits for room in the outbox, at the copy's sender. Every item is named
+    // whose result is there or in the outbox, for as many pulls as that takes: so none is given
+    // again while its result is on the way.
+    assert_eq!(pull(&mut control), [[0, 130]]);
     control.send_word(&given([130, 131])).unwrap();
-    // Item 128 ran before the last pull, and its result is not sent yet: named still, so that it
-    // is not given again while its result is on the way.
-    from_128(pull(&mut control), 131);
+    assert_eq!(pull(&mut control), [[0, 131]]);
     control.send_word(&given([131, 132])).unwrap();
     // Item 130 runs, and its results wait while the sender holds 128's and 129's: the copy runs no
     // further, and does not pull, until they are sent.
@@ -4527,10 +4520,10 @@ fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
         holds
     });
     assert!(waiting.recv_timeout(Duration::from_millis(500)).is_err());
-    // The 128 said taken: 128's result is sent before the copy goes on to item 131, and named in
-    // its pull though item 128 ran two pulls ago.
+    // The 128 said taken: named no more, while 128's result, sent before the copy goes on to item
+    // 131, is in its pull though item 128 ran two pulls ago.
     results.send_word(&Taken { tensors: 128 }).unwrap();
-    from_128(waiter.join().unwrap(), 132);
+    assert_eq!(waiter.join().unwrap(), [[128, 132]]);
 }
 
 #[test]
