@@ -350,9 +350,10 @@ not.
 A loop (graph version 4, M-2) is a replicable part, the rollouts, whose results an atomic learner
 takes K at a time, at most `stale` versions old, and gives a weight of the rollouts its next version
 each step. The rollouts' copies run their items one at a time, and send their results to the
-coordinator, which holds them. While the learner steps, a copy is given an item only while the
-results held and those being made are fewer than its next step takes; while it waits for results,
-more copies are given one. Two copies of one member are never both given the same item.
+coordinator, which holds them. A copy is given an item only while the results held and those being
+made are together fewer than K while the learner steps, and than `stale` times K while it waits for
+results: more would only be older when they are taken. Two copies of one member are never both given
+the same item.
 
 The learner pulls, and is given K results as one blob, the oldest version first, the
 `Control::Given` naming the blob by its hash (`batch`). The blob holds the results' bytes, one after
