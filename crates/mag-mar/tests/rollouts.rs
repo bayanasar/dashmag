@@ -23,7 +23,8 @@
 //!   laptop and is counted once; the learner runs on where it is.
 //! - In each, every step's version and seed are in the ledger, each item a step took has one
 //!   result of `rollout`, no result written stale is taken, and a version is given a member at
-//!   most once.
+//!   most once; the ledger reads back, its reader refusing a `took` that names an item with no
+//!   result before it, or one taken already.
 //! - A learner given two batches before it has fetched either takes each by the hash its word
 //!   names (`Control::Given`'s `batch`), its steps in the order given: a member alone, the test
 //!   standing in for its coordinator.
@@ -519,6 +520,12 @@ mod test {
     /// member once at most; and the versions one a step. Each item's result is its rollout's, of
     /// its seed, under the version its taken step began under.
     fn holds(files: &Files, start: &Path, n: u64) -> Lines {
+        // The ledger reads back, its reader judging each step's `took` against the results
+        // before it (`mag_by::LedgerError::Took`).
+        let text = std::fs::read_to_string(files.dir.join("ledger.jsonl")).unwrap();
+        if let Err(e) = mag_by::Ledger::from_lines(&text) {
+            panic!("the ledger does not read back: {e}");
+        }
         let l = lines(files);
         let taken: BTreeMap<u64, usize> = l.taken.iter().fold(BTreeMap::new(), |mut m, t| {
             *m.entry(t.0).or_default() += 1;

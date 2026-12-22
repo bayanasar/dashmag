@@ -13,7 +13,8 @@
 //! is written, newline and all, so a last line without its newline was cut short and never
 //! acknowledged: the reader drops it and says so. A line cut short anywhere else is refused, and
 //! so is what the graph file's reader refuses: another format, a newer version, an unknown field,
-//! a key repeated in one object, a `null`.
+//! a key repeated in one object, a `null`. So is a learner's step whose `took` names an item
+//! it could not have taken ([`LedgerError::Took`]).
 //!
 //! A ledger of version 1 is read to the same meaning, every line of it in version 1's words. A
 //! ledger of version 2, 3 or 4 is read as it is: each version after it only adds to the one
@@ -64,6 +65,16 @@ pub enum LedgerError {
         what: &'static str,
         version: u64,
     },
+    /// A learner's step names in its `took` ([`crate::Change::Step`]) the item `item`, which it
+    /// could not have taken: `why`. A result of the part its `take` edge leaves is written as
+    /// taken ([`crate::Change::Result`]) before the step that took it, once; one too old to be
+    /// taken ([`crate::Change::Stale`]) has none, and is taken only once its item's next result
+    /// is. Judged for a job whose graph the ledger holds.
+    Took {
+        line: usize,
+        item: u64,
+        why: &'static str,
+    },
 }
 
 impl fmt::Display for LedgerError {
@@ -98,6 +109,12 @@ impl fmt::Display for LedgerError {
                 f,
                 "line {line} was cut short, and is not the last: the ledger is damaged"
             ),
+            LedgerError::Took { line, item, why } => {
+                write!(
+                    f,
+                    "line {line}: the step's `took` names the item {item}, {why}"
+                )
+            }
         }
     }
 }
@@ -223,6 +240,7 @@ impl Ledger {
             .enumerate()
             .map(|(i, l)| entry(l, i + 2, version))
             .collect::<Result<Vec<_>, _>>()?;
+        took(&entries)?;
         Ok(ReadLedger {
             ledger: Ledger {
                 at,
@@ -334,6 +352,88 @@ fn entry(text: &str, line: usize, version: u64) -> Result<Entry, LedgerError> {
         });
     }
     Ok(entry)
+}
+
+/// Refuses a learner's step whose `took` ([`crate::Change::Step`]) names an item with no
+/// [`crate::Change::Result`] of the part its `take` edge leaves before it, one taken already, or
+/// one too old to be taken ([`crate::Change::Stale`]) with no result since: see
+/// [`LedgerError::Took`]. The coordinator writes a source's result as the learner takes it, with
+/// the batch it gives, and the learner's step when it is heard, so the results come first. A
+/// `took` on a part with no `take` edge into it is refused too. A job whose graph the ledger does
+/// not hold, one a ledger it follows submitted, is not judged.
+fn took(entries: &[Entry]) -> Result<(), LedgerError> {
+    use std::collections::BTreeMap;
+    #[derive(Clone, Copy)]
+    enum Held {
+        Result,
+        Stale,
+        Taken,
+    }
+    // Per job: each learner's source, and what each item of each source is.
+    type Job = (BTreeMap<String, String>, BTreeMap<(String, u64), Held>);
+    let mut jobs: BTreeMap<&str, Job> = BTreeMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        let line = i + 2;
+        match &e.change {
+            crate::Change::Submit { graph, .. } => {
+                let sources = (graph.edges.iter())
+                    .filter(|e| e.take.is_some())
+                    .filter_map(|e| Some((e.to.clone()?, e.from.clone())))
+                    .collect();
+                jobs.insert(&graph.job.name, (sources, BTreeMap::new()));
+            }
+            crate::Change::Result {
+                job, part, item, ..
+            } => {
+                if let Some((_, held)) = jobs.get_mut(job.as_str()) {
+                    let slot = held.entry((part.clone(), *item)).or_insert(Held::Result);
+                    if !matches!(slot, Held::Taken) {
+                        *slot = Held::Result;
+                    }
+                }
+            }
+            crate::Change::Stale {
+                job, part, item, ..
+            } => {
+                if let Some((_, held)) = jobs.get_mut(job.as_str()) {
+                    let slot = held.entry((part.clone(), *item)).or_insert(Held::Stale);
+                    if !matches!(slot, Held::Taken) {
+                        *slot = Held::Stale;
+                    }
+                }
+            }
+            crate::Change::Step {
+                job, part, took, ..
+            } if !took.is_empty() => {
+                let Some((sources, held)) = jobs.get_mut(job.as_str()) else {
+                    continue;
+                };
+                for &item in took {
+                    let refused = |why| LedgerError::Took { line, item, why };
+                    let Some(source) = sources.get(part) else {
+                        return Err(refused("and its part has no `take` edge into it"));
+                    };
+                    match held.get(&(source.clone(), item)) {
+                        Some(Held::Result) => {}
+                        Some(Held::Taken) => return Err(refused("which was taken already")),
+                        Some(Held::Stale) => {
+                            return Err(refused(
+                                "whose result was too old to be taken, with no result since",
+                            ));
+                        }
+                        None => {
+                            return Err(refused(
+                                "which has no result of the part its `take` edge leaves",
+                            ));
+                        }
+                    }
+                    held.insert((source.clone(), item), Held::Taken);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// What in `entry` version 5 added, if anything: refused under an earlier header.

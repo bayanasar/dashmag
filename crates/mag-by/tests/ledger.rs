@@ -2379,3 +2379,132 @@ fn a_submission_of_a_graph_of_version_4_is_version_5s() {
         );
     }
 }
+
+/// A ledger of the loop ([`rollout_and_learn`]) submitted, then `changes`, each with a record
+/// that does not matter here.
+fn loop_ledger(changes: Vec<Change>) -> String {
+    let entry = |change: Change| Entry {
+        at: 1.0,
+        change,
+        record: record(Event::Arrival { job: "loop".into() }, vec![], None),
+    };
+    let submit = Change::Submit {
+        service: false,
+        graph: rollout_and_learn(),
+        stamp: Stamp::default(),
+        items: vec![],
+    };
+    Ledger {
+        at: 0.0,
+        written_by: None,
+        follows: None,
+        members: vec![],
+        offers: vec![],
+        entries: std::iter::once(submit).chain(changes).map(entry).collect(),
+    }
+    .to_lines()
+}
+
+/// `rollout`'s result for `item`, written as `learn` takes it.
+fn rolled(item: u64) -> Change {
+    Change::Result {
+        job: "loop".into(),
+        part: "rollout".into(),
+        item,
+        member: "b".into(),
+        hash: format!("sha256:{item:064}"),
+        dtype: Dtype::Bytes,
+        shape: vec![4096],
+    }
+}
+
+/// `rollout`'s result for `item` too old to be taken.
+fn too_old(item: u64) -> Change {
+    Change::Stale {
+        job: "loop".into(),
+        part: "rollout".into(),
+        item,
+        version: 0,
+        current: 3,
+    }
+}
+
+/// A step of `part` numbered `item` that took `took`.
+fn taking(part: &str, item: u64, took: &[u64]) -> Change {
+    let mut step = loop_step(part, item).change;
+    if let Change::Step { took: t, .. } = &mut step {
+        *t = took.to_vec();
+    }
+    step
+}
+
+/// A learner's step takes only results written before it, once each: a `took` naming an item with
+/// no result of `rollout`, one taken already, one too old to be taken with no result since, or on
+/// a part no `take` edge enters, is refused at its line. The coordinator writes the results as it
+/// gives them, before the step it hears after, as the ledgers of its loops show.
+#[test]
+fn a_learner_s_step_takes_each_result_written_before_it_once() {
+    let good = |end: Vec<Change>| {
+        let mut changes: Vec<Change> = (0..4).map(rolled).collect();
+        changes.push(taking("learn", 0, &[0, 1, 2, 3]));
+        changes.extend([too_old(4), rolled(5), rolled(4), rolled(6), rolled(7)]);
+        changes.push(taking("learn", 1, &[5, 4, 6, 7]));
+        changes.extend(end);
+        loop_ledger(changes)
+    };
+    let read = Ledger::from_lines(&good(vec![])).unwrap();
+    assert_eq!(read.ledger.entries.len(), 12);
+    // Line 1 is the header, 2 the submission, so the end's first change is line 14.
+    let refused = |end: Vec<Change>| match Ledger::from_lines(&good(end)) {
+        Err(LedgerError::Took { line, item, why }) => (line, item, why),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        refused(vec![rolled(8), taking("learn", 2, &[8, 9])]),
+        (
+            15,
+            9,
+            "which has no result of the part its `take` edge leaves"
+        )
+    );
+    assert_eq!(
+        refused(vec![rolled(8), taking("learn", 2, &[8, 3])]),
+        (15, 3, "which was taken already")
+    );
+    assert_eq!(
+        refused(vec![too_old(8), taking("learn", 2, &[8])]),
+        (
+            15,
+            8,
+            "whose result was too old to be taken, with no result since"
+        )
+    );
+    // A result taken, then written again, is still taken.
+    assert_eq!(
+        refused(vec![rolled(3), taking("learn", 2, &[3])]),
+        (15, 3, "which was taken already")
+    );
+    // The step before its results.
+    assert_eq!(
+        refused(vec![taking("learn", 2, &[8]), rolled(8)]),
+        (
+            14,
+            8,
+            "which has no result of the part its `take` edge leaves"
+        )
+    );
+    assert_eq!(
+        refused(vec![rolled(8), taking("rollout", 8, &[8])]),
+        (15, 8, "and its part has no `take` edge into it")
+    );
+    let text = LedgerError::Took {
+        line: 15,
+        item: 9,
+        why: "which was taken already",
+    }
+    .to_string();
+    assert_eq!(
+        text,
+        "line 15: the step's `took` names the item 9, which was taken already"
+    );
+}
