@@ -33,7 +33,7 @@
 //! - So an item is out while its result is on its way, and is not given again for that, but in the
 //!   end-game, to an idle copy. A loop's copies are given an item only while few are out, and none
 //!   more than its share of them ([`Queue::at_most_each`]), so that one whose results are long on
-//!   their way holds no other up.
+//!   their way does not have them all; several such copies may (the coordinator's `share`).
 
 use std::collections::{BTreeMap, BTreeSet};
 

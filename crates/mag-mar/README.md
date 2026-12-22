@@ -356,8 +356,11 @@ coordinator, which holds them. A copy is given an item only while the results he
 made are together fewer than K while the learner steps, and than `stale` times K while it waits for
 results: more would only be older when they are taken. Those whose results are on their way count as
 being made, so with a staleness stated none of several copies is given one while it has its share
-out, (`stale` − 1) × K among the copies and 2 at least: a copy whose results are long on their way,
-or never come, holds no other up. Two copies of one member are never both given the same item.
+out, (`stale` − 1) × K among the copies and 2 at least. So up to (`stale` − 1) × K / 2 copies whose
+results are long on their way, or never come, leave the others enough to fill a batch: the loop goes
+on at the others' pace, a batch the learner's step longer at most. With more of them the loop goes
+at theirs, and stands still where their results never come, until they leave. Two copies of one
+member are never both given the same item.
 
 The learner pulls, and is given K results as one blob, the oldest version first, the
 `Control::Given` naming the blob by its hash (`batch`). The blob holds the results' bytes, one after

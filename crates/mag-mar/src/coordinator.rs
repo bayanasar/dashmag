@@ -1868,11 +1868,21 @@ fn cap(shape: &Shape, graph: &Graph, rollouts: &crate::rollouts::Loop) -> Option
 /// learner waits.
 ///
 /// An item is out until its result is here, so those of a copy whose results take longer to come
-/// than its items to run add up, to all that [`cap`] lets out if nothing else holds them, and every
-/// other copy then waits for that one's results. A loop of two copies, K at 4 and the results of
-/// one of them 4 items' time each on their way, ran at 0.44 of the rate that the other gave it
-/// alone, and stood still where they never came (`tests/paced.rs`). With a share each, the others
-/// have K left to them while the learner waits, and a batch is filled without that copy.
+/// than its items to run add up. With no share, one such copy came to have all that [`cap`] lets
+/// out, and the others waited for its results. What the share does depends on how many such copies
+/// there are (`tests/paced.rs`):
+///
+/// - at most (s − 1) × K / 2: all that they have out is (s − 1) × K at most, so K are left to the
+///   others while the learner waits. The loop goes on at the others' pace, whenever the results of
+///   these come, or if they never do. A batch may take the learner's step longer, as [`cap`] lets
+///   out K while it steps, which these may have.
+/// - More: they may leave fewer than K, and no batch is then whole without a result of theirs. The
+///   loop goes at their pace, and stands still where their results never come, until they leave.
+///
+/// One item each would leave K beside more of them, but each pull of every copy would then wait for
+/// its own last result to be heard and, where that one filled a batch, for the step it began:
+/// twelve copies alike, none slow, with K at 4, s at 5 and a step of 2.5 s, made a batch in 9.51 s
+/// so, and in 8.90 s with two.
 fn share(shape: &Shape, graph: &Graph, copies: usize) -> Option<usize> {
     let (take, stale) = shape.take(graph);
     let left = take.saturating_mul(stale?.saturating_sub(1)) as usize;

@@ -803,25 +803,19 @@ fn the_pacing_takes_next_to_nothing_of_a_rate_its_copies_bound() {
     }
 }
 
-/// A copy whose results take longer to come than its items to run, up to those of one that never
-/// come, holds the others up by next to nothing: the loop's period is the others' own, or shorter
-/// by what it adds. Its items on their way are out until their results are here, and with no share
-/// of its own ([`share`]) they came to be all the copies may have: the first loop's period was then
-/// 0.91 s with 0.4 s a result, and 2.28 s with 1 s, against 0.40 s without that copy; and the
-/// loops with a copy whose results never come stood still.
-#[test]
-fn a_copy_whose_results_are_long_on_their_way_holds_no_other_up() {
-    /// Longer than any of the runs.
-    const NEVER: f64 = 1e6;
-    let temp = Temp::new("paced-slow-way-up");
-    let mut keeper = keeper(&temp);
-    for (take, stale, others, step) in [
-        (4, 2, 1, 0.02),
-        (8, 2, 3, 0.1),
-        (4, 4, 1, 0.02),
-        (32, 2, 2, 0.5),
-    ] {
-        let of = |slow: Vec<CopyOf>| Paced {
+/// The seconds for which no result of a copy comes that sends none: longer than any run here.
+const NEVER: f64 = 1e6;
+
+/// The period of the loop of `others` copies, items of 0.1 s and a learner's step of `step`, by
+/// itself; and with `slow` copies more, alike but for their results, each of which takes 0.4 s to
+/// come, or 1 s, or never does.
+fn with_slow_ways(
+    keeper: &mut Keeper,
+    (take, stale, step): (u64, u64, f64),
+    (others, slow): (usize, usize),
+) -> (f64, [f64; 3]) {
+    let mut period = |slow: Vec<CopyOf>| {
+        let paced = Paced {
             take,
             stale,
             step,
@@ -831,15 +825,66 @@ fn a_copy_whose_results_are_long_on_their_way_holds_no_other_up() {
             first: First::Pull(0.002),
             batches: 40,
         };
-        let without = Clock::new(&mut keeper, &of(vec![])).run().period();
-        for up in [0.4, 1.0, NEVER] {
-            let mut slow = alike(others, 1, 0.1, 0.05);
-            slow[0].up = up;
-            let shown = Clock::new(&mut keeper, &of(slow)).run();
-            let name = format!("K {take}, s {stale}, {others} others, {up} s a result");
-            println!("{name}: {}; {without:.3} s without it", shown.said());
-            assert!(shown.period() < 1.01 * without, "{name}: {}", shown.said());
-        }
+        Clock::new(keeper, &paced).run().period()
+    };
+    let without = period(vec![]);
+    let with = [0.4, 1.0, NEVER].map(|up| {
+        let mut slow = alike(others, slow, 0.1, 0.05);
+        slow.iter_mut().for_each(|copy| copy.up = up);
+        period(slow)
+    });
+    println!(
+        "K {take}, s {stale}, a step of {step} s, {others} copies: {without:.3} s a batch; with \
+         {slow} slow ones {with:.3?}"
+    );
+    (without, with)
+}
+
+/// Up to (s - 1) x K / 2 copies whose results take longer to come than their items to run, or never
+/// come, leave the loop at the others' pace, or faster by what they add: a batch takes the
+/// learner's step longer at most. Their items are out until their results are here, and with no
+/// share each ([`share`]) those of one copy came to be all that the copies may have: the first loop
+/// took 0.91 s a batch with 0.4 s a result, and 2.28 s with 1 s, against 0.40 s without that copy;
+/// and it stood still where they never came.
+#[test]
+fn few_copies_whose_results_are_long_on_their_way_leave_the_loop_at_the_others_pace() {
+    let temp = Temp::new("paced-few-slow-ways");
+    let mut keeper = keeper(&temp);
+    for (take, stale, step, others, slow) in [
+        (4, 2, 0.02, 1, 1),
+        (4, 2, 0.2, 1, 1),
+        (2, 2, 0.02, 1, 1),
+        (4, 2, 0.02, 1, 2),
+        (4, 2, 0.2, 2, 2),
+        (8, 2, 0.02, 1, 3),
+        (8, 2, 0.1, 3, 1),
+        (4, 3, 0.2, 1, 2),
+        (4, 4, 0.02, 1, 1),
+        (16, 2, 0.5, 2, 1),
+    ] {
+        assert!(2 * slow as u64 <= (stale - 1) * take);
+        let (without, with) = with_slow_ways(&mut keeper, (take, stale, step), (others, slow));
+        let most = 1.02 * (without + step);
+        assert!(
+            with.iter().all(|&with| with < most),
+            "{with:.3?}, {most:.3}"
+        );
+    }
+}
+
+/// The other side of that: more of them than (s - 1) x K / 2, with two items each, leave fewer than
+/// K to the others, and no batch is whole without a result of theirs. The loop goes at their pace,
+/// more than twice the others' own period where a result takes 1 s, and waits for as long as
+/// their results do.
+#[test]
+fn more_copies_whose_results_are_long_on_their_way_set_the_loops_pace() {
+    let temp = Temp::new("paced-many-slow-ways");
+    let mut keeper = keeper(&temp);
+    for (take, others, slow) in [(1, 1, 1), (2, 1, 2), (2, 2, 2), (4, 1, 3), (8, 2, 6)] {
+        assert!(2 * slow as u64 > take);
+        let (without, with) = with_slow_ways(&mut keeper, (take, 2, 0.02), (others, slow));
+        assert!(with[1] > 2.0 * without, "{with:.3?}, {without:.3}");
+        assert!(with[2] > 0.01 * NEVER, "{with:.3?}");
     }
 }
 
