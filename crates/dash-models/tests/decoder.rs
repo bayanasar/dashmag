@@ -257,15 +257,17 @@ fn the_cache_gives_the_whole_forward() {
     }
 }
 
-/// Greedy from the prompt through [`Decoder::step_tensors`] at `capacity`, with `stepper`.
+/// Greedy from the prompt through [`Decoder::step_tensors`] at `capacity`, with `stepper`, and
+/// beside it through the cache: the tokens, and the largest difference of a step's logits from
+/// those of the cache's step of the same tokens, with the largest magnitude of the latter.
 fn greedy_fixed(
     model: &Decoder,
     prompt: &[Vec<i32>],
     n: usize,
     capacity: usize,
     stepper: &mut Stepper,
-) -> Vec<Vec<i32>> {
-    let (hidden, cache) = model.prefill(&ids(prompt)).unwrap();
+) -> (Vec<Vec<i32>>, f32, f32) {
+    let (hidden, mut cache) = model.prefill(&ids(prompt)).unwrap();
     let t = prompt[0].len();
     let last = hidden.slice(1, t - 1..t).unwrap().squeeze(1).unwrap();
     let argmax = |logits: &Tensor| {
@@ -278,15 +280,24 @@ fn greedy_fixed(
     let mut next = argmax(&model.logits(&last).unwrap());
     let mut out = vec![Vec::new(); prompt.len()];
     let mut state = State::new(model.step_state(&cache, &next, capacity).unwrap());
+    let (mut worst, mut scale) = (0f32, 0f32);
     for _ in 0..n {
         for (row, id) in out.iter_mut().zip(next.to_i32().unwrap()) {
             row.push(id);
         }
         state = stepper.step(state, |s| model.step_tensors(s)).unwrap();
-        next = argmax(&state[state.len() - 1]);
+        let logits = &state[state.len() - 1];
+        let want = model
+            .logits(&model.step(&next, &mut cache).unwrap())
+            .unwrap()
+            .to_f32()
+            .unwrap();
+        let (diff, size) = gap(&logits.to_f32().unwrap(), &want);
+        (worst, scale) = (worst.max(diff), scale.max(size));
+        next = argmax(logits);
         state.set(0, next.clone());
     }
-    out
+    (out, worst, scale)
 }
 
 #[test]
@@ -298,8 +309,14 @@ fn a_fixed_capacity_step_decodes_as_the_cache_does() {
         let n = t.greedy[0].len();
         for replay in [false, true] {
             let mut stepper = Stepper::new(StepOptions::default().with_replay(replay));
-            let got = greedy_fixed(&model, &t.ids, n, 32, &mut stepper);
+            let (got, diff, scale) = greedy_fixed(&model, &t.ids, n, 32, &mut stepper);
             assert_eq!(got, t.greedy, "{kind}, replay {replay}");
+            // The tokens of a small drawn model survive a wrong attention; its logits do not.
+            eprintln!("{kind}, replay {replay}: the step's logits {diff:.3e} of {scale:.3}");
+            assert!(
+                diff <= 1e-5 * scale.max(1.0),
+                "{kind}, replay {replay}: {diff:e} of {scale}"
+            );
         }
     }
     let t = tiny("qwen2");
