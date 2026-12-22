@@ -1,7 +1,7 @@
 //! MobileNetV3-Small over dash-mag's tensor: from seeded weights on Flex the logits of the Burn
-//! module it replaced, held to a fingerprint of their bits recorded while that module was there to
-//! compare with; loading is strict; and torchvision's checkpoint, read with no model built, gives
-//! torch's class and the logits tract gives.
+//! module it replaced, held to 1e-6 and, on a CPU with AVX-512, to a fingerprint of their bits
+//! recorded while that module was there to compare with; loading is strict; and torchvision's
+//! checkpoint, read with no model built, gives torch's class and the logits tract gives.
 //!
 //! The torchvision tests are ignored by default; they need torchvision's published checkpoint,
 //! which no Python is needed to fetch —
@@ -13,7 +13,8 @@
 //!
 //! The model runs on the device the build has: Flex, or with `--features dash-mag/cuda` (or
 //! `dash-mag/rocm`) that card, or MLX on macOS. Off Flex the logits are not held to the recorded
-//! bits: their fingerprint is printed, and torchvision's logits are held to tract's within 1e-4.
+//! ones: their fingerprint and their distance are printed, and torchvision's logits are held to
+//! tract's within 1e-4.
 //! For an architecture this machine is not, build the test for it and run it under qemu's user
 //! mode, which can pin the CPU model — a Cortex-A53 here (needs a musl cross linker):
 //!   cargo test -p dash-models --features pytorch --release \
@@ -120,11 +121,37 @@ fn fingerprint(logits: &[Vec<f32>]) -> u64 {
 
 /// The bits the Burn module gave on Flex for the case below, which this model gave too
 /// (2026-11-30, the last commit with the module): recorded so that they still hold once it is
-/// gone.
+/// gone. They are those of a CPU with AVX-512: Flex takes the widest instructions a CPU has, and
+/// its sums then group their terms by that width, so another CPU's last bits differ.
 const BURN_MODULE_BITS: u64 = 0x8a0b_2fa2_b14a_09a2;
 
+/// The logits those bits are the fingerprint of, head after head and in each the batch's first
+/// image, then its second.
+#[rustfmt::skip]
+const LOGITS: [f32; 22] = [
+    0.022256047, -0.19235793, -0.07302104,
+    0.022248395, -0.192388, -0.07303255,
+    -0.03790355, -0.037804414,
+    0.0024681687, 0.0947496, 0.1898727, -0.23091859, 0.11125664, 0.28466934, 0.17874472,
+    0.0024346113, 0.094702765, 0.1898957, -0.23088337, 0.11131401, 0.2846834, 0.17880137,
+];
+
+/// Whether Flex runs here on the instructions [`BURN_MODULE_BITS`] was recorded on.
+fn as_recorded() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return on_flex() && std::is_x86_feature_detected!("avx512f");
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// How far a logit on Flex may be from the recorded one, on any CPU. One with AVX2 and no AVX-512
+/// is at most 1.42e-7 from them (2026-12-22); the batch's two images are at least 7.7e-6 apart in
+/// each logit, so that one given for the other is seen.
+const FROM_RECORDED: f32 = 1e-6;
+
 /// Three heads of different widths, a batch of two at a size that is not 224: on Flex the logits
-/// of every head are the Burn module's bits, by their fingerprint.
+/// of every head are the Burn module's, to [`FROM_RECORDED`], and its bits, by their fingerprint,
+/// on a CPU with AVX-512.
 #[test]
 fn seeded_weights_give_the_burn_modules_bits() {
     let heads = [3, 1, 7];
@@ -139,8 +166,18 @@ fn seeded_weights_give_the_burn_modules_bits() {
         assert!(g.iter().all(|v| v.is_finite()));
     }
     let f = fingerprint(&got);
-    eprintln!("logits' fingerprint {f:#018x} on {}", dash_mag::describe());
+    let furthest = (got.iter().flatten().zip(LOGITS)).fold(0f32, |m, (g, w)| m.max((g - w).abs()));
+    eprintln!(
+        "logits' fingerprint {f:#018x} on {}, at most {furthest:e} from those recorded",
+        dash_mag::describe()
+    );
     if on_flex() {
+        assert!(
+            furthest <= FROM_RECORDED,
+            "{furthest:e} from the recorded logits: {got:?}"
+        );
+    }
+    if as_recorded() {
         assert_eq!(f, BURN_MODULE_BITS, "not the Burn module's bits");
     }
     // A model whose logits all came out the same would match for nothing.
