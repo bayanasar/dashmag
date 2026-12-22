@@ -3136,7 +3136,7 @@ mod tests {
         );
     }
 
-    fn graph(edges: &[(&str, Option<&str>)]) -> Graph {
+    pub(super) fn graph(edges: &[(&str, Option<&str>)]) -> Graph {
         let part = |name: &str| {
             serde_json::json!({ "name": name, "unit": { "name": "sum", "version": 1 },
                 "mark": "atomic", "step": "item", "memory_bytes": 1, "weights": [],
@@ -3669,6 +3669,128 @@ mod tests {
         // Its first item is past: no later one is its runner's first.
         settling.begin_again();
         assert!(!settling.next().first);
+    }
+}
+
+/// A copy's runner ([`run_copy`]), begun and moved on as its member does ([`Runners::update`]), on
+/// the member that is the coordinator too, so that what it sends is delivered there.
+#[cfg(all(test, feature = "issue"))]
+mod copy_tests {
+    use super::*;
+
+    /// How long the copy is given for each thing it is to do.
+    const WITHIN: Duration = Duration::from_secs(20);
+
+    /// What a copy made and has not sent as its member is told of another arrangement, one that
+    /// leaves the copy where it is, is sent after it ([`send`]). Dropped there for the arrangement
+    /// it was made under, its item would be run again, and the copy would end.
+    ///
+    /// The coordinator is slow to take the result before it, so that it waits with the copy's
+    /// sender, made and not sent, while the arrangement comes.
+    #[test]
+    fn a_result_made_before_an_arrangement_and_not_sent_yet_is_sent_after_it() {
+        let dir = std::env::temp_dir().join(format!("mag-mar-copy-unsent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Arc::new(Store::open(dir.join("blobs")).unwrap());
+        let items = mag_by::InputItems {
+            input: "numbers".into(),
+            dtype: Dtype::F32,
+            shape: vec![1],
+            items: [1.0_f32, 2.0, 4.0]
+                .map(|n| store.put(&mut &n.to_le_bytes()[..]).unwrap().1)
+                .to_vec(),
+        };
+        let on = |member: &str| DeviceId {
+            member: member.into(),
+            index: 0,
+        };
+        let graph = super::tests::graph(&[("numbers", Some("a")), ("a", None)]);
+        let placed = |arrangement: u64, copies: Vec<DeviceId>| Placed {
+            jobs: vec![mag_by::Arrangement::new(
+                "tally",
+                vec![Place::Copies(copies), Place::Waiting, Place::Waiting],
+            )],
+            work: vec![Work {
+                submission: 0,
+                arrangement,
+                graph: graph.clone(),
+                items: vec![items.clone()],
+                pending: vec![0, 1, 2],
+                service: false,
+                interactive: vec![],
+            }],
+            ..Placed::default()
+        };
+        let pool = crate::issue::Authority::new(1).unwrap();
+        let me = pool.issue("server", 1).unwrap();
+        let credentials =
+            crate::Credentials::from_pem("server", pool.certificate(), &me.certificate, &me.key)
+                .unwrap();
+        let (says, said) = mpsc::channel();
+        let (sends, sent) = mpsc::channel::<Arrived>();
+        // Each result is held where it is delivered until this says so, or is dropped.
+        let (takes, taken) = mpsc::channel::<()>();
+        let taken = Mutex::new(taken);
+        let now = Arc::new(Mutex::new(Placed::default()));
+        let mut runners = Runners::new(Context {
+            name: "server".into(),
+            coordinator: "server".into(),
+            link: Arc::new(TlsLink::new(credentials).unwrap()),
+            peers: vec![],
+            store: store.clone(),
+            registry: Arc::new(Registry::builtin()),
+            placed: now.clone(),
+            mailboxes: Mailboxes::default(),
+            deliver: Arc::new(move |arrived| {
+                let _ = sends.send(arrived);
+                let _ = taken.lock().unwrap().recv();
+                Count::Now
+            }),
+            tell: Arc::new(move |word| {
+                let _ = says.send(word);
+            }),
+            wants: None,
+            heard: None,
+            versions: Arc::default(),
+        });
+        let arranged = |runners: &mut Runners, placed: Placed| {
+            *now.lock().unwrap() = placed.clone();
+            runners.update(&placed);
+        };
+        let given = |runners: &mut Runners, arrangement: u64, items: &[u64]| {
+            let to = (&on("server"), 0);
+            runners.given(("tally", 0, arrangement), "a", to, items.to_vec(), None);
+        };
+        // The item of the next result sent, and the arrangement it was made under; none in time.
+        let next_sent = || {
+            let arrived = sent.recv_timeout(WITHIN).ok()?;
+            Some((arrived.tensor.step, arrived.tensor.arrangement))
+        };
+
+        arranged(&mut runners, placed(3, vec![on("server")]));
+        given(&mut runners, 3, &[0, 1]);
+        assert_eq!(next_sent(), Some((0, 3)));
+        // Item 0's result is not taken yet. Item 1's is made under the arrangement its step is said
+        // under, and waits.
+        loop {
+            match said.recv_timeout(WITHIN).expect("it says a word") {
+                Control::Stepped {
+                    item: 1,
+                    arrangement,
+                    ..
+                } => break assert_eq!(arrangement, 3),
+                Control::Failed { reason, .. } => panic!("{reason}"),
+                _ => {}
+            }
+        }
+        arranged(&mut runners, placed(5, vec![on("server"), on("laptop")]));
+        drop(takes);
+        assert_eq!(next_sent(), Some((1, 3)));
+        // The copy runs on, under the arrangement now.
+        given(&mut runners, 5, &[2]);
+        assert_eq!(next_sent(), Some((2, 5)));
+        runners.stop_on(&on("server"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
