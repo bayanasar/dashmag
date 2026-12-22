@@ -484,6 +484,15 @@ impl Loop {
         runs.dropped.push(made);
     }
 
+    /// Whether the last run heard of `item` by `member` is over: its step is heard and its result
+    /// is here, held or not. The copy that ran it has it no more.
+    pub(crate) fn over(&self, item: u64, member: &str) -> bool {
+        // The last by the arrangement it ran under: of one before, a result may never come.
+        let last =
+            (self.runs.get(&item)).and_then(|runs| runs.iter().rfind(|((by, _), _)| by == member));
+        last.is_some_and(|(_, runs)| runs.steps.len() <= usize::from(runs.doubt))
+    }
+
     fn runs_of(&mut self, item: u64, member: &str, arrangement: u64) -> &mut Runs {
         let runs = self.runs.entry(item).or_default();
         runs.entry((member.into(), arrangement)).or_default()
@@ -795,6 +804,36 @@ pub(crate) mod tests {
             assert_eq!(l.made(0, made("m", "h")), Outcome::Held);
             assert_eq!(l.held[&0].version, 3);
         }
+    }
+
+    /// A member's run of an item is over once its result is here, whatever became of that, and
+    /// not while it is on its way; of runs under two arrangements the later one says.
+    #[test]
+    fn a_run_is_over_once_its_step_is_heard_and_its_result_is_here() {
+        let mut l = with(&[]);
+        assert!(!l.over(0, "m"));
+        l.ran(0, "m", 4, Some(0));
+        assert!(!l.over(0, "m"));
+        assert_eq!(l.made(0, made("m", "h")), Outcome::Held);
+        assert!(l.over(0, "m") && !l.over(0, "phone") && !l.over(1, "m"));
+        assert_eq!(at(&mut l, 3), stale(0, 0));
+        assert!(l.over(0, "m"));
+        // Its next run, its step heard; and one whose result was taken for the first sent again.
+        l.ran(0, "m", 4, Some(1));
+        assert!(!l.over(0, "m"));
+        assert_eq!(l.made(0, made("m", "h")), Outcome::Again);
+        assert!(l.over(0, "m"));
+        // Its result was lost with the arrangement 4, and the item run again under 5.
+        let mut l = with(&[]);
+        l.ran(0, "m", 4, Some(0));
+        l.ran(0, "m", 5, Some(0));
+        assert!(!l.over(0, "m"));
+        let made = Made {
+            arrangement: 5,
+            ..made("m", "h")
+        };
+        assert_eq!(l.made(0, made), Outcome::Held);
+        assert!(l.over(0, "m"));
     }
 
     /// A step whose word was not taken judges nothing: its result is not held, whichever comes

@@ -3108,11 +3108,9 @@ impl Keeper {
         // A learner's pull, of whatever arrangement: it runs on through those that move only
         // its job's copies. Held until a batch is whole.
         let graph = self.data.get(&job).and_then(|d| d.graph.as_ref());
-        let learner = graph
-            .and_then(Shape::of)
-            .zip(graph)
-            .is_some_and(|(shape, g)| g.parts[shape.learner].name == part);
-        if learner {
+        let shape = graph.and_then(Shape::of);
+        let is = |p: usize| graph.is_some_and(|g| g.parts[p].name == part);
+        if shape.as_ref().is_some_and(|shape| is(shape.learner)) {
             run.rollouts.pull = Some((on, at.0.clone(), at.1));
             if !self.makes(&job, &part, who) {
                 if let Some(run) = self.runs.get_mut(&job) {
@@ -3141,7 +3139,12 @@ impl Keeper {
             return void("no copy of a part sharing the job's items is placed there");
         };
         let mut given = Vec::new();
-        let holds: BTreeSet<u64> = holds.iter().flat_map(|&[first, end]| first..end).collect();
+        let mut holds: BTreeSet<u64> = holds.iter().flat_map(|&[first, end]| first..end).collect();
+        // What a loop's source's copy ran is named by its next pull, its result being on the way.
+        // One already here and let go, as too old, is out to no copy: its item is free.
+        if shape.as_ref().is_some_and(|shape| is(shape.source)) {
+            holds.retain(|&item| !run.rollouts.over(item, who));
+        }
         match queue.pull(&at, on, &holds, step) {
             Some(items) => given.push((at, on, items)),
             None => say(
@@ -9171,6 +9174,28 @@ mod tests {
             assert_eq!(l.batches(), [vec![0]], "{step_first}");
             assert_eq!(l.judged(), (vec![], vec![(0, "phone")]), "{step_first}");
         }
+    }
+
+    /// A copy's next pull names the item it ran, as its result may be on the way still. Once that
+    /// has come and is let go, too old, the item is free: were it taken as the copy's, it would
+    /// be given to none, and with no other copy to take it over the loop would wait for ever.
+    #[test]
+    fn an_item_whose_result_was_let_go_is_not_held_by_the_copy_whose_pull_names_it() {
+        let mut l = Looped::new("let-go-then-pulled", 1, 2, true);
+        assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+        assert_eq!(l.pull(PHONE, &[]), [("phone/0".into(), 0)]);
+        l.at_version(3);
+        l.ran(PHONE, 0, 0);
+        l.made("phone", 0, 1.0);
+        assert_eq!(l.judged(), (vec![(0, 0, 3)], vec![]));
+        assert_eq!(l.pull(PHONE, &[0]), [("phone/0".into(), 0)]);
+        // While the result is on its way, the item is the copy's: not given again to it, and no
+        // more free for another.
+        l.ran(PHONE, 0, 3);
+        assert_eq!(l.pull(PHONE, &[0]), []);
+        assert_eq!(l.counts(), (0, 1));
+        l.made("phone", 0, 2.0);
+        assert_eq!(l.batches(), [vec![0]]);
     }
 
     /// `tally`'s 50 items run on `laptop/0`, at a second a step; then `joins` offers `split`, the
