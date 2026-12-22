@@ -565,6 +565,252 @@ fn the_copy_beside_the_learner_loses_the_learner_s_share_of_its_device() {
     assert!(close(rate, summed), "{rate} against {summed}");
 }
 
+/// A loop of K = `take` whose learner's step takes `learner` seconds, submitted to a pool with a
+/// copy on a device for each of `rollouts`, its item's seconds there, and, where `beside` gives
+/// one, a copy on the learner's device too: the version period the pool rates it at, K over its
+/// rate, which the candidate that placed it promised. The staleness counts every copy.
+fn period(take: u32, learner: f64, beside: Option<f64>, rollouts: &[f64]) -> f64 {
+    let mut costs = vec![("learn", learner)];
+    costs.extend(beside.map(|s| ("roll", s)));
+    let gib = if beside.is_some() { 8 } else { 6 };
+    let mut members = vec![member("l", Owner)];
+    let mut offers = vec![offer(device("l", 0), Backend::Cuda, gib, &costs)];
+    for (n, &seconds) in rollouts.iter().enumerate() {
+        let name = format!("c{n:02}");
+        members.push(member(&name, Owner));
+        offers.push(offer(
+            device(&name, 0),
+            Backend::Cuda,
+            2,
+            &[("roll", seconds)],
+        ));
+    }
+    let mut pool = Pool::new(members, offers);
+    let graph = rollout_and_learn("rl", (take, 40), (2, 6));
+    let record = pool.apply(submit_items(graph, 400), 0.0).unwrap().clone();
+    let Place::Copies(on) = &places(&pool, "rl")[0] else {
+        panic!("not placed")
+    };
+    assert_eq!(on.len(), rollouts.len() + usize::from(beside.is_some()));
+    let rate = pool.rate("rl").unwrap().0;
+    let promised = &record.candidates[record.chosen.unwrap()].rates;
+    assert_eq!((promised[0].job.as_str(), promised[0].rate), ("rl", rate));
+    f64::from(take) / rate
+}
+
+/// The version period of the same loop run in virtual time, paced as a coordinator paces one
+/// (mag-mar's `cap`): while the learner waits every idle copy is given an item, and while it steps
+/// one is only while the items out and the results not taken are fewer than K. A copy's pull is
+/// heard before its result, and the copy beside the learner stands still while it steps. Each
+/// item's seconds are drawn within a fifth of the copy's, the same on every machine.
+fn paced(take: usize, learner: f64, beside: Option<f64>, rollouts: &[f64]) -> f64 {
+    const FIRST: usize = 100;
+    const PERIODS: usize = 4000;
+    const NEVER: f64 = f64::INFINITY;
+    let copies: Vec<f64> = beside.iter().chain(rollouts).copied().collect();
+    let mut state = 1u64;
+    let mut item = |seconds: f64| {
+        state = (state.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407);
+        seconds * (0.8 + 0.4 * (state >> 40) as f64 / (1u64 << 24) as f64)
+    };
+    // When each copy's item ends, and the learner's step: never, where it holds none or waits.
+    let mut ends: Vec<f64> = copies.iter().map(|&s| item(s)).collect();
+    let mut step = NEVER;
+    let mut give = |ends: &mut [f64], step: f64, results: usize, now: f64| {
+        for c in 0..ends.len() {
+            let out = ends.iter().filter(|e| e.is_finite()).count();
+            if ends[c] == NEVER && (step == NEVER || out + results < take) {
+                let held_up = c == 0 && beside.is_some() && step != NEVER;
+                ends[c] = if held_up { step } else { now } + item(copies[c]);
+            }
+        }
+    };
+    let (mut results, mut steps, mut began) = (0, 0, 0.0);
+    loop {
+        let c = (0..ends.len())
+            .min_by(|&a, &b| ends[a].total_cmp(&ends[b]))
+            .unwrap();
+        let now = ends[c].min(step);
+        if ends[c] < step {
+            ends[c] = NEVER;
+            // Its pull, the item it ended still out, and then its result.
+            give(&mut ends, step, results + 1, now);
+            results += 1;
+        } else {
+            step = NEVER;
+        }
+        if step == NEVER && results >= take {
+            results -= take;
+            step = now + learner;
+            if beside.is_some() {
+                ends[0] += learner;
+            }
+            steps += 1;
+            if steps == FIRST {
+                began = now;
+            }
+            if steps == FIRST + PERIODS {
+                return (now - began) / PERIODS as f64;
+            }
+        }
+        give(&mut ends, step, results, now);
+    }
+}
+
+/// The version period counts what the pacing holds back, as that pacing run in virtual time does:
+/// within 1% of it for copies fewer than K, as many and more, alike and not, and for M-2's own
+/// three, one beside the learner. With nothing held it would be up to 7% short of it.
+#[test]
+fn the_version_period_counts_what_the_pacing_holds_back() {
+    let sixteen: Vec<f64> = [5.0, 6.0, 7.0, 8.0].repeat(4);
+    let loops: [(u32, f64, Option<f64>, &[f64]); 7] = [
+        // Fewer copies than K, and the second to end its item in a step stands idle to its end.
+        (4, 1.8, None, &[2.0, 3.0, 4.0]),
+        (4, 2.5, None, &[4.17, 5.0, 8.0]),
+        // As many as K, and more.
+        (8, 2.0, None, &[3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]),
+        (4, 1.4, None, &[3.0, 3.5, 4.0, 5.0, 6.0, 7.0, 8.0]),
+        (8, 0.8, None, &sixteen),
+        (4, 2.5, None, &[26.4; 12]),
+        // One beside the learner.
+        (4, 3.3, Some(4.9), &[4.17, 6.1]),
+    ];
+    let mut most: f64 = 0.0;
+    for (take, learner, beside, rollouts) in loops {
+        let rated = period(take, learner, beside, rollouts);
+        let run = paced(take as usize, learner, beside, rollouts);
+        let said = format!("K {take}, L {learner}, {beside:?} {rollouts:?}: {rated} against {run}");
+        assert!((rated / run - 1.0).abs() < 0.01, "{said}");
+        // With nothing held.
+        let one = beside.map_or(0.0, |s| 1.0 / s);
+        let rate = one + rollouts.iter().map(|s| 1.0 / s).sum::<f64>();
+        let free = (f64::from(take) + one * learner) / rate;
+        assert!(free < run && free <= rated * (1.0 + 1e-9), "{said}");
+        most = most.max(1.0 - free / run);
+    }
+    assert!((0.06..0.07).contains(&most), "{most}");
+}
+
+/// The seconds of a step of `learner` seconds in which no item is begun, of K = `take` with a copy
+/// of each of `rollouts`, and `beside` more on the learner's device: past the K less the copies
+/// that the first of `rollouts` to end an item begin.
+fn held(take: u32, learner: f64, beside: usize, rollouts: &[f64]) -> f64 {
+    let free = (take as usize).saturating_sub(beside + rollouts.len());
+    learner - free as f64 / rollouts.iter().map(|s| 1.0 / s).sum::<f64>()
+}
+
+/// Twelve copies of 26.4 s an item under K = 4, with a learner's step of 2.5 s: 8.8 s a period
+/// with nothing held. Each copy but the one that made the batch whole ends an item in a step with
+/// a chance of 2.5 / 26.4, and stands idle for half of the step on average then: eleven twelfths
+/// of 2.5² / (2 × 26.4) s more, 8.909 s, a loss of 1.2%. Two thirds of them idle for the whole
+/// step would lose 16%.
+#[test]
+fn twelve_copies_under_k_of_4_lose_what_the_items_ended_in_a_step_cost() {
+    let rated = period(4, 2.5, None, &[26.4; 12]);
+    let idle = 2.5 * 2.5 / (2.0 * 26.4);
+    assert!(close(rated, 8.8 + idle * 11.0 / 12.0), "{rated}");
+    let loss = 1.0 - 8.8 / rated;
+    assert!((loss - 0.0122).abs() < 0.0001, "{loss}");
+}
+
+/// M-2's own three under K = 4, items of 4.9 s beside the learner, 4.17 and 6.1 s: a step of
+/// 2.5 s costs them nothing past the learner's share of its device but for a ten-thousandth of
+/// a second, as one item is begun in it, by the first of the two others to end one, 2.48 s in on
+/// average. One of 3.3 s holds them for 0.82 s of it, and costs 0.4%, of 7.72 s.
+#[test]
+fn three_copies_one_beside_the_learner_lose_the_part_of_its_step_past_the_one_item_begun_in_it() {
+    let rollouts = [4.17, 6.1];
+    let rate = 1.0 / 4.9 + 1.0 / 4.17 + 1.0 / 6.1;
+    for (learner, free, want, lost) in [(2.5, 7.4202, 7.4203, 0.0), (3.3, 7.6889, 7.7192, 0.0039)] {
+        let left = held(4, learner, 1, &rollouts);
+        let idled = (rollouts.iter())
+            .map(|s| left * left / (2.0 * s * s) * (1.0 - 1.0 / (s * rate)))
+            .sum::<f64>();
+        let rated = period(4, learner, Some(4.9), &rollouts);
+        assert!(
+            close(rated, (4.0 + learner / 4.9 + idled) / rate),
+            "{rated}"
+        );
+        assert!((rated - want).abs() < 0.0001, "{rated}");
+        let unheld = (4.0 + learner / 4.9) / rate;
+        assert!((unheld - free).abs() < 0.0001, "{unheld}");
+        assert!((1.0 - unheld / rated - lost).abs() < 0.0001, "{rated}");
+    }
+}
+
+/// A copy whose item is shorter than what is held of the step ends the one it has in it always,
+/// half an item in on average, and stands idle for the rest: one of 1.5 s beside five of 6 s
+/// under K = 4, a step of 2 s, for 2 - 0.75 s. That pacing run in virtual time is within 2%.
+#[test]
+fn a_copy_that_always_ends_an_item_in_a_step_stands_idle_for_the_rest_of_it() {
+    let rate = 1.0 / 1.5 + 5.0 / 6.0;
+    let short = 1.25 / 1.5 * (1.0 - 1.0 / (1.5 * rate));
+    let others = 5.0 * 2.0 * 2.0 / (2.0 * 6.0 * 6.0) * (1.0 - 1.0 / (6.0 * rate));
+    let rollouts = [1.5, 6.0, 6.0, 6.0, 6.0, 6.0];
+    let rated = period(4, 2.0, None, &rollouts);
+    assert!(close(rated, (4.0 + short + others) / rate), "{rated}");
+    let run = paced(4, 2.0, None, &rollouts);
+    assert!((rated / run - 1.0).abs() < 0.02, "{rated} against {run}");
+}
+
+/// Copies that make K results in a step, each beginning an item with it, have the next batch
+/// whole as it ends: the step is the period, as in that pacing run in virtual time. Two of 2 s
+/// under K = 2 do in 2.5 s, three under K = 4 in 4.4 s. In 2.7 s the three do not, though they
+/// have time for four: the fourth is begun as the first ends, and runs on past the step. Nor do
+/// four in 2.5 s where one is beside the learner, which stands still for the step, nor two in
+/// 2.2 s under K = 2 beside one of 5 s, whose item is one of the K given out for steps on end.
+#[test]
+fn copies_that_make_k_results_in_a_step_run_at_the_learner_s_rate() {
+    let runs = |rated: f64, run: f64| (rated / run - 1.0).abs();
+    for (take, learner, rollouts) in [(2, 2.5, &[2.0; 2][..]), (4, 4.4, &[2.0; 3])] {
+        let rated = period(take, learner, None, rollouts);
+        assert!(close(rated, learner), "{rated}");
+        let run = paced(take as usize, learner, None, rollouts);
+        assert!(runs(rated, run) < 0.01, "{rated} against {run}");
+    }
+    // Idle for all but half an item of the 2.7 s past the 2 / 3 s in which one is begun.
+    let left = held(4, 2.7, 0, &[2.0; 3]);
+    let rated = period(4, 2.7, None, &[2.0; 3]);
+    let idled = 3.0 * (left - 1.0) / 2.0 * (1.0 - 1.0 / 3.0);
+    assert!(close(rated, (4.0 + idled) / 1.5), "{rated}");
+    let run = paced(4, 2.7, None, &[2.0; 3]);
+    assert!(runs(rated, run) < 0.02, "{rated} against {run}");
+    let rated = period(4, 2.5, Some(2.0), &[2.0; 3]);
+    let idled = 3.0 * (2.5 - 1.0) / 2.0 * (1.0 - 1.0 / 4.0);
+    assert!(close(rated, (4.0 + 2.5 / 2.0 + idled) / 2.0), "{rated}");
+    let run = paced(4, 2.5, Some(2.0), &[2.0; 3]);
+    assert!(runs(rated, run) < 0.05, "{rated} against {run}");
+    let rated = period(2, 2.2, None, &[2.0, 2.0, 5.0]);
+    let rate = 1.0 / 2.0 + 1.0 / 2.0 + 1.0 / 5.0;
+    let idled = 2.0 * (2.2 - 1.0) / 2.0 * (1.0 - 0.5 / rate)
+        + 2.2 * 2.2 / (2.0 * 5.0 * 5.0) * (1.0 - 0.2 / rate);
+    assert!(close(rated, (2.0 + idled) / rate), "{rated}");
+    let run = paced(2, 2.2, None, &[2.0, 2.0, 5.0]);
+    assert!(runs(rated, run) < 0.05, "{rated} against {run}");
+}
+
+/// K less the copies are begun in a step, by the first to end theirs, and none stands idle until
+/// they are: of copies of 2, 3 and 4 s under K = 4 one is, within 12/13 s of the step on average,
+/// so a step no longer than that costs nothing. Nor does one copy alone under K = 1, whose own
+/// item makes each batch whole and whose next begins with the step.
+#[test]
+fn a_loop_loses_nothing_while_its_copies_begin_no_more_than_k_items_in_a_step() {
+    let rate: f64 = 1.0 / 2.0 + 1.0 / 3.0 + 1.0 / 4.0;
+    let begun = 1.0 / rate;
+    let rated = period(4, begun, None, &[2.0, 3.0, 4.0]);
+    assert!(close(rated, 4.0 / rate), "{rated}");
+    // A second longer, each that did not make the batch whole stands idle for its item's share
+    // of that second, half of it.
+    let rated = period(4, begun + 1.0, None, &[2.0, 3.0, 4.0]);
+    let idled: f64 = ([2.0, 3.0, 4.0].iter())
+        .map(|s| 1.0 / (2.0 * s * s) * (1.0 - 1.0 / (s * rate)))
+        .sum();
+    assert!(close(rated, (4.0 + idled) / rate), "{rated}");
+    assert!(close(period(1, 1.5, None, &[2.0]), 2.0));
+    let run = paced(1, 1.5, None, &[2.0]);
+    assert!((run / 2.0 - 1.0).abs() < 0.01, "{run}");
+}
+
 /// Each of `devices` tells `TRIAL_STEPS` settled steps of `rollout`, each of the seconds given,
 /// then the loop runs on the coordinator's timer.
 fn settle(pool: &mut Pool, devices: &[(&str, f64)], at: &mut f64) -> Record {
@@ -751,4 +997,64 @@ fn a_device_at_the_edge_is_placed_once_and_stays_or_is_not_placed_again() {
         let want: Vec<&str> = said.iter().map(|s| s.0.as_str()).collect();
         assert_eq!(again, want, "e at {e}");
     }
+}
+
+/// The device rule's period counts what the pacing holds back, as the rate's does. Twelve copies
+/// of 26.4 s at a staleness of 4: an item and its lag are past three periods of the 8.8 s there
+/// would be with nothing held, and within three of the 8.909 s there are, so every copy counts
+/// and stays once its figure settles. And a copy taken off is held to the bound so worked: of
+/// copies of 2, 3 and 20 s at a staleness of 2 that of 20 s, one period of them 4.574 s, and
+/// 4.528 s with nothing held. A step longer than its copies take is the period: a copy of 12 s
+/// beside one of 1 s under K = 3, which make 3 results in 2.91 s, is within four steps of 3.2 s
+/// at a staleness of 5, and not within four of their periods.
+#[test]
+fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
+    let names: Vec<String> = (0..12).map(|n| format!("c{n:02}")).collect();
+    let twelve: Vec<(&str, f64)> = names.iter().map(|n| (n.as_str(), 26.4)).collect();
+    let mut pool = rated(2.5, &twelve);
+    let graph = rollout_and_learn("rl", (4, 4), (2, 6));
+    pool.apply(submit_items(graph, 4000), 0.0).unwrap();
+    let period = 8.8 + 2.5 * 2.5 / (2.0 * 26.4) * 11.0 / 12.0;
+    assert!(26.4 + lag() > 3.0 * 8.8 && 26.4 + lag() < 3.0 * period);
+    let (rate, _) = pool.rate("rl").unwrap();
+    assert!(close(rate, 4.0 / period), "{rate}");
+    let mut at = 0.0;
+    let record = settle(&mut pool, &twelve, &mut at);
+    assert_eq!(late(&record), []);
+    let on: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(places(&pool, "rl")[0], copies(&on));
+
+    let mut pool = rated(1.8, &[("a", 2.0), ("b", 3.0), ("x", 20.0)]);
+    pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+    let rate: f64 = 1.0 / 2.0 + 1.0 / 3.0 + 1.0 / 20.0;
+    // One item is begun in a step, and past it each copy that ends one stands idle.
+    let left = held(4, 1.8, 0, &[2.0, 3.0, 20.0]);
+    let idled: f64 = ([2.0, 3.0, 20.0].iter())
+        .map(|s| left * left / (2.0 * s * s) * (1.0 - 1.0 / (s * rate)))
+        .sum();
+    let bound = (4.0 + idled) / rate;
+    assert!((bound - 4.574).abs() < 0.0005 && (4.0 / rate - 4.528).abs() < 0.0005);
+    let mut at = 0.0;
+    let record = settle(&mut pool, &[("a", 2.0), ("b", 3.0), ("x", 20.0)], &mut at);
+    let [(member, seconds, at_most)] = &late(&record)[..] else {
+        panic!("{record:#?}")
+    };
+    assert_eq!(member, "x");
+    assert!(close(*seconds, 20.0 + lag()) && close(*at_most, bound));
+
+    let slow = [("a", 1.0), ("x", 12.0)];
+    let mut pool = rated(3.2, &slow);
+    let graph = rollout_and_learn("rl", (3, 5), (2, 6));
+    pool.apply(submit_items(graph, 400), 0.0).unwrap();
+    let rate = 1.0 + 1.0 / 12.0;
+    let left = held(3, 3.2, 0, &[1.0, 12.0]);
+    let idled = (left - 0.5) * (1.0 - 1.0 / rate)
+        + left * left / (2.0 * 12.0 * 12.0) * (1.0 - 1.0 / (12.0 * rate));
+    let made = (3.0 + idled) / rate;
+    assert!((made - 2.91).abs() < 0.005, "{made}");
+    assert!(12.0 + lag() > 4.0 * made && 12.0 + lag() < 4.0 * 3.2);
+    let mut at = 0.0;
+    let record = settle(&mut pool, &slow, &mut at);
+    assert_eq!(late(&record), []);
+    assert_eq!(places(&pool, "rl")[0], copies(&["a", "x"]));
 }

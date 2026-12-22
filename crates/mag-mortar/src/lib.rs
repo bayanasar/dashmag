@@ -325,10 +325,34 @@
 //! A learner that takes K results of a replicable part's copies a step ([`mag_by::Edge::take`],
 //! M-2) is rated in the items it takes: K times its steps a second, its step its own cost's share
 //! of its device's time, since it steps once a version and not on every turn of the device. The
-//! copies run at their summed rate as any copies do, but for the one beside the learner, which
-//! loses the learner's step L of every version period P: P is the greater of L and K over the
-//! copies' summed rate so lowered, which solves to (K + r × L) / (R + r) for that copy's rate r
-//! and the others' R. The job runs at the lesser of the copies' rate and the learner's, K / P.
+//! copies run at their summed rate R as any copies do, less the E items a version period P they
+//! stand still for in the learner's step of L seconds, so P is the greater of L and (K + E) / R,
+//! and the job runs at the lesser of the copies' rate and the learner's, K / P. The copy beside
+//! the learner stands still for the whole step, L over its item's seconds. The others stand still
+//! for the pacing: a coordinator gives a copy no item while the learner steps once the items out
+//! and the results not taken are K, so that a result is not old before it is taken
+//! ([`QUEUE_PERIODS`]). Each of the C copies has an item as the step begins; the first K − C to
+//! end theirs in it are given another, and in the step's last w = L − (K − C) / R' seconds, R' the
+//! rate of the copies not beside the learner, a copy that ends its item stands idle to the step's
+//! end: on average w² / 2T seconds a period, T its item's seconds, or w − T / 2 where T is less.
+//! One of them, each in its share r / R of the rate, made the batch whole and began its item with
+//! the step, so each loses 1 − r / R of that. Where the copies, none beside the learner, each
+//! beginning an item with the step, make K in it, no item of theirs longer than L, P is L.
+//!
+//! So a loop loses nothing to the pacing where K is at least its copies and the items they end in
+//! one step, C + R' × L. K at least the copies is not enough: copies of 2, 3 and 4 s under K = 4
+//! lose 2.4% to a step of 1.8 s. Nor do the copies past K stand idle for the step, each running
+//! its item on through it: twelve of 26.4 s under K = 4 lose 1.2% to a step of 2.5 s, where two
+//! thirds of them idle in it would lose 16%.
+//!
+//! The rule knows little of when one copy's item ends against another's. Against that pacing run
+//! in virtual time (K of 2, 4 and 8, 1 to 16 copies alike and not, one a device and several,
+//! their items spread by 5% to 30%, a copy's pull heard before its result), its period is within
+//! 1% in 95 runs of 100 and 6% in all where the step is at most 0.3 of the period with nothing
+//! held, and within 5% in 98 of 100 to 0.5 of it. Past that it is a guide and no more: up to 41%
+//! short with more copies than K, as the learner comes back to a batch already waiting, and so
+//! never waits and gives no idle copy an item; and up to 33% long with K copies alike, whose
+//! items come to end together between two of the learner's steps.
 //!
 //! Where the edge states a staleness s ([`mag_by::Edge::stale`]), a copy on device d is counted
 //! and placed only while its item's seconds T_d and its version's lag F_d are within s less a
@@ -497,8 +521,9 @@ use mag_by::{
 /// chosen candidate the rates it promised (`Candidate::rates`; M-6.4); loop 21 holds those rules
 /// for the parts that hold state, a learner's among them, places, spreads, raises and places
 /// again a job's parts with no state as any job's, rates a learner and the copies it takes from
-/// in the items it takes, the copy beside it losing its share of the device, and counts, places
-/// and keeps a copy only while its results are young enough to take (M-2.3).
+/// in the items it takes, the copy beside it losing its share of the device and the others what
+/// the pacing holds back while it steps, and counts, places and keeps a copy only while its
+/// results are young enough to take (M-2.3).
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.21");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
@@ -1170,41 +1195,93 @@ struct CopyOn {
     lag: f64,
 }
 
+/// The seconds a copy stands idle, on average, to the end of a learner's step in whose last `held`
+/// seconds it is given no item, its own of `item` seconds begun at a moment the step knows nothing
+/// of: it ends in them with a chance of `held / item` and then idles half of them, or, where the
+/// item is the shorter, ends in them always, half an item in.
+fn idle(held: f64, item: f64) -> f64 {
+    match held < item {
+        true => held * held / (2.0 * item),
+        false => held - item / 2.0,
+    }
+}
+
 impl Taking {
-    /// The version period, in seconds, with the copies `counted` says counted: the time between
-    /// the learner's steps, the greater of a step's seconds L and K over the copies' summed rate,
-    /// the copy beside the learner on its device losing L of every period's seconds P to it. With
-    /// the rate R of the other copies and r of that one, R + r × (1 − L / P) = K / P gives
-    /// P = (K + r × L) / (R + r). With no copy counted it is never over: infinite.
-    fn period(&self, counted: &dyn Fn(&DeviceId) -> bool) -> f64 {
-        let (mut others, mut beside) = (0.0, 0.0);
-        for c in self.copies.iter().filter(|c| counted(&c.device)) {
-            if c.seconds > 0.0 {
-                match c.device == self.device {
-                    true => beside += c.count / c.seconds,
-                    false => others += c.count / c.seconds,
-                }
+    /// The summed rate of the copies `counted` says counted, in items a second, were each to run
+    /// throughout, and the items a version period they make fewer than that, for the seconds each
+    /// stands still in a learner's step of L seconds.
+    ///
+    /// The copy beside the learner on its device stands still for all of it. The others lose to
+    /// the pacing, a coordinator's hold on what it gives out: while the learner steps, an idle
+    /// copy is given an item only while the items out and the results made and not taken are
+    /// fewer than K, the learner's take. Every copy has an item as the step begins, for each idle
+    /// one was given one while the learner waited, so in the step only K less the copies are
+    /// begun, by the first copies to end theirs. The rest of the step, L less those items over
+    /// the copies' rate, is held: a copy that ends its item in it stands idle to the step's end
+    /// ([`idle`]). None does where K is at least the copies and the items they end in a step.
+    ///
+    /// The copy whose item makes a batch whole begins its next with the step and not at any
+    /// moment, and is taken to end none in it: each is that copy in its share of their rate, and
+    /// loses that much less, so that one copy alone loses nothing. And copies that make K in the
+    /// step, each beginning an item with it and every item ended in it, have the next batch whole
+    /// as it ends and begin the next step together again: they make K in L, the learner's step
+    /// the period. None beside the learner does, standing still for the step.
+    fn made(&self, counted: &dyn Fn(&DeviceId) -> bool) -> (f64, f64) {
+        let l = self.learner_seconds;
+        let copies: Vec<&CopyOn> = (self.copies.iter())
+            .filter(|c| counted(&c.device) && c.seconds > 0.0)
+            .collect();
+        let (mut others, mut beside, mut count) = (0.0, 0.0, 0.0);
+        for c in &copies {
+            count += c.count;
+            match c.device == self.device {
+                true => beside += c.count / c.seconds,
+                false => others += c.count / c.seconds,
             }
         }
-        if others + beside <= 0.0 {
-            return f64::INFINITY;
+        let rate = others + beside;
+        let held = match others > 0.0 {
+            true => (l - (self.k - count).max(0.0) / others).max(0.0),
+            false => 0.0,
+        };
+        let in_step = |c: &&CopyOn| c.count * (l / c.seconds).floor();
+        if beside == 0.0
+            && copies.iter().all(|c| c.seconds <= l)
+            && copies.iter().map(in_step).sum::<f64>() >= self.k
+        {
+            return (rate, rate * l - self.k);
         }
-        ((self.k + beside * self.learner_seconds) / (others + beside)).max(self.learner_seconds)
+        let idled: f64 = (copies.iter())
+            .filter(|c| c.device != self.device)
+            .map(|c| {
+                let of = 1.0 / c.seconds;
+                c.count * of * idle(held, c.seconds) * (1.0 - of / rate)
+            })
+            .sum();
+        (rate, beside * l + idled)
     }
 
-    /// The summed rate of the copies `counted` says counted, in items a second, the copy beside
-    /// the learner at the share of its device's time the learner leaves it: K over the period,
-    /// where the copies and not the learner bound it.
-    fn copies_rate(&self, counted: &dyn Fn(&DeviceId) -> bool) -> f64 {
-        let period = self.period(counted);
-        if !period.is_finite() {
-            return 0.0;
+    /// The version period P, in seconds, with the copies `counted` says counted: the time between
+    /// the learner's steps, the greater of a step's seconds L and what the copies take to make K
+    /// results. At their summed rate R less the items a period E they stand still for
+    /// ([`Taking::made`]), P × R − E = K gives P = (K + E) / R. With no copy counted it is never
+    /// over: infinite.
+    fn period(&self, counted: &dyn Fn(&DeviceId) -> bool) -> f64 {
+        let (rate, fewer) = self.made(counted);
+        if rate <= 0.0 {
+            return f64::INFINITY;
         }
-        let left = 1.0 - (self.learner_seconds / period).min(1.0);
-        (self.copies.iter())
-            .filter(|c| counted(&c.device) && c.seconds > 0.0)
-            .map(|c| c.count / c.seconds * if c.device == self.device { left } else { 1.0 })
-            .sum()
+        ((self.k + fewer) / rate).max(self.learner_seconds)
+    }
+
+    /// The rate of the copies `counted` says counted, in items a second, less what they stand
+    /// still for in each period: K over the period, where the copies and not the learner bound it.
+    fn copies_rate(&self, counted: &dyn Fn(&DeviceId) -> bool) -> f64 {
+        let (rate, fewer) = self.made(counted);
+        match rate > 0.0 {
+            true => rate - fewer / self.period(counted),
+            false => 0.0,
+        }
     }
 
     /// The learner's rate in the items it takes: K times its steps a second.
@@ -5915,9 +5992,9 @@ impl Pool {
                     .collect();
                 let serial = serial(j);
                 // A part whose results a learner takes, and the learner, are rated in the items it
-                // takes (M-2): the copies' summed rate, the copy beside the learner at the share of
-                // its device the learner leaves it, and K times the learner's steps a second. The
-                // lesser is K over the version period ([`Taking::period`]).
+                // takes (M-2): the copies' summed rate less what they stand still for in each of
+                // its steps ([`Taking::made`]), and K times its steps a second. The lesser is K
+                // over the version period ([`Taking::period`]).
                 if !serial {
                     for t in self.takings(jobs, k, (&load, over), (fresh, least)) {
                         // A copy the device rule does not count adds nothing.
