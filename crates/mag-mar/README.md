@@ -211,7 +211,11 @@ a copy whose every item has a result is given items another copy holds, those gi
 first, one at a time, and the first result is counted, once; a pull with nothing to give is held
 until there is. The queue is made from the items without a result when the job is placed, when
 its arrangement changes, and when a coordinator takes up its ledger: a pull or a batch under
-another arrangement is void, and nothing of the queue is in the ledger. Each pull says what its
+another arrangement is void, and nothing of the queue is in the ledger. A runner whose part, device
+and copy number are the same in both arrangements runs on: the queue made at a change of arrangement
+keeps the items out to it that were, the item it runs ends, its result counts, and what it says from
+then on it says under the arrangement now, a pull not answered yet among it. So a member that leaves
+or joins costs the others' copies nothing. Each pull says what its
 copy holds: the items given it that it has not finished, and those it finished since its last
 pull, whose results may be on their way. An item the queue gave the copy that the pull does not
 name, and that has no result, comes free again, so a `Given` lost with a channel, or a batch a

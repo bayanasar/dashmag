@@ -4,11 +4,13 @@
 //! The runner of each copy pulls a batch of items from the coordinator (`mag_by::Control::Pull`),
 //! and is given them (`mag_by::Control::Given`). A queue is made, under one arrangement of the
 //! job's work, from the items the part has no result of: when the job is first placed, when its
-//! arrangement changes, and when a coordinator takes up its ledger. So a batch given under an
-//! arrangement before, or by a coordinator before, is void here, and a copy that still runs it
-//! wastes those steps at most: a result is counted once, by part and item. Nothing of a queue is
-//! written to the ledger: a pull is not a decision the pool's loop replays, and each step says
-//! which member ran which item.
+//! arrangement changes, and when a coordinator takes up its ledger. A copy the arrangement before
+//! placed too runs on through the change ([`crate::work`]), so the queue made then carries over
+//! what each such copy holds ([`Queue::carrying`]), and gives it to no other. What a copy taken
+//! off held is free, and a coordinator that takes up its ledger knows nothing of what is out: a
+//! copy that still runs an item given to another then wastes that step at most, as a result is
+//! counted once, by part and item. Nothing of a queue is written to the ledger: a pull is not a
+//! decision the pool's loop replays, and each step says which member ran which item.
 //!
 //! - Its items are `free`, given to no copy, or `out`, given to copies that have not sent their
 //!   result yet; an item leaves the queue with its first result.
@@ -19,7 +21,8 @@
 //!   A loop's source takes over no item another copy of its own member holds: a result says its
 //!   member and not its copy, and must be told whose step made it ([`crate::rollouts`]).
 //! - A pull with nothing to give it is held, not answered empty: answered once its copy is idle
-//!   and items are out that it does not hold, or once items come free; dropped with the queue.
+//!   and items are out that it does not hold, or once items come free; dropped with the queue,
+//!   its copy pulling again if it runs on.
 //! - A pull says what its copy holds: the items given it that it has not finished. An item out
 //!   to the copy that the pull does not name comes free again: its `Given` was lost with a
 //!   channel, or the copy's program started again. An item it names that is free is out to it:
@@ -111,6 +114,25 @@ impl Queue {
             cap: None,
             one: false,
         }
+    }
+
+    /// The queue, with what the copies it has hold still of `before`, the queue of the arrangement
+    /// before: an item free here, and out there to a copy that both have, is out to that copy, as
+    /// long since as it was. A copy that began again meanwhile holds nothing, and its first pull
+    /// says so ([`Queue::pull`]).
+    pub(crate) fn carrying(mut self, before: &Queue) -> Queue {
+        self.gifts = before.gifts;
+        for (&item, out) in &before.out {
+            let holders: BTreeSet<CopyAt> = (out.holders.iter())
+                .filter(|copy| self.has(copy))
+                .cloned()
+                .collect();
+            if !holders.is_empty() && self.free.remove(&item) {
+                let first = out.first;
+                self.out.insert(item, Out { first, holders });
+            }
+        }
+        self
     }
 
     /// The queue, giving one item to a pull ([`Queue::one`]).
@@ -378,6 +400,56 @@ mod tests {
         // Its result in: no longer first.
         queue.result(10);
         assert_eq!(pull(&mut queue, &a, &[], None), Some(vec![0]));
+    }
+
+    #[test]
+    fn a_queue_made_again_carries_over_what_the_copies_that_stay_hold() {
+        let (stays, leaves, joins) = (device("stays"), device("leaves"), device("joins"));
+        let mut before = Queue::new(vec![stays.clone(), leaves.clone()], 0..7);
+        for (item, copy) in [(0, &stays), (1, &leaves), (2, &stays), (3, &stays)] {
+            before.free.remove(&item);
+            let holders = BTreeSet::from([copy.clone()]);
+            before.out.insert(
+                item,
+                Out {
+                    first: 10 - item,
+                    holders,
+                },
+            );
+        }
+        // Taken over at the end by the copy that leaves: the one that stays holds it still.
+        before
+            .out
+            .get_mut(&3)
+            .unwrap()
+            .holders
+            .insert(leaves.clone());
+        before.gifts = 11;
+        // The items with no result now: item 2's came as the arrangement changed.
+        let mut now = Queue::new(vec![stays.clone(), joins.clone()], [0, 1, 3, 4, 5, 6]);
+        now.add([4, 0], true);
+        let mut now = now.carrying(&before);
+        assert_eq!(now.counts(), (4, 2));
+        // What the copy that left held is free, and what the one that stays holds is not: the
+        // copy that joins is given the first, and never the second.
+        assert_eq!(pull(&mut now, &joins, &[], None), Some(vec![4]));
+        assert_eq!(pull(&mut now, &joins, &[4], None), Some(vec![1]));
+        assert_eq!(pull(&mut now, &joins, &[4, 1], None), Some(vec![5]));
+        assert_eq!(pull(&mut now, &joins, &[4, 1, 5], None), Some(vec![6]));
+        assert_eq!(pull(&mut now, &joins, &[4, 1, 5, 6], None), None);
+        // The one that stays says it ended item 0, whose result is on the way: nothing comes free.
+        assert_eq!(pull(&mut now, &stays, &[0, 3], None), None);
+        assert_eq!(now.counts(), (0, 6));
+        // Idle, a copy takes over what is out in the order it was given out, over the change.
+        for item in [4, 1, 5, 6] {
+            now.result(item);
+        }
+        let taken = now.answer_held(|_| None);
+        assert_eq!(taken, [(joins.clone(), Some(5), vec![3])]);
+        // A copy whose program began again meanwhile holds nothing: its pull frees what it held.
+        let mut now = Queue::new(vec![stays.clone(), joins.clone()], [0, 1]).carrying(&before);
+        assert_eq!(pull(&mut now, &joins, &[], None), Some(vec![1]));
+        assert_eq!(pull(&mut now, &stays, &[], None), Some(vec![0]));
     }
 
     #[test]

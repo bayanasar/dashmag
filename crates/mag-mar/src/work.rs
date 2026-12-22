@@ -1920,8 +1920,9 @@ fn spawn_feeding<T: Send + 'static>(
 /// meanwhile, and then waits, holding nothing.
 ///
 /// It runs on through an arrangement that leaves it where it is ([`copy_stays`]), with what it
-/// holds. A pull it said under the one before and has no answer to it makes again, the queue it
-/// waited in being gone.
+/// holds: the queue made for that one gives it the same ([`crate::queue::Queue::carrying`]). A
+/// pull it said under the one before and has no answer to it makes again, the queue it waited in
+/// being gone.
 fn run_copy(
     context: &Context,
     work: &Work,

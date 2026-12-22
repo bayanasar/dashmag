@@ -66,6 +66,14 @@ fn main() -> std::process::ExitCode {
                 "a_learner_given_two_batches_at_once_takes_each_by_the_hash_its_word_names",
                 test::a_learner_given_two_batches_at_once_takes_each_by_the_hash_its_word_names,
             ),
+            (
+                "a_member_leaving_runs_no_item_of_a_copy_that_stays_again",
+                test::a_member_leaving_runs_no_item_of_a_copy_that_stays_again,
+            ),
+            (
+                "a_member_joining_mid_run_runs_no_item_of_a_copy_that_stays_again",
+                test::a_member_joining_mid_run_runs_no_item_of_a_copy_that_stays_again,
+            ),
         ],
     );
     #[cfg(not(unix))]
@@ -1323,5 +1331,150 @@ mod test {
                 .collect();
             assert_eq!(got, row(item), "item {item}");
         }
+    }
+
+    /// `member`'s program, which joins the pool `pool` coordinated at `at` and runs a rollout in
+    /// `seconds`, holding each step it begins while the file `hold` names is there.
+    fn joins(
+        files: &Files,
+        (pool, at): (&Description, &str),
+        (member, seconds): (&str, f64),
+        hold: &Path,
+    ) -> Program {
+        let peer = match member {
+            "laptop" => "phone",
+            _ => "laptop",
+        };
+        let start = files.start_among(
+            pool,
+            member,
+            ("127.0.0.1:0", Some(at)),
+            &["workstation", peer],
+        );
+        let mut program = Program::start(
+            &start,
+            true,
+            &[
+                (ROLL_SECONDS, &format!("{seconds}")),
+                (mag_mar::rollouts::VERSION_LAG, &format!("{}", lag())),
+                (mag_mar::member::HOLD_STEP, hold.to_str().unwrap()),
+            ],
+        );
+        program.says("joined the pool");
+        program
+    }
+
+    /// The loop of `n` items submitted to a pool of `workstation`, which learns, and the laptop,
+    /// held in its first item, and the phone too if `phone`: the programs, the pool and its
+    /// address, and the files whose being there holds the laptop's steps and the phone's.
+    #[allow(clippy::type_complexity)]
+    fn held_apart(
+        files: &Files,
+        phone: bool,
+        n: usize,
+    ) -> (Vec<Program>, (Description, String), [PathBuf; 2]) {
+        let mut pool = pool(t_phone(-INSIDE), STAYS);
+        if !phone {
+            // Stated slower than the learner takes its items, though it is not, so that the phone
+            // adds to the loop as it joins; and within the device rule, as the phone's.
+            pool.offers[1].costs[0].seconds_per_step = 0.75;
+        }
+        let at = free_address();
+        let start = files.start_among(&pool, "workstation", (&at, None), &["laptop", "phone"]);
+        let mut workstation = Program::start(&start, true, &[(LEARN_SECONDS, &format!("{L}"))]);
+        workstation.says("serves the door");
+        let hold = ["laptop", "phone"].map(|m| files.dir.join(format!("hold-{m}")));
+        std::fs::write(&hold[0], b"").unwrap();
+        let mut programs = vec![workstation];
+        programs.push(joins(files, (&pool, &at), ("laptop", T_LAPTOP), &hold[0]));
+        if phone {
+            let t = t_phone(-INSIDE);
+            programs.push(joins(files, (&pool, &at), ("phone", t), &hold[1]));
+        }
+        submit(files, &start, n);
+        (programs, (pool, at), hold)
+    }
+
+    /// The first item that `workstation` gives `member`'s copy, as it says: the one the copy
+    /// holds, where its steps are held.
+    fn first_given(workstation: &mut Program, member: &str) -> u64 {
+        let given = format!("gives `rollout` of `loop` on {member}/0 1 items, from ");
+        let limit = Instant::now() + Duration::from_secs(600);
+        loop {
+            let said = workstation.all_said();
+            if let Some((_, rest)) = said.iter().find_map(|l| l.split_once(&given)) {
+                return rest.split(':').next().unwrap().parse().unwrap();
+            }
+            assert!(Instant::now() < limit, "`{member}` was given no item");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Whether the ledger's steps say that item `item`, which the laptop's copy held as an
+    /// arrangement moved another copy, was run once: by the laptop, and again only as often as a
+    /// result of it was written stale. And its result is taken once, as each item's is.
+    fn run_once(files: &Files, item: u64) {
+        let ledger = files.ledger();
+        let of = |what: &str| -> Vec<&serde_json::Value> {
+            (ledger.iter())
+                .filter_map(|e| e.pointer(&format!("/change/{what}")))
+                .filter(|c| c["job"] == "loop" && c["part"] == "rollout" && c["item"] == item)
+                .collect()
+        };
+        let (steps, stale, taken) = (of("step"), of("stale"), of("result"));
+        assert_eq!(steps[0]["device"]["member"], "laptop", "{steps:#?}");
+        assert_eq!(steps.len(), 1 + stale.len(), "{steps:#?}, {stale:#?}");
+        assert_eq!(taken.len(), 1, "{taken:#?}");
+    }
+
+    /// The laptop's copy held in an item, the phone leaves: the laptop's runner runs on, ends the
+    /// item, and it is not run again, nor the runner begun again. A copy that stays loses nothing
+    /// of what another's leaving moves.
+    pub fn a_member_leaving_runs_no_item_of_a_copy_that_stays_again() {
+        let files = Files::new("rollouts", "stays-leave");
+        let (mut programs, _, [hold, _]) = held_apart(&files, true, 24);
+        let item = first_given(&mut programs[0], "laptop");
+        first_given(&mut programs[0], "phone");
+        assert!(programs[2].terminate().success(), "{:#?}", programs[2].said);
+        programs[1].says("runs on under its arrangement");
+        std::fs::remove_file(&hold).unwrap();
+        done(&files, &mut programs[..2]);
+        run_once(&files, item);
+        let said = programs[1].all_said().join("\n");
+        assert_eq!(
+            said.matches("runs copy 0 of `rollout`").count(),
+            1,
+            "{said}"
+        );
+    }
+
+    /// The laptop's copy held in an item, the phone joins, and its copy is given its first: not
+    /// the item the laptop holds, though it is the first without a result. That one ends on the
+    /// laptop, whose runner runs on, and is not run again.
+    pub fn a_member_joining_mid_run_runs_no_item_of_a_copy_that_stays_again() {
+        let files = Files::new("rollouts", "stays-join");
+        let (mut programs, (pool, at), [hold, holds_phone]) = held_apart(&files, false, 48);
+        let item = first_given(&mut programs[0], "laptop");
+        // The phone's first item is held too, so that no version the laptop's item is not of is
+        // made of its results meanwhile.
+        std::fs::write(&holds_phone, b"").unwrap();
+        let t = t_phone(-INSIDE);
+        programs.push(joins(&files, (&pool, &at), ("phone", t), &holds_phone));
+        let phones = first_given(&mut programs[0], "phone");
+        assert_ne!(
+            phones, item,
+            "the item the laptop holds was given the phone"
+        );
+        programs[1].says("runs on under its arrangement");
+        std::fs::remove_file(&hold).unwrap();
+        std::fs::remove_file(&holds_phone).unwrap();
+        done(&files, &mut programs);
+        run_once(&files, item);
+        let said = programs[1].all_said().join("\n");
+        assert_eq!(
+            said.matches("runs copy 0 of `rollout`").count(),
+            1,
+            "{said}"
+        );
     }
 }

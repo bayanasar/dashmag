@@ -3,11 +3,12 @@
 //! ends, and what it says from then on, its steps, its results, its pulls and its failure, it says
 //! under the arrangement now.
 //!
-//! The laptop's member runs alone, its coordinator the test's stand-in, so that each word comes to
-//! it at the moment a case is about: while a runner of it is in a step, which its unit holds for as
-//! long as a file is there. It is this test's binary as a program of its own, carrying `pick` and
-//! `learn`. The test runs without libtest's harness, so that its binary is also that program
-//! (`programs::main`).
+//! In most, the laptop's member runs alone, its coordinator the test's stand-in, so that each word
+//! comes to it at the moment a case is about: while a runner of it is in a step, which its unit
+//! holds for as long as a file is there. In the last the pool is whole, and the copy that stays is
+//! the coordinator's own. Each member is this test's binary as a program of one's own, carrying
+//! `pick` and `learn`. The test runs without libtest's harness, so that its binary is also that
+//! program (`programs::main`).
 
 #[cfg(unix)]
 mod programs;
@@ -37,6 +38,10 @@ fn main() -> std::process::ExitCode {
                 "a_learner_that_fails_after_an_arrangement_says_so_under_it",
                 test::a_learner_that_fails_after_an_arrangement_says_so_under_it,
             ),
+            (
+                "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
+                test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
+            ),
         ],
     );
     #[cfg(not(unix))]
@@ -58,7 +63,7 @@ mod test {
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
     use mag_mar::{Channel, ChannelEnd, Link, Receiver, Sender, TlsLink, TlsSender};
 
-    use super::programs::{Files, Program, pool};
+    use super::programs::{Files, Program, door, free_address, path, pool, submit};
 
     /// How long the test waits for a word: more than any machine takes to say one.
     const PATIENCE: Duration = Duration::from_secs(120);
@@ -632,5 +637,100 @@ mod test {
         assert_eq!((arrangement, at), (Some(2), None), "{reason}");
         assert_eq!(places, now);
         assert!(reason.contains("item 1"), "{reason}");
+    }
+
+    /// `member`'s program in the pool of [`pool`], coordinated by `workstation` at `at`, each step
+    /// held while the file `hold` names is there; and the start file.
+    fn in_pool(files: &Files, member: &str, at: &str, hold: &Path) -> (Program, PathBuf) {
+        let pool = pool(1 << 30);
+        let start = match member {
+            "workstation" => files.start(&pool, member, at, None),
+            _ => files.start(&pool, member, "127.0.0.1:0", Some(at)),
+        };
+        let env = [(HOLD, hold.to_str().unwrap())];
+        let mut program = Program::start(&start, true, &env);
+        program.says(match member {
+            "workstation" => "serves the door",
+            _ => "joined the pool",
+        });
+        (program, start)
+    }
+
+    /// Submits the job `job` of `pick`, its items the numbers from 1 to `n`.
+    fn submits(files: &Files, start: &Path, job: &str, n: usize) {
+        let graph = files.dir.join(format!("{job}.json"));
+        std::fs::write(&graph, graph_file(job, false)).unwrap();
+        let items: Vec<Vec<f32>> = (1..=n).map(|x| vec![x as f32]).collect();
+        let (code, said, _) = submit(files, start, &graph, &items);
+        assert_eq!(code, Some(0), "{said}");
+    }
+
+    /// Waits for `job` to be done, and gives each item's result, in order.
+    fn results(files: &Files, start: &Path, job: &str, items: usize) -> Vec<f32> {
+        let dir = files.dir.join(format!("results-{job}"));
+        let limit = Instant::now() + PATIENCE;
+        loop {
+            let (code, said, _) = door(start, &["result", job, &path(&dir)]);
+            if code == Some(0) {
+                break;
+            }
+            assert!(Instant::now() < limit, "not done: {said}");
+            thread::sleep(Duration::from_millis(50));
+        }
+        (0..items)
+            .map(|i| {
+                let file = std::fs::read(dir.join(format!("pick-{i}.safetensors"))).unwrap();
+                let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
+                let square = tensors.tensor("pick").unwrap();
+                f32::from_le_bytes(square.data().try_into().unwrap())
+            })
+            .collect()
+    }
+
+    /// The item `workstation` says it gives the copy of `job`'s `pick` on `member`, its first.
+    fn first_given(workstation: &mut Program, job: &str, member: &str) -> u64 {
+        let given = format!("gives `pick` of `{job}` on {member}/0 1 items, from ");
+        let line = workstation.says(&given);
+        let rest = line.split_once(&given).unwrap().1;
+        rest.split(':').next().unwrap().parse().unwrap()
+    }
+
+    /// A job of copies alone, one on the coordinator's own device, held in its first item, and
+    /// one on the laptop, which leaves. The coordinator's runs on: the item ends, is taken, and is
+    /// run by nobody again, and the runner is begun once. So it was the coordinator's own copy,
+    /// staying, that lost its item to another's leave.
+    pub fn a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again() {
+        let files = Files::new("stays", "own");
+        let holds = ["workstation", "laptop"].map(|m| files.dir.join(format!("hold-{m}")));
+        for hold in &holds {
+            std::fs::write(hold, b"").unwrap();
+        }
+        let at = free_address();
+        let (mut workstation, start) = in_pool(&files, "workstation", &at, &holds[0]);
+        let (mut laptop, _) = in_pool(&files, "laptop", &at, &holds[1]);
+        submits(&files, &start, "picked", 12);
+        let item = first_given(&mut workstation, "picked", "workstation");
+        let theirs = first_given(&mut workstation, "picked", "laptop");
+        holds.iter().for_each(|hold| wait_within(hold));
+        // The laptop's copy ends its step once its member has its notice, and it leaves.
+        laptop.signal(libc::SIGTERM);
+        laptop.says("has its notice");
+        std::fs::remove_file(&holds[1]).unwrap();
+        workstation.says("runs on under its arrangement");
+        std::fs::remove_file(&holds[0]).unwrap();
+        let squares: Vec<f32> = (1..=12).map(|x| (x * x) as f32).collect();
+        assert_eq!(results(&files, &start, "picked", 12), squares);
+        let ledger = files.ledger();
+        let ran = |item: u64| -> Vec<&str> {
+            (ledger.iter())
+                .filter_map(|e| e.pointer("/change/step"))
+                .filter(|s| s["item"] == item)
+                .map(|s| s["device"]["member"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(ran(item), ["workstation"]);
+        assert!(ran(theirs).contains(&"workstation") || ran(theirs) == ["laptop"]);
+        let said = workstation.all_said().join("\n");
+        assert_eq!(said.matches("runs copy 0 of `pick`").count(), 1, "{said}");
     }
 }

@@ -69,7 +69,8 @@
 //!    runs an earlier arrangement, or a job not placed on it, is told the ledger's, as after any
 //!    join. A job placed on it that it runs no runner of, still under that arrangement, begins its
 //!    runners again: its arrangement number becomes the entry's place, every member's runner of it
-//!    is replaced, and its pending items are worked out again (9).
+//!    is replaced but those that run on through an arrangement (the `work` module), and its pending
+//!    items are worked out again (9).
 //! 5. **It records a leave**: on `mag_by::Control::Leave`, one `mag_by::Change::Leave` per device
 //!    the member joined with, the lines written and synced, and only then the coordinator closes
 //!    its way of the channel. That close is the acknowledgement the member waits for, within its
@@ -118,7 +119,7 @@
 //!    each copy's pull (`mag_by::Control::Pull`) is answered with a batch
 //!    (`mag_by::Control::Given`) on the channel it came on, or, for a copy on its own devices, to
 //!    its runner, and says what its copy holds, which the queue takes as so; the queue is made
-//!    again when the job's arrangement changes and when a
+//!    again when the job's arrangement changes, with what the copies that stay hold, and when a
 //!    coordinator takes up the ledger, and nothing of it is written. A job with every
 //!    result of every item is done, and ends by itself (`mag_by::Change::Done`); one a member says
 //!    a part of failed (`mag_by::Control::Failed`) ends as failed (`mag_by::Change::Failed`), with
@@ -3059,8 +3060,10 @@ impl Keeper {
                         .any(|r| !run.results.contains_key(&(r.clone(), i)))
                 })
                 .collect();
-            // Each part whose copies share the items: a queue of those it has no result of. The
-            // pulls held under the arrangement before are dropped with its queue.
+            // Each part whose copies share the items: a queue of those it has no result of, with
+            // what the copies that stay hold of them. The pulls held under the arrangement before
+            // are dropped with its queue: those copies pull again, told this one.
+            let before = std::mem::take(&mut run.queues);
             run.queues = graph
                 .parts
                 .iter()
@@ -3085,6 +3088,9 @@ impl Keeper {
                     // A service's items asked interactively still go first.
                     let mut queue = Queue::new(copies, items.iter().copied());
                     queue.add(interactive_pending(data, &items), true);
+                    if let Some(before) = before.get(&part.name) {
+                        queue = queue.carrying(before);
+                    }
                     Some((part.name.clone(), queue))
                 })
                 .collect();
@@ -9833,5 +9839,121 @@ mod tests {
             }
         );
         assert_eq!(keeper.pool.fetching_ahead().count(), 0);
+    }
+
+    /// `tally`'s one part shares its four items between a copy on the laptop and one on the phone,
+    /// each holding one, as the phone leaves and the server joins. The queue made under each
+    /// arrangement gives the item the phone held again, and never the one the laptop holds, whose
+    /// copy runs on: to nobody while an item is free, and to the laptop only once its pull, begun
+    /// again with its program, names it no more.
+    #[test]
+    fn an_arrangement_s_queue_gives_nobody_what_a_copy_that_stays_holds() {
+        let temp = Temp::new("stays");
+        let device = |member: &str| DeviceId {
+            member: member.into(),
+            index: 0,
+        };
+        let member = |name: &str| Member {
+            name: name.into(),
+            trust: Trust::Owner,
+            give_back_seconds: 5.0,
+            units: None,
+            fetch_bytes_per_second: None,
+        };
+        let offer = |member: &str| Offer {
+            device: device(member),
+            backend: Backend::Cuda,
+            memory_bytes: 1 << 30,
+            tolerances: vec![mag_by::Tolerance::Exact],
+            dtypes: vec![Dtype::F32],
+            costs: vec![mag_by::Cost {
+                unit: mag_by::Unit {
+                    name: "split".into(),
+                    version: 1,
+                },
+                seconds_per_step: 1.0,
+                band: 0.05,
+                estimate: false,
+            }],
+        };
+        let mut graph = graph(Trust::Site, None, None);
+        graph.parts.truncate(1);
+        graph.parts[0].mark = mag_by::Mark::Replicable;
+        graph.edges.truncate(2);
+        graph.edges[1].to = None;
+        graph.check().unwrap();
+        let items = vec![InputItems {
+            input: "numbers".into(),
+            dtype: Dtype::F32,
+            shape: vec![2],
+            items: (0..4).map(|i| format!("sha256:{i:04}")).collect(),
+        }];
+        let pool = Pool::new(
+            ["laptop", "phone", "server"].map(member).to_vec(),
+            ["laptop", "phone"].map(offer).to_vec(),
+        );
+        let mut keeper = keeper_over(&temp, pool);
+        let submit = Change::Submit {
+            service: false,
+            graph: graph.clone(),
+            stamp: Default::default(),
+            items: items.clone(),
+        };
+        assert!(keeper.take(submit).unwrap().is_ok());
+        keeper.data.insert(
+            "tally".into(),
+            Data {
+                inputs: items,
+                weights: vec![],
+                reads: vec![],
+                graph: Some(graph),
+                asks: vec![],
+            },
+        );
+        keeper.submissions.insert("tally".into(), 1);
+        keeper.refresh();
+        // `member`'s copy pulls, holding `holds`, under the arrangement now: what it is given.
+        let pull = |keeper: &mut Keeper, member: &str, holds: &[u64]| -> Vec<u64> {
+            let word = Control::Pull {
+                job: "tally".into(),
+                submission: 1,
+                arrangement: keeper.pool.arranged("tally").unwrap(),
+                part: "split".into(),
+                device: device(member),
+                copy: 0,
+                holds: crate::placed::runs(holds),
+            };
+            keeper.pull(member, Some(1), word);
+            (keeper.answers.drain(..))
+                .flat_map(|(_, word)| match word {
+                    Control::Given { items, .. } => items,
+                    word => panic!("{word:?}"),
+                })
+                .flat_map(|[first, end]| first..end)
+                .collect()
+        };
+        assert_eq!(pull(&mut keeper, "laptop", &[]), [0]);
+        assert_eq!(pull(&mut keeper, "phone", &[]), [1]);
+        let before = keeper.pool.arranged("tally");
+        let leave = Change::Leave {
+            device: device("phone"),
+        };
+        keeper.record(vec![leave]).unwrap();
+        keeper.refresh();
+        assert_ne!(keeper.pool.arranged("tally"), before);
+        assert_eq!(keeper.runs["tally"].queues["split"].counts(), (3, 1));
+        let join = Change::Join {
+            member: None,
+            offer: offer("server"),
+        };
+        keeper.record(vec![join]).unwrap();
+        keeper.refresh();
+        assert_eq!(keeper.runs["tally"].queues["split"].counts(), (3, 1));
+        assert_eq!(pull(&mut keeper, "server", &[]), [1]);
+        // The laptop's copy, that ends the item, says so in its pull, and is given another.
+        assert_eq!(pull(&mut keeper, "laptop", &[0]), [2]);
+        // Its program begun again, it holds nothing: item 0 is free again, and 2.
+        assert_eq!(pull(&mut keeper, "laptop", &[]), [0]);
+        assert_eq!(pull(&mut keeper, "server", &[1]), [2]);
     }
 }
