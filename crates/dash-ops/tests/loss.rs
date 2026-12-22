@@ -179,6 +179,9 @@ struct Outputs {
     entropy: Vec<f32>,
     grad_hidden: Vec<f32>,
     grad_weight: Vec<f32>,
+    /// The reference's: what the sum over the rows may add to the relative error of the loss
+    /// ([`Case::loss_sum`]).
+    loss_sum: f64,
     /// The reference's: what each row's entropy may be off by ([`Case::entropy_allowed`]).
     entropy_allowed: Vec<f64>,
 }
@@ -284,7 +287,19 @@ impl Case {
             entropy: key("entropy"),
             grad_hidden: grad("grad_hidden"),
             grad_weight: grad("grad_weight"),
+            loss_sum: self.loss_sum(variant),
             entropy_allowed: self.entropy_allowed(precision, variant),
+        }
+    }
+
+    /// What the sum over the rows may add to the relative error of the loss: 0 for a loss a row.
+    /// The rows' losses are all `>= 0`, so whatever the order they are added in, which on a CubeCL
+    /// device is that of the reduction autotune timed as the fastest, none takes more than `n - 1`
+    /// roundings; the division by the count makes one more, and the reference, stored as f32, one.
+    fn loss_sum(&self, variant: &str) -> f64 {
+        match self.options(variant).reduction {
+            Reduction::None => 0.0,
+            Reduction::Sum | Reduction::Mean => (self.n + 1) as f64 * 2f64.powi(-24),
         }
     }
 
@@ -414,6 +429,7 @@ fn run(
         entropy,
         grad_hidden: vec![],
         grad_weight: vec![],
+        loss_sum: 0.0,
         entropy_allowed: vec![],
     };
     if !(setup.hidden || setup.weight) {
@@ -488,8 +504,8 @@ fn error(what: &str, got: &[f32], want: &[f32]) -> (f64, f64) {
     )
 }
 
-/// The tolerances of one build and dtype, relative: loss, logprob, entropy, grad_hidden,
-/// grad_weight.
+/// The tolerances of one build and dtype, relative: loss (a row's; what their sum adds comes on
+/// top, [`Case::loss_sum`]), logprob, entropy, grad_hidden, grad_weight.
 type Tolerance = [f64; 5];
 
 /// In the entropy's place among the tolerances: each row's is held to what its roundings allow
@@ -516,7 +532,8 @@ fn check_rows(label: &str, got: &[f32], want: &[f32], allowed: &[f64]) -> f64 {
 
 /// Asserts each output's relative error is within its tolerance, and prints the measured ones;
 /// an empty `got` is not checked (not computed in that run).
-fn check(label: &str, got: &Outputs, want: &Outputs, tolerance: Tolerance) {
+fn check(label: &str, got: &Outputs, want: &Outputs, mut tolerance: Tolerance) {
+    tolerance[0] += want.loss_sum;
     let allowed = &want.entropy_allowed;
     for ((what, got, want), tolerance) in [
         ("loss", &got.loss, &want.loss),
