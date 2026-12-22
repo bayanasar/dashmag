@@ -953,3 +953,155 @@ fn a_learner_s_steps_go_on_being_counted_through_a_raise_that_goes_back() {
     run.steps("learn", "l", 1, 0.5);
     assert_eq!(past(&run), 5, "after it went back");
 }
+
+/// A learner with another job's part beside it, placed there after it, is where it was: when the
+/// loop's last copy is lost, the copies are placed again. Only a learner placed from waiting is
+/// kept off a device another job's part is on.
+#[test]
+fn a_loop_whose_learner_has_a_job_beside_it_gets_its_copies_back() {
+    let costs = [("roll", 1.0), ("learn", 0.05), ("u", 0.01)];
+    let l = mag_by::Member {
+        units: Some(vec![unit("learn"), unit("u")]),
+        ..member("l", Owner)
+    };
+    let mut run = Run::of(Pool::new(
+        vec![l, member("a", Owner)],
+        vec![
+            offer(device("l", 0), Backend::Cuda, 16, &costs),
+            offer(device("a", 0), Backend::Cuda, 2, &costs),
+        ],
+    ));
+    run.apply(submit_items(rl(4, 2), 400), 1.0);
+    run.apply(other(1), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["a"]), on("l")]);
+    assert_eq!(run.places("o"), [on("l")]);
+    run.apply(leaves("a"), 1.0);
+    assert_eq!(run.places("rl"), [Place::Waiting, on("l")]);
+    run.apply(joins("b", 2, 1.0), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["b"]), on("l")]);
+    assert_eq!(run.places("o"), [on("l")]);
+}
+
+/// The learner's own settled figure rates a loop as its copies' do theirs, for any job of its unit
+/// after: stated at 0.5 s a step and measured at 6 s, it bounds the next loop at 4 items in 6 s,
+/// under its copies' 2 a second.
+#[test]
+fn a_loop_is_rated_at_the_figure_its_learner_s_unit_settled_at() {
+    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("b", 2, 1.0)]);
+    run.apply(submit_items(rl(4, 2), 400), 1.0);
+    assert!(close(run.rate(), 2.0), "{}", run.rate());
+    run.steps("learn", "l", TRIAL_STEPS, 6.0);
+    run.apply(Change::End { job: "rl".into() }, 1.0);
+    let again = rollout_and_learn("again", (4, 2), (2, 6));
+    run.apply(submit_items(again, 400), 1.0);
+    let (rate, _) = run.pool.rate("again").unwrap();
+    assert!(close(rate, 4.0 / 6.0), "{rate}");
+}
+
+/// A device's count of copies goes with it: `d`, raised to two, leaves and joins again, and holds
+/// one copy, whether the loop has copies elsewhere meanwhile or its copies wait.
+#[test]
+fn a_raised_device_that_leaves_and_joins_again_holds_one_copy() {
+    for beside in [&[("a", 2, 1.0), ("d", 5, 10.0)][..], &[("d", 5, 10.0)][..]] {
+        let mut run = Run::new(0.5, beside);
+        run.apply(submit_items(rl(16, 2), 4000), 1.0);
+        for &(m, _, seconds) in beside {
+            run.items(m, MEASURED, seconds);
+        }
+        run.tick();
+        assert_eq!(run.count("d"), 2);
+        let placed = run.places("rl");
+        run.apply(leaves("d"), 1.0);
+        assert!(run.pool.arrangement("rl").unwrap().counts.is_empty());
+        run.apply(joins("d", 5, 10.0), 1.0);
+        assert_eq!(run.places("rl"), placed);
+        assert_eq!(run.count("d"), 1);
+    }
+}
+
+/// A loop is planned as it would be submitted, though it is given no items to plan with: where it
+/// goes does not depend on how many.
+#[test]
+fn a_loop_is_planned_where_its_submission_would_place_it() {
+    let run = Run::new(0.5, &[("a", 2, 1.0), ("b", 2, 1.0)]);
+    let planned = run.pool.plan(&rl(4, 2), &Stamp::default(), 1.0).unwrap();
+    let chosen = &planned.candidates[planned.chosen.expect("placed")];
+    assert_eq!(
+        chosen.arrangements[0].places,
+        [copies(&["a", "b"]), on("l")]
+    );
+    assert!(run.pool.arrangement("rl").is_none());
+}
+
+/// A greedy run too puts no learner from waiting beside another job's part: `x`, where `o` runs, is
+/// where `learn` would run fastest, and it goes on `l`, its copy on `x`.
+#[test]
+fn a_greedy_run_keeps_a_learner_off_another_job_s_device() {
+    let costs = |learn: f64| [("roll", 1.0), ("learn", learn), ("u", 0.01)];
+    let (slow, fast) = (costs(0.5), costs(0.05));
+    let devices = [
+        ("l", 6, &slow),
+        ("x", 16, &fast),
+        ("s", 1, &slow),
+        ("t", 1, &slow),
+    ];
+    let mut run = crowd(Run::of(Pool::new(
+        devices.map(|(m, ..)| member(m, Owner)).to_vec(),
+        devices
+            .map(|(m, gib, costs)| offer(device(m, 0), Backend::Cuda, gib, costs))
+            .to_vec(),
+    )));
+    run.apply(other(1), 1.0);
+    assert_eq!(run.places("o"), [on("x")]);
+    let mut graph = rl(4, 2);
+    graph.job.priority = 10;
+    let record = run.apply(submit_items(graph, 400), 1.0);
+    assert!(record.greedy);
+    assert_eq!(run.places("rl"), [copies(&["x"]), on("l")]);
+}
+
+/// What `rollout` reads itself is its weights and its inputs: where either alone keeps it off
+/// every device, the versions' level is not what does, and the loop waits.
+#[test]
+fn a_loop_whose_rollouts_own_weights_or_inputs_have_no_device_waits() {
+    for (weights, input) in [(Owner, Outside), (Outside, Owner)] {
+        let mut graph = rl(4, 2);
+        graph.parts[0].weights[0].keep = weights;
+        graph.inputs[0].keep = input;
+        let l = mag_by::Member {
+            units: Some(vec![unit("learn")]),
+            ..member("l", Owner)
+        };
+        let mut run = Run::of(Pool::new(
+            vec![l, member("b", Outside)],
+            vec![
+                offer(device("l", 0), Backend::Cuda, 6, &[("learn", 0.5)]),
+                offer(device("b", 0), Backend::Cuda, 2, &[("roll", 1.0)]),
+            ],
+        ));
+        let taken = run.pool.apply(submit_items(graph, 400), 1.0);
+        assert!(taken.is_ok(), "refused: {taken:?}");
+        assert_eq!(run.places("rl"), [Place::Waiting, Place::Waiting]);
+    }
+}
+
+/// Where the device that leaves held a copy beside the learner, the job ends for the learner's
+/// state and says so: `learn` failed, not the copy listed before it, which runs elsewhere too.
+#[test]
+fn a_loop_ended_with_its_learner_s_device_names_the_learner() {
+    let costs = [("roll", 1.0), ("learn", 0.05)];
+    let mut run = Run::of(Pool::new(
+        vec![member("l", Owner), member("a", Owner)],
+        vec![
+            offer(device("l", 0), Backend::Cuda, 8, &costs),
+            offer(device("a", 0), Backend::Cuda, 2, &costs),
+        ],
+    ));
+    run.apply(submit_items(rl(4, 2), 400), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["a", "l"]), on("l")]);
+    let record = run.apply(leaves("l"), 1.0);
+    let failed: Vec<&str> = (record.lost.iter())
+        .map(|l| l.failure.part.as_str())
+        .collect();
+    assert_eq!(failed, ["learn"]);
+}
