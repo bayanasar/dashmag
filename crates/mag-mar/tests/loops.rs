@@ -1217,15 +1217,21 @@ mod test {
         assert!(keeps(&files, "laptop", &adapter), "dropped");
     }
 
-    /// The coordinator killed while the learner is inside its second step, and started again: the
-    /// loop ends as failed at its learner, whose state is lost, and is not run on from its first
-    /// step.
+    /// The coordinator killed while its learner is inside its second step, and started again, the
+    /// copy's member running on: the loop ends as failed at its learner, whose state is lost, and
+    /// is not run on from its first step.
     pub fn a_loop_ends_as_failed_when_its_coordinator_begins_again() {
         let files = Files::new("loops", "again");
-        let pool = pool(&[("workstation", &[(544, "learn"), (96, "roll")])]);
-        let start = start_of(&files, &pool, "workstation", &free_address());
+        let pool = pool(&[
+            ("workstation", &[(544, "learn")]),
+            ("laptop", &[(96, "roll")]),
+        ]);
+        let at = free_address();
+        let start = start_of(&files, &pool, "workstation", &at);
         let steps = Steps::new(&files, &[1]);
         let mut workstation = started(&start, "workstation", &steps.env());
+        let laptop = start_of(&files, &pool, "laptop", &at);
+        let _laptop = started(&laptop, "laptop", &[]);
         submit(&files, &start, 6, 2);
         steps.held(1);
         workstation.kill();
