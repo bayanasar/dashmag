@@ -2399,16 +2399,21 @@ On `main`, and re-runnable by anyone who checks it out.
 - The decoder family (M-2.1; `dash_models::decoder`): the Llama and Qwen2 decoder-only transformer,
   loaded from transformers' checkpoint by its names, a cache and a decoding step at a fixed
   capacity that `dash_mag::step::Stepper` replays, and LoRA on each projection as PEFT names it.
-  Held, with bounds stated in its test before each side ran, to transformers 5.15 and PEFT 0.20 on
-  Flex, CUDA (RTX 5070 Ti), ROCm (Radeon 890M, not the R9700, which ran other work that day) and
-  MLX (Apple M5): two small drawn models' logits in f32 within 1.0e-7 of 0.55 and in bf16 within
-  one step; Qwen2.5-0.5B-Instruct's last logits within 1.09e-4 of 23.8 in f32, and in bf16 at an
-  rms from transformers' f32 of 0.153, 0.118, 0.099 and 0.084 against transformers' own bf16 at
-  0.096 (the bound twice that); greedy through the cache transformers' tokens; an adapter's logits
-  within 4.0e-7 of PEFT's, its loss PEFT's and its gradients within 5.6e-8. `cargo test -p
-  dash-models --test decoder -- --include-ignored`, with the checkpoint and its record
-  (`tools/record_decoder.py checkpoint`) at `DASH_DECODER_SNAPSHOT` and `DASH_DECODER_FIXTURES`.
-  Sealed with M-2.
+  Held to transformers 5.15 and PEFT 0.20 on Flex, CUDA (RTX 5070 Ti), ROCm (Radeon 890M, not the
+  R9700, which ran other work that day) and MLX (on a second Mac, an Apple M5, not the Apple M6 of
+  the earlier records), with bounds set from the figures of Flex and the RTX 5070 Ti and stated in
+  its test before ROCm and MLX ran: two small drawn models' logits in f32 within 1.0e-7 of 0.55
+  and in bf16 within one step; Qwen2.5-0.5B-Instruct's last logits within 1.09e-4 of 23.8 in f32,
+  and in bf16 at an rms from transformers' f32 of 0.153, 0.118, 0.099 and 0.084 against
+  transformers' own bf16 at 0.096 (the bound twice that); greedy through the cache transformers'
+  tokens; an adapter's logits within 4.0e-7 of PEFT's, its loss PEFT's, and each factor's
+  gradient within 1e-5 of that factor's largest, measured at most 2.9e-6 (Flex: 6.3e-9 of 2.2e-3;
+  CUDA 5.8e-9 of 2.2e-3; MLX 5.6e-8 of another factor's 2.2e-2, 2.6e-6 of it; ROCm's figure not
+  recorded). The fixed-capacity step's logits are the cache's step's within 7.5e-8 of 0.44, run
+  and replayed, and a position past its capacity is held to the last place (Flex and CUDA).
+  `cargo test -p dash-models --test decoder -- --include-ignored`, with the checkpoint and its
+  record (`tools/record_decoder.py checkpoint`) at `DASH_DECODER_SNAPSHOT` and
+  `DASH_DECODER_FIXTURES`. Sealed with M-2.
 - After a member is cut off, a job's results may come from it and from the member its parts were
   placed on again, the first counted: the coordinator counts each part's result for an item once
   and refuses a later one (`take_result`), and ignores a failure said by a member a part no longer
