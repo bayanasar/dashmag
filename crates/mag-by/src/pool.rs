@@ -445,9 +445,10 @@ pub enum Move {
     /// The arrival, or a job of lower priority, left in the queue.
     Wait,
     /// A running job's parts onto a device that joined, its other parts where they are (J6,
-    /// version 3): every runner of the job begins again, and each item without a result runs
-    /// again from its first part. A move that only adds copies of a running job's replicable
-    /// parts there is [`Move::Spread`].
+    /// version 3): the job's runners begin again, and each item without a result runs again from
+    /// its first part, but for the copies that stay ([`crate::Work::arrangement`]) and what they
+    /// hold. A move that only adds copies of a running job's replicable parts there is
+    /// [`Move::Spread`].
     Migrate,
 }
 
@@ -758,13 +759,13 @@ pub struct Moved {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub fetch_rates: Vec<FetchRate>,
-    /// Seconds the steps run on its items without a result took, since its runners last began:
-    /// those steps run again.
+    /// Seconds the steps run on its items without a result took, since its runners last began, by
+    /// the runners the move begins again: those steps run again.
     pub rerun_seconds: f64,
     /// Seconds of the steps in flight, which run again: for each member that runs parts of it
     /// now, half a step of the costliest of them there, and for each copy of a part whose copies
-    /// share the items, which runs on its own, half a step on its device, since a step may have
-    /// just begun or be nearly done. Its band is as much again.
+    /// share the items, which runs on its own, half a step on its device, unless it stays, since a
+    /// step may have just begun or be nearly done. Its band is as much again.
     pub in_flight_seconds: f64,
     /// Seconds an item would spend on the edges between its parts that the move makes begin to
     /// cross from one member to another: each edge's bytes over the link's rate and a constant
@@ -1393,9 +1394,10 @@ pub enum Change {
     /// does not, still under the arrangement `placed` gives, begins its runners again: what the
     /// member's runners held of it is gone, so its arrangement number becomes this entry's place,
     /// every member's runner of it is replaced, and each item without a result runs again from its
-    /// first part ([`Event::Differs`]). Any other difference changes nothing: a member running an
-    /// earlier arrangement missed a word, and is told the ledger's, and one running a job the
-    /// ledger does not place on it is told so, and stops it.
+    /// first part ([`Event::Differs`]); but a copy that shares the items, or a learner, on another
+    /// member runs on, and what it holds runs once. Any other difference changes nothing: a member
+    /// running an earlier arrangement missed a word, and is told the ledger's, and one running a
+    /// job the ledger does not place on it is told so, and stops it.
     Differs {
         member: String,
         placed: Vec<crate::Runs>,

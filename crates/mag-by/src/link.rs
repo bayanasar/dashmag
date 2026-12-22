@@ -140,7 +140,8 @@ pub enum Control {
     /// the ledger's, or one the ledger does not place on it, is told the ledger's, as after any
     /// join. Where the ledger places a part of a job on the member under an arrangement it runs
     /// no runner of, what its runners held of it is gone, and the coordinator writes an entry
-    /// that begins the job's runners again, on every member ([`crate::Change::Differs`]).
+    /// that begins the job's runners again, on every member, but those that run on
+    /// ([`crate::Change::Differs`], [`Work::arrangement`]).
     Join {
         member: Member,
         offers: Vec<Offer>,
@@ -293,7 +294,8 @@ pub enum Control {
     /// a result ([`Work`]). The coordinator answers with [`Control::Given`], or holds the pull
     /// while it has nothing to give, and drops it once the job ends or its arrangement is another;
     /// a pull under an arrangement not the job's now it drops at once. A runner whose pull was
-    /// said on a channel that ended pulls again once it is told it joined again. `holds` is what
+    /// said on a channel that ended pulls again once it is told it joined again, and one that runs
+    /// on under another arrangement once it is told that one. `holds` is what
     /// the copy holds: the items given it that it has not finished, as runs `[first, end)`. An
     /// item the coordinator gave the copy that `holds` does not name, and that has no result, is
     /// given again; one it names is the copy's, the coordinator having given it or not.
@@ -351,7 +353,7 @@ pub enum Control {
     /// The member's word: a part placed on it failed, on the item `item` if it had begun one,
     /// and runs no more of the job's `submission`: its unit could not be made, refused a step, or
     /// made outputs its edges do not carry, or an item could not be read. `reason` says which, in
-    /// words. `places` is the job's arrangement its runner was started on, and `arrangement` the
+    /// words. `places` is the job's arrangement its runner runs under, and `arrangement` the
     /// entry that made it: a runner of a placing since changed may say it late, and the
     /// coordinator takes it only while the job is placed so, under that entry where it is named
     /// (version 3; none before), as a count of copies raised or gone back leaves the places as
@@ -490,9 +492,13 @@ pub struct Work {
     /// ledger's entries of the one that last changed where the job's parts are, or that began its
     /// runners again ([`crate::Change::Differs`]). The same on every member told it, greater for
     /// each later arrangement of the submission, and the same again when a coordinator that takes
-    /// up its ledger tells it again. A runner runs under one arrangement, and says it on every
+    /// up its ledger tells it again. A runner says the arrangement it runs under on every
     /// [`Tensor`] it sends: so a receiver tells a tensor sent anew by a runner that started again
-    /// from one sent again by the same runner after a count was lost.
+    /// from one sent again by the same runner after a count was lost. It runs under one, but for
+    /// two that run on through a later one that leaves them where they are, and say that from then
+    /// on: a learner's ([`crate::Edge::take`]), and that of a copy, of a part whose copies share
+    /// the job's items, whose device and number there are the same in both. What those send goes to
+    /// the coordinator, which takes it whatever its arrangement.
     pub arrangement: u64,
     pub graph: Graph,
     /// Each input's items, by hash, in order: every input has as many.

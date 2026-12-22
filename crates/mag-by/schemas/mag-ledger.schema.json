@@ -798,7 +798,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "What `member` said it runs at its join differs from where the ledger places the jobs'\nparts on it, as the ledger stood when it joined (version 3): `placed` is, for each job\nthat differs, what the ledger places of it on the member, if anything, and `said` what the\nmember said it runs of it, if anything ([`crate::Runs`]). The coordinator writes one for\nits own member when it starts, saying nothing, as its runners there are all new.\n\nThe ledger wins on where parts are, and no part moves. A job that `placed` names and `said`\ndoes not, still under the arrangement `placed` gives, begins its runners again: what the\nmember's runners held of it is gone, so its arrangement number becomes this entry's place,\nevery member's runner of it is replaced, and each item without a result runs again from its\nfirst part ([`Event::Differs`]). Any other difference changes nothing: a member running an\nearlier arrangement missed a word, and is told the ledger's, and one running a job the\nledger does not place on it is told so, and stops it.",
+          "description": "What `member` said it runs at its join differs from where the ledger places the jobs'\nparts on it, as the ledger stood when it joined (version 3): `placed` is, for each job\nthat differs, what the ledger places of it on the member, if anything, and `said` what the\nmember said it runs of it, if anything ([`crate::Runs`]). The coordinator writes one for\nits own member when it starts, saying nothing, as its runners there are all new.\n\nThe ledger wins on where parts are, and no part moves. A job that `placed` names and `said`\ndoes not, still under the arrangement `placed` gives, begins its runners again: what the\nmember's runners held of it is gone, so its arrangement number becomes this entry's place,\nevery member's runner of it is replaced, and each item without a result runs again from its\nfirst part ([`Event::Differs`]); but a copy that shares the items, or a learner, on another\nmember runs on, and what it holds runs once. Any other difference changes nothing: a member\nrunning an earlier arrangement missed a word, and is told the ledger's, and one running a\njob the ledger does not place on it is told so, and stops it.",
           "properties": {
             "differs": {
               "additionalProperties": false,
@@ -2092,7 +2092,7 @@
         },
         {
           "const": "migrate",
-          "description": "A running job's parts onto a device that joined, its other parts where they are (J6,\nversion 3): every runner of the job begins again, and each item without a result runs\nagain from its first part. A move that only adds copies of a running job's replicable\nparts there is [`Move::Spread`].",
+          "description": "A running job's parts onto a device that joined, its other parts where they are (J6,\nversion 3): the job's runners begin again, and each item without a result runs again from\nits first part, but for the copies that stay ([`crate::Work::arrangement`]) and what they\nhold. A move that only adds copies of a running job's replicable parts there is\n[`Move::Spread`].",
           "type": "string"
         }
       ]
@@ -2134,7 +2134,7 @@
           "type": "number"
         },
         "in_flight_seconds": {
-          "description": "Seconds of the steps in flight, which run again: for each member that runs parts of it\nnow, half a step of the costliest of them there, and for each copy of a part whose copies\nshare the items, which runs on its own, half a step on its device, since a step may have\njust begun or be nearly done. Its band is as much again.",
+          "description": "Seconds of the steps in flight, which run again: for each member that runs parts of it\nnow, half a step of the costliest of them there, and for each copy of a part whose copies\nshare the items, which runs on its own, half a step on its device, unless it stays, since a\nstep may have just begun or be nearly done. Its band is as much again.",
           "format": "double",
           "type": "number"
         },
@@ -2158,7 +2158,7 @@
           "type": "number"
         },
         "rerun_seconds": {
-          "description": "Seconds the steps run on its items without a result took, since its runners last began:\nthose steps run again.",
+          "description": "Seconds the steps run on its items without a result took, since its runners last began, by\nthe runners the move begins again: those steps run again.",
           "format": "double",
           "type": "number"
         },
