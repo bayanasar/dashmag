@@ -1,15 +1,16 @@
 //! M-2's loop end to end, in a pool of two members, each running this crate's program with one
-//! device of the build's backend: the workstation, which coordinates, and the laptop. The policy
-//! is the small Qwen2-shaped decoder dash-models' tests hold to transformers', in f32, with a
-//! tokenizer of its ids word by word (`pool::tiny` in the program's own tests, written again
-//! here), so that it needs no download. `prepare` writes the run's files, the door submits them,
-//! and `report` reads the finished run's ledger and the learner's results.
+//! device of the build's backend: the workstation, which coordinates, and the laptop. The
+//! policy is the small Qwen2-shaped decoder dash-models' tests hold to transformers', in f32,
+//! with a tokenizer of its ids word by word (`pool::tiny` in the program's own tests, written
+//! again here), so that it needs no download. `prepare` writes the run's files, the door
+//! submits them, and `report` reads the finished run's ledger and the learner's results.
 //!
-//! What is held: the job is done; every item's rollout is taken once and in one learner step,
-//! none older than the bound, its version and seed in the ledger and the learner's row naming the
-//! same; each version given each member once at most; each pair of devices' gaps, the learner's
-//! log-probabilities under the rollout's version against the rollout's own, within the decoder's
-//! tolerance on one side in f32; and the report's lines hold together.
+//! What is held of a run that nothing disturbs: the job is done; every item's rollout is taken
+//! once and in one learner step, none older than the bound, its version and seed in the ledger
+//! and the learner's row naming the same; each version given each member once at most; each
+//! pair of devices' gaps, the learner's log-probabilities under the rollout's version against
+//! the rollout's own, within the decoder's tolerance on one side in f32; and the report's lines
+//! hold together. Of one that diverges, that it ends as failed, by name.
 
 #![cfg(all(
     unix,
@@ -110,12 +111,19 @@ impl Files {
         file
     }
 
-    /// The ledger's entries, after its header, every line whole.
+    /// The ledger's changes, after its header, every line whole.
     fn ledger(&self) -> Vec<serde_json::Value> {
         let text = std::fs::read_to_string(self.dir.join("ledger.jsonl")).unwrap_or_default();
         (text.lines().skip(1))
-            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .map(|mut e| e["change"].take())
             .collect()
+    }
+
+    /// The learner's steps in the ledger, so far.
+    fn learned(&self) -> usize {
+        let of = |c: &serde_json::Value| c.pointer("/step/part") == Some(&"learn".into());
+        self.ledger().iter().filter(|c| of(c)).count()
     }
 }
 
@@ -277,95 +285,114 @@ fn tiny(dir: &Path, n: usize) -> (PathBuf, PathBuf) {
     (snapshot, train)
 }
 
+/// A pool running the loop: its two programs, the coordinator's first.
+struct Loop {
+    /// Before the files, so that they are stopped before those are removed.
+    programs: [Program; 2],
+    files: Files,
+    /// The coordinator's start file, whose door it asks.
+    door: PathBuf,
+    steps: usize,
+}
+
+impl Loop {
+    /// The pool started and the loop submitted: `prepare`'s files for `steps` learner steps at
+    /// the rate `rate`.
+    fn begin(test: &str, steps: usize, rate: &str) -> Loop {
+        let files = Files::new(test);
+        let (snapshot, train) = tiny(&files.dir, 5);
+        let run = files.dir.join("run");
+        let settings = format!(
+            "--k {K} --stale {STALE} --steps {steps} --group 4 --max-new 8 --positions 64 \
+             --dtype f32 --rank 4 --alpha 8 --rate {rate} --seed 3 --job loop"
+        );
+        let mut args = vec!["prepare"];
+        args.extend([&run, &snapshot, &train].map(|p| p.to_str().unwrap()));
+        args.extend(settings.split(' '));
+        let (code, said, out) = program(None, &args);
+        assert_eq!(code, Some(0), "{said}");
+        println!("{out}");
+        let address = free_address();
+        let door = files.start("workstation", &address, &address);
+        let mut workstation = Program::start(&door);
+        workstation.says("serves the door");
+        let mut laptop = Program::start(&files.start("laptop", "127.0.0.1:0", &address));
+        laptop.says("joined the pool");
+        let submit = std::fs::read_to_string(run.join("submit.args")).unwrap();
+        let mut args = vec!["door", "submit"];
+        args.extend(submit.lines());
+        let (code, said, _) = program(Some(&door), &args);
+        assert_eq!(code, Some(0), "{said}");
+        Loop {
+            programs: [workstation, laptop],
+            files,
+            door,
+            steps,
+        }
+    }
+
+    /// What each program said.
+    fn said(&mut self) -> Vec<Vec<String>> {
+        (self.programs.iter_mut())
+            .map(|p| p.all_said().to_vec())
+            .collect()
+    }
+
+    /// Waits for the job's end, for at most 300 s: whether it is done, or its failure. The line
+    /// of the learner's last step may come after that of the end, and is waited for.
+    fn end(&mut self) -> Result<(), serde_json::Value> {
+        let limit = Instant::now() + Duration::from_secs(300);
+        loop {
+            let ledger = self.files.ledger();
+            if let Some(failed) = ledger.iter().find_map(|c| c.pointer("/failed/failure")) {
+                return Err(failed.clone());
+            }
+            let done = |c: &serde_json::Value| c.pointer("/done/job") == Some(&"loop".into());
+            if ledger.iter().any(done) && self.files.learned() == self.steps {
+                return Ok(());
+            }
+            if Instant::now() > limit {
+                panic!("no end in 300 s: {:#?}", self.said());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// `door result` of the job, asked again while the door says it is not done: the end is in the
+    /// ledger's file a moment before it is synced, and the door answers by it only then.
+    fn results(&self, dir: &Path) -> (Option<i32>, String) {
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let args = ["door", "result", "loop", dir.to_str().unwrap()];
+            let (code, said, _) = program(Some(&self.door), &args);
+            if !said.contains("is not done") || Instant::now() > limit {
+                return (code, said);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The report on the finished run, which must hold: its lines.
+    fn report(&self) -> Vec<serde_json::Value> {
+        let results = self.files.dir.join("results");
+        let (code, said) = self.results(&results);
+        assert_eq!(code, Some(0), "{said}");
+        let ledger = self.files.dir.join("ledger.jsonl");
+        let paths = [&ledger, &results].map(|p| p.to_str().unwrap());
+        let (code, table, out) = program(None, &["report", paths[0], paths[1]]);
+        println!("{table}");
+        assert_eq!(code, Some(0), "{table}\n{out}");
+        (out.lines())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+}
+
 #[test]
 fn a_run_of_the_loop_holds_to_m2_s_checks() {
-    let files = Files::new("loop");
-    let (snapshot, train) = tiny(&files.dir, 5);
-    let run = files.dir.join("run");
-    let (k, stale, steps) = (K.to_string(), STALE.to_string(), STEPS.to_string());
-    let (code, said, out) = program(
-        None,
-        &[
-            "prepare",
-            run.to_str().unwrap(),
-            snapshot.to_str().unwrap(),
-            train.to_str().unwrap(),
-            "--k",
-            &k,
-            "--stale",
-            &stale,
-            "--steps",
-            &steps,
-            "--group",
-            "4",
-            "--max-new",
-            "8",
-            "--positions",
-            "64",
-            "--dtype",
-            "f32",
-            "--rank",
-            "4",
-            "--alpha",
-            "8",
-            "--rate",
-            "1e-2",
-            "--seed",
-            "3",
-            "--job",
-            "loop",
-        ],
-    );
-    assert_eq!(code, Some(0), "{said}");
-    println!("{out}");
-    let at = free_address();
-    let start = files.start("workstation", &at, &at);
-    let laptop_start = files.start("laptop", "127.0.0.1:0", &at);
-    let mut workstation = Program::start(&start);
-    workstation.says("serves the door");
-    let mut laptop = Program::start(&laptop_start);
-    laptop.says("joined the pool");
-    let submit = std::fs::read_to_string(run.join("submit.args")).unwrap();
-    let mut args = vec!["door", "submit"];
-    args.extend(submit.lines());
-    let (code, said, _) = program(Some(&start), &args);
-    assert_eq!(code, Some(0), "{said}");
-    let limit = Instant::now() + Duration::from_secs(300);
-    loop {
-        let ledger = files.ledger();
-        if (ledger.iter()).any(|e| e.pointer("/change/done/job") == Some(&"loop".into())) {
-            break;
-        }
-        if let Some(failed) = ledger.iter().find_map(|e| e.pointer("/change/failed")) {
-            panic!("the loop failed: {failed:#}");
-        }
-        if Instant::now() > limit {
-            let said = [workstation.all_said().to_vec(), laptop.all_said().to_vec()];
-            panic!("not done in 300 s: {said:#?}");
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    let results = files.dir.join("results");
-    let (code, said, _) = program(
-        Some(&start),
-        &["door", "result", "loop", results.to_str().unwrap()],
-    );
-    assert_eq!(code, Some(0), "{said}");
-    let ledger = files.dir.join("ledger.jsonl");
-    let (code, table, out) = program(
-        None,
-        &[
-            "report",
-            ledger.to_str().unwrap(),
-            results.to_str().unwrap(),
-        ],
-    );
-    println!("{table}");
-    assert_eq!(code, Some(0), "{table}\n{out}");
-    let lines: Vec<serde_json::Value> = out
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let mut run = Loop::begin("loop", STEPS, "1e-2");
+    run.end().unwrap();
+    let lines = run.report();
     let of = |kind: &str| -> Vec<&serde_json::Value> {
         lines.iter().filter_map(|l| l.get(kind)).collect()
     };
@@ -407,11 +434,26 @@ fn a_run_of_the_loop_holds_to_m2_s_checks() {
         assert_eq!(s["step"], i as u64);
         assert_eq!(s["took"].as_array().unwrap().len(), K, "{s:#}");
     }
-    let versions = (files.ledger().iter())
-        .filter_map(|e| {
-            e.pointer("/change/weights/version")
-                .and_then(|v| v.as_u64())
-        })
+    let versions = (run.files.ledger().iter())
+        .filter_map(|c| c.pointer("/weights/version")?.as_u64())
         .collect::<Vec<_>>();
     assert_eq!(versions, (1..=STEPS as u64).collect::<Vec<_>>());
+}
+
+/// AdamW's rate so large that version 1 of the adapter is no policy: the job ends as failed, the
+/// reason the step or the version that diverged, and the door gives that reason for a result.
+#[test]
+fn a_run_that_diverges_ends_as_failed_and_says_so() {
+    let mut run = Loop::begin("diverges", 2 * STEPS, "1e25");
+    let failure = run.end().expect_err("done, its adapter not a number");
+    let reason = failure["reason"].as_str().unwrap();
+    println!("{failure}");
+    assert!(reason.ends_with("the run diverged"), "{reason}");
+    assert!(
+        reason.contains("step 1: ") || reason.contains("sampled under version "),
+        "{reason}"
+    );
+    let (code, said) = run.results(&run.files.dir.join("results"));
+    assert_ne!(code, Some(0), "{said}");
+    assert!(said.contains(reason), "{said}");
 }
