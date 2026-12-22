@@ -1509,7 +1509,14 @@ fn run_learner(
     if let Some(why) = crate::rollouts::refused(graph) {
         return failed(None, why);
     }
-    let shape = crate::rollouts::Shape::of(graph).expect("it has a learner");
+    let Some(shape) = crate::rollouts::Shape::of(graph) else {
+        return failed(
+            None,
+            "it takes another part's results K at a time, and has no state edge of its own, on \
+             which to send its state after its last step"
+                .into(),
+        );
+    };
     let device = match places.get(p) {
         Some(Place::On(device)) if device.member == me => device.clone(),
         _ => {
@@ -3505,6 +3512,25 @@ mod learner_tests {
     /// The blob of a batch whose results are `results`.
     fn batch(results: &[f32]) -> Vec<u8> {
         results.iter().flat_map(|r| r.to_le_bytes()).collect()
+    }
+
+    /// A graph that is no loop this runtime runs, however it came here, ends the job and says
+    /// why; the runner's thread does not end without a word.
+    #[test]
+    fn a_learner_with_no_edge_for_its_state_fails_its_job_and_says_why() {
+        let mut graph = crate::rollouts::tests::graph(1, true);
+        let state = (0..graph.edges.len()).find(|&k| graph.is_state(k)).unwrap();
+        graph.edges.remove(state);
+        let l = Learner::run("learner-no-state", graph, 1);
+        match l.says() {
+            Control::Failed {
+                part, item, reason, ..
+            } => {
+                assert_eq!((part.as_str(), item), ("learn", None));
+                assert!(reason.contains("no state edge of its own"), "{reason}");
+            }
+            word => panic!("{word:?}"),
+        }
     }
 
     /// Its member joins again as it waits, and as it steps: it pulls again each time, and may be
