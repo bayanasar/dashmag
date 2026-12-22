@@ -143,6 +143,14 @@ factors of the version it holds and of the `stale` before it, its own outputs, i
 drops one older than that, as a member drops the versions it runs no more. The scores under older
 versions are in the learner's seconds; each row says the step's seconds and groups so scored.
 
+**One device, its units in turn.** A member that runs the learner and a copy, or two copies, runs
+each in a runner of its own, on one device. A decoding step recorded for replay is recorded from
+the whole process on CUDA, so another unit's work meanwhile spoils the recording: on the CUDA card
+a copy beside the learner failed so (`CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`). The units of one
+member take the device in turn, each holding it while it is made, steps, takes a version or gives
+its state: a copy beside the learner waits for the learner's step, and the learner for the copy's
+group, as the pool prices a copy on the learner's device.
+
 **Running it on three machines.** The CUDA machine coordinates and runs the learner; the ROCm
 machine and the Mac run copies, as the CUDA machine may beside its learner. Each builds the
 program for its backend, from the repository's root:

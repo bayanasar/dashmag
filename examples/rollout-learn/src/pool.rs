@@ -464,6 +464,18 @@ pub fn rewards(
     Ok(rewards)
 }
 
+/// The device's work in turn, one unit's at a time in this process: a member that runs the
+/// learner and a copy, or two copies, runs each in a runner of its own, and a step recorded for
+/// replay is recorded from the whole process (CUDA's global capture), so another unit's work on
+/// the device meanwhile spoils it (`CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`, on the CUDA card with
+/// the learner and a copy on one member). Each unit holds it while it makes itself, steps, takes
+/// a version and gives its state.
+static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn turn() -> std::sync::MutexGuard<'static, ()> {
+    DEVICE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn device(unit: &'static str) -> impl Fn(String) -> UnitError {
     move |why| UnitError::Device { unit, why }
 }
@@ -532,6 +544,7 @@ impl Rollout {
     }
 
     pub fn new(given: &[Weight<'_>]) -> Result<Rollout, UnitError> {
+        let _turn = turn();
         let [model, config, tokenizer, problems, run, adapter] = weights::<6>(ROLLOUT, given)?;
         let on = device(ROLLOUT);
         let run = Run::read(run).map_err(&on)?;
@@ -580,6 +593,7 @@ impl Unit for Rollout {
             });
         };
         let on = device(ROLLOUT);
+        let _turn = turn();
         let seed =
             (self.seed.take()).ok_or_else(|| on("no seed said: the job states none".into()))?;
         let row = (self
@@ -601,6 +615,7 @@ impl Unit for Rollout {
         if blob != ADAPTER {
             return Ok(false);
         }
+        let _turn = turn();
         self.version = take_adapter(&mut self.policy, weight.path).map_err(device(ROLLOUT))?;
         Ok(true)
     }
@@ -624,6 +639,7 @@ impl Learn {
     }
 
     pub fn new(given: &[Weight<'_>]) -> Result<Learn, UnitError> {
+        let _turn = turn();
         let [model, config, tokenizer, run, adapter] = weights::<5>(LEARN, given)?;
         let on = device(LEARN);
         let run = Run::read(run).map_err(&on)?;
@@ -830,7 +846,10 @@ impl Unit for Learn {
             .map(|row| Rolled::from_row(row, self.layout))
             .collect::<Result<_, _>>()
             .map_err(&on)?;
-        let (rows, blob) = self.learn(&batch).map_err(&on)?;
+        let (rows, blob) = {
+            let _turn = turn();
+            self.learn(&batch).map_err(&on)?
+        };
         let mut flat = Vec::with_capacity(rows.len() * self.layout.learned());
         for row in &rows {
             flat.extend(row.row(self.layout).map_err(&on)?);
@@ -846,6 +865,7 @@ impl Unit for Learn {
     }
 
     fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
+        let _turn = turn();
         self.tensors().map_err(device(LEARN))
     }
 }
