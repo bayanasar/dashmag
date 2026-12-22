@@ -53,7 +53,9 @@ B=target/release/rollout-learn
 SNAP=<the snapshot directory>
 CUBECL_CUDA_TF32=0 $B standalone $SNAP train.jsonl --steps 40 --prompts 4 --group 8 \
     --max-new 384 --rate 5e-5 --save adapter
-CUBECL_CUDA_TF32=0 $B eval $SNAP test.jsonl --prompts 64 --group 8 --from adapter
+CUBECL_CUDA_TF32=0 $B eval $SNAP test.jsonl --prompts 64 --group 8 > before.jsonl
+CUBECL_CUDA_TF32=0 $B eval $SNAP test.jsonl --prompts 64 --group 8 --from adapter \
+    --against before.jsonl
 CUBECL_CUDA_TF32=0 $B bench $SNAP train.jsonl --prompts 8 --group 16 --max-new 384
 ```
 
@@ -69,8 +71,11 @@ On the CUDA machine's RTX 5070 Ti, in bf16, the decoding step replayed:
 - **Learning moves the reward.** 40 learner steps of 4 training problems by 8 samples (up to
   384 new tokens, rate 5e-5), from the checkpoint. The mean reward on GSM8K's first 64 test
   problems by 8 samples, each problem's samples drawn from the same seeds before and after, went
-  from 0.277 to 0.377. The samples that ended within 384 tokens went from 348 of 512 to 414, so
-  part of the gain is answers finished in time. One run, one seed.
+  from 0.277 to 0.377. Paired by problem, the difference is 0.100 with a standard error of
+  0.022, 4.6 of them from 0: 30 problems went up, 5 down and 29 stayed. The samples that ended
+  within 384 tokens went from 348 of 512 to 414, so part of the gain is answers finished in
+  time. One run, one seed; the two evals, run again with `--against`, gave the same rewards and
+  tokens.
 - **A learner step** of those 4 problems took 22.2 s on average: 19.8 s of rollouts, 0.8 s of
   scoring them again and 1.7 s of learning (0.5 to 7.2 s, as the samples' lengths vary).
 - **The two log-probabilities of a sampled token**, the rollout's and the learner's, differ by
