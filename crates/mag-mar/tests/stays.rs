@@ -39,6 +39,10 @@ fn main() -> std::process::ExitCode {
                 test::a_learner_that_fails_after_an_arrangement_says_so_under_it,
             ),
             (
+                "a_learner_s_step_an_arrangement_comes_in_is_said_under_it",
+                test::a_learner_s_step_an_arrangement_comes_in_is_said_under_it,
+            ),
+            (
                 "a_learner_that_failed_before_an_arrangement_says_so_again_under_it",
                 test::a_learner_that_failed_before_an_arrangement_says_so_again_under_it,
             ),
@@ -619,6 +623,28 @@ mod test {
         stand.gives("pick", 3, [1, 2], None);
         assert_eq!(stand.pulls(), (3, vec![1]));
         assert_eq!(stand.steps(), (1, 3, false));
+    }
+
+    /// A learner in its step as an arrangement of its job's copies comes: the step, its results and
+    /// its next pull are said under the arrangement now. Said under the one before, its coordinator
+    /// would measure the step nowhere.
+    pub fn a_learner_s_step_an_arrangement_comes_in_is_said_under_it() {
+        let mut stand = Stand::new("learner-step", graph(true), &[0.0, 1.0, 2.0, 3.0]);
+        let batch = stand.batch([0.0, 1.0]);
+        let blobs = [batch.clone()];
+        let on = |members: &[&str]| [copies(members), Place::On(device("laptop"))];
+        stand.placed(1, &on(&["phone", "server"]), [0, 4], (0, &blobs));
+        assert_eq!(stand.pulls(), (1, vec![]));
+        stand.hold();
+        stand.gives("learn", 1, [0, 2], Some(batch));
+        stand.in_step();
+        stand.placed(2, &on(&["phone"]), [0, 4], (0, &blobs));
+        stand.laptop.says("runs on under its arrangement 2");
+        stand.release();
+        assert_eq!(stand.steps(), (0, 2, false));
+        assert_eq!(stand.sends(), (0, 2, 0.0));
+        assert_eq!(stand.sends(), (1, 2, 1.0));
+        assert_eq!(stand.pulls(), (2, vec![]));
     }
 
     /// A learner refused its second batch, an arrangement of its job's copies having come while it
