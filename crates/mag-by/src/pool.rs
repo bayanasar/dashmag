@@ -866,7 +866,9 @@ impl Measured {
 /// ([`Arrangement::counts`]), tried as a share is. Its `rate_before` and `rate_measured` are not
 /// the job's: they are the items a second the part's copies on the devices raised ran there
 /// alone, at the count before and at the count raised, each from their steps past the window.
-/// The count goes back where `rate_measured`, at the top of its mean's band, is below
+/// Of copies a learner takes from ([`crate::Edge::take`]) they are the job's: the rate its loop
+/// runs at with what those copies ran at each count, the other copies' figures as they are at the
+/// end. The count goes back where `rate_measured`, at the top of its mean's band, is below
 /// `rate_before`, or the job's need breaks. Where another job's part came beside the copies, or
 /// they told fewer than two steps by the deadline, it is not judged, `rate_measured` is 0, and
 /// the count stays. It has no `back` and no `slowed`.
