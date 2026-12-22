@@ -34,7 +34,8 @@
 //! dropped, and a new runner starts on the items the coordinator now says are pending, at the
 //! first of them, taking from the new arrangement's mailbox. What the members upstream sent for
 //! the new arrangement before this member was told was refused until it was, and is sent again.
-//! A job no longer placed here loses its runner and its mailbox the same way.
+//! A job no longer placed here loses its runner and its mailbox the same way. The member does not
+//! wait for the step to end: a new runner does, before it begins, on its own thread.
 //!
 //! A part placed as copies whose every edge in is from an input and every edge out is a result
 //! ([`mag_by::Graph::shares`]) is not the job's runner's: its copies share the job's items. Each
@@ -640,6 +641,8 @@ pub(crate) struct Context {
 pub(crate) struct Under {
     pub submission: u64,
     now: Mutex<Now>,
+    /// Told as its runner ends.
+    ends: Condvar,
 }
 
 /// What an [`Under`] says now, under its lock.
@@ -648,6 +651,8 @@ struct Now {
     places: Vec<Place>,
     /// Its runner has ended, or has said that its part failed: it goes on under no later one.
     over: bool,
+    /// Its runner has ended, its units gone with it.
+    ended: bool,
 }
 
 impl Under {
@@ -658,7 +663,9 @@ impl Under {
                 arrangement: work.arrangement,
                 places: places.to_vec(),
                 over: false,
+                ended: false,
             }),
+            ends: Condvar::new(),
         })
     }
 
@@ -716,13 +723,27 @@ impl Under {
     }
 }
 
-/// Its runner over when dropped, however it ends.
+/// Its runner over, and ended, when dropped, however it ends.
 struct Over<'a>(&'a Under);
 
 impl Drop for Over<'_> {
     fn drop(&mut self) {
-        self.0.lock().over = true;
+        let mut now = self.0.lock();
+        (now.over, now.ended) = (true, true);
+        self.0.ends.notify_all();
     }
+}
+
+/// Waits until each of `runners` has ended: false if `stop` came first.
+fn ended(runners: &[Arc<Under>], stop: &AtomicBool) -> bool {
+    runners.iter().all(|runner| {
+        let mut now = runner.lock();
+        while !now.ended && !stop.load(Ordering::Relaxed) {
+            let waited = runner.ends.wait_timeout(now, LOOK);
+            now = waited.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        now.ended
+    })
 }
 
 /// A runner, until it is dropped: then it stops at its next step boundary.
@@ -817,6 +838,9 @@ pub(crate) struct Runners {
     context: Context,
     running: BTreeMap<String, Running>,
     copies: BTreeMap<CopyOf, Copy>,
+    /// The runners [`Runners::update`] stopped, which may still be in their last step, a copy's
+    /// with its device: those begun since begin once these have ended.
+    stopping: Vec<(Option<DeviceId>, Running)>,
 }
 
 impl Runners {
@@ -825,6 +849,7 @@ impl Runners {
             context,
             running: BTreeMap::new(),
             copies: BTreeMap::new(),
+            stopping: Vec::new(),
         }
     }
 
@@ -941,9 +966,12 @@ impl Runners {
     /// ([`learner_stays`]) and a copy's ([`copy_stays`]) run on through an arrangement that leaves
     /// them where they are. A runner is not replaced for what else the coordinator says again, its
     /// pending items among them: a coordinator that takes up its ledger tells the same arrangement
-    /// again. A runner replaced is stopped at its step boundary and waited for before the next
-    /// starts; a mailbox whose arrangement is no longer this member's is closed, so that what it
-    /// kept uncounted is counted, and removed.
+    /// again. A runner replaced is told to stop at its step boundary, and those begun here wait
+    /// until it has before they begin, so that no two hold a device's memory together: they wait,
+    /// each on its own thread, and not this one, on which a member hears its coordinator, and a
+    /// coordinator every member and the door, for as long as a step may take. A mailbox whose
+    /// arrangement is no longer this member's is closed, so that what it kept uncounted is
+    /// counted, and removed.
     pub(crate) fn update(&mut self, placed: &Placed) {
         // A runner stopped as cut off is one no longer running: its job's runner starts again.
         self.stop_raised();
@@ -1023,16 +1051,19 @@ impl Runners {
                 copies_replaced.push(key.clone());
             }
         }
-        let stopping: Vec<Running> = replaced
-            .into_iter()
-            .filter_map(|job| self.running.remove(&job))
-            .chain(
-                copies_replaced
-                    .into_iter()
-                    .filter_map(|key| self.copies.remove(&key).map(|c| c.running)),
-            )
+        let running = &mut self.running;
+        let jobs = (replaced.iter()).filter_map(|job| running.remove(job).map(|r| (None, r)));
+        let held = &mut self.copies;
+        let copies_stopped = (copies_replaced.into_iter())
+            .filter_map(|key| held.remove(&key).map(|c| (Some(key.2), c.running)));
+        self.stopping.extend(jobs.chain(copies_stopped));
+        self.stopping.retain(|(_, running)| {
+            running.stop.store(true, Ordering::Relaxed);
+            !running.under.lock().ended
+        });
+        let before: Vec<Arc<Under>> = (self.stopping.iter())
+            .map(|(_, running)| running.under.clone())
             .collect();
-        stop_together(stopping);
         // A mailbox removed is closed: what it kept uncounted is counted, and dropped with it.
         let mut removed = Vec::new();
         self.context
@@ -1067,8 +1098,12 @@ impl Runners {
             let under = Under::new(&work, &places);
             let (p, u) = (places.clone(), under.clone());
             let (told, inbox) = mpsc::channel();
+            let before = before.clone();
             let thread = Some(spawn_feeding(move || {
-                run(&context, &w, (&p, &u), (&mailbox, &inbox), &s);
+                let _over = Over(&u);
+                if ended(&before, &s) {
+                    run(&context, &w, (&p, &u), (&mailbox, &inbox), &s);
+                }
             }));
             self.running.insert(
                 job,
@@ -1091,9 +1126,12 @@ impl Runners {
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let under = Under::new(&work, &places);
             let (u, device, c) = (under.clone(), key.2.clone(), key.3);
+            let before = before.clone();
             let thread = Some(spawn_feeding(move || {
                 let _over = Over(&u);
-                run_copy(&context, &w, &u, (p, &device, c), &inbox, &s);
+                if ended(&before, &s) {
+                    run_copy(&context, &w, &u, (p, &device, c), &inbox, &s);
+                }
             }));
             self.copies.insert(
                 key,
@@ -1113,8 +1151,8 @@ impl Runners {
     }
 
     /// Stops the runners of the jobs with a part this member runs on `device`, and of the copies
-    /// on it, each at its next step boundary, and waits until they have: what it does before it
-    /// gives `device` back.
+    /// on it, each at its next step boundary, and waits until they have, and until any stopped
+    /// there before has: what it does before it gives `device` back.
     /// They are not started again until the coordinator says the job's arrangement changed: the
     /// coordinator writes the device's leave as it tells this member, so the job is placed again
     /// under a new arrangement. The jobs stopped.
@@ -1145,6 +1183,10 @@ impl Runners {
             .collect();
         stopped.sort_unstable();
         stopped.dedup();
+        let before = std::mem::take(&mut self.stopping);
+        let (here, elsewhere): (Vec<_>, Vec<_>) = (before.into_iter())
+            .partition(|(d, r)| d.as_ref().map_or_else(|| on(&r.places), |d| d == device));
+        self.stopping = elsewhere;
         let stopping: Vec<Running> = jobs
             .iter()
             .filter_map(|job| self.running.remove(job))
@@ -1153,6 +1195,7 @@ impl Runners {
                     .iter()
                     .filter_map(|key| self.copies.remove(key).map(|c| c.running)),
             )
+            .chain(here.into_iter().map(|(_, r)| r))
             .collect();
         stop_together(stopping);
         stopped
@@ -1208,12 +1251,14 @@ impl Runners {
     pub(crate) fn stop_all(&mut self) -> usize {
         let running = std::mem::take(&mut self.running);
         let copies = std::mem::take(&mut self.copies);
+        let before = std::mem::take(&mut self.stopping);
         let mut jobs: BTreeSet<String> = running.keys().cloned().collect();
         jobs.extend(copies.keys().map(|(job, ..)| job.clone()));
         stop_together(
             running
                 .into_values()
                 .chain(copies.into_values().map(|c| c.running))
+                .chain(before.into_iter().map(|(_, r)| r))
                 .collect(),
         );
         jobs.len()

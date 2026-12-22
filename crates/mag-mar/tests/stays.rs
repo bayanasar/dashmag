@@ -5,10 +5,10 @@
 //!
 //! In most, the laptop's member runs alone, its coordinator the test's stand-in, so that each word
 //! comes to it at the moment a case is about: while a runner of it is in a step, which its unit
-//! holds for as long as a file is there. In the last the pool is whole, and the copy that stays is
-//! the coordinator's own. Each member is this test's binary as a program of one's own, carrying
-//! `pick` and `learn`. The test runs without libtest's harness, so that its binary is also that
-//! program (`programs::main`).
+//! holds for as long as a file is there. In the rest the pool is whole, and the copy that stays, or
+//! is taken off, is the coordinator's own. Each member is this test's binary as a program of one's
+//! own, carrying `pick` and `learn`. The test runs without libtest's harness, so that its binary is
+//! also that program (`programs::main`).
 
 #[cfg(unix)]
 mod programs;
@@ -41,6 +41,10 @@ fn main() -> std::process::ExitCode {
             (
                 "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
                 test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
+            ),
+            (
+                "the_door_is_answered_while_a_copy_taken_off_ends_its_step",
+                test::the_door_is_answered_while_a_copy_taken_off_ends_its_step,
             ),
         ],
     );
@@ -732,5 +736,39 @@ mod test {
         assert!(ran(theirs).contains(&"workstation") || ran(theirs) == ["laptop"]);
         let said = workstation.all_said().join("\n");
         assert_eq!(said.matches("runs copy 0 of `pick`").count(), 1, "{said}");
+    }
+
+    /// The coordinator's own copy taken off while it is in a step, as its job is ended at the
+    /// door: the step ends when it does, and what else is said to the coordinator is answered
+    /// meanwhile, a job placed on the same device among it. That one's copy waits for the step's
+    /// end, and then runs.
+    pub fn the_door_is_answered_while_a_copy_taken_off_ends_its_step() {
+        let files = Files::new("stays", "door");
+        let hold = files.dir.join("hold");
+        std::fs::write(&hold, b"").unwrap();
+        let (mut workstation, start) = in_pool(&files, "workstation", &free_address(), &hold);
+        submits(&files, &start, "picked", 2);
+        wait_within(&hold);
+        // The step held no longer than this, so that a coordinator that waits for it fails the
+        // test rather than hang it.
+        let (answered, waits) = mpsc::channel::<()>();
+        let held = hold.clone();
+        let release = thread::spawn(move || {
+            let in_time = waits.recv_timeout(PATIENCE / 4).is_ok();
+            std::fs::remove_file(held).unwrap();
+            in_time
+        });
+        let (code, said, _) = door(&start, &["end", "picked"]);
+        assert_eq!(code, Some(0), "{said}");
+        let (code, said, _) = door(&start, &["status"]);
+        assert_eq!(code, Some(0), "{said}");
+        submits(&files, &start, "again", 2);
+        let begins = "runs copy 0 of `pick` of the job `again`";
+        let begun = (workstation.all_said().iter()).any(|l| l.contains(begins));
+        answered.send(()).unwrap();
+        assert!(release.join().unwrap(), "the door waited for the step");
+        assert!(!begun, "begun while the step before it ran");
+        workstation.says(begins);
+        assert_eq!(results(&files, &start, "again", 2), [1.0, 4.0]);
     }
 }
