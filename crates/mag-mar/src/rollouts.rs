@@ -1272,6 +1272,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn nothing_is_given_or_let_go_while_the_learner_has_not_pulled() {
+        let mut l = with(&[(0, 0), (1, 3)]);
+        let pull = l.pull.take();
+        assert_eq!(at(&mut l, 3), Next::default());
+        assert_eq!(l.untaken(), 2);
+        // The same results, once it pulls.
+        l.pull = pull;
+        let next = Next {
+            stale: vec![(0, 0)],
+            given: vec![1],
+        };
+        assert_eq!(at(&mut l, 3), next);
+    }
+
+    #[test]
     fn the_last_batch_is_unheard_until_its_step_is() {
         let mut l = Loop::default();
         assert_eq!(l.unheard(), None);
@@ -1302,5 +1317,17 @@ pub(crate) mod tests {
         assert_eq!(v.latest(&w, 0, |_| then), Some((2, "a2".into())));
         assert_eq!(v.latest(&w, 2, |_| then), None);
         assert_eq!(v.forget_before(&w, 2), vec!["a1".to_string()]);
+    }
+
+    /// A step of the learner that changes nothing makes a version of the bytes of the one before.
+    #[test]
+    fn a_blob_that_a_version_kept_still_is_goes_with_no_version_before_it() {
+        let v = Versions::default();
+        let w: Weighed = ("j".into(), "r".into(), 0);
+        for (version, hash) in [(1, "a1"), (2, "a2"), (3, "a2"), (4, "a4")] {
+            v.told(w.clone(), version, hash.into());
+        }
+        assert_eq!(v.forget_before(&w, 3), vec!["a1".to_string()]);
+        assert_eq!(v.forget_before(&w, 4), vec!["a2".to_string()]);
     }
 }
