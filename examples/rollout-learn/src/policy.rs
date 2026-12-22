@@ -47,7 +47,8 @@ pub struct Stepped {
 
 pub struct Policy {
     model: Decoder,
-    tokenizer: Tokenizer,
+    /// The checkpoint's tokenizer; none for a drawn decoder, which only samples and scores ids.
+    tokenizer: Option<Tokenizer>,
     /// The ids that end a turn: `<|im_end|>` and `<|endoftext|>`.
     ends: Vec<i32>,
     adapter: PeftConfig,
@@ -81,7 +82,7 @@ impl Policy {
         let text = String::from_utf8(read("config.json")?).map_err(err)?;
         let mut config = DecoderConfig::from_transformers(&text)?;
         config.max_positions = positions.min(config.max_positions);
-        let mut model = Decoder::from_safetensors(&config, &read("model.safetensors")?, dtype)?;
+        let model = Decoder::from_safetensors(&config, &read("model.safetensors")?, dtype)?;
         let tokenizer = Tokenizer::from_file(snapshot.join("tokenizer.json")).map_err(err)?;
         let ends: Vec<i32> = ["<|im_end|>", "<|endoftext|>"]
             .iter()
@@ -92,6 +93,25 @@ impl Policy {
             return Err(err(
                 "the tokenizer has neither <|im_end|> nor <|endoftext|>",
             ));
+        }
+        let mut policy = Self::from_decoder(model, ends, shape, seed, replay)?;
+        policy.tokenizer = Some(tokenizer);
+        Ok(policy)
+    }
+
+    /// The policy of `model` as it is, with no tokenizer, its turns ending at any of `ends`, its
+    /// decoding step holding the model's `max_positions`, and a new adapter as
+    /// [`Policy::load`] draws one. It samples and scores token ids; [`Policy::encode`] and
+    /// [`Policy::decode`] refuse.
+    pub fn from_decoder(
+        mut model: Decoder,
+        ends: Vec<i32>,
+        shape: AdapterShape,
+        seed: u64,
+        replay: bool,
+    ) -> Result<Self> {
+        if ends.is_empty() {
+            return Err(err("no token ends a turn"));
         }
         if shape.rank == 0 {
             return Err(err("an adapter of rank 0"));
@@ -113,25 +133,32 @@ impl Policy {
             model.linears_mut().into_iter().map(|(_, l)| l),
             Some(DEFAULT_ADAPTER),
         )?;
+        let capacity = model.config().max_positions;
         Ok(Self {
             model,
-            tokenizer,
+            tokenizer: None,
             ends,
             adapter: PeftConfig::new(shape.rank, shape.alpha, &TARGETS),
             optimiser: AdamW::new((0.9, 0.999), 1e-8, 0.0),
-            capacity: config.max_positions,
+            capacity,
             stepper: Stepper::new(StepOptions::default().with_replay(replay)),
         })
     }
 
+    fn tokenizer(&self) -> Result<&Tokenizer> {
+        self.tokenizer
+            .as_ref()
+            .ok_or_else(|| err("a policy of a drawn decoder has no tokenizer"))
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
-        let encoding = self.tokenizer.encode(text, false).map_err(err)?;
+        let encoding = self.tokenizer()?.encode(text, false).map_err(err)?;
         Ok(encoding.get_ids().iter().map(|&id| id as i32).collect())
     }
 
     pub fn decode(&self, ids: &[i32]) -> Result<String> {
         let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
-        self.tokenizer.decode(&ids, true).map_err(err)
+        self.tokenizer()?.decode(&ids, true).map_err(err)
     }
 
     /// The adapter in PEFT's format: `adapter_config.json`'s text and the safetensors bytes.
@@ -393,7 +420,64 @@ pub fn seconds(start: Instant) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::advantages;
+    use super::*;
+
+    /// The learner's log-probabilities of a group's sampled tokens are the rollouts' own, within
+    /// the f32 bound of the decoder's tests: the decoding step at the fixed capacity against the
+    /// forward over the whole sequence, read at the rows [`Policy::batch`] gives. A drawn decoder
+    /// stands in for the checkpoint, its adapter's factors drawn too, and the group's samples end
+    /// at different lengths, so that the shorter are padded.
+    #[test]
+    fn the_learner_scores_the_rollouts_as_they_were_drawn() {
+        let config = DecoderConfig {
+            vocab: 128,
+            hidden: 32,
+            layers: 2,
+            heads: 4,
+            kv_heads: 2,
+            head_dim: 8,
+            intermediate: 64,
+            rms_eps: 1e-6,
+            rope_theta: 10000.0,
+            max_positions: 64,
+            tie_embeddings: true,
+            qkv_bias: true,
+            o_bias: false,
+        };
+        let model = Decoder::init(&config, &mut Rng::new(11), DType::F32).unwrap();
+        // A tenth of the vocabulary ends a turn, so that the samples end at different lengths.
+        let ends: Vec<i32> = (0..13).collect();
+        let shape = AdapterShape {
+            rank: 4,
+            alpha: 8.0,
+        };
+        let mut policy = Policy::from_decoder(model, ends, shape, 5, false).unwrap();
+        assert!(policy.encode("a").is_err());
+        let mut rng = Rng::new(17);
+        let factors: Vec<Tensor> = policy
+            .model
+            .factors()
+            .iter()
+            .map(|f| rng.uniform_tensor(&f.shape(), -0.1, 0.1).unwrap())
+            .collect();
+        policy.model.set_factors(&factors).unwrap();
+        let prompt = [20, 31, 42, 53, 64, 75];
+        let samples = policy.rollouts(&prompt, 8, 3, 24).unwrap();
+        let lengths: Vec<usize> = samples.iter().map(|s| s.tokens.len()).collect();
+        assert!(lengths.iter().any(|&n| n != lengths[0]), "{lengths:?}");
+        let tokens: Vec<&[i32]> = samples.iter().map(|s| s.tokens.as_slice()).collect();
+        let learner = policy.score(&prompt, &tokens).unwrap();
+        let (mut worst, mut size) = (0f32, 0f32);
+        for (sample, scored) in samples.iter().zip(&learner) {
+            assert_eq!(sample.logprobs.len(), scored.len());
+            for (a, b) in sample.logprobs.iter().zip(scored) {
+                assert!((a - b).is_finite(), "{a} against {b}");
+                (worst, size) = (worst.max((a - b).abs()), size.max(b.abs()));
+            }
+        }
+        eprintln!("lengths {lengths:?}: the learner's {worst:.3e} from the rollouts' of {size:.3}");
+        assert!(worst <= 1e-5 * size.max(1.0), "{worst:e} of {size}");
+    }
 
     /// The checkpoint's tokenizer gives transformers' ids for transformers' chat template of a
     /// turn: `prompt.json` from `tools/record_decoder.py checkpoint`, at `DASH_DECODER_FIXTURES`,
