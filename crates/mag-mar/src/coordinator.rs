@@ -1768,6 +1768,10 @@ struct Rollouts {
 /// result still missing, worked out when its arrangement last changed.
 #[derive(Clone, Debug, Default)]
 struct Run {
+    /// Its job's graph, by which a step's line says its seed and the items it took: kept here too,
+    /// as a step may be heard after its job's end, when the job's data is gone
+    /// ([`Keeper::stepped`]).
+    graph: Option<Graph>,
     /// The arrangement its pending items were worked out at ([`Pool::arranged`]).
     arranged: Option<u64>,
     pending: Vec<u64>,
@@ -1846,6 +1850,13 @@ fn cap(shape: &Shape, graph: &Graph, rollouts: &crate::rollouts::Loop) -> Option
         false => take,
     };
     Some(most.saturating_sub(untaken) as usize)
+}
+
+/// The version 0 of the weight the loop `shape` of `graph` makes versions of, if it does: the
+/// blob the job was submitted with.
+fn first_version(graph: &Graph, shape: &Shape) -> Option<String> {
+    let (part, blob) = shape.versioned(graph)?;
+    Some(graph.parts[part].weights[blob].hash.clone())
 }
 
 /// The parts of `graph` with an edge to a result: one each, as `work::order` allows. The source
@@ -2550,9 +2561,13 @@ fn levels_followed(ledger: &Ledger, name: &str) -> (BTreeMap<String, Trust>, boo
 
 /// What has run of each job `ledger` holds live, and of each it holds done, as its results and
 /// steps recorded it: what a coordinator that takes up the ledger knows of them, as the one that
-/// wrote it did. A job submitted again after it ended begins again.
+/// wrote it did. A job submitted again after it ended begins again. Of a loop, whose learner
+/// holds state and so ends with the coordinator, they know what a step of it heard yet says: its
+/// weight's versions, and the items of each batch.
 fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
     let (mut runs, mut done): (BTreeMap<String, Run>, BTreeMap<String, Run>) = Default::default();
+    // The source of each job's loop, and how many of its results the learner takes a step.
+    let mut sources: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
     for entry in &ledger.entries {
         match &entry.change {
             Change::Submit { graph, items, .. } => {
@@ -2561,9 +2576,18 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                 // How many results it is to have, as a failed one's progress still says.
                 let parts = result_parts(graph).len() as u64;
                 let of = parts * items.first().map_or(0, |i| i.items.len() as u64);
+                let mut rollouts = crate::rollouts::Loop::default();
+                sources.remove(graph.job.name.as_str());
+                if let Some(shape) = Shape::of(graph) {
+                    rollouts.versions = Vec::from_iter(first_version(graph, &shape));
+                    let source = graph.parts[shape.source].name.as_str();
+                    sources.insert(&graph.job.name, (source, shape.take(graph).0));
+                }
                 runs.insert(
                     graph.job.name.clone(),
                     Run {
+                        graph: Some(graph.clone()),
+                        rollouts,
                         of,
                         parts,
                         states_of: states_of(graph),
@@ -2610,6 +2634,11 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                 ..
             } => {
                 if let Some(run) = runs.get_mut(job) {
+                    if let Some(&(source, take)) = sources.get(job.as_str())
+                        && source == part
+                    {
+                        run.rollouts.taken_up(*item, take);
+                    }
                     run.results.insert(
                         (part.clone(), *item),
                         Kept {
@@ -2619,6 +2648,11 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                             at: 0,
                         },
                     );
+                }
+            }
+            Change::Weights { job, hash, .. } => {
+                if let Some(run) = runs.get_mut(job) {
+                    run.rollouts.versions.push(hash.clone());
                 }
             }
             Change::State { job, part, hash } => {
@@ -3003,6 +3037,7 @@ impl Keeper {
                 continue;
             }
             run.arranged = Some(arranged);
+            run.graph = Some(graph.clone());
             let results = result_parts(graph);
             run.parts = results.len() as u64;
             run.of = results.len() as u64 * item_count(data);
@@ -3047,12 +3082,8 @@ impl Keeper {
             // are held for its learner, nor any while they are as many as it takes a step.
             if let Some(shape) = Shape::of(graph) {
                 let rollouts = &mut run.rollouts;
-                if rollouts.versions.is_empty()
-                    && let Some((q, blob)) = shape.versioned(graph)
-                {
-                    rollouts
-                        .versions
-                        .push(graph.parts[q].weights[blob].hash.clone());
+                if rollouts.versions.is_empty() {
+                    rollouts.versions.extend(first_version(graph, &shape));
                 }
                 let source = &graph.parts[shape.source].name;
                 if let Some(queue) = run.queues.remove(source) {
@@ -3584,7 +3615,8 @@ impl Keeper {
             );
             return Ok(());
         }
-        // A step said after its job was done, on another channel than its result, is recorded too.
+        // A step said after its job's end, on another channel than what ended it, is written as
+        // one before it is: the job's data is gone, and the run has kept the graph.
         let Some(run) = self.runs.get_mut(job).or_else(|| self.done.get_mut(job)) else {
             say(
                 &self.name,
@@ -3592,11 +3624,16 @@ impl Keeper {
             );
             return Ok(());
         };
-        let graph = self.data.get(job).and_then(|d| d.graph.as_ref());
+        let graph = (self.data.get(job))
+            .and_then(|data| data.graph.as_ref())
+            .or(run.graph.as_ref());
         let shape = graph.and_then(Shape::of);
         let named = |p: usize| graph.is_some_and(|g| g.parts[p].name == part);
         let (learner, source) =
             (shape.as_ref()).map_or((false, false), |s| (named(s.learner), named(s.source)));
+        let seed = graph
+            .and_then(|g| g.job.seed)
+            .map(|s| mag_by::item_seed(s, item));
         // A source's step began its item's result under its version, by which that result is
         // judged when it would be taken.
         let fresh = source && !run.results.contains_key(&(part.to_string(), item));
@@ -3634,9 +3671,6 @@ impl Keeper {
         *count += 1;
         *total += seconds;
         run.timed(part, who, seconds);
-        let seed = graph
-            .and_then(|g| g.job.seed)
-            .map(|s| mag_by::item_seed(s, item));
         let learner_index = shape.as_ref().map(|s| s.learner);
         // A learner's step took its batch.
         let mut took = Vec::new();
@@ -8941,8 +8975,10 @@ mod tests {
             }
         }
 
+        /// The arrangement of the job, which nothing here moves, running or ended.
         fn arrangement(&self) -> u64 {
-            self.keeper.runs["loop"].arranged.unwrap()
+            let run = self.keeper.runs.get("loop");
+            run.map_or(0, |run| run.arranged.unwrap())
         }
 
         /// The changes in the ledger, in order.
@@ -9049,24 +9085,50 @@ mod tests {
 
         /// Takes the result `value` that a copy on `member` made of `item`.
         fn made(&mut self, member: &str, item: u64, value: f32) {
+            let bytes = value.to_le_bytes().to_vec();
+            let tensor = mag_by::Tensor {
+                from: "rollout".into(),
+                to: Some("learn".into()),
+                step: item,
+                arrangement: self.arrangement(),
+                dtype: Dtype::F32,
+                shape: vec![1],
+                bytes: 4,
+            };
+            self.comes(member, tensor, bytes);
+        }
+
+        /// Takes `tensor`, of `bytes`, from `member`.
+        fn comes(&mut self, member: &str, tensor: mag_by::Tensor, bytes: Vec<u8>) {
             let arrived = Arrived {
                 job: "loop".into(),
                 submission: 0,
                 arrangement: self.arrangement(),
                 first_pending: 0,
                 peer: member.into(),
-                tensor: mag_by::Tensor {
-                    from: "rollout".into(),
-                    to: Some("learn".into()),
-                    step: item,
-                    arrangement: self.arrangement(),
-                    dtype: Dtype::F32,
-                    shape: vec![1],
-                    bytes: 4,
-                },
-                bytes: value.to_le_bytes().to_vec(),
+                tensor,
+                bytes,
             };
             self.keeper.result(arrived, Arc::default()).unwrap();
+        }
+
+        /// The learner's result of each item comes, and its state after its steps, `steps` of
+        /// them: with every version in, the job is done.
+        fn finishes(&mut self, items: u64, steps: u64) {
+            let tensor = |step, dtype, bytes| mag_by::Tensor {
+                from: "learn".into(),
+                to: None,
+                step,
+                arrangement: self.arrangement(),
+                dtype,
+                shape: vec![1],
+                bytes,
+            };
+            let results = (0..items).map(|item| (tensor(item, Dtype::F32, 4), vec![0; 4]));
+            let state = (tensor(steps, Dtype::Bytes, 1), vec![0]);
+            for (tensor, bytes) in Vec::from_iter(results.chain([state])) {
+                self.comes("server", tensor, bytes);
+            }
         }
 
         /// `copy` ran `rollout` on `item` under `version`, and its result came after it.
@@ -9323,6 +9385,71 @@ mod tests {
             assert_eq!(took.last(), Some((step, items)));
         }
         assert!(l.judged().0.is_empty());
+    }
+
+    /// A step's word comes on another channel than what ends its job, and may come after it. It
+    /// is written as one before it is, its seed and the items it took with it, however the job
+    /// ended, and by a coordinator that took up the ledger since.
+    #[test]
+    fn a_step_heard_after_its_job_s_end_is_written_with_its_seed_and_what_it_took() {
+        for end in ["done", "taken up", "failed", "lost"] {
+            let mut l = Looped::new("step-after-the-end", 3, 2, true);
+            assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+            l.runs(PHONE, 0, 0);
+            l.runs(PHONE, 1, 0);
+            assert_eq!(l.batches(), [[0, 1]]);
+            l.learned(0);
+            l.at_version(1);
+            assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+            l.runs(PHONE, 2, 1);
+            assert_eq!(l.batches(), [[2]]);
+            // The learner's last step is not heard, nor a copy's that ran beside the phone's.
+            match end {
+                "failed" => {
+                    let failure = Failure {
+                        part: "learn".into(),
+                        item: Some(1),
+                        member: "server".into(),
+                        reason: "as asked".into(),
+                    };
+                    l.keeper.end_failed("loop", failure).unwrap();
+                }
+                "lost" => {
+                    let device = Looped::device(("server", 0));
+                    l.keeper.record(vec![Change::Leave { device }]).unwrap();
+                }
+                _ => {
+                    l.at_version(2);
+                    l.finishes(3, 2);
+                }
+            }
+            if end == "taken up" {
+                (l.keeper.runs, l.keeper.done) = runs_of(l.keeper.pool.ledger());
+            }
+            assert!(!l.keeper.data.contains_key("loop"), "{end}");
+            assert!(l.keeper.done.contains_key("loop"), "{end}");
+            l.learned(1);
+            l.ran(LAPTOP, 2, 1);
+            let steps: Vec<_> = (l.written())
+                .filter_map(|c| match c {
+                    Change::Step {
+                        part,
+                        item,
+                        version,
+                        seed,
+                        took,
+                        ..
+                    } => Some((part.as_str(), *item, *version, *seed, took.as_slice())),
+                    _ => None,
+                })
+                .collect();
+            let seed = |item| Some(mag_by::item_seed(7, item));
+            let after = [
+                ("learn", 1, 1, seed(1), &[2][..]),
+                ("rollout", 2, 1, seed(2), &[]),
+            ];
+            assert_eq!(steps[steps.len() - 2..], after, "{end}");
+        }
     }
 
     /// `tally`'s 50 items run on `laptop/0`, at a second a step; then `joins` offers `split`, the

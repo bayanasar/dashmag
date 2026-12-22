@@ -418,6 +418,19 @@ pub(crate) struct Next {
 }
 
 impl Loop {
+    /// Takes up, of a ledger read again, that the result of `item` was given to the learner,
+    /// which takes `take` a step: of the last batch, or the next one's first.
+    pub(crate) fn taken_up(&mut self, item: u64, take: u64) {
+        match self.batches.last_mut() {
+            Some(batch) if (batch.items.len() as u64) < take => batch.items.push(item),
+            _ => self.batches.push(Batch {
+                items: vec![item],
+                ..Batch::default()
+            }),
+        }
+        self.given += 1;
+    }
+
     /// The version current: the latest given.
     pub(crate) fn current(&self) -> u64 {
         self.versions.len().saturating_sub(1) as u64
