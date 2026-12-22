@@ -2408,9 +2408,9 @@ On `main`, and re-runnable by anyone who checks it out.
   transformers' own bf16 at 0.096 (the bound twice that); greedy through the cache transformers'
   tokens; an adapter's logits within 4.0e-7 of PEFT's, its loss PEFT's, and each factor's
   gradient within 1e-5 of that factor's largest, measured at most 2.9e-6 (Flex: 6.3e-9 of 2.2e-3;
-  CUDA 5.8e-9 of 2.2e-3; MLX 5.6e-8 of another factor's 2.2e-2, 2.6e-6 of it; ROCm's figure not
-  recorded). The fixed-capacity step's logits are the cache's step's within 7.5e-8 of 0.44, run
-  and replayed, and a position past its capacity is held to the last place (Flex and CUDA).
+  CUDA 5.8e-9 of 2.2e-3; ROCm 6.1e-9 of 2.2e-3; MLX 5.6e-8 of another factor's 2.2e-2, 2.6e-6 of
+  it). The fixed-capacity step's logits are the cache's step's within 7.5e-8 of 0.44, run and
+  replayed, and a position past its capacity is held to the last place, on all four sides.
   `cargo test -p dash-models --test decoder -- --include-ignored`, with the checkpoint and its
   record (`tools/record_decoder.py checkpoint`) at `DASH_DECODER_SNAPSHOT` and
   `DASH_DECODER_FIXTURES`. Sealed with M-2.
