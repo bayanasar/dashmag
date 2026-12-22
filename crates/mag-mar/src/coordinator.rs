@@ -4613,7 +4613,9 @@ impl Keeper {
                 }
             }
             let (have, wanted) = (run.have(), run.wanted());
+            // Kept as each result in it is.
             let level = (graph.keeps().ok()).map_or(Trust::Owner, |k| k.edges[shape.take]);
+            raise(&mut self.levels, &hash, level);
             if let Some(reads) = self
                 .data
                 .get_mut(job)
@@ -9434,6 +9436,34 @@ mod tests {
         l.learned_on(PHONE, 0);
         assert_eq!(l.keeper.len(), entries);
         assert_eq!(l.learner_pulls(), [[0, 1]]);
+    }
+
+    /// The learner's member read a batch, and is then trusted below what the results in it are
+    /// kept at: the job ends, and it is told to drop the batch's blob, as it is each result's.
+    #[test]
+    fn a_member_trusted_below_a_batch_s_results_is_told_to_drop_the_batch() {
+        let mut l = Looped::new("batch-level", 4, 2, true);
+        l.runs(LAPTOP, 0, 0);
+        l.runs(LAPTOP, 1, 0);
+        assert_eq!(l.learner_pulls(), [[0, 1]]);
+        let run = &l.keeper.runs["loop"];
+        let results = [0, 1].map(|item| run.results[&("rollout".to_string(), item)].hash.clone());
+        let batch = run.rollouts.batches[0].hash.clone();
+        let mut members = l.keeper.pool.describe().members.into_iter();
+        let member = Member {
+            trust: Trust::Outside,
+            ..members.find(|m| m.name == "server").unwrap()
+        };
+        l.keeper.record(vec![Change::Report { member }]).unwrap();
+        assert!(!l.keeper.runs.contains_key("loop"));
+        let dropped = |hash: &String| {
+            l.keeper.drops("server").iter().any(|word| match word {
+                Control::Drop { blobs } => blobs.contains(hash),
+                _ => false,
+            })
+        };
+        assert!(results.iter().all(dropped));
+        assert!(dropped(&batch));
     }
 
     /// A batch holds the version each of its results was made under, in its order: the step's
