@@ -335,7 +335,8 @@ impl Policy {
     /// One step of the learner on one prompt's samples: the clipped policy gradient
     /// `-sum_t min(r_t A, clip(r_t, 1 - clip, 1 + clip) A) / tokens`, `r_t` the ratio of the
     /// token's probability now to `old`'s, `A` its sample's advantage; then AdamW on the adapter
-    /// at `rate`.
+    /// at `rate`. Where `old` is [`Policy::score`]'s under the adapter the policy holds, as on one
+    /// device, every ratio is 1 and nothing is clipped: the step is the plain policy gradient.
     pub fn learn(
         &mut self,
         prompt: &[i32],

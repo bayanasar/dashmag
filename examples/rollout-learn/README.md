@@ -32,8 +32,16 @@ problems from the two files as published.
 - **A step**: `G` samples of each of `P` problems at temperature 1, from a seed of the step and
   the problem. Each sample's advantage is its reward less its group's mean, over the group's
   standard deviation, and a group whose samples all score the same is left out. The learner
-  scores every sampled token again over the whole sequence, and takes the clipped surrogate of
-  PPO (clip 0.2) over the sampled tokens, then one AdamW step on the adapter's factors.
+  scores every sampled token again over the whole sequence and takes one AdamW step on the
+  adapter's factors, on PPO's clipped surrogate (clip 0.2) over the sampled tokens.
+- **What the clip does on one device: nothing.** The ratio is taken against `old`, which here
+  is the learner's own log-probabilities, scored under the adapter it holds a moment before the
+  step. The step's forward is the same arithmetic on the same weights, so every ratio is 1 and
+  nothing is clipped. The step is a plain policy gradient with group-normalised rewards, and the
+  40 learner steps below recorded a `clipped` share of 0 in every step. In M-2's pool the
+  learner (M-2.4) takes as `old` the rollout device's log-probabilities under the version it
+  sampled with, up to the staleness bound behind the learner's. There the ratio and its clip
+  correct for a sample drawn from an older policy.
 
 ## Running it
 
