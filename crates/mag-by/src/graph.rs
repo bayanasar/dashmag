@@ -37,12 +37,11 @@ pub const GRAPH_VERSION: u64 = 4;
 /// The least [`Edge::stale`] a graph may state: 2, so that a graph the check takes is one the loop
 /// can place. A result's age when its learner takes it is the lag of the version its copy held,
 /// its item's seconds and its wait in the queue, and the loop counts and places a copy only while
-/// the first two are within the staleness less that wait, which it counts as one version period
-/// (`mag-mortar`'s `QUEUE_PERIODS`). At a staleness of 1 that leaves no time at all, and no copy
-/// would ever be placed; at 2, a copy on a device whose items and fetches take almost no time is,
-/// as `mag-mortar`'s tests hold. The wait is measured: in M-2.3's first pool test of the loop
-/// (`mag-mar`'s `tests/rollouts.rs`), with a copy at the rule's bound, a result waited 0.92
-/// periods at most and 0.52 on average, so the wait stays one period and the floor stays 2.
+/// the first two are within the staleness less that wait, which it counts as `mag-mortar`'s
+/// `QUEUE_PERIODS` version periods; what was measured of the wait is in that constant's doc. The
+/// floor is the least staleness above it: one below the floor leaves an item no time at all, and
+/// no copy would ever be placed; at the floor, a copy on a device whose items and fetches take
+/// almost no time is, as `mag-mortar`'s tests hold.
 pub const STALE_FLOOR: u32 = 2;
 
 /// One submitted job.

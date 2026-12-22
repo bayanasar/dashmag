@@ -817,8 +817,8 @@ fn a_version_of_is_refused_unless_it_is_as_the_edge_s_docs_say() {
     g.check().unwrap();
 }
 
-/// The least staleness the check takes is taken, and one below it is not: a graph the check takes
-/// with it is one the loop can place, once the first pool test sets the floor.
+/// The least staleness the check takes is taken, and one below it is not. That a graph with it is
+/// one the loop can place, `mag-mortar`'s tests hold.
 #[test]
 fn the_least_stale_taken_is_the_floor() {
     let mut g = rollout_and_learn();
