@@ -4045,7 +4045,14 @@ impl Keeper {
             .map(|h| h.arrangement.places.clone());
         let pending = |i: u64| self.runs.get(job).is_some_and(|r| r.pending.contains(&i));
         let before = arrangement.is_some_and(|a| self.pool.arranged(job) != Some(a));
-        if placed_now.as_ref() != Some(&places) || before || item.is_some_and(|i| !pending(i)) {
+        let moved = placed_now.as_ref() != Some(&places) || before;
+        // But a learner's runner runs on through what moves its job's copies, and its place, which
+        // no arrangement moves, is this member's: its word is of the runner now whichever it was
+        // said under, and its item is its step, not one of the pending items.
+        let graph = self.data.get(job).and_then(|d| d.graph.as_ref());
+        let learner = graph
+            .is_some_and(|g| crate::rollouts::learner(g).is_some_and(|p| g.parts[p].name == part));
+        if !learner && (moved || item.is_some_and(|i| !pending(i))) {
             say(
                 &self.name,
                 format_args!(
@@ -9955,5 +9962,110 @@ mod tests {
         // Its program begun again, it holds nothing: item 0 is free again, and 2.
         assert_eq!(pull(&mut keeper, "laptop", &[]), [0]);
         assert_eq!(pull(&mut keeper, "server", &[1]), [2]);
+    }
+
+    /// A learner's failure ends its job, said under the arrangement now or, as a copy's member
+    /// leaves, under the one before, which its runner ran on through; and at its step, whose number
+    /// may be no pending item's. From a member that does not run it, it ends nothing.
+    #[test]
+    fn a_learner_s_failure_ends_its_job_under_whichever_arrangement_it_was_said() {
+        let member = |name: &str| Member {
+            name: name.into(),
+            trust: Trust::Owner,
+            give_back_seconds: 5.0,
+            units: None,
+            fetch_bytes_per_second: None,
+        };
+        let device = |member: &str| DeviceId {
+            member: member.into(),
+            index: 0,
+        };
+        let offer = |(member, memory_bytes): (&str, u64)| Offer {
+            device: device(member),
+            backend: Backend::Cuda,
+            memory_bytes,
+            tolerances: vec![mag_by::Tolerance::F32],
+            dtypes: vec![Dtype::F32],
+            costs: vec![],
+        };
+        let part = |name: &str, mark: &str, memory: u64| {
+            serde_json::json!({
+                "name": name, "unit": { "name": name, "version": 1 }, "mark": mark,
+                "step": "item", "memory_bytes": memory, "weights": [], "tolerance": "f32"
+            })
+        };
+        let graph = serde_json::json!({
+            "format": "mag-graph",
+            "version": 4,
+            "job": { "name": "loop", "priority": 1 },
+            "inputs": [{ "name": "x", "bytes": 4, "keep": "site" }],
+            "parts": [part("roll", "replicable", 1 << 20), part("learn", "atomic", 1 << 30)],
+            "chains": [],
+            "edges": [
+                { "from": "x", "to": "roll", "dtype": "f32", "bytes": 4 },
+                { "from": "roll", "to": "learn", "dtype": "f32", "bytes": 4, "take": 2 },
+                { "from": "learn", "dtype": "bytes", "bytes": 0 },
+                { "from": "learn", "dtype": "f32", "bytes": 4 }
+            ]
+        });
+        let graph = Graph::from_json(&graph.to_string()).unwrap();
+        let items = vec![InputItems {
+            input: "x".into(),
+            dtype: Dtype::F32,
+            shape: vec![1],
+            items: (0..4).map(|i| format!("sha256:{i:04}")).collect(),
+        }];
+        for late in [false, true] {
+            let temp = Temp::new(&format!("learner-fails-{late}"));
+            let pool = Pool::new(
+                ["laptop", "phone", "server"].map(member).to_vec(),
+                [("laptop", 1 << 30), ("phone", 1 << 28), ("server", 1 << 28)]
+                    .map(offer)
+                    .to_vec(),
+            );
+            let mut keeper = keeper_over(&temp, pool);
+            let submit = Change::Submit {
+                service: false,
+                graph: graph.clone(),
+                stamp: Default::default(),
+                items: items.clone(),
+            };
+            assert!(keeper.take(submit).unwrap().is_ok());
+            keeper.data.insert(
+                "loop".into(),
+                Data {
+                    inputs: items.clone(),
+                    graph: Some(graph.clone()),
+                    ..Data::default()
+                },
+            );
+            keeper.submissions.insert("loop".into(), 1);
+            keeper.refresh();
+            assert!(keeper.makes("loop", "learn", "laptop"));
+            let said = |keeper: &Keeper| Control::Failed {
+                job: "loop".into(),
+                submission: 1,
+                part: "learn".into(),
+                places: keeper.pool.arrangement("loop").unwrap().places.clone(),
+                arrangement: keeper.pool.arranged("loop"),
+                item: Some(9),
+                reason: "a test's".into(),
+            };
+            let before = said(&keeper);
+            let leave = Change::Leave {
+                device: device("phone"),
+            };
+            keeper.record(vec![leave]).unwrap();
+            keeper.refresh();
+            let now = said(&keeper);
+            assert_ne!(before, now);
+            let word = if late { before } else { now };
+            keeper.failed("server", word.clone()).unwrap();
+            assert!(keeper.runs.contains_key("loop"));
+            keeper.failed("laptop", word).unwrap();
+            assert!(!keeper.runs.contains_key("loop"), "late: {late}");
+            let failure = keeper.done["loop"].failed.as_ref().unwrap();
+            assert_eq!((failure.part.as_str(), failure.item), ("learn", Some(9)));
+        }
     }
 }

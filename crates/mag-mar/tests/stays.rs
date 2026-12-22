@@ -39,6 +39,10 @@ fn main() -> std::process::ExitCode {
                 test::a_learner_that_fails_after_an_arrangement_says_so_under_it,
             ),
             (
+                "a_learner_that_failed_before_an_arrangement_says_so_again_under_it",
+                test::a_learner_that_failed_before_an_arrangement_says_so_again_under_it,
+            ),
+            (
                 "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
                 test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
             ),
@@ -387,6 +391,16 @@ mod test {
             self.control.send_word(&word).unwrap();
         }
 
+        /// A batch of two results the stand-in gives as a blob, each made under version 0, as the
+        /// blob says after them: its hash.
+        fn batch(&self, numbers: [f32; 2]) -> String {
+            let mut bytes = numbers.map(f32::to_le_bytes).concat();
+            bytes.extend([0u64; 2].map(u64::to_le_bytes).concat());
+            let hash = mag_mar::store::hash_of(&bytes);
+            self.blobs.lock().unwrap().insert(hash.clone(), bytes);
+            hash
+        }
+
         /// Its next word.
         fn next(&mut self) -> Control {
             match self.words.recv_timeout(PATIENCE) {
@@ -613,14 +627,8 @@ mod test {
     /// job would wait for ever.
     pub fn a_learner_that_fails_after_an_arrangement_says_so_under_it() {
         let mut stand = Stand::new("learner", graph(true), &[0.0, 1.0, 2.0, 3.0]);
-        let batch = |stand: &Stand, numbers: [f32; 2]| {
-            let bytes: Vec<u8> = numbers.iter().flat_map(|x| x.to_le_bytes()).collect();
-            let hash = mag_mar::store::hash_of(&bytes);
-            stand.blobs.lock().unwrap().insert(hash.clone(), bytes);
-            hash
-        };
-        let first = batch(&stand, [0.0, 1.0]);
-        let second = batch(&stand, [-1.0, 1.0]);
+        let first = stand.batch([0.0, 1.0]);
+        let second = stand.batch([-1.0, 1.0]);
         let blobs = [first.clone(), second.clone()];
         let on = |members: &[&str]| [copies(members), Place::On(device("laptop"))];
         stand.placed(1, &on(&["phone", "server"]), [0, 4], (0, &blobs));
@@ -641,6 +649,29 @@ mod test {
         assert_eq!((arrangement, at), (Some(2), None), "{reason}");
         assert_eq!(places, now);
         assert!(reason.contains("item 1"), "{reason}");
+    }
+
+    /// The same, its step failing before the member is told: its word is of the arrangement
+    /// before, and a coordinator that has made the next may drop it for that. Told the next, the
+    /// member says it again, under that one, and begins no learner again, whose state is gone.
+    pub fn a_learner_that_failed_before_an_arrangement_says_so_again_under_it() {
+        let mut stand = Stand::new("learner-before", graph(true), &[-1.0, 1.0]);
+        let batch = stand.batch([-1.0, 1.0]);
+        let blobs = [batch.clone()];
+        let on = |members: &[&str]| vec![copies(members), Place::On(device("laptop"))];
+        let before = on(&["phone", "server"]);
+        stand.placed(1, &before, [0, 2], (0, &blobs));
+        assert_eq!(stand.pulls(), (1, vec![]));
+        stand.gives("learn", 1, [0, 2], Some(batch));
+        let (arrangement, places, _, reason) = stand.fails();
+        assert_eq!((arrangement, places), (Some(1), before), "{reason}");
+        let now = on(&["phone"]);
+        stand.placed(2, &now, [0, 2], (0, &blobs));
+        let (arrangement, places, _, again) = stand.fails();
+        assert_eq!((arrangement, places), (Some(2), now), "{again}");
+        assert_eq!(again, reason);
+        let said = stand.laptop.all_said().join("\n");
+        assert_eq!(said.matches("runs `learn`").count(), 1, "{said}");
     }
 
     /// `member`'s program in the pool of [`pool`], coordinated by `workstation` at `at`, each step

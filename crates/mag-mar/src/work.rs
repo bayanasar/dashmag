@@ -651,6 +651,8 @@ struct Now {
     places: Vec<Place>,
     /// Its runner has ended, or has said that its part failed: it goes on under no later one.
     over: bool,
+    /// That its part failed, as it said it: the part, its item and why ([`Under::fail`]).
+    failed: Option<(String, Option<u64>, String)>,
     /// Its runner has ended, its units gone with it.
     ended: bool,
 }
@@ -663,6 +665,7 @@ impl Under {
                 arrangement: work.arrangement,
                 places: places.to_vec(),
                 over: false,
+                failed: None,
                 ended: false,
             }),
             ends: Condvar::new(),
@@ -689,10 +692,26 @@ impl Under {
         true
     }
 
+    /// Says again, under `arrangement`, which made `places`, that its runner's part failed, where
+    /// it said so under one before: for a learner's, whose state is gone with its runner, so that
+    /// none is begun again. Its word may have been dropped, as one said under an arrangement
+    /// before, here or on the way.
+    fn fails_again(&self, context: &Context, job: &str, arrangement: u64, places: &[Place]) {
+        let failed = {
+            let mut now = self.lock();
+            (now.arrangement, now.places) = (arrangement, places.to_vec());
+            now.failed.clone()
+        };
+        if let Some((part, item, reason)) = failed {
+            self.fail(context, job, &part, item, reason);
+        }
+    }
+
     /// Says that the part `part` of `job` failed ([`fail`]), its runner over with it, under one
     /// lock: so a failure is said under the arrangement its member was told last, or the next one
-    /// begins the runner again ([`Under::moves_on`]). Said under one before by a runner that stays,
-    /// it would be taken for a runner's replaced, and nothing of the part would run again.
+    /// begins the runner again ([`Under::moves_on`]), or has it said again, a learner's
+    /// ([`Under::fails_again`]). Said under one before by a runner that stays, it would be taken
+    /// for a runner's replaced, and nothing of the part would run again.
     ///
     /// Nor is it taken at an item that is not pending. A copy that stays may run one whose result
     /// came from another copy before the arrangement was made, and a learner's item is its step:
@@ -708,6 +727,7 @@ impl Under {
         let (arrangement, places) = {
             let mut now = self.lock();
             now.over = true;
+            now.failed = Some((part.to_string(), item, reason.clone()));
             (now.arrangement, now.places.clone())
         };
         let pending = |item: u64| {
@@ -1033,11 +1053,19 @@ impl Runners {
                 && work.arrangement != running.work.arrangement
                 && !replaced.contains(job)
             {
-                running.under.moves_on(work.arrangement, places);
+                match running.under.moves_on(work.arrangement, places) {
+                    true => say_runs_on(
+                        self.context.name.as_str(),
+                        work,
+                        format_args!("the learner of `{job}`"),
+                    ),
+                    false => {
+                        let under = running.under.clone();
+                        under.fails_again(&self.context, job, work.arrangement, places);
+                    }
+                }
                 running.work = work.clone();
                 running.places = places.clone();
-                let of = format_args!("the learner of `{job}`");
-                say_runs_on(self.context.name.as_str(), work, of);
             }
         }
         // A copy's runs on where its copy stays, under the arrangement now.
