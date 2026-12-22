@@ -18,6 +18,7 @@ use mag_mar::unit::{Unit, UnitError, Weight};
 use crate::policy::{AdapterShape, Policy, Sampled};
 use crate::pool::{self, ADAPTER, Layout, Learn, Rolled, Rollout, Run};
 use crate::task;
+use crate::turn::turn;
 
 /// The run's settings from the command line, after `DIR SNAPSHOT TRAIN.jsonl`.
 struct Flags {
@@ -170,7 +171,7 @@ fn rollout_memory(paths: &[&Path], problems: &[usize], seed: u64) -> Result<Opti
     let mut rollout = unit(paths, Rollout::new)?;
     meter.read()?;
     for &problem in problems {
-        rollout.roll(problem as u64, seed)?;
+        rollout.roll(&turn(), problem as u64, seed)?;
         meter.read()?;
         let (blob, path) = (blob(), paths[ADAPTER]);
         let version = Weight { blob: &blob, path };
@@ -211,7 +212,7 @@ fn learn_memory(paths: &[&Path], take: u32, prompt: &[i32]) -> Result<Option<u64
     };
     let batch = vec![widest; take as usize];
     for _ in 0..=learn.run.stale.min(1) {
-        learn.learn(&batch, &vec![0; batch.len()])?;
+        learn.learn(&turn(), &batch, &vec![0; batch.len()])?;
         meter.read()?;
     }
     Ok(meter.taken())

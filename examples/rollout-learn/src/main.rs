@@ -37,6 +37,7 @@ mod pool;
 mod prepare;
 mod report;
 mod task;
+mod turn;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

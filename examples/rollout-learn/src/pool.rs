@@ -50,6 +50,7 @@ use serde_json::json;
 
 use crate::policy::{AdapterShape, Policy, Sampled, Snapshot, advantages, by_sample, norm};
 use crate::task::{self, Problem};
+use crate::turn::{InTurn, Turn, turn};
 
 /// The most bytes MLX may keep cached for reuse in this program ([`dash_mag::set_cache_limit`]):
 /// without a bound it keeps each buffer freed until the machine's memory is nearly full, 9 GB after
@@ -508,13 +509,20 @@ pub fn take_adapter(policy: &mut Policy, path: &Path) -> Result<u64, String> {
 
 /// The policy of the snapshot's three files, wherever each is, at the settings `run`; its adapter
 /// a new one, which the caller replaces with the version it is given.
-fn policy(model: &Path, config: &Path, tokenizer: &Path, run: &Run) -> Result<Policy, String> {
+fn policy(
+    turn: &Turn,
+    [model, config, tokenizer]: [&Path; 3],
+    run: &Run,
+) -> Result<InTurn<Policy>, String> {
     let files = Snapshot {
         config,
         model,
         tokenizer,
     };
-    Policy::from_files(files, run.dtype, run.positions, run.shape(), 0, run.replay).map_err(|e| e.0)
+    let shape = run.shape();
+    (Policy::from_files(files, run.dtype, run.positions, shape, 0, run.replay))
+        .map(|policy| InTurn::new(turn, policy))
+        .map_err(|e| e.0)
 }
 
 /// Each sample's reward on `problem`: its text, decoded, scored by the task.
@@ -529,40 +537,6 @@ pub fn rewards(
         rewards.push(task::reward(&text, &problem.answer));
     }
     Ok(rewards)
-}
-
-/// The device's work in turn, one unit's at a time in this process: a member that runs the
-/// learner and a copy, or two copies, runs each in a runner of its own, and a step recorded for
-/// replay is recorded from the whole process (CUDA's global capture), so another unit's work on
-/// the device meanwhile spoils it (`CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`, on the CUDA card with
-/// the learner and a copy on one member). Each unit holds it while it makes itself, steps, takes
-/// a version and gives its state, and `rollout` while it lets go of the step it has recorded.
-static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// A unit's turn on the device, held until it is dropped.
-struct Turn {
-    _held: std::sync::MutexGuard<'static, ()>,
-    /// The seconds it was waited for: another unit's work.
-    waited: f32,
-    began: Instant,
-}
-
-impl Turn {
-    /// The seconds since it was had: the unit's own work.
-    fn worked(&self) -> f32 {
-        self.began.elapsed().as_secs_f32()
-    }
-}
-
-fn turn() -> Turn {
-    let asked = Instant::now();
-    let held = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let began = Instant::now();
-    Turn {
-        _held: held,
-        waited: (began - asked).as_secs_f32(),
-        began,
-    }
 }
 
 fn device(unit: &'static str) -> impl Fn(String) -> UnitError {
@@ -619,7 +593,7 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
 
 /// `rollout-learn.rollout`.
 pub struct Rollout {
-    policy: Policy,
+    policy: InTurn<Policy>,
     problems: Vec<Problem>,
     run: Run,
     layout: Layout,
@@ -633,13 +607,13 @@ impl Rollout {
     }
 
     pub fn new(given: &[Weight<'_>]) -> Result<Rollout, UnitError> {
-        let _turn = turn();
+        let turn = turn();
         let [model, config, tokenizer, problems, run, adapter] = weights::<6>(ROLLOUT, given)?;
         let on = device(ROLLOUT);
         let run = Run::read(run).map_err(&on)?;
-        let mut policy = policy(model, config, tokenizer, &run).map_err(&on)?;
-        let version = take_adapter(&mut policy, adapter).map_err(&on)?;
-        let layout = Layout::of(&run, policy.capacity()).map_err(&on)?;
+        let mut policy = policy(&turn, [model, config, tokenizer], &run).map_err(&on)?;
+        let version = take_adapter(policy.get_mut(&turn), adapter).map_err(&on)?;
+        let layout = Layout::of(&run, policy.get(&turn).capacity()).map_err(&on)?;
         Ok(Rollout {
             problems: task::read(problems).map_err(&on)?,
             policy,
@@ -650,16 +624,16 @@ impl Rollout {
         })
     }
 
-    /// The group of the problem `index`, sampled from `seed`. Its seconds are the step's to say.
-    /// An error where a token's log-probability is not finite: the adapter's version is no policy.
-    pub fn roll(&mut self, index: u64, seed: u64) -> Result<Rolled, String> {
+    /// The group of the problem `index`, sampled from `seed` in `turn`. Its seconds are the step's
+    /// to say. An error where a token's log-probability is not finite: the adapter's version is no
+    /// policy.
+    pub fn roll(&mut self, turn: &Turn, index: u64, seed: u64) -> Result<Rolled, String> {
+        let policy = self.policy.get_mut(turn);
         let problem = (self.problems.get(index as usize))
             .ok_or_else(|| format!("problem {index} of {}", self.problems.len()))?;
-        let prompt = (self.policy.encode(&task::prompt(&problem.question))).map_err(|e| e.0)?;
-        let samples = (self
-            .policy
-            .rollouts(&prompt, self.run.group, seed, self.run.max_new))
-        .map_err(|e| e.0)?;
+        let prompt = (policy.encode(&task::prompt(&problem.question))).map_err(|e| e.0)?;
+        let samples =
+            (policy.rollouts(&prompt, self.run.group, seed, self.run.max_new)).map_err(|e| e.0)?;
         let mut drawn = samples.iter().flat_map(|s| &s.logprobs);
         if let Some(odd) = drawn.find(|l| !l.is_finite()) {
             return Err(format!(
@@ -668,7 +642,7 @@ impl Rollout {
                 self.version
             ));
         }
-        let rewards = rewards(&self.policy, &samples, problem)?;
+        let rewards = rewards(policy, &samples, problem)?;
         Ok(Rolled {
             problem: index,
             version: self.version,
@@ -686,8 +660,8 @@ impl Drop for Rollout {
     /// In its turn, as its steps are: letting a recording go waits on the device
     /// ([`Policy::release`]). The learner has none to let go: it samples nothing.
     fn drop(&mut self) {
-        let _turn = turn();
-        self.policy.release();
+        let turn = turn();
+        self.policy.get_mut(&turn).release();
     }
 }
 
@@ -705,7 +679,7 @@ impl Unit for Rollout {
         let seed =
             (self.seed.take()).ok_or_else(|| on("no seed said: the job states none".into()))?;
         let turn = turn();
-        let mut rolled = self.roll(index as u64, seed).map_err(&on)?;
+        let mut rolled = self.roll(&turn, index as u64, seed).map_err(&on)?;
         (rolled.waited, rolled.worked) = (turn.waited, turn.worked());
         drop(turn);
         let row = rolled.row(self.layout).map_err(&on)?;
@@ -724,15 +698,16 @@ impl Unit for Rollout {
         if blob != ADAPTER {
             return Ok(false);
         }
-        let _turn = turn();
-        self.version = take_adapter(&mut self.policy, weight.path).map_err(device(ROLLOUT))?;
+        let turn = turn();
+        let policy = self.policy.get_mut(&turn);
+        self.version = take_adapter(policy, weight.path).map_err(device(ROLLOUT))?;
         Ok(true)
     }
 }
 
 /// `rollout-learn.learn`.
 pub struct Learn {
-    policy: Policy,
+    policy: InTurn<Policy>,
     pub run: Run,
     layout: Layout,
     /// The version held, which its next step begins under.
@@ -752,14 +727,14 @@ impl Learn {
     }
 
     pub fn new(given: &[Weight<'_>]) -> Result<Learn, UnitError> {
-        let _turn = turn();
+        let turn = turn();
         let [model, config, tokenizer, run, adapter] = weights::<5>(LEARN, given)?;
         let on = device(LEARN);
         let run = Run::read(run).map_err(&on)?;
-        let mut policy = policy(model, config, tokenizer, &run).map_err(&on)?;
-        let version = take_adapter(&mut policy, adapter).map_err(&on)?;
-        let layout = Layout::of(&run, policy.capacity()).map_err(&on)?;
-        let kept = BTreeMap::from([(version, policy.factors())]);
+        let mut policy = policy(&turn, [model, config, tokenizer], &run).map_err(&on)?;
+        let version = take_adapter(policy.get_mut(&turn), adapter).map_err(&on)?;
+        let layout = Layout::of(&run, policy.get(&turn).capacity()).map_err(&on)?;
+        let kept = BTreeMap::from([(version, policy.get(&turn).factors())]);
         Ok(Learn {
             policy,
             run,
@@ -771,13 +746,14 @@ impl Learn {
         })
     }
 
-    /// One step on `batch`, the groups taken, each sampled under its version of `versions`: each
-    /// item's row, and the next version's file. The seconds it waited and worked are the unit's
-    /// step's to say. An error, and no step taken: before anything is worked, where a group says it
-    /// was sampled under another version, or was under one the learner does not hold; and where a
-    /// token's log-probability, a group's loss or the gradient is not finite.
+    /// One step in `turn` on `batch`, the groups taken, each sampled under its version of
+    /// `versions`: each item's row, and the next version's file. The seconds it waited and worked
+    /// are the unit's step's to say. An error, and no step taken: before anything is worked, where
+    /// a group says it was sampled under another version, or was under one the learner does not
+    /// hold; and where a token's log-probability, a group's loss or the gradient is not finite.
     pub fn learn(
         &mut self,
+        turn: &Turn,
         batch: &[Rolled],
         versions: &[u64],
     ) -> Result<(Vec<Learned>, Vec<u8>), String> {
@@ -805,6 +781,7 @@ impl Learn {
                 ));
             }
         }
+        let policy = self.policy.get_mut(turn);
         let mut summed: Option<Vec<Tensor>> = None;
         let mut rows = Vec::with_capacity(batch.len());
         let (mut older_seconds, mut older_groups, mut held_seconds) = (0f64, 0usize, 0f64);
@@ -817,10 +794,7 @@ impl Learn {
             let group_learned = n > 0 && advantage.iter().any(|&a| a != 0.0);
             let (mut loss, mut clipped, mut now) = (0f32, 0f32, None);
             if group_learned {
-                let g = (self
-                    .policy
-                    .gradient(&r.prompt, &tokens, &old, &advantage, clip))
-                .map_err(e)?;
+                let g = (policy.gradient(&r.prompt, &tokens, &old, &advantage, clip)).map_err(e)?;
                 summed = Some(match summed.take() {
                     None => g.grads,
                     Some(sum) => (sum.iter().zip(&g.grads))
@@ -849,15 +823,14 @@ impl Learn {
                 (Some(now), _) => (now, Under::Gradient),
                 (None, true) => {
                     let t = Instant::now();
-                    let scored = self.policy.score(&r.prompt, &tokens).map_err(e)?;
+                    let scored = policy.score(&r.prompt, &tokens).map_err(e)?;
                     held_seconds += t.elapsed().as_secs_f64();
                     (scored, Under::Held)
                 }
                 (None, false) => {
                     let t = Instant::now();
                     let factors = &self.kept[&version];
-                    let scored =
-                        (self.policy.score_under(factors, &r.prompt, &tokens)).map_err(e)?;
+                    let scored = (policy.score_under(factors, &r.prompt, &tokens)).map_err(e)?;
                     older_seconds += t.elapsed().as_secs_f64();
                     older_groups += 1;
                     (scored, Under::Older)
@@ -913,7 +886,7 @@ impl Learn {
                     "step {held}: the gradient's norm is {size}: the run diverged"
                 ));
             }
-            self.policy.apply(&grads, rate, &[]).map_err(e)?;
+            policy.apply(&grads, rate, &[]).map_err(e)?;
         }
         let step_loss = losses.iter().sum::<f32>() / losses.len().max(1) as f32;
         let rewards: Vec<f32> = batch
@@ -930,21 +903,22 @@ impl Learn {
             row.held_seconds = held_seconds as f32;
         }
         self.version += 1;
-        self.kept.insert(self.version, self.policy.factors());
+        self.kept.insert(self.version, policy.factors());
         let first = self.version.saturating_sub(u64::from(self.run.stale));
         self.kept.retain(|&v, _| v >= first);
         self.last = batch.to_vec();
-        let blob = adapter_blob(&self.policy, self.version)?;
+        let blob = adapter_blob(policy, self.version)?;
         Ok((rows, blob))
     }
 
     /// An error where the version held is no policy: a token of its last step's groups scored
     /// under it at a log-probability that is not finite. The next step finds as much of any
     /// version but the last.
-    fn sound(&self) -> Result<(), String> {
+    fn sound(&self, turn: &Turn) -> Result<(), String> {
+        let policy = self.policy.get(turn);
         for r in &self.last {
             let tokens: Vec<&[i32]> = r.samples.iter().map(|s| s.tokens.as_slice()).collect();
-            let scored = self.policy.score(&r.prompt, &tokens).map_err(|e| e.0)?;
+            let scored = policy.score(&r.prompt, &tokens).map_err(|e| e.0)?;
             if let Some(odd) = scored.iter().flatten().find(|l| !l.is_finite()) {
                 return Err(format!(
                     "step {}: a token of problem {} is scored {odd} under version {}, which it \
@@ -961,8 +935,9 @@ impl Learn {
     /// The adapter's tensors by PEFT's names, the optimiser's moments of each factor
     /// (`adamw.m.factor.I`, `adamw.v.factor.I`), its count of steps (`adamw.step`) and the
     /// version held (`version`).
-    pub fn tensors(&self) -> Result<Vec<(String, HostTensor)>, String> {
-        let (_, weights) = self.policy.adapter().map_err(|e| e.0)?;
+    pub fn tensors(&self, turn: &Turn) -> Result<Vec<(String, HostTensor)>, String> {
+        let policy = self.policy.get(turn);
+        let (_, weights) = policy.adapter().map_err(|e| e.0)?;
         let read = safetensors::SafeTensors::deserialize(&weights).map_err(|e| e.to_string())?;
         let mut named = Vec::new();
         for (name, view) in read.tensors() {
@@ -981,7 +956,7 @@ impl Learn {
                 },
             ));
         }
-        let optimiser = self.policy.optimiser();
+        let optimiser = policy.optimiser();
         for (name, m, v) in optimiser.named_state() {
             for (moment, t) in [("m", m), ("v", v)] {
                 named.push((
@@ -1027,7 +1002,7 @@ impl Unit for Learn {
         let versions = (self.told.take())
             .ok_or_else(|| on("not told the versions its batch was made under".into()))?;
         let turn = turn();
-        let (mut rows, blob) = self.learn(&batch, &versions).map_err(&on)?;
+        let (mut rows, blob) = self.learn(&turn, &batch, &versions).map_err(&on)?;
         let (waited, worked) = (turn.waited, turn.worked());
         drop(turn);
         for row in &mut rows {
@@ -1052,8 +1027,8 @@ impl Unit for Learn {
     }
 
     fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
-        let _turn = turn();
-        (self.sound().and_then(|()| self.tensors())).map_err(device(LEARN))
+        let turn = turn();
+        (self.sound(&turn).and_then(|()| self.tensors(&turn))).map_err(device(LEARN))
     }
 }
 
@@ -1340,7 +1315,7 @@ mod tests {
     /// A step of `learn` on `batch`, told the versions its rows say.
     fn step_on(learn: &mut Learn, batch: &[Rolled]) -> Result<(Vec<Learned>, Vec<u8>), String> {
         let versions: Vec<u64> = batch.iter().map(|r| r.version).collect();
-        learn.learn(batch, &versions)
+        learn.learn(&turn(), batch, &versions)
     }
 
     /// The files of a run's units, over [`tiny`]'s decoder and six problems, in a directory of
@@ -1448,7 +1423,9 @@ mod tests {
     fn the_units_roll_learn_and_score_each_group_under_its_version() {
         let files = Files::new("units", &small(1e-2));
         let (mut rollout, mut learn) = (files.rollout(), files.learner());
-        let rolled: Vec<Rolled> = (0..4).map(|i| rollout.roll(i, seed(i)).unwrap()).collect();
+        let rolled: Vec<Rolled> = (0..4)
+            .map(|i| rollout.roll(&turn(), i, seed(i)).unwrap())
+            .collect();
         let worst = |rows: &[Learned]| rows.iter().map(|r| r.gap_max).fold(0f32, f32::max);
         // Step 0, under version 0, as the groups were sampled: each gap from the gradient's
         // forward or a score under the version held.
@@ -1470,7 +1447,7 @@ mod tests {
         let gaps = [gaps[0], worst(&rows), 0.0];
         // The rollout takes version 1 at its item's boundary.
         files.give(&mut rollout, &version_1);
-        let again = rollout.roll(0, seed(0)).unwrap();
+        let again = rollout.roll(&turn(), 0, seed(0)).unwrap();
         assert_eq!(again.version, 1);
         assert_ne!(
             again.samples, rolled[0].samples,
@@ -1495,7 +1472,7 @@ mod tests {
         // an item. Told another version than a row says, or of another number of rows, or nothing,
         // it refuses the batch and has learned nothing of it.
         let mut unit: Box<dyn Unit> = Box::new(learn);
-        let held = [again, rollout.roll(1, seed(1)).unwrap()];
+        let held = [again, rollout.roll(&turn(), 1, seed(1)).unwrap()];
         let batch = [files.batch(&held)];
         let mut refused = |told: Option<&[u64]>| {
             if let Some(told) = told {
@@ -1537,18 +1514,18 @@ mod tests {
     fn an_adapter_s_file_is_the_same_each_time() {
         let files = Files::new("blob", &small(1e-2));
         let mut rollout = files.rollout();
-        let first = adapter_blob(&rollout.policy, 3).unwrap();
+        let first = adapter_blob(rollout.policy.get(&turn()), 3).unwrap();
         // Three keys have six orders: one order nine times is no chance.
         for _ in 0..8 {
-            assert!(adapter_blob(&rollout.policy, 3).unwrap() == first);
+            assert!(adapter_blob(rollout.policy.get(&turn()), 3).unwrap() == first);
         }
         files.give(&mut rollout, &first);
         assert_eq!(rollout.version, 3);
-        assert!(adapter_blob(&rollout.policy, 3).unwrap() == first);
+        assert!(adapter_blob(rollout.policy.get(&turn()), 3).unwrap() == first);
         let (_, header) = safetensors::SafeTensors::read_metadata(&first).unwrap();
         let metadata = header.metadata().as_ref().unwrap();
         assert_eq!((metadata.len(), metadata["format"].as_str()), (3, "pt"));
-        assert!(adapter_blob(&rollout.policy, 4).unwrap() != first);
+        assert!(adapter_blob(rollout.policy.get(&turn()), 4).unwrap() != first);
     }
 
     /// A group all of whose samples score alike has no advantage: a step on such groups alone
@@ -1559,12 +1536,14 @@ mod tests {
     fn a_step_with_nothing_to_learn_says_so() {
         let files = Files::new("alike", &small(1e-2));
         let (mut rollout, mut learn) = (files.rollout(), files.learner());
-        let mut groups: Vec<Rolled> = (0..2).map(|i| rollout.roll(i, seed(i)).unwrap()).collect();
+        let mut groups: Vec<Rolled> = (0..2)
+            .map(|i| rollout.roll(&turn(), i, seed(i)).unwrap())
+            .collect();
         for r in &mut groups {
             r.rewards = vec![1.0; r.rewards.len()];
         }
         let factors = |learn: &Learn| -> Vec<Vec<f32>> {
-            let held = learn.policy.factors();
+            let held = learn.policy.get(&turn()).factors();
             held.iter().map(|f| f.to_f32().unwrap()).collect()
         };
         let before = factors(&learn);
@@ -1595,7 +1574,7 @@ mod tests {
         let mut twin = files.learner();
         for step in 0..3 {
             let mut batch: Vec<Rolled> = (0..4)
-                .map(|i| rollout.roll(i, seed(step * 4 + i)).unwrap())
+                .map(|i| rollout.roll(&turn(), i, seed(step * 4 + i)).unwrap())
                 .collect();
             for (k, r) in batch.iter_mut().enumerate() {
                 let one = |i: usize| f32::from((i + k).is_multiple_of(3));
@@ -1613,6 +1592,7 @@ mod tests {
                     let advantage = advantages(&r.rewards);
                     let g = twin
                         .policy
+                        .get(&turn())
                         .gradient(&r.prompt, &tokens, &old, &advantage, run.clip);
                     g.unwrap().grads
                 })
@@ -1625,16 +1605,18 @@ mod tests {
                     sum.mul_scalar(1.0 / gradients.len() as f64).unwrap()
                 })
                 .collect();
-            twin.policy.apply(&mean, run.rate, &[]).unwrap();
-            let before = learn.policy.factors();
+            twin.policy
+                .get_mut(&turn())
+                .apply(&mean, run.rate, &[])
+                .unwrap();
+            let before = learn.policy.get(&turn()).factors();
             let (rows, _) = step_on(&mut learn, &batch).unwrap();
             let learned = rows.iter().filter(|r| r.group_learned).count();
             assert_eq!(learned, if step == 1 { 3 } else { 4 });
             let mut moved = 0f32;
-            for ((ours, by_hand), before) in (learn.policy.factors().iter())
-                .zip(&twin.policy.factors())
-                .zip(&before)
-            {
+            let ours = learn.policy.get(&turn()).factors();
+            let by_hand = twin.policy.get(&turn()).factors();
+            for ((ours, by_hand), before) in ours.iter().zip(&by_hand).zip(&before) {
                 let (ours, before) = (ours.to_f32().unwrap(), before.to_f32().unwrap());
                 assert_eq!(ours, by_hand.to_f32().unwrap(), "step {step}");
                 moved = (ours.iter().zip(&before)).fold(moved, |m, (a, b)| m.max((a - b).abs()));
@@ -1649,7 +1631,7 @@ mod tests {
     fn a_gap_is_the_distance_of_the_two_log_probabilities() {
         let files = Files::new("gaps", &small(1e-2));
         let (mut rollout, mut learn) = (files.rollout(), files.learner());
-        let mut group = rollout.roll(0, seed(0)).unwrap();
+        let mut group = rollout.roll(&turn(), 0, seed(0)).unwrap();
         group.rewards = vec![1.0, 0.0, 0.0, 0.0];
         // Half a unit more, half a unit less, and a quarter more for the rest.
         let apart = |i: usize| [0.5, -0.5, 0.25][i.min(2)];
@@ -1675,7 +1657,7 @@ mod tests {
     fn a_step_on_what_is_not_finite_is_refused_by_name() {
         let files = Files::new("not-finite", &small(1e-2));
         let (mut rollout, mut learn) = (files.rollout(), files.learner());
-        let mut sound = rollout.roll(1, seed(1)).unwrap();
+        let mut sound = rollout.roll(&turn(), 1, seed(1)).unwrap();
         sound.rewards = vec![1.0, 0.0, 0.0, 0.0];
         let mut twin = files.learner();
         // The log-probability of the first token of the sample `sample` was `old`; the samples'
@@ -1731,14 +1713,14 @@ mod tests {
     fn a_run_that_diverges_stops_at_the_next_step() {
         let files = Files::new("diverges", &small(1e25));
         let (mut rollout, mut learn) = (files.rollout(), files.learner());
-        let mut group = rollout.roll(0, seed(0)).unwrap();
+        let mut group = rollout.roll(&turn(), 0, seed(0)).unwrap();
         group.rewards = vec![1.0, 0.0, 0.0, 0.0];
         let group = std::slice::from_ref(&group);
         let (_, version_1) = step_on(&mut learn, group).unwrap();
         let why = step_on(&mut learn, group).unwrap_err();
         assert!(why.starts_with("step 1: the loss of problem 0's"), "{why}");
         files.give(&mut rollout, &version_1);
-        let why = rollout.roll(3, seed(3)).unwrap_err();
+        let why = rollout.roll(&turn(), 3, seed(3)).unwrap_err();
         assert!(
             why.contains("problem 3 sampled under version 1 at a log-probability of NaN"),
             "{why}"
@@ -1752,7 +1734,7 @@ mod tests {
         let state_after_a_step = |rate| {
             let files = Files::new("last", &small(rate));
             let (mut rollout, mut learn) = (files.rollout(), files.learner());
-            let mut group = rollout.roll(0, seed(0)).unwrap();
+            let mut group = rollout.roll(&turn(), 0, seed(0)).unwrap();
             group.rewards = vec![1.0, 0.0, 0.0, 0.0];
             step_on(&mut learn, std::slice::from_ref(&group)).unwrap();
             learn.state().map(|_| ()).map_err(|e| e.to_string())
