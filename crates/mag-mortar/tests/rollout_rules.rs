@@ -671,3 +671,91 @@ fn a_greedy_run_places_beside_a_learner_and_its_copies_again_after() {
     assert_eq!(run.places("rl"), [copies(&["b"]), on("l")]);
     assert_eq!(run.places("o"), [on("l")]);
 }
+
+/// The loop `rl`, K = `take`, with a third part, `score`, atomic and with no state, of `gib` GiB,
+/// that reads the job's items on its own.
+fn scoring(take: u32, gib: u64) -> Graph {
+    let mut graph = rl(take, 2);
+    graph.parts.push(part("score", "score", Mark::Atomic, gib));
+    graph.edges.push(edge("x", Some("score")));
+    graph.edges.push(edge("score", None));
+    graph.check().unwrap();
+    graph
+}
+
+/// [`scoring`] placed: `learn` on `l`, `rollout` on `a` and on `d`, raised to two copies there, and
+/// `score` on `s`, which `d` carries too, a hundred times slower.
+fn scored(gib: u64) -> Run {
+    let only = |name: &str, units: &[&str]| mag_by::Member {
+        units: Some(units.iter().map(|u| unit(u)).collect()),
+        ..member(name, Owner)
+    };
+    let holds =
+        |m: &str, gib: u64, costs: &[(&str, f64)]| offer(device(m, 0), Backend::Cuda, gib, costs);
+    let mut run = Run::of(Pool::new(
+        vec![
+            only("l", &["learn"]),
+            only("a", &["roll"]),
+            only("d", &["roll", "score"]),
+            only("s", &["score"]),
+        ],
+        vec![
+            holds("l", 6, &[("learn", 0.5)]),
+            holds("a", 2, &[("roll", 1.0)]),
+            holds("d", 5, &[("roll", 5.0), ("score", 1.0)]),
+            holds("s", 2, &[("score", 0.01)]),
+        ],
+    ));
+    run.apply(submit_items(scoring(16, gib), 4000), 1.0);
+    let placed = [copies(&["a", "d"]), on("l"), on("s")];
+    assert_eq!(run.places("rl"), placed);
+    run.items("a", MEASURED, 1.0);
+    run.items("d", MEASURED, 5.0);
+    for item in 0..run.items {
+        let result = Change::Result {
+            job: "rl".into(),
+            part: "score".into(),
+            item,
+            member: "s".into(),
+            hash: format!("sha256:{item:064x}"),
+            dtype: Dtype::Bf16,
+            shape: vec![1],
+        };
+        run.apply(result, 0.001);
+    }
+    run.tick();
+    assert_eq!((run.places("rl"), run.count("d")), (placed.to_vec(), 2));
+    run
+}
+
+/// A part with no state lost, the job waits with its other parts where they are, and is placed
+/// whole once a device holds the part: the copies of `rollout` that stayed fill their devices, and
+/// are not counted against themselves. Both of `d`'s stay.
+#[test]
+fn a_part_lost_beside_copies_that_stay_is_placed_again() {
+    let mut run = scored(1);
+    // `d` is full but for 1 GiB, and `s` alone takes `score` in good time.
+    run.apply(leaves("s"), 1.0);
+    let mut t = joins("t", 2, 1.0);
+    if let Change::Join { member, offer } = &mut t {
+        member.as_mut().unwrap().units = Some(vec![unit("score")]);
+        offer.costs[0].unit = unit("score");
+        offer.costs[0].seconds_per_step = 0.01;
+    }
+    run.apply(t, 1.0);
+    let places = run.places("rl");
+    assert_eq!(places[..2], [copies(&["a", "d"]), on("l")]);
+    assert_ne!(places[2], Place::Waiting);
+    assert_eq!(run.count("d"), 2);
+}
+
+/// Where the part lost goes on a device its job's copies fill, the copies make room: `score`, of
+/// 2 GiB, fits nowhere but on `d`, of 5, beside one copy of 2 and not beside two. `d`'s copies go,
+/// and their count with them.
+#[test]
+fn copies_that_leave_no_room_for_a_part_lost_give_up_their_device_and_its_count() {
+    let mut run = scored(2);
+    run.apply(leaves("s"), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["a"]), on("l"), on("d")]);
+    assert!(run.pool.arrangement("rl").unwrap().counts.is_empty());
+}

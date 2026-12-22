@@ -5731,6 +5731,9 @@ impl Pool {
             .filter(|&p| copied(&built.jobs[i].graph, p))
             .collect();
         for p in parts {
+            // Listed anew, the copies it has among them, of a job another part of which lost its
+            // place: what they hold of their devices is the part's own.
+            built.jobs[i].arrangement.places[p] = Place::Waiting;
             let mut copies = Vec::new();
             for o in self.offers.iter().filter(|o| !leave.contains(&o.device)) {
                 let part = &built.jobs[i].graph.parts[p];
@@ -5740,7 +5743,8 @@ impl Pool {
                     continue;
                 }
                 let used = memory_used(&built.jobs, &o.device);
-                if used + part.memory_bytes > o.memory_bytes {
+                let there = u64::from(copies_on(&built.jobs[i], p, &o.device));
+                if used + part.memory_bytes * there > o.memory_bytes {
                     built.left_out.push((
                         name,
                         Removal::Memory {
@@ -5752,6 +5756,9 @@ impl Pool {
                 copies.push(o.device.clone());
                 built.jobs[i].arrangement.places[p] = Place::Copies(copies.clone());
             }
+            // A count of copies goes with its device (J11).
+            let counts = &mut built.jobs[i].arrangement.counts;
+            counts.retain(|c| c.part != p || copies.contains(&c.device));
             if copies.is_empty() {
                 built.jobs[i].arrangement.places[p] = Place::Waiting;
                 if built.no_copy.is_none() {
