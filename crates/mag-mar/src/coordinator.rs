@@ -3158,11 +3158,8 @@ impl Keeper {
         let shape = graph.and_then(Shape::of);
         let is = |p: usize| graph.is_some_and(|g| g.parts[p].name == part);
         if shape.as_ref().is_some_and(|shape| is(shape.learner)) {
-            run.rollouts.pull = Some((on, at.0.clone(), at.1));
+            // Seen to first: another member's word leaves the learner's own pull held.
             if !self.makes(&job, &part, who) {
-                if let Some(run) = self.runs.get_mut(&job) {
-                    run.rollouts.pull = None;
-                }
                 return say(
                     &self.name,
                     format_args!(
@@ -3173,9 +3170,9 @@ impl Keeper {
             // The batch it was given last, its step not heard: lost on the way, with the channel
             // it was said on, or on its way still. The learner takes it once, by its items.
             let run = self.runs.get_mut(&job).expect("found above");
+            let pull = (on, at.0.clone(), at.1);
             if let Some(batch) = run.rollouts.unheard().cloned() {
                 let step = run.rollouts.batches.len() - 1;
-                let pull = run.rollouts.pull.take().expect("set above");
                 say(
                     &self.name,
                     format_args!(
@@ -3185,6 +3182,7 @@ impl Keeper {
                 );
                 return self.give(&job, part, pull, batch);
             }
+            run.rollouts.pull = Some(pull);
             if let Err(e) = self.next_batch(&job) {
                 say(
                     &self.name,
@@ -3614,9 +3612,9 @@ impl Keeper {
     /// A step `who` said it ran ([`Control::Stepped`]), of a job running or done, written to the
     /// ledger: one entry for each step attempted, with the version of the weights it began under,
     /// its item's seed if the job states one, and for a learner's step the items it took. A step
-    /// on a device not `who`'s is dropped, and so is one under a version the ledger has not
-    /// written ([`Change::Weights`]): of a loop's source, its result is not held then, and its
-    /// item runs again.
+    /// on a device not `who`'s is dropped, and so is a live learner's said by a member it does not
+    /// run on, and one under a version the ledger has not written ([`Change::Weights`]): of a
+    /// loop's source, its result is not held then, and its item runs again.
     fn stepped(&mut self, who: &str, word: Control) -> Result<(), MemberError> {
         let Control::Stepped {
             job,
@@ -3653,6 +3651,19 @@ impl Keeper {
                 format_args!(
                     "drops a step of `{part}` on item {item} of `{job}` from `{who}`: run for an \
                      earlier job of that name"
+                ),
+            );
+            return Ok(());
+        }
+        // A learner is not moved while its job runs: only its member ran a step of it. Taken from
+        // another, the step would be the learner's own, its batch read.
+        let graph = self.data.get(job).and_then(|d| d.graph.as_ref());
+        let learner = graph.and_then(|g| Some(&g.parts[Shape::of(g)?.learner].name));
+        if learner.is_some_and(|name| name == part) && !self.makes(job, part, who) {
+            say(
+                &self.name,
+                format_args!(
+                    "drops a step of `{part}` of `{job}`: `{who}` does not run the learner"
                 ),
             );
             return Ok(());
@@ -9218,11 +9229,17 @@ mod tests {
 
         /// Hears that the learner ran its step `step`, whose version has not come.
         fn learned(&mut self, step: u64) {
+            self.learned_on(("server", 0), step);
+        }
+
+        /// Hears that the learner's part ran its step `step` on `device`, as the device's member
+        /// says.
+        fn learned_on(&mut self, device: (&str, u32), step: u64) {
             let word = Control::Stepped {
                 job: "loop".into(),
                 part: "learn".into(),
                 item: step,
-                device: Looped::device(("server", 0)),
+                device: Looped::device(device),
                 arrangement: self.arrangement(),
                 seconds: 1.0,
                 settled: true,
@@ -9230,7 +9247,7 @@ mod tests {
                 sent: 0,
                 version: if self.versioned { step } else { 0 },
             };
-            self.keeper.stepped("server", word).unwrap();
+            self.keeper.stepped(device.0, word).unwrap();
         }
 
         /// Takes the weight's versions up to `version`, as the learner's steps gave them.
@@ -9399,6 +9416,24 @@ mod tests {
             _ => None,
         });
         assert_eq!(Vec::from_iter(took), [[1, 0], [2, 3]]);
+    }
+
+    /// The phone, which runs a copy and not the learner, says a pull and a step of the learner's
+    /// part. The learner's own pull is held as it was, and given the batch once it is whole; and
+    /// the step is not written, nor its batch taken as read: the learner's member, joining again,
+    /// is given it again.
+    #[test]
+    fn a_pull_or_a_step_of_the_learner_s_said_by_another_member_changes_nothing() {
+        let mut l = Looped::new("not-the-learner", 4, 2, true);
+        assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+        l.pulls("learn", PHONE, &[]);
+        l.runs(LAPTOP, 0, 0);
+        l.runs(LAPTOP, 1, 0);
+        assert_eq!(l.batches(), [[0, 1]]);
+        let entries = l.keeper.len();
+        l.learned_on(PHONE, 0);
+        assert_eq!(l.keeper.len(), entries);
+        assert_eq!(l.learner_pulls(), [[0, 1]]);
     }
 
     /// A batch holds the version each of its results was made under, in its order: the step's
