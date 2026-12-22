@@ -12,7 +12,9 @@
 //!
 //! The arithmetic is transformers' at the model's dtype: RMSNorm normalises in f32, rounds to the
 //! input's dtype and then takes the weight, as `LlamaRMSNorm` and `Qwen2RMSNorm` do; the
-//! feed-forward is `down(silu(gate(x)) * up(x))`; attention scales by `1 / sqrt(head_dim)`.
+//! feed-forward is `down(silu(gate(x)) * up(x))`; attention scales by `1 / sqrt(head_dim)`. The
+//! small models the tests draw have every norm's weight at 1, so that the order of the rounding
+//! and the weight is held by the published checkpoint's test alone, which is ignored by default.
 //!
 //! Two ways to run it: [`Decoder::forward`] over whole sequences, causal, for scoring tokens
 //! (a learner recomputing log-probabilities); and [`Decoder::prefill`] then [`Decoder::step`]
@@ -164,6 +166,8 @@ impl DecoderConfig {
             rope_theta: rope_theta as f32,
             max_positions: count(&json, "max_position_embeddings")?,
             tie_embeddings: flag(&json, "tie_word_embeddings", false)?,
+            // transformers' Qwen2 does not read `attention_bias`: its q, k and v have a bias and
+            // its o none, whatever the file says, and so here.
             qkv_bias: qwen2 || attention_bias,
             o_bias: !qwen2 && attention_bias,
         };
@@ -502,7 +506,9 @@ impl Decoder {
     }
 
     /// The hidden states after the last norm, `[B, T, D]`, of token ids `[B, T]` (integer), each
-    /// position seeing itself and those before it.
+    /// position seeing itself and those before it. A token id at or past the vocabulary is the
+    /// caller's to avoid: no id is read to check it, and the embeddings' lookup of one out of
+    /// range is the side's, as not every side checks it.
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         Ok(self.run(ids, false)?.0)
     }

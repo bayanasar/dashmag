@@ -180,6 +180,13 @@ fn configurations_read_as_transformers_writes_them() {
     );
     let p = DecoderConfig::from_transformers(&five).unwrap();
     assert_eq!(p.rope_theta, 1e6);
+    // transformers' Qwen2 does not read `attention_bias`: q, k and v have a bias and o none.
+    let biased = published.replace(
+        r#""use_sliding_window": false"#,
+        r#""use_sliding_window": false, "attention_bias": true"#,
+    );
+    let p = DecoderConfig::from_transformers(&biased).unwrap();
+    assert!(p.qkv_bias && !p.o_bias, "{p:?}");
 }
 
 #[test]
