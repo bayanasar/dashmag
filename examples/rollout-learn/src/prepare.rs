@@ -211,7 +211,7 @@ fn learn_memory(paths: &[&Path], take: u32, prompt: &[i32]) -> Result<Option<u64
     };
     let batch = vec![widest; take as usize];
     for _ in 0..=learn.run.stale.min(1) {
-        learn.learn(&batch)?;
+        learn.learn(&batch, &vec![0; batch.len()])?;
         meter.read()?;
     }
     Ok(meter.taken())

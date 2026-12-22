@@ -23,6 +23,12 @@
 //!   item. Its state, written at the job's end, is the adapter, the optimiser's moments and its
 //!   count of steps.
 //!
+//! The version a rollout ran under is the coordinator's word: the one the ledger names for the step
+//! that made its row, which the learner's unit is told with each batch (`Unit::versions`). The
+//! rollout writes one in its row too, the one its adapter's file says it is. The learner computes
+//! under the version it is told, and refuses a batch with a row that says another, naming both:
+//! one of the two is wrong, and a gap under either would be of two policies, not of two devices.
+//!
 //! A run that diverges stops: a token sampled at a log-probability that is not finite is the
 //! rollout's error, and one scored so, a loss or a gradient that is not finite the learner's,
 //! before the step is taken, so that no version is made of it. The job ends as failed, the reason
@@ -202,7 +208,7 @@ fn seed_of(pieces: &[f32]) -> u64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rolled {
     pub problem: u64,
-    /// The adapter's version it was sampled under.
+    /// The adapter's version it was sampled under, as the rollout says it: its adapter's file's.
     pub version: u64,
     pub seed: u64,
     pub prompt: Vec<i32>,
@@ -322,7 +328,7 @@ pub enum Under {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Learned {
     pub problem: u64,
-    /// The rollout's version.
+    /// The rollout's version, as the learner was told it: the ledger's.
     pub version: u64,
     pub seed: u64,
     /// The learner's step, and the version it began under.
@@ -732,6 +738,8 @@ pub struct Learn {
     /// The factors of the versions it may be given results of: the one held and the `stale`
     /// before it, by version.
     kept: BTreeMap<u64, Vec<Tensor>>,
+    /// The version each row of its next batch was made under, as it was told ([`Unit::versions`]).
+    told: Option<Vec<u64>>,
 }
 
 impl Learn {
@@ -754,21 +762,49 @@ impl Learn {
             layout,
             version,
             kept,
+            told: None,
         })
     }
 
-    /// One step on `batch`, the groups taken: each item's row, and the next version's file. The
-    /// seconds it waited and worked are the unit's step's to say. An error, and no step taken,
-    /// where a token's log-probability, a group's loss or the gradient is not finite.
-    pub fn learn(&mut self, batch: &[Rolled]) -> Result<(Vec<Learned>, Vec<u8>), String> {
+    /// One step on `batch`, the groups taken, each sampled under its version of `versions`: each
+    /// item's row, and the next version's file. The seconds it waited and worked are the unit's
+    /// step's to say. An error, and no step taken: before anything is worked, where a group says it
+    /// was sampled under another version, or was under one the learner does not hold; and where a
+    /// token's log-probability, a group's loss or the gradient is not finite.
+    pub fn learn(
+        &mut self,
+        batch: &[Rolled],
+        versions: &[u64],
+    ) -> Result<(Vec<Learned>, Vec<u8>), String> {
         let e = |e: dash_mag::Error| e.0;
         let (clip, rate) = (self.run.clip, self.run.rate);
         let held = self.version;
+        if versions.len() != batch.len() {
+            return Err(format!(
+                "step {held}: told the versions of {} rows, of a batch of {}",
+                versions.len(),
+                batch.len()
+            ));
+        }
+        for (r, version) in batch.iter().zip(versions) {
+            if r.version != *version {
+                return Err(format!(
+                    "step {held}: the rollout of problem {} says it ran under version {}, and \
+                     the ledger says {version}",
+                    r.problem, r.version
+                ));
+            }
+            if !self.kept.contains_key(version) {
+                return Err(format!(
+                    "step {held}: a result of version {version}, which it does not hold, at {held}"
+                ));
+            }
+        }
         let mut summed: Option<Vec<Tensor>> = None;
         let mut rows = Vec::with_capacity(batch.len());
         let (mut older_seconds, mut older_groups, mut held_seconds) = (0f64, 0usize, 0f64);
         let mut losses = Vec::new();
-        for r in batch {
+        for (r, &version) in batch.iter().zip(versions) {
             let tokens: Vec<&[i32]> = r.samples.iter().map(|s| s.tokens.as_slice()).collect();
             let old: Vec<Vec<f32>> = r.samples.iter().map(|s| s.logprobs.clone()).collect();
             let advantage = advantages(&r.rewards);
@@ -800,11 +836,11 @@ impl Learn {
                     ));
                 }
                 losses.push(loss);
-                if r.version == held {
+                if version == held {
                     now = Some(by_sample(g.now.to_f32().map_err(e)?, &tokens));
                 }
             }
-            let (scored, under) = match (now, r.version == held) {
+            let (scored, under) = match (now, version == held) {
                 (Some(now), _) => (now, Under::Gradient),
                 (None, true) => {
                     let t = Instant::now();
@@ -813,13 +849,8 @@ impl Learn {
                     (scored, Under::Held)
                 }
                 (None, false) => {
-                    let factors = self.kept.get(&r.version).ok_or_else(|| {
-                        format!(
-                            "a result of version {}, which it does not hold, at {held}",
-                            r.version
-                        )
-                    })?;
                     let t = Instant::now();
+                    let factors = &self.kept[&version];
                     let scored =
                         (self.policy.score_under(factors, &r.prompt, &tokens)).map_err(e)?;
                     older_seconds += t.elapsed().as_secs_f64();
@@ -830,9 +861,9 @@ impl Learn {
             let both = || old.iter().flatten().zip(scored.iter().flatten());
             if let Some((a, b)) = both().find(|(a, b)| !a.is_finite() || !b.is_finite()) {
                 return Err(format!(
-                    "step {held}: a token of problem {}, sampled under version {} at a \
+                    "step {held}: a token of problem {}, sampled under version {version} at a \
                      log-probability of {a}, is scored {b} here: the run diverged",
-                    r.problem, r.version
+                    r.problem
                 ));
             }
             let gaps: Vec<f32> = both().map(|(a, b)| (a - b).abs()).collect();
@@ -840,7 +871,7 @@ impl Learn {
             let gap_mean = gaps.iter().map(|&g| g as f64).sum::<f64>() / gaps.len().max(1) as f64;
             rows.push(Learned {
                 problem: r.problem,
-                version: r.version,
+                version,
                 seed: r.seed,
                 step: held,
                 tokens: n,
@@ -967,8 +998,10 @@ impl Unit for Learn {
             .map(|row| Rolled::from_row(row, self.layout))
             .collect::<Result<_, _>>()
             .map_err(&on)?;
+        let versions = (self.told.take())
+            .ok_or_else(|| on("not told the versions its batch was made under".into()))?;
         let turn = turn();
-        let (mut rows, blob) = self.learn(&batch).map_err(&on)?;
+        let (mut rows, blob) = self.learn(&batch, &versions).map_err(&on)?;
         let (waited, worked) = (turn.waited, turn.worked());
         drop(turn);
         for row in &mut rows {
@@ -986,6 +1019,10 @@ impl Unit for Learn {
                 f32_bytes(&flat),
             ),
         ])
+    }
+
+    fn versions(&mut self, versions: &[u64]) {
+        self.told = Some(versions.to_vec());
     }
 
     fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
@@ -1274,6 +1311,12 @@ mod tests {
         mag_by::item_seed(9, i)
     }
 
+    /// A step of `learn` on `batch`, told the versions its rows say.
+    fn step_on(learn: &mut Learn, batch: &[Rolled]) -> Result<(Vec<Learned>, Vec<u8>), String> {
+        let versions: Vec<u64> = batch.iter().map(|r| r.version).collect();
+        learn.learn(batch, &versions)
+    }
+
     /// The files of a run's units, over [`tiny`]'s decoder and six problems, in a directory of
     /// their own, removed when dropped.
     struct Files {
@@ -1383,7 +1426,7 @@ mod tests {
         let worst = |rows: &[Learned]| rows.iter().map(|r| r.gap_max).fold(0f32, f32::max);
         // Step 0, under version 0, as the groups were sampled: each gap from the gradient's
         // forward or a score under the version held.
-        let (rows, version_1) = learn.learn(&rolled[..2]).unwrap();
+        let (rows, version_1) = step_on(&mut learn, &rolled[..2]).unwrap();
         assert!(
             rows.iter().all(|r| r.step == 0 && r.under != Under::Older),
             "{rows:?}"
@@ -1392,7 +1435,7 @@ mod tests {
         assert!(rows.iter().any(|r| r.group_learned), "{rows:?}");
         let gaps = [worst(&rows), 0.0, 0.0];
         // Step 1, under version 1, of groups sampled under 0: each scored under version 0, kept.
-        let (rows, _) = learn.learn(&rolled[2..]).unwrap();
+        let (rows, _) = step_on(&mut learn, &rolled[2..]).unwrap();
         assert!(
             (rows.iter()).all(|r| r.under == Under::Older && r.older_groups == 2),
             "{rows:?}"
@@ -1407,24 +1450,47 @@ mod tests {
             again.samples, rolled[0].samples,
             "version 1 samples as version 0 did"
         );
-        let (rows, _) = learn.learn(std::slice::from_ref(&again)).unwrap();
+        let (rows, _) = step_on(&mut learn, std::slice::from_ref(&again)).unwrap();
         assert_eq!((rows[0].step, rows[0].under), (2, Under::Older));
         let gaps = [gaps[0], gaps[1], worst(&rows)];
         println!("the largest gap of each step: {gaps:?}");
         assert!(gaps.iter().all(|&g| g <= TOLERANCE), "{gaps:?}");
-        // At version 3 with a `stale` of 2 it holds versions 1 to 3, and refuses one of 0.
-        let why = learn.learn(&rolled[..1]).unwrap_err();
+        // At version 3 with a `stale` of 2 it holds versions 1 to 3, and refuses one of 0, before
+        // it works a group: the first here, whose loss would be infinite.
+        let mut odd = again.clone();
+        odd.rewards = vec![1.0, 0.0, 0.0, 0.0];
+        odd.samples[1].logprobs[0] = -200.0;
+        let why = step_on(&mut learn, &[odd, rolled[0].clone()]).unwrap_err();
         assert!(
             why.contains("version 0, which it does not hold, at 3"),
             "{why}"
         );
-        // Through the unit: a batch of two rows, the next version and a row an item.
+        // Through the unit: a batch of two rows, told their versions, the next version and a row
+        // an item. Told another version than a row says, or of another number of rows, or nothing,
+        // it refuses the batch and has learned nothing of it.
         let mut unit: Box<dyn Unit> = Box::new(learn);
         let held = [again, rollout.roll(1, seed(1)).unwrap()];
-        let out = unit.step(&[files.batch(&held)]).unwrap();
+        let batch = [files.batch(&held)];
+        let mut refused = |told: Option<&[u64]>| {
+            if let Some(told) = told {
+                unit.versions(told);
+            }
+            unit.step(&batch).unwrap_err().to_string()
+        };
+        let why = refused(Some(&[1, 2]));
+        assert!(
+            why.contains("problem 1 says it ran under version 1, and the ledger says 2"),
+            "{why}"
+        );
+        let why = refused(Some(&[1]));
+        assert!(why.contains("versions of 1 rows, of a batch of 2"), "{why}");
+        let why = refused(None);
+        assert!(why.contains("not told the versions"), "{why}");
+        unit.versions(&[1, 1]);
+        let out = unit.step(&batch).unwrap();
         let (_, rows) = files.learned(&out);
         assert!(
-            rows.len() == 2 && rows.iter().all(|r| r.step == 3),
+            rows.len() == 2 && rows.iter().all(|r| (r.step, r.version) == (3, 1)),
             "{rows:?}"
         );
         let state = unit.state().unwrap();
@@ -1476,7 +1542,7 @@ mod tests {
             held.iter().map(|f| f.to_f32().unwrap()).collect()
         };
         let before = factors(&learn);
-        let (rows, _) = learn.learn(&groups).unwrap();
+        let (rows, _) = step_on(&mut learn, &groups).unwrap();
         for r in &rows {
             assert!(!r.learned && !r.group_learned, "{r:?}");
             assert_eq!((r.loss, r.step_loss, r.clipped), (0.0, 0.0, 0.0));
@@ -1484,7 +1550,7 @@ mod tests {
         }
         assert_eq!((learn.version, factors(&learn)), (1, before));
         groups[1].rewards[0] = 0.0;
-        let (rows, _) = learn.learn(&groups).unwrap();
+        let (rows, _) = step_on(&mut learn, &groups).unwrap();
         assert!(rows.iter().all(|r| r.learned), "{rows:?}");
         assert_eq!([0, 1].map(|i| rows[i].group_learned), [false, true]);
         assert_eq!((rows[0].loss, rows[0].step_loss), (0.0, rows[1].loss));
@@ -1535,7 +1601,7 @@ mod tests {
                 .collect();
             twin.policy.apply(&mean, run.rate, &[]).unwrap();
             let before = learn.policy.factors();
-            let (rows, _) = learn.learn(&batch).unwrap();
+            let (rows, _) = step_on(&mut learn, &batch).unwrap();
             let learned = rows.iter().filter(|r| r.group_learned).count();
             assert_eq!(learned, if step == 1 { 3 } else { 4 });
             let mut moved = 0f32;
@@ -1565,7 +1631,7 @@ mod tests {
         for (i, l) in drawn.enumerate() {
             *l += apart(i);
         }
-        let (rows, _) = learn.learn(std::slice::from_ref(&group)).unwrap();
+        let (rows, _) = step_on(&mut learn, std::slice::from_ref(&group)).unwrap();
         let row = &rows[0];
         assert_eq!((row.gaps.len(), row.under), (row.tokens, Under::Gradient));
         for (i, gap) in row.gaps.iter().enumerate() {
@@ -1620,14 +1686,17 @@ mod tests {
             let mut odd = sound.clone();
             odd.samples[sample].logprobs[0] = old;
             odd.rewards = rewards.to_vec();
-            let why = learn.learn(&[sound.clone(), odd]).unwrap_err();
+            let why = step_on(&mut learn, &[sound.clone(), odd]).unwrap_err();
             assert!(
                 why.starts_with("step 0: ") && why.contains(says) && why.ends_with("diverged"),
                 "{says}: {why}"
             );
         }
         let sound = std::slice::from_ref(&sound);
-        assert_eq!(learn.learn(sound).unwrap().1, twin.learn(sound).unwrap().1);
+        assert_eq!(
+            step_on(&mut learn, sound).unwrap().1,
+            step_on(&mut twin, sound).unwrap().1
+        );
     }
 
     /// A rate so large that version 1 is no policy: the learner's next step says so, and so does
@@ -1639,8 +1708,8 @@ mod tests {
         let mut group = rollout.roll(0, seed(0)).unwrap();
         group.rewards = vec![1.0, 0.0, 0.0, 0.0];
         let group = std::slice::from_ref(&group);
-        let (_, version_1) = learn.learn(group).unwrap();
-        let why = learn.learn(group).unwrap_err();
+        let (_, version_1) = step_on(&mut learn, group).unwrap();
+        let why = step_on(&mut learn, group).unwrap_err();
         assert!(why.starts_with("step 1: the loss of problem 0's"), "{why}");
         files.give(&mut rollout, &version_1);
         let why = rollout.roll(3, seed(3)).unwrap_err();
@@ -1700,7 +1769,9 @@ mod tests {
         assert!(rolled.waited > 0.5, "{} s waited", rolled.waited);
         assert!(rolled.worked > 0.0 && rolled.worked <= most, "{rolled:?}");
         let batch = files.batch(std::slice::from_ref(&rolled));
-        let (out, most) = behind_another(&mut files.learner(), batch);
+        let mut learn = files.learner();
+        learn.versions(&[0]);
+        let (out, most) = behind_another(&mut learn, batch);
         let (_, rows) = files.learned(&out);
         let row = &rows[0];
         assert!(row.waited > 0.5, "{} s waited", row.waited);

@@ -114,8 +114,11 @@ the build chose:
   ledger's: the step's line names it.
 - **`rollout-learn.learn`**, the part `learn`, atomic and holding state. Its weights are the same
   three files, the settings and the adapter's first version. A step takes K rows, makes the next
-  version of the adapter on its `version_of` edge, and gives one row an item. Its state, written
-  at the job's end, is the adapter, AdamW's moments and its count of steps.
+  version of the adapter on its `version_of` edge, and gives one row an item. The version each
+  rollout ran under it is told by the coordinator, with the batch: the one the ledger names for
+  the step that made the row. A batch with a row that says another it refuses, naming both, and
+  the job ends as failed. Its state, written at the job's end, is the adapter, AdamW's moments and
+  its count of steps.
 
 The graph (graph version 4): the input `problem` into `rollout`, whose rows `learn` takes K at a
 time (`take`), at most `stale` versions old; `learn`'s state edge, the adapter's versions
@@ -135,14 +138,15 @@ advantage is taken under the version the step begins under, the gradients averag
 step taken on them, so that one learner step is one version; on one device each problem's group
 is a step of AdamW of its own.
 
-**The gap, M-2's third item.** For each row the learner has each sampled token's
-log-probability under the rollout's version, so that the gap to the rollout's own is the two
-devices' arithmetic alone, no update between them: from the gradient's forward where the rollout
-ran under the version held and its group has an advantage, from a score under that version where
-it has none, and from a score under the older version's factors otherwise. The learner keeps the
-factors of the version it holds and of the `stale` before it, its own outputs, in memory, and
-drops one older than that, as a member drops the versions it runs no more. The scores under older
-versions are in the learner's seconds; each row says the step's seconds and groups so scored.
+**The gap, M-2's third item.** For each row the learner has each sampled token's log-probability
+under the rollout's version, the one the ledger names, so that the gap to the rollout's own is
+the two devices' arithmetic alone, no update between them: from the gradient's forward where the
+rollout ran under the version held and its group has an advantage, from a score under that
+version where it has none, and from a score under the older version's factors otherwise. The
+learner keeps the factors of the version it holds and of the `stale` before it, its own outputs,
+in memory, and drops one older than that, as a member drops the versions it runs no more. The
+scores under older versions are in the learner's seconds; each row says the step's seconds and
+groups so scored.
 
 **A run that diverges stops.** A token sampled at a log-probability that is not finite is the
 rollout's error, and one scored so, a group's loss or the gradient that is not finite the
@@ -289,9 +293,9 @@ a sample's reward is 1 or 0 about as often.
 - The units, there too: two groups learned under the version they were sampled under, two under
   an older one, scored under its factors kept, and a rollout taking version 1, every gap within
   1e-4 (measured 4.8e-7); a gap put into the rollout's log-probabilities is the gap the row
-  gives; refused, by name and with nothing learned, a result of a version older than `stale`,
-  and a log-probability, a loss or a gradient that is not finite; and each step's seconds,
-  waited and worked.
+  gives; refused, by name and with nothing learned, a result of a version older than `stale`, a
+  row that says another version than the learner is told, and a log-probability, a loss or a
+  gradient that is not finite; and each step's seconds, waited and worked.
 - `tests/pool.rs`, a pool of two members running the program. A run nothing disturbs: `prepare`,
   the door's submission of `submit.args`, 4 learner steps of K = 2 at a `stale` of 2, and
   `report` on its ledger and results, every check holding and each pair's gaps within 1e-4. And
