@@ -363,9 +363,11 @@
 //! and placed only while its item's seconds T_d and its version's lag F_d are within s less a
 //! result's wait in the queue ([`QUEUE_PERIODS`]) periods, the period worked with d counted:
 //! T_d + F_d ≤ (s − c) × P_d. A copy past it makes results too old to take, and adds nothing to
-//! the rate. The copies breaking it are left out slowest first, the period worked again each
-//! time, so that one device has one answer however the others go; the last is counted whatever its
-//! figure, as a loop with one copy waits for it and passes no version by.
+//! the rate. The copy beside the learner has the s periods less the learner's steps in them, its
+//! own seconds held to T_d + F_d ≤ s × (P_d − L): it runs in no other part of a period, and its
+//! result waits for no batch. The copies breaking the rule are left out slowest first, the period
+//! worked again each time, so that one device has one answer however the others go; the last is
+//! counted whatever its figure, as a loop with one copy waits for it and passes no version by.
 //!
 //! A copy is judged late against settled figures alone, its own, the learner's and those of the
 //! other copies that have one ([`Pool::late_due`]): one without is placed, at the rate model's
@@ -888,6 +890,10 @@ struct Live {
     /// The steps of each part on each device since the job's parts were last placed where they
     /// are: its runners' live trace, kept when they begin again in place.
     trace: BTreeMap<(usize, DeviceId), Traced>,
+    /// The learner's steps told on a device since the copy beside it there last told one, by that
+    /// copy's part (M-2), each from when to when: the copy's next step may hold them
+    /// ([`Live::own_seconds`]).
+    learnt: BTreeMap<(usize, DeviceId), Vec<(f64, f64)>>,
     /// The devices where a copy of a loop's part would have been late as the loop last ran, each
     /// with the part ([`Pool::ruled_out`]): weighed again once it would not be.
     ruled_out: BTreeSet<(usize, DeviceId)>,
@@ -1201,10 +1207,11 @@ struct CopyOn {
     /// How many copies there (J11).
     count: f64,
     /// The seconds of an item of one copy, the learner's share of the device not among them: the
-    /// part's settled figure there where the device holds one copy and the pool has one
-    /// ([`Pool::settled`]), else the rate model's.
+    /// part's settled figure there where the device holds one copy, no part of another job, and
+    /// the pool has one ([`Pool::settled`]), else the rate model's.
     seconds: f64,
-    /// Whether `seconds` is a settled figure.
+    /// Whether `seconds` is a settled figure: the pool's of one copy alone, or beside another
+    /// job's part what was measured there beside it ([`Pool::shared_seconds`]).
     settled: bool,
     /// The version's lag to the device's member, in seconds: the blob's bytes the learner gives
     /// on its `version_of` edge over the member's fetch rate, and the same bytes over the
@@ -1342,6 +1349,12 @@ impl Taking {
     /// slow copy left out takes from the sum is not held against a faster one. Every copy counts
     /// where the edge states no staleness.
     ///
+    /// The copy beside the learner has another s periods to be learnt from in: it stands still for
+    /// the learner's step L in each, and its result, which comes only while the learner waits, is
+    /// in the next batch and waits for none. So its item's own seconds and its lag are held to
+    /// s × (P_d − L). With the others' bound in its place a copy that has little of each period
+    /// left to run in would be counted, and its results come too old.
+    ///
     /// The last device is counted whatever its figure. Its copy's results alone make each batch,
     /// so from the beginning of an item to its result's being taken the learner ends no step but
     /// the one it was in: the result is one version older than its item's, and too old only by a
@@ -1360,14 +1373,17 @@ impl Taking {
         };
         while counted.len() > 1 {
             let period = self.period(&|d| counted.contains(d));
-            let bound = (stale - QUEUE_PERIODS) * period;
+            let bound = |c: &CopyOn| match c.device == self.device {
+                true => stale * (period - self.learner_seconds),
+                false => (stale - QUEUE_PERIODS) * period,
+            };
             let worst = (self.copies.iter())
-                .filter(|c| counted.contains(&c.device) && c.seconds + c.lag > bound)
+                .filter(|c| counted.contains(&c.device) && c.seconds + c.lag > bound(c))
                 .max_by(|a, b| (a.seconds + a.lag).total_cmp(&(b.seconds + b.lag)));
             match worst {
                 Some(c) => {
                     counted.remove(&c.device);
-                    left.push((c, bound));
+                    left.push((c, bound(c)));
                 }
                 None => break,
             };
@@ -1462,6 +1478,25 @@ struct OnTrial {
 }
 
 impl Live {
+    /// The seconds of a step of part `p` on `d`, told at `at` as `seconds`, that were the part's
+    /// own. A copy beside its learner stands still while that steps, and its step is told from its
+    /// beginning to its end: what of the learner's steps lies between the two is taken off.
+    fn own_seconds(&mut self, p: usize, d: &DeviceId, seconds: f64, at: f64) -> f64 {
+        for e in self.graph.edges.iter().filter(|e| e.take.is_some()) {
+            if e.to.as_ref() == Some(&self.graph.parts[p].name)
+                && let Some(q) = self.graph.parts.iter().position(|q| q.name == e.from)
+                && devices_of(&self.arrangement.places[q]).contains(&d)
+            {
+                let learnt = self.learnt.entry((q, d.clone())).or_default();
+                learnt.push((at - seconds, at));
+            }
+        }
+        // What was told before this step ended is no part of the copy's next.
+        let learnt = self.learnt.remove(&(p, d.clone())).unwrap_or_default();
+        let within = |(from, to): (f64, f64)| (to.min(at) - from.max(at - seconds)).max(0.0);
+        seconds - learnt.into_iter().map(within).sum::<f64>()
+    }
+
     /// Whether it is on a move's trial (J6), which nothing but going back moves it from. A job on
     /// a share's trial may be stopped or squeezed as any running job: the move ends its trial,
     /// not judged.
@@ -1603,6 +1638,10 @@ pub struct Pool {
     /// The steps told of each unit, by name and version, on each device, of any job: the device
     /// of a step is the one of its member where its part was placed. Kept from the changes alone.
     measured: BTreeMap<(DeviceId, String, u32), Tally>,
+    /// Of those, the settled ones told with no part of another job on the device, each its own
+    /// seconds, the learner's a copy beside one stands still for not among them
+    /// ([`Live::own_seconds`]): what the device takes for the unit alone ([`Pool::settled`]).
+    alone: BTreeMap<(DeviceId, String, u32), Tally>,
     /// The order of the steps told on each device, of the jobs the pool holds, whether placed
     /// there or not: a step said from a device its part has left still ran on it. Kept from the
     /// changes alone.
@@ -1688,6 +1727,7 @@ impl Pool {
             unnamed_backend: None,
             holds: BTreeMap::new(),
             measured: BTreeMap::new(),
+            alone: BTreeMap::new(),
             turns: BTreeMap::new(),
             beside: BTreeMap::new(),
             tried: BTreeMap::new(),
@@ -1948,6 +1988,7 @@ impl Pool {
             unnamed_backend: None,
             holds: self.holds.clone(),
             measured: self.measured.clone(),
+            alone: self.alone.clone(),
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
@@ -2391,6 +2432,7 @@ impl Pool {
                             .collect(),
                         false => Sharing::new(),
                     };
+                    let shared = !sharing.is_empty() || others_on(&self.jobs, i, device);
                     let j = &mut self.jobs[i];
                     if let Some(p) = j.graph.parts.iter().position(|p| &p.name == part) {
                         let held = self.holds.entry(device.member.clone()).or_default();
@@ -2401,9 +2443,10 @@ impl Pool {
                         // The pool's tally of the unit takes the steps the trace counts settled,
                         // of one copy alone: k copies' steps are each k copies' turns.
                         if current && devices_of(&j.arrangement.places[p]).contains(&device) {
-                            let unit = &j.graph.parts[p].unit;
+                            let unit = j.graph.parts[p].unit.clone();
                             let own = own_on(j, device);
                             let copies = copies_on(j, p, device);
+                            let alone = j.own_seconds(p, device, *seconds, at);
                             let traced = j.trace.entry((p, device.clone())).or_default();
                             if traced.past(copies) {
                                 let key = (device.clone(), job.clone(), part.clone(), own);
@@ -2412,6 +2455,9 @@ impl Pool {
                             }
                             if traced.add(*seconds, *settled, (*copy, copies)) && copies == 1 {
                                 let key = (device.clone(), unit.name.clone(), unit.version);
+                                if !shared {
+                                    self.alone.entry(key.clone()).or_default().add(alone);
+                                }
                                 self.measured.entry(key).or_default().add(*seconds);
                             }
                         }
@@ -2757,6 +2803,7 @@ impl Pool {
             done: 0,
             steps: BTreeMap::new(),
             trace: BTreeMap::new(),
+            learnt: BTreeMap::new(),
             ruled_out: BTreeSet::new(),
             trial: None,
             floor_end: None,
@@ -3200,6 +3247,7 @@ impl Pool {
             unnamed_backend: kind.backend.is_none().then(|| device.clone()),
             holds: self.holds.clone(),
             measured: self.measured.clone(),
+            alone: self.alone.clone(),
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
@@ -5833,6 +5881,7 @@ impl Pool {
             unnamed_backend: self.unnamed_backend.clone(),
             holds: self.holds.clone(),
             measured: self.measured.clone(),
+            alone: self.alone.clone(),
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
@@ -6130,13 +6179,14 @@ impl Pool {
     }
 
     /// The settled figure of unit `unit` on device `d`, if the pool has one: the mean of its
-    /// settled steps there, of one copy alone and of any job, once they number [`TRIAL_STEPS`].
+    /// settled steps there, of one copy, of any job, and with no part of another job on the device,
+    /// once they number [`TRIAL_STEPS`]; the learner's steps are not among a copy's beside it.
     /// The device rule judges a copy by it ([`Taking::counted`]), and the rate model rates a
     /// learner and its copies at it; it is kept from the changes alone, wherever the part goes,
     /// so that a copy taken off for it is not placed again to be measured.
     fn settled(&self, d: &DeviceId, unit: &Unit) -> Option<f64> {
         let key = (d.clone(), unit.name.clone(), unit.version);
-        (self.measured.get(&key))
+        (self.alone.get(&key))
             .filter(|t| t.count >= TRIAL_STEPS)
             .map(Tally::mean)
     }
@@ -6272,9 +6322,10 @@ impl Pool {
     /// ([`mag_by::Edge::take`]) whose learner is placed and whose source is in copies, the
     /// learner's device and step, and each copy's item and its version's lag, from each device's
     /// seconds as the rate model has them ([`Pool::device_seconds`]), or the part's settled
-    /// figure where the pool has one ([`Pool::settled`]). A device runs a step of each part on it
-    /// in turn; the learner steps once a version, not every turn, so of its device's time it
-    /// takes its own cost's share, the rest the copies' and any other part's there.
+    /// figure where the pool has one and no other job's part is on the device ([`Pool::settled`]).
+    /// A device runs a step of each part on it in turn; the learner steps once a version, not
+    /// every turn, so of its device's time it takes its own cost's share, the rest the copies'.
+    /// Another job's part there takes its turns beside either: its share is in both's seconds.
     fn takings(
         &self,
         jobs: &[Live],
@@ -6301,21 +6352,38 @@ impl Pool {
             let (Place::On(device), Place::Copies(on)) = (&places[learner], &places[source]) else {
                 continue;
             };
-            let Some(cost) = self
-                .part_costs(j, k, learner, &places[learner], over)
-                .first()
-                .map(|(_, c)| c.seconds_per_step)
-            else {
+            let costs = |p: usize| self.part_costs(j, k, p, &places[p], over);
+            let Some(cost) = costs(learner).first().map(|(_, c)| c.seconds_per_step) else {
                 continue;
             };
             let (whole, round) = (load.get(device).map_or(0.0, |l| l.0), seconds(device));
-            let learner_seconds = match whole > 0.0 {
-                true => round * cost.min(whole) / whole,
+            // The learner's own share of its device's time, and that of other jobs' parts there.
+            let of = |cost: f64| match whole > 0.0 {
+                true => round * cost.clamp(0.0, whole) / whole,
                 false => round,
             };
-            let settled = self.settled(device, &g.parts[learner].unit);
-            let (learner_seconds, learner_settled) =
-                (settled.unwrap_or(learner_seconds), settled.is_some());
+            let learner_own = of(cost);
+            // A figure of the part alone on `d`, or, beside another job, whether what the two take
+            // together there was measured.
+            let alone = |p: usize, d: &DeviceId| match others_on(jobs, k, d) {
+                true => Err(self.shared_seconds(jobs, k, d, least).is_some()),
+                false => self.settled(d, &g.parts[p].unit).ok_or(false),
+            };
+            let (learner_seconds, learner_settled) = match alone(learner, device) {
+                Ok(settled) => (settled, true),
+                Err(measured) if others_on(jobs, k, device) => {
+                    let own: f64 = (0..g.parts.len())
+                        .flat_map(|p| {
+                            let count = f64::from(copies_on(j, p, device));
+                            (costs(p).into_iter())
+                                .filter(|(d, _)| *d == device)
+                                .map(move |(_, c)| c.seconds_per_step * count)
+                        })
+                        .sum();
+                    (of(cost + whole - own), measured)
+                }
+                Err(_) => (learner_own, false),
+            };
             // The bytes of a version of the source's blob the learner gives, through the
             // coordinator: the hop from the learner's member to it at that member's rate.
             let bytes = (g.edges.iter())
@@ -6327,15 +6395,16 @@ impl Pool {
             let copies = (on.iter())
                 .map(|d| {
                     let count = copies_on(j, source, d);
-                    let settled = (count == 1)
-                        .then(|| self.settled(d, &g.parts[source].unit))
-                        .flatten();
-                    let model = seconds(d) - if d == device { learner_seconds } else { 0.0 };
+                    let settled = match count {
+                        1 => alone(source, d),
+                        _ => Err(false),
+                    };
+                    let learnt = if d == device { learner_own } else { 0.0 };
                     CopyOn {
                         device: d.clone(),
                         count: f64::from(count),
-                        seconds: settled.unwrap_or(model),
-                        settled: settled.is_some(),
+                        seconds: settled.unwrap_or(seconds(d) - learnt),
+                        settled: settled.map_or_else(|measured| measured, |_| true),
                         lag: if bytes > 0.0 {
                             bytes / self.fetch_rate(&d.member).0 + hop
                         } else {
@@ -6677,6 +6746,7 @@ impl Pool {
             unnamed_backend: None,
             holds: BTreeMap::new(),
             measured: BTreeMap::new(),
+            alone: BTreeMap::new(),
             turns: BTreeMap::new(),
             beside: BTreeMap::new(),
             tried: BTreeMap::new(),
