@@ -3025,7 +3025,8 @@ impl Pool {
             let some = |level: Trust| {
                 (self.offers.iter()).any(|o| self.eligibility_at(j, q, &o.device, level).is_none())
             };
-            if keep > own && some(own) && !some(keep) {
+            // Kept no higher than what it reads, it has every device it had.
+            if some(own) && !some(keep) {
                 return Err(ChangeError::VersionsUntrusted {
                     job: g.job.name.clone(),
                     part: of.part.clone(),
