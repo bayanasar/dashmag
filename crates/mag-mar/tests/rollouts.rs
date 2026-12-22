@@ -36,8 +36,8 @@
 //!   laptop and is counted once; one it made before, held for the learner as it leaves, is taken;
 //!   and the learner runs on where it is.
 //! - A learner given two batches before it has fetched either takes each by the hash its word
-//!   names (`Control::Given`'s `batch`), its steps in the order given: a member alone, the test
-//!   standing in for its coordinator.
+//!   names (`Control::Given`'s `batch`), its steps in the order given, and whichever arrangement
+//!   each is given under: a member alone, the test standing in for its coordinator.
 //!
 //! The test runs without libtest's harness, so that its binary is also the members' program,
 //! carrying `roll` and `learn` (`programs::main`).
@@ -1103,7 +1103,8 @@ mod test {
     /// and gives both at its first pull; the learner runs its steps 0 and 1 on items 0 and 1 and on
     /// 2 and 3, each result its own row of its own batch. Told apart by elimination, as before the
     /// word, neither blob is the one blob new to the member at the first batch, and the learner
-    /// failed.
+    /// failed. The second batch is given under the next arrangement, as where one moved only the
+    /// copies in between: the learner runs on across it, and takes that batch too.
     pub fn a_learner_given_two_batches_at_once_takes_each_by_the_hash_its_word_names() {
         use mag_by::{
             Announced, Arrangement, Control, Fetch, Holding, InputItems, PROBE, Place, Taken,
@@ -1287,7 +1288,7 @@ mod test {
                                 .send_word(&Control::Given {
                                     job: "loop".into(),
                                     submission: 1,
-                                    arrangement: 1,
+                                    arrangement: 1 + k as u64,
                                     part: "learn".into(),
                                     device: learner.clone(),
                                     copy: 0,
