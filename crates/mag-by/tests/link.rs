@@ -19,7 +19,8 @@ where
 fn the_wire_has_its_own_version() {
     // 2: a join says where its member answers, and the coordinator says what is placed.
     // 3: a step says whether it is settled.
-    assert_eq!(WIRE_VERSION, 3);
+    // 4: a step says the version of its weights, and a weight's next version is told.
+    assert_eq!(WIRE_VERSION, 4);
 }
 
 #[test]
@@ -29,7 +30,7 @@ fn an_opening_names_its_wire_version_and_its_job() {
             wire: WIRE_VERSION,
             job: "label".into(),
         },
-        json!({ "wire": 3, "job": "label" }),
+        json!({ "wire": 4, "job": "label" }),
     );
     for bad in [
         json!({ "job": "label" }),
@@ -91,7 +92,7 @@ fn the_control_channel_is_for_no_job_a_name_no_job_may_have() {
             wire: WIRE_VERSION,
             job: CONTROL.into(),
         },
-        json!({ "wire": 3, "job": "" }),
+        json!({ "wire": 4, "job": "" }),
     );
     let mut graph = Graph::from_json(include_str!("../graphs/example.json")).unwrap();
     assert_eq!(graph.check(), Ok(()));
@@ -107,7 +108,7 @@ fn the_probe_channel_is_for_no_job_a_name_no_job_may_have() {
             wire: WIRE_VERSION,
             job: PROBE.into(),
         },
-        json!({ "wire": 3, "job": "/probe" }),
+        json!({ "wire": 4, "job": "/probe" }),
     );
     let mut graph = Graph::from_json(include_str!("../graphs/example.json")).unwrap();
     graph.job.name = PROBE.into();
@@ -592,6 +593,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
         },
         json!({ "stepped": {
             "job": "tally",
@@ -617,6 +619,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             settled: false,
             copy: 0,
             sent: 0,
+            version: 0,
         },
         json!({ "stepped": {
             "job": "tally",
@@ -643,6 +646,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             settled: true,
             copy: 0,
             sent: 602_112,
+            version: 0,
         },
         json!({ "stepped": {
             "job": "tally",
@@ -792,6 +796,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             settled: true,
             copy: 1,
             sent: 0,
+            version: 0,
         },
         json!({ "stepped": {
             "job": "tally", "part": "total", "item": 2, "device": device, "arrangement": 9,
@@ -936,4 +941,66 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
         blobs: vec![hash; mag_by::DROP_AT_ONCE],
     };
     assert!(serde_json::to_vec(&most).unwrap().len() < 1 << 20);
+}
+
+/// A loop's words, version 4's: a step says the version of its part's weights it began under,
+/// when not 0, and the coordinator tells a member a weight's next version by its hash.
+#[test]
+fn a_step_says_its_weights_version_and_a_member_is_told_the_next() {
+    let stepped = |version| Control::Stepped {
+        job: "loop".into(),
+        part: "rollout".into(),
+        item: 9,
+        device: DeviceId {
+            member: "laptop".into(),
+            index: 0,
+        },
+        arrangement: 2,
+        seconds: 4.5,
+        settled: true,
+        copy: 1,
+        sent: 0,
+        version,
+    };
+    let said = |version: Option<u64>| {
+        let mut word = json!({ "stepped": {
+            "job": "loop",
+            "part": "rollout",
+            "item": 9,
+            "device": { "member": "laptop", "index": 0 },
+            "arrangement": 2,
+            "seconds": 4.5,
+            "copy": 1,
+        } });
+        if let Some(v) = version {
+            word["stepped"]["version"] = v.into();
+        }
+        word
+    };
+    round_trip(&stepped(3), said(Some(3)));
+    // Under the submitted weights, version 0: left unsaid.
+    round_trip(&stepped(0), said(None));
+    round_trip(
+        &Control::Weights {
+            job: "loop".into(),
+            part: "rollout".into(),
+            blob: 0,
+            version: 3,
+            hash: format!("sha256:{}", "d".repeat(64)),
+        },
+        json!({ "weights": {
+            "job": "loop",
+            "part": "rollout",
+            "blob": 0,
+            "version": 3,
+            "hash": format!("sha256:{}", "d".repeat(64)),
+        } }),
+    );
+    // Every field is said: a version told without its blob is refused.
+    assert!(
+        serde_json::from_value::<Control>(json!({ "weights": {
+            "job": "loop", "part": "rollout", "version": 3, "hash": "h"
+        } }))
+        .is_err()
+    );
 }

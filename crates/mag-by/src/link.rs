@@ -29,7 +29,14 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// ([`crate::Part::with`], in [`Work`] and [`WorkTold`]) and the bytes a step's outputs sent to
 /// other members ([`Control::Stepped`]'s `sent`). It closed, as it is, with M-6's acceptance on
 /// 2026-12-20, as Bayan ruled on 2026-12-18.
-pub const WIRE_VERSION: u64 = 3;
+///
+/// Version 4 adds, for a loop (M-2): the version of its part's weights a step began under
+/// ([`Control::Stepped`]'s `version`); the next version of a part's weight, said to each member
+/// running a copy of the part ([`Control::Weights`]); and a work's graph of version 4
+/// ([`crate::Edge::take`], [`crate::Edge::stale`], [`crate::Edge::version_of`],
+/// [`crate::Job::seed`], in [`Work`] and [`WorkTold`]). It is open until M-2's acceptance, with
+/// the graph file's version 4 and the ledger's version 5.
+pub const WIRE_VERSION: u64 = 4;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may
 /// have ([`crate::Graph::check`] refuses it). A member opens one to the coordinator when its
@@ -94,8 +101,8 @@ pub struct Tensor {
 /// [`Control::Join`], [`Control::Leave`], [`Control::GaveBack`], [`Control::Stepped`],
 /// [`Control::Failed`], [`Control::Pull`], [`Control::Dropped`] and [`Control::FetchRate`], and
 /// the coordinator's, [`Control::Joined`],
-/// [`Control::Placed`], [`Control::GiveBack`], [`Control::Recorded`] and [`Control::Given`]. Each
-/// end takes only the other's.
+/// [`Control::Placed`], [`Control::GiveBack`], [`Control::Recorded`], [`Control::Given`] and
+/// [`Control::Weights`]. Each end takes only the other's.
 ///
 /// When its lease begins, a member dials the coordinator and joins; the host tells the
 /// coordinator nothing. The coordinator says [`Control::Joined`] once the join is in its ledger;
@@ -238,6 +245,12 @@ pub enum Control {
     ///
     /// `sent`: the bytes the step's outputs sent to other members, on the job's channels to them;
     /// 0 when none crossed. Written only when not 0 (version 3).
+    ///
+    /// `version`: the version of the part's weights the runner held when the step began, of the
+    /// blob an edge gives versions of ([`crate::Edge::version_of`], [`Control::Weights`]); 0, the
+    /// submitted weights, for any other part. A runner switches to a version it holds every byte
+    /// of at an item's boundary, so a step is under one version. Written only when not 0
+    /// (version 4).
     Stepped {
         job: String,
         part: String,
@@ -260,6 +273,11 @@ pub enum Control {
             serde(default, skip_serializing_if = "crate::is_zero")
         )]
         sent: u64,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "crate::is_zero")
+        )]
+        version: u64,
     },
     /// The coordinator's word: the first `steps` [`Control::Stepped`] the member said on this
     /// control channel are in the ledger, written and synced. A member keeps each step it has not
@@ -382,6 +400,20 @@ pub enum Control {
     FetchedAhead {
         device: DeviceId,
         blobs: Vec<String>,
+    },
+    /// The coordinator's word: `hash` is the next version, `version`, of the blob of index `blob`
+    /// in the weights of `part` of `job` ([`crate::Change::Weights`]; version 4). Said, once it is
+    /// in the ledger, to each member running a copy of the part. The member fetches it from the
+    /// coordinator as any blob it reads ([`Fetch::Ask`]), and runs on under the version it holds
+    /// meanwhile: one such fetch in flight at most, a version a later word supersedes skipped,
+    /// and the switch made at an item's boundary once its store holds every byte. It says
+    /// nothing back: its next [`Control::Stepped`] names the version.
+    Weights {
+        job: String,
+        part: String,
+        blob: usize,
+        version: u64,
+        hash: String,
     },
     /// Either end's word on a control channel that has said nothing else for half a second (version
     /// 3): that it is there. Each end says it on a thread of its own, which waits on nothing the

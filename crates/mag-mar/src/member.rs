@@ -1808,6 +1808,7 @@ mod tests {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
         }
     }
 

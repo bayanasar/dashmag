@@ -3350,6 +3350,7 @@ impl Keeper {
             settled,
             copy,
             sent,
+            version: 0,
         } = word
         else {
             return Ok(());
@@ -5271,7 +5272,8 @@ pub(crate) fn run(
                     | Control::FetchAhead { .. }
                     | Control::Recorded { .. }
                     | Control::Given { .. }
-                    | Control::Asked { .. }),
+                    | Control::Asked { .. }
+                    | Control::Weights { .. }),
             } => {
                 let who = members.get(&id).map(|m| m.peer.member.clone());
                 say(
@@ -6254,6 +6256,7 @@ mod tests {
             settled: true,
             copy: 0,
             sent: 0,
+            version: 0,
         };
         // The same word twice, as a member says again a step it was not told is recorded.
         keeper.stepped("laptop", step("laptop", 0, 7, 0.5)).unwrap();
