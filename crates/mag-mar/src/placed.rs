@@ -569,6 +569,19 @@ impl Placed {
         }
     }
 
+    /// Whether a runner of the part `part` of `job` runs on through an arrangement that leaves it
+    /// where it is ([`crate::work`]): a learner's ([`crate::rollouts`]), or that of a copy that
+    /// shares the job's items ([`Placed::copies`]). What it makes goes to the coordinator, which
+    /// takes it whatever the arrangement it was made under ([`judge`]), so it is not dropped for
+    /// that where it was made either.
+    pub(crate) fn runs_through(&self, job: &str, part: &str) -> bool {
+        let learner = || {
+            let graph = &self.work(job)?.graph;
+            crate::rollouts::learner(graph).map(|p| graph.parts[p].name == part)
+        };
+        self.copies(job, part).is_some() || learner() == Some(true)
+    }
+
     /// Whether `member` makes what the part `part` of `job` makes: it runs the part
     /// ([`Placed::runs`]), or holds one of its copies that share the items.
     pub fn makes(&self, job: &str, part: &str, member: &str) -> bool {
@@ -888,7 +901,9 @@ pub(crate) enum Judged {
     /// It takes it, as [`Taking`] says.
     Take(Taking),
     /// It counts it at once and drops it: it was made under an earlier arrangement of the job's
-    /// work than this member's, by a runner the coordinator has replaced.
+    /// work than this member's, by a runner the coordinator has replaced. None is of a part whose
+    /// runner runs on through an arrangement ([`Placed::runs_through`]): what that one makes goes
+    /// to the coordinator, which judges it by no arrangement.
     Earlier,
     /// It refuses it, as [`NotReceived`] says.
     Refuse(NotReceived),

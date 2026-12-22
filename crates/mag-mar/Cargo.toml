@@ -94,6 +94,10 @@ name = "copies"
 harness = false
 
 [[test]]
+name = "stays"
+harness = false
+
+[[test]]
 name = "train"
 harness = false
 

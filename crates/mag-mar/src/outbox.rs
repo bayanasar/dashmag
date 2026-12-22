@@ -20,15 +20,17 @@
 //! runner hands on its items in order, so what an outbox holds uncounted is what its receiver
 //! holds ahead of its runner, and the outbox's bound is the receiver's too. Once the job's work
 //! here is under another arrangement, what the outbox holds is dropped: a receiver told it would
-//! count and drop it, and its runner here is replaced.
+//! count and drop it, and its runner here is replaced. Not so what a learner made, or a copy that
+//! shares the job's items: its runner runs on where it is ([`Placed::runs_through`]), and the
+//! coordinator, which it goes to, takes it whatever its arrangement.
 //!
 //! A receiver says why it refuses a channel or a tensor before it closes the channel
 //! (`mag_by::Refused`). A refusal a word from the coordinator could lift is waited out as a channel
 //! ended is. One no word lifts, judged by the submission the runner runs, fails the part that made
-//! the tensor refused, at its item ([`crate::work::fail`]): the receiver says how many it took on
-//! the channel before it, so the tensor named is that one, whatever it holds ahead of its runner
-//! before it. The outbox drops all it holds and takes nothing more, and the coordinator ends the
-//! job as failed, rather than the tensor being sent for ever.
+//! the tensor refused, at its item ([`crate::work::Under::fail`]): the receiver says how many it
+//! took on the channel before it, so the tensor named is that one, whatever it holds ahead of its
+//! runner before it. The outbox drops all it holds and takes nothing more, and the coordinator ends
+//! the job as failed, rather than the tensor being sent for ever.
 //!
 //! A count lost with its channel makes the receiver take a tensor twice: the coordinator counts a
 //! result once, and a member counts at once, and drops, a tensor for a part its runner has taken
@@ -40,11 +42,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mag_by::{Place, Refused, Taken, Tensor};
+use mag_by::{Refused, Taken, Tensor};
 
 use crate::member::{REDIAL, REDIAL_FIRST, say};
 use crate::placed::{Placed, to_name};
-use crate::work::{Context, LOOK, fail};
+use crate::work::{Context, LOOK, Under};
 use crate::{Channel, Link, Receiver, Sender, TlsReceiver, TlsSender};
 
 /// How many tensors an outbox holds, sent or not, before a runner that hands it another waits:
@@ -136,26 +138,20 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    /// An outbox for what the runner of the arrangement `arrangement` of `job`'s submission
-    /// `submission`, started on the placing `places`, sends to the member `to`.
-    pub(crate) fn new(
-        context: &Context,
-        (job, submission, arrangement): (&str, u64, u64),
-        places: &[Place],
-        to: &str,
-    ) -> Outbox {
+    /// An outbox for what the runner of `job` that speaks under `under` sends to the member `to`.
+    pub(crate) fn new(context: &Context, job: &str, under: &Arc<Under>, to: &str) -> Outbox {
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
-        let (context, s, job, places, to) = (
+        let (context, s, job, under, to) = (
             context.clone(),
             shared.clone(),
             job.to_string(),
-            places.to_vec(),
+            under.clone(),
             to.to_string(),
         );
-        thread::spawn(move || keep(&context, s, (&job, submission, arrangement), &places, &to));
+        thread::spawn(move || keep(&context, s, (&job, &under), &to));
         Outbox { shared }
     }
 
@@ -230,15 +226,10 @@ impl Drop for Outbox {
 /// Sends what the outbox is handed to `to` and holds it until taken, opening the channel again
 /// when it ends, until the runner is done with it and all it held is taken or dropped. A refusal
 /// no word lifts fails the part that made what was refused, and the outbox holds nothing more.
-fn keep(
-    context: &Context,
-    shared: Arc<Shared>,
-    (job, submission, arrangement): (&str, u64, u64),
-    places: &[Place],
-    to: &str,
-) {
+fn keep(context: &Context, shared: Arc<Shared>, (job, under): (&str, &Under), to: &str) {
     let me = context.name.as_str();
-    let under = (job, submission, arrangement);
+    let submission = under.submission;
+    let of = (job, submission);
     let mut sender: Option<TlsSender> = None;
     let mut waiting = Waiting::new(me);
     loop {
@@ -261,10 +252,9 @@ fn keep(
             drop(state);
             sender = None;
             let tensor = &refused.tensor;
-            fail(
+            under.fail(
                 context,
-                (job, submission, arrangement),
-                places,
+                job,
                 &tensor.from,
                 Some(tensor.step),
                 format!(
@@ -291,7 +281,7 @@ fn keep(
                 state.unsent.push_front(h);
             }
             // What is no longer for `to` is dropped before it waits, not sent after.
-            drop_moved(context, &mut state, under, to);
+            drop_moved(context, &mut state, of, to);
             shared.changed.notify_all();
             let n = state.unsent.len();
             drop(state);
@@ -303,10 +293,10 @@ fn keep(
             }
             continue;
         }
-        drop_moved(context, &mut state, under, to);
+        drop_moved(context, &mut state, of, to);
         // Sent and not yet counted, and no longer for `to`: the channel is ended here, so that
         // what it held is dropped, rather than held while the receiver says nothing.
-        if let Some(why) = no_longer_for(context, &state, under, to) {
+        if let Some(why) = no_longer_for(context, &state, of, to) {
             state.ended = Some(why);
             continue;
         }
@@ -327,7 +317,7 @@ fn keep(
         let (verdict, address) = {
             let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
             (
-                verdict(&placed, me, &context.coordinator, under, to, &next),
+                verdict(&placed, me, &context.coordinator, of, to, &next),
                 crate::fetch::address(&context.peers, &placed, to),
             )
         };
@@ -399,19 +389,20 @@ enum Verdict {
     Drop(String),
 }
 
-/// What `me`, sending to `to` what the runner of the arrangement `arrangement` of `job`'s
-/// submission `submission` made, does with `held` as `placed` says: drops it if the job's work
-/// here is another submission's, or another arrangement's (a receiver told it counts and drops
-/// the tensor, and one not told runs the arrangement this member's runner was replaced from), if
-/// its item is no longer pending (it has its result), if `me` no longer runs the part that made it
-/// (its receiver would refuse it as not from that part's member), or if its edge goes to another
-/// member or to none; holds it while `to` may not be sent it ([`Placed::may_send`]); and otherwise
-/// sends it. What a learner made is judged by neither its arrangement nor its item.
+/// What `me`, sending to `to` what a runner of `job`'s submission `submission` made, does with
+/// `held` as `placed` says: drops it if the job's work here is another submission's, or another
+/// arrangement's than it was made under (a receiver told it counts and drops the tensor, and one
+/// not told runs the arrangement this member's runner was replaced from), if its item is no longer
+/// pending (it has its result), if `me` no longer runs the part that made it (its receiver would
+/// refuse it as not from that part's member), or if its edge goes to another member or to none;
+/// holds it while `to` may not be sent it ([`Placed::may_send`]); and otherwise sends it. What a
+/// learner made, or a copy that shares the job's items, is not judged by its arrangement
+/// ([`Placed::runs_through`]), nor a learner's by its item.
 fn verdict(
     placed: &Placed,
     me: &str,
     coordinator: &str,
-    (job, submission, arrangement): (&str, u64, u64),
+    (job, submission): (&str, u64),
     to: &str,
     held: &Held,
 ) -> Verdict {
@@ -420,17 +411,17 @@ fn verdict(
             "the job's work here is no longer the submission it was made for".into(),
         );
     };
-    // A learner runs on through the arrangements that move only its job's copies, and its
-    // versions and its state are at its steps: neither its arrangement nor the pending items
-    // judge what it made ([`crate::rollouts`]).
-    let learner = crate::rollouts::learner_edge(&work.graph, held.edge);
-    if work.arrangement != arrangement && !learner {
+    let made_under = held.tensor.arrangement;
+    if work.arrangement != made_under && !placed.runs_through(job, &held.tensor.from) {
         return Verdict::Drop(format!(
-            "the job's work here is now under its arrangement {}, and it was made under {}",
-            work.arrangement, arrangement
+            "the job's work here is now under its arrangement {}, and it was made under \
+             {made_under}",
+            work.arrangement
         ));
     }
-    // The pending items are in order, as the coordinator says them.
+    // The pending items are in order, as the coordinator says them. A learner's versions and its
+    // state are at its steps, which they do not judge ([`crate::rollouts`]).
+    let learner = crate::rollouts::learner_edge(&work.graph, held.edge);
     let step = held.tensor.step;
     if work.pending.binary_search(&step).is_err() && !learner {
         return Verdict::Drop(format!("item {step} is no longer pending"));
@@ -501,16 +492,11 @@ impl<'a> Waiting<'a> {
 
 /// Why some tensor sent on the current channel and not yet counted is no longer for `to`, as
 /// [`verdict`] says: none if all of them still are.
-fn no_longer_for(
-    context: &Context,
-    state: &State,
-    under: (&str, u64, u64),
-    to: &str,
-) -> Option<String> {
+fn no_longer_for(context: &Context, state: &State, of: (&str, u64), to: &str) -> Option<String> {
     let me = context.name.as_str();
     let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
     state.held.iter().find_map(
-        |h| match verdict(&placed, me, &context.coordinator, under, to, h) {
+        |h| match verdict(&placed, me, &context.coordinator, of, to, h) {
             Verdict::Drop(why) => Some(format!("what it held is no longer for `{to}`: {why}")),
             Verdict::Send | Verdict::Hold(_) => None,
         },
@@ -518,13 +504,13 @@ fn no_longer_for(
 }
 
 /// Drops, and says, each tensor not yet sent that [`verdict`] drops, as what is placed here says.
-fn drop_moved(context: &Context, state: &mut State, under: (&str, u64, u64), to: &str) {
+fn drop_moved(context: &Context, state: &mut State, of: (&str, u64), to: &str) {
     let me = context.name.as_str();
     let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
     state.unsent.retain(
-        |h| match verdict(&placed, me, &context.coordinator, under, to, h) {
+        |h| match verdict(&placed, me, &context.coordinator, of, to, h) {
             Verdict::Drop(why) => {
-                say_dropped(me, (under.0, to), h, &why);
+                say_dropped(me, (of.0, to), h, &why);
                 false
             }
             Verdict::Send | Verdict::Hold(_) => true,
@@ -723,13 +709,15 @@ mod tests {
     /// The verdict on [`from_a`], made by the runner of the arrangement `under.1` of `tally`'s
     /// submission `under.0`, for `to`.
     fn under(placed: &Placed, (submission, arrangement): (u64, u64), to: &str) -> Verdict {
+        let mut held = from_a();
+        held.tensor.arrangement = arrangement;
         verdict(
             placed,
             "laptop",
             "workstation",
-            ("tally", submission, arrangement),
+            ("tally", submission),
             to,
-            &from_a(),
+            &held,
         )
     }
 
@@ -1006,5 +994,42 @@ mod tests {
             drop(of(&moved, 1, "server")),
             "the part `a` no longer runs here"
         );
+    }
+
+    /// What a copy that shares the job's items made before a new arrangement, or before its member
+    /// was told of it, is sent after it, while the copy's part runs here still: its runner runs on
+    /// through it, and the item is run once.
+    #[test]
+    fn what_a_copy_that_shares_the_items_made_is_sent_under_a_later_arrangement() {
+        let copies = |members: &[&str]| {
+            let on = members.iter().map(|m| DeviceId {
+                member: (*m).into(),
+                index: 0,
+            });
+            Place::Copies(on.collect())
+        };
+        // `a`'s output the job's result: nothing joins its copies to another part.
+        let now = |members: &[&str]| {
+            let mut now = placed([copies(members), on("server")], Trust::Site);
+            now.work[0].graph.edges[1].to = None;
+            now
+        };
+        let both = now(&["laptop", "server"]);
+        assert_eq!(under(&both, (1, 2), "workstation"), Verdict::Send);
+        // Its item's result came from another copy, before the arrangement was made.
+        let mut has = now(&["laptop", "server"]);
+        has.work[0].pending = vec![1, 2];
+        let of = under(&has, (1, 2), "workstation");
+        assert!(matches!(of, Verdict::Drop(why) if why.contains("item 0 is no longer pending")));
+        // Its copy taken off: not this member's to send.
+        let of = under(&now(&["server"]), (1, 2), "workstation");
+        assert!(matches!(of, Verdict::Drop(why) if why.contains("no longer runs here")));
+        // Of another submission.
+        let of = under(&both, (2, 2), "workstation");
+        assert!(matches!(of, Verdict::Drop(why) if why.contains("submission")));
+        // With an edge to another part, whose runner is another one's now, it is dropped.
+        let joined = placed([copies(&["laptop", "server"]), on("server")], Trust::Site);
+        let of = under(&joined, (1, 2), "server");
+        assert!(matches!(of, Verdict::Drop(why) if why.contains("made under 2")));
     }
 }

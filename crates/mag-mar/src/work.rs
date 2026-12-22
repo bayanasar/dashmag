@@ -40,9 +40,11 @@
 //! ([`mag_by::Graph::shares`]) is not the job's runner's: its copies share the job's items. Each
 //! copy on this member's devices has a runner of its own, which pulls batches of items from the
 //! coordinator and runs each in increasing order ([`run_copy`]); the coordinator keeps the queue
-//! ([`crate::queue`]). A copy's runner is replaced, as a job's is, when the job's arrangement or
-//! submission changes. A part placed as copies with an edge from or to another part runs on its
-//! first copy, through every item, in the job's runner.
+//! ([`crate::queue`]). A copy's runner is replaced, as a job's is, when the job's submission
+//! changes, and stays through an arrangement that leaves the copy on its device ([`copy_stays`]):
+//! the item it runs ends and its result counts, and what it says from then on it says under that
+//! arrangement ([`Under`]). A part placed as copies with an edge from or to another part runs on
+//! its first copy, through every item, in the job's runner.
 //!
 //! A loop's source, a replicable part whose results an atomic learner takes K at a time (M-2,
 //! [`crate::rollouts`]), runs as such copies do, one item at a time, and its results go to the
@@ -60,6 +62,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread;
@@ -630,10 +633,104 @@ pub(crate) struct Context {
     pub versions: Arc<crate::rollouts::Versions>,
 }
 
+/// What a runner's words are said under: its job's submission, the arrangement of its work
+/// ([`Work::arrangement`]) and the places that made it. A runner speaks under the one it began
+/// under, until its member moves it on to a later one that leaves it where it is ([`copy_stays`],
+/// [`learner_stays`]).
+pub(crate) struct Under {
+    pub submission: u64,
+    now: Mutex<Now>,
+}
+
+/// What an [`Under`] says now, under its lock.
+struct Now {
+    arrangement: u64,
+    places: Vec<Place>,
+    /// Its runner has ended, or has said that its part failed: it goes on under no later one.
+    over: bool,
+}
+
+impl Under {
+    fn new(work: &Work, places: &[Place]) -> Arc<Under> {
+        Arc::new(Under {
+            submission: work.submission,
+            now: Mutex::new(Now {
+                arrangement: work.arrangement,
+                places: places.to_vec(),
+                over: false,
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Now> {
+        self.now.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn arrangement(&self) -> u64 {
+        self.lock().arrangement
+    }
+
+    /// Moves its runner on to `arrangement`, which made `places`: what it says from now on it says
+    /// under that. False, and nothing changed, for a runner that is over, under an arrangement
+    /// before.
+    fn moves_on(&self, arrangement: u64, places: &[Place]) -> bool {
+        let mut now = self.lock();
+        if now.over && now.arrangement != arrangement {
+            return false;
+        }
+        (now.arrangement, now.places) = (arrangement, places.to_vec());
+        true
+    }
+
+    /// Says that the part `part` of `job` failed ([`fail`]), its runner over with it, under one
+    /// lock: so a failure is said under the arrangement its member was told last, or the next one
+    /// begins the runner again ([`Under::moves_on`]). Said under one before by a runner that stays,
+    /// it would be taken for a runner's replaced, and nothing of the part would run again.
+    ///
+    /// Nor is it taken at an item that is not pending. A copy that stays may run one whose result
+    /// came from another copy before the arrangement was made, and a learner's item is its step:
+    /// the failure is then said of no item, and the reason names it.
+    pub(crate) fn fail(
+        &self,
+        context: &Context,
+        job: &str,
+        part: &str,
+        item: Option<u64>,
+        reason: String,
+    ) {
+        let (arrangement, places) = {
+            let mut now = self.lock();
+            now.over = true;
+            (now.arrangement, now.places.clone())
+        };
+        let pending = |item: u64| {
+            let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.work(job).is_some_and(|w| w.pending.contains(&item))
+        };
+        let (item, reason) = match item {
+            Some(i) if !pending(i) => (None, format!("at item {i}, not pending now: {reason}")),
+            item => (item, reason),
+        };
+        let under = (job, self.submission, arrangement);
+        fail(context, under, &places, part, item, reason);
+    }
+}
+
+/// Its runner over when dropped, however it ends.
+struct Over<'a>(&'a Under);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.lock().over = true;
+    }
+}
+
 /// A runner, until it is dropped: then it stops at its next step boundary.
 struct Running {
     work: Work,
     places: Vec<Place>,
+    /// What it says its words under, moved on with `work` and `places`.
+    under: Arc<Under>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
     /// Where what it is told goes: a job's runner, to its learner's, if it runs one
@@ -670,12 +767,13 @@ impl Drop for Running {
 }
 
 /// What the runner of a copy is told, apart from what is placed: a batch of items the
-/// coordinator gave it, or that its member joined again, on a new control channel. A learner's
-/// runner is given its step's items and the blob of their results and versions
-/// ([`crate::rollouts::Batch`]).
+/// coordinator gave it, that its member joined again, on a new control channel, or that it runs on
+/// under another arrangement ([`copy_stays`]). A learner's runner is given its step's items and
+/// the blob of their results and versions ([`crate::rollouts::Batch`]).
 enum Told {
     Given(Vec<u64>),
     Joined,
+    Arranged,
     Batch(Vec<u64>, String),
 }
 
@@ -687,6 +785,29 @@ type CopyOf = (String, String, DeviceId, u32);
 struct Copy {
     running: Running,
     told: mpsc::Sender<Told>,
+}
+
+impl Copy {
+    /// Moves its runner, that of the copy `of` on the member `me`, on to `work`, placed at `places`
+    /// ([`Under::moves_on`]), and tells it, where that is another arrangement: false where it has
+    /// ended or failed, to be begun again.
+    fn moves_on(&mut self, (me, of): (&str, &CopyOf), work: &Work, places: &[Place]) -> bool {
+        let running = &mut self.running;
+        if !running.under.moves_on(work.arrangement, places) {
+            return false;
+        }
+        if work.arrangement != running.work.arrangement {
+            let _ = self.told.send(Told::Arranged);
+            let (job, part, device, copy) = of;
+            say_runs_on(
+                me,
+                work,
+                format_args!("copy {copy} of `{part}` of `{job}` on {device}"),
+            );
+        }
+        (running.work, running.places) = (work.clone(), places.to_vec());
+        true
+    }
 }
 
 /// The runners of a member: one for each job with a part it runs through every item, and one for
@@ -748,7 +869,7 @@ impl Runners {
                     && copy.running.work.arrangement == arrangement =>
             {
                 if let Some(wants) = &self.context.wants {
-                    wants.given((job, submission, arrangement), &items);
+                    wants.given((job, submission), &items);
                 }
                 let _ = copy.told.send(Told::Given(items));
             }
@@ -816,12 +937,13 @@ impl Runners {
 
     /// Starts, stops and starts again the runners as `placed`, just said, says: a job whose
     /// submission or arrangement changed gets a new runner, on its pending items and its new
-    /// arrangement's mailbox, and a job no longer placed here loses its runner. A runner is not
-    /// replaced for what else the coordinator says again, its pending items among them: a
-    /// coordinator that takes up its ledger tells the same arrangement again. A runner replaced is
-    /// stopped at its step boundary and waited for before the next starts; a mailbox whose
-    /// arrangement is no longer this member's is closed, so that what it kept uncounted is
-    /// counted, and removed.
+    /// arrangement's mailbox, and a job no longer placed here loses its runner. A learner's runner
+    /// ([`learner_stays`]) and a copy's ([`copy_stays`]) run on through an arrangement that leaves
+    /// them where they are. A runner is not replaced for what else the coordinator says again, its
+    /// pending items among them: a coordinator that takes up its ledger tells the same arrangement
+    /// again. A runner replaced is stopped at its step boundary and waited for before the next
+    /// starts; a mailbox whose arrangement is no longer this member's is closed, so that what it
+    /// kept uncounted is counted, and removed.
     pub(crate) fn update(&mut self, placed: &Placed) {
         // A runner stopped as cut off is one no longer running: its job's runner starts again.
         self.stop_raised();
@@ -883,21 +1005,24 @@ impl Runners {
                 && work.arrangement != running.work.arrangement
                 && !replaced.contains(job)
             {
+                running.under.moves_on(work.arrangement, places);
                 running.work = work.clone();
                 running.places = places.clone();
+                let of = format_args!("the learner of `{job}`");
+                say_runs_on(self.context.name.as_str(), work, of);
             }
         }
-        let copies_replaced: Vec<CopyOf> = self
-            .copies
-            .iter()
-            .filter(|(key, copy)| {
-                !copies.get(*key).is_some_and(|(work, _, _)| {
-                    work.submission == copy.running.work.submission
-                        && work.arrangement == copy.running.work.arrangement
-                })
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
+        // A copy's runs on where its copy stays, under the arrangement now.
+        let me = self.context.name.as_str();
+        let mut copies_replaced: Vec<CopyOf> = Vec::new();
+        for (key, copy) in &mut self.copies {
+            let stays = copies.get(key).is_some_and(|(work, places, _)| {
+                copy_stays(&copy.running, work) && copy.moves_on((me, key), work, places)
+            });
+            if !stays {
+                copies_replaced.push(key.clone());
+            }
+        }
         let stopping: Vec<Running> = replaced
             .into_iter()
             .filter_map(|job| self.running.remove(&job))
@@ -939,16 +1064,18 @@ impl Runners {
                 (first, work.service),
             );
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
-            let p = places.clone();
+            let under = Under::new(&work, &places);
+            let (p, u) = (places.clone(), under.clone());
             let (told, inbox) = mpsc::channel();
             let thread = Some(spawn_feeding(move || {
-                run(&context, &w, &p, (&mailbox, &inbox), &s);
+                run(&context, &w, (&p, &u), (&mailbox, &inbox), &s);
             }));
             self.running.insert(
                 job,
                 Running {
                     work,
                     places,
+                    under,
                     stop,
                     thread,
                     told: Some(told),
@@ -962,9 +1089,11 @@ impl Runners {
             let stop = self.stop();
             let (told, inbox) = mpsc::channel();
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
-            let (pl, device, c) = (places.clone(), key.2.clone(), key.3);
+            let under = Under::new(&work, &places);
+            let (u, device, c) = (under.clone(), key.2.clone(), key.3);
             let thread = Some(spawn_feeding(move || {
-                run_copy(&context, &w, &pl, (p, &device, c), &inbox, &s);
+                let _over = Over(&u);
+                run_copy(&context, &w, &u, (p, &device, c), &inbox, &s);
             }));
             self.copies.insert(
                 key,
@@ -972,6 +1101,7 @@ impl Runners {
                     running: Running {
                         work,
                         places,
+                        under,
                         stop,
                         thread,
                         told: None,
@@ -1097,6 +1227,30 @@ fn learner_stays(running: &Running, places: &[Place]) -> bool {
         .is_some_and(|p| running.places.get(p).is_some() && running.places.get(p) == places.get(p))
 }
 
+/// Says that the runner `of` on `me` runs on under `work`'s arrangement.
+fn say_runs_on(me: &str, work: &Work, of: fmt::Arguments<'_>) {
+    let arrangement = work.arrangement;
+    say(
+        me,
+        format_args!("runs on under its arrangement {arrangement}: {of}"),
+    );
+}
+
+/// Whether the copy `running` runs stays under `work`, which places it too: a copy of the same
+/// part, on the same device, of the same number there. A runner whose part, device and copy number
+/// are the same in both arrangements runs on: the item it runs ends, and its result counts.
+///
+/// It rests on the part's copies sharing the job's items ([`mag_by::Graph::shares`]), of a job of
+/// any kind, so nothing of the copy is of one arrangement. No edge into the part is from another
+/// part, whose member an arrangement may move: its inputs are the job's. What it makes goes to the
+/// coordinator, a result or what a learner takes, which takes it whatever its arrangement and
+/// counts it once ([`crate::placed::judge`]). A part with an edge from or to another part is run by
+/// the job's runner, and begins again. The items are the submission's, so a copy does not run on
+/// into another.
+fn copy_stays(running: &Running, work: &Work) -> bool {
+    work.submission == running.work.submission
+}
+
 /// Waits until `f` gives something, or `stop`.
 fn wait_for<T>(stop: &AtomicBool, mut f: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
@@ -1128,7 +1282,7 @@ fn hold_step() {
 fn run(
     context: &Context,
     work: &Work,
-    places: &[Place],
+    (places, under): (&[Place], &Arc<Under>),
     (mailbox, inbox): (&Mailbox, &mpsc::Receiver<Told>),
     stop: &AtomicBool,
 ) {
@@ -1141,18 +1295,11 @@ fn run(
             placed.runs(job, &graph.parts[p].name) == Some(me)
         };
         if here {
-            return run_learner(context, work, places, (p, inbox), stop);
+            return run_learner(context, work, (places, under), (p, inbox), stop);
         }
     }
     let failed = |part: &str, item: Option<u64>, reason: String| {
-        fail(
-            context,
-            (job, work.submission, work.arrangement),
-            places,
-            part,
-            item,
-            reason,
-        );
+        under.fail(context, job, part, item, reason);
     };
     let counts: Vec<usize> = work.items.iter().map(|i| i.items.len()).collect();
     let order = match order(graph, Some(&counts)) {
@@ -1351,10 +1498,10 @@ fn run(
                 (graph.edges[k].to.as_deref())
                     .is_some_and(|to| mine.iter().any(|&q| graph.parts[q].name == to))
             };
-            let Some(outputs) = step_part(
+            let Some((outputs, arrangement)) = step_part(
                 context,
                 work,
-                places,
+                under,
                 (p, device, 0),
                 (unit.as_mut(), &here, back.is_some()),
                 (&mut settling, turn),
@@ -1374,7 +1521,7 @@ fn run(
                     from: part.name.clone(),
                     to: edge.to.clone(),
                     step: item,
-                    arrangement: work.arrangement,
+                    arrangement,
                     dtype: value.dtype,
                     shape: value.shape,
                     bytes: edge.bytes,
@@ -1383,7 +1530,7 @@ fn run(
                     context,
                     stop,
                     &mut outboxes.0,
-                    (job, (work.submission, work.arrangement), places),
+                    (job, under),
                     k,
                     tensor,
                     value.bytes,
@@ -1431,7 +1578,7 @@ fn run(
                 context,
                 stop,
                 &mut outboxes.0,
-                (job, (work.submission, work.arrangement), places),
+                (job, under),
                 k,
                 tensor,
                 bytes,
@@ -1475,11 +1622,11 @@ fn run(
 /// the version goes to the coordinator at the step, and each item's result, `...` of the edge's
 /// bytes, at the item. Once it has taken every item, its state goes to the coordinator at the
 /// step that is the count of its steps. It runs on through the arrangements that move only its
-/// job's copies, each tensor said under the arrangement placed here when it is sent.
+/// job's copies ([`learner_stays`]), each word of its said under the arrangement now ([`Under`]).
 fn run_learner(
     context: &Context,
     work: &Work,
-    places: &[Place],
+    (places, under): (&[Place], &Arc<Under>),
     (p, inbox): (usize, &mpsc::Receiver<Told>),
     stop: &AtomicBool,
 ) {
@@ -1487,25 +1634,8 @@ fn run_learner(
     let graph = &work.graph;
     let job = graph.job.name.as_str();
     let part = &graph.parts[p];
-    let current = || {
-        (context.placed.lock().unwrap_or_else(|e| e.into_inner()))
-            .arranged(job)
-            .unwrap_or(work.arrangement)
-    };
-    // Said under the placing now, which the coordinator judges a failure by.
     let failed = |item: Option<u64>, why: String| {
-        let now = (context.placed.lock().unwrap_or_else(|e| e.into_inner()))
-            .arrangement(job)
-            .map(|a| a.places.clone())
-            .unwrap_or_else(|| places.to_vec());
-        fail(
-            context,
-            (job, work.submission, current()),
-            &now,
-            &part.name,
-            item,
-            why,
-        );
+        under.fail(context, job, &part.name, item, why);
     };
     if let Some(why) = crate::rollouts::refused(graph) {
         return failed(None, why);
@@ -1547,41 +1677,27 @@ fn run_learner(
         ),
     );
     let mut outboxes = Outboxes::default();
-    // Sends `bytes` on the edge `k`, under the arrangement placed here as it sends: again under
-    // the next, if the job's arrangement changed as it did.
+    // Sends `bytes` on the edge `k`, under the arrangement now.
     let mut send_on = |k: usize, tensor: Tensor, bytes: Vec<u8>| -> bool {
-        loop {
-            let under = current();
-            let tensor = Tensor {
-                arrangement: under,
-                ..tensor.clone()
-            };
-            if send(
-                context,
-                stop,
-                &mut outboxes.0,
-                (job, (work.submission, under), places),
-                k,
-                tensor,
-                bytes.clone(),
-            ) {
-                return true;
-            }
-            let now = context
-                .placed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .submission(job);
-            if stop.load(Ordering::Relaxed) || now != Some(work.submission) || current() == under {
-                return false;
-            }
-        }
+        let tensor = Tensor {
+            arrangement: under.arrangement(),
+            ..tensor
+        };
+        send(
+            context,
+            stop,
+            &mut outboxes.0,
+            (job, under),
+            k,
+            tensor,
+            bytes,
+        )
     };
     let pull = || {
         (context.tell)(Control::Pull {
             job: job.into(),
             submission: work.submission,
-            arrangement: current(),
+            arrangement: under.arrangement(),
             part: part.name.clone(),
             device: device.clone(),
             holds: Vec::new(),
@@ -1606,7 +1722,9 @@ fn run_learner(
                 pull();
                 continue;
             }
-            Ok(Told::Given(_)) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(Told::Given(_) | Told::Arranged) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                continue;
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         asked = false;
@@ -1671,7 +1789,7 @@ fn run_learner(
             part: part.name.clone(),
             item: step,
             device: device.clone(),
-            arrangement: current(),
+            arrangement: under.arrangement(),
             seconds,
             settled: step > 0,
             copy: 0,
@@ -1800,10 +1918,14 @@ fn spawn_feeding<T: Send + 'static>(
 /// its member had no joined control channel, or on one that ended before it was answered, it
 /// makes again once its member has joined again ([`Runners::joined`]); a batch it holds it runs
 /// meanwhile, and then waits, holding nothing.
+///
+/// It runs on through an arrangement that leaves it where it is ([`copy_stays`]), with what it
+/// holds. A pull it said under the one before and has no answer to it makes again, the queue it
+/// waited in being gone.
 fn run_copy(
     context: &Context,
     work: &Work,
-    places: &[Place],
+    under: &Arc<Under>,
     (p, device, copy): (usize, &DeviceId, u32),
     inbox: &mpsc::Receiver<Told>,
     stop: &AtomicBool,
@@ -1831,49 +1953,40 @@ fn run_copy(
     let mut version: u64 = 0;
     let mut unit = match make_unit(context, &part, stop) {
         Some(Ok(unit)) => unit,
-        Some(Err(why)) => {
-            return fail(
-                context,
-                (job, work.submission, work.arrangement),
-                places,
-                &part.name,
-                None,
-                why,
-            );
-        }
+        Some(Err(why)) => return under.fail(context, job, &part.name, None, why),
         None => return,
     };
     // Each pull says what the copy holds: the items given it that it has not finished, those it
-    // began since it last pulled, those whose results its sender has not sent yet, and those whose
-    // results it sent since then, which may not have reached the coordinator yet (an outbox holds
-    // a result until its line is in the ledger, and then the item leaves the queue). Named, they
-    // are not given again, to it or to another copy, while their results are on the way.
+    // began since its last pull that was answered, those whose results its sender has not sent
+    // yet, and those whose results it sent since then, which may not have reached the coordinator
+    // yet (an outbox holds a result until its line is in the ledger, and then the item leaves the
+    // queue). Named, they are not given again, to it or to another copy, while their results are on
+    // the way: so a pull made again names what the one with no answer named, which nobody may have
+    // heard. The arrangement it is said under is given back.
     let sending = Mutex::new(Sending::default());
     let sending = &sending;
-    let pull = |batch: &VecDeque<u64>, next: &[u64], ran: &mut Vec<u64>| {
-        let mut holds: Vec<u64> = batch
-            .iter()
-            .chain(next)
-            .chain(ran.iter())
-            .copied()
-            .collect();
-        ran.clear();
+    let pull = |batch: &VecDeque<u64>, next: &[u64], ran: &mut Vec<u64>, unheard: &mut Vec<u64>| {
+        unheard.append(ran);
+        let mut holds: Vec<u64> = batch.iter().chain(next).copied().collect();
         {
             let mut sending = sending.lock().unwrap_or_else(|e| e.into_inner());
             holds.extend(sending.queued.iter().copied());
-            holds.append(&mut sending.sent);
+            unheard.append(&mut sending.sent);
         }
+        holds.extend(&*unheard);
         holds.sort_unstable();
         holds.dedup();
+        let arrangement = under.arrangement();
         (context.tell)(Control::Pull {
             job: job.into(),
             submission: work.submission,
-            arrangement: work.arrangement,
+            arrangement,
             part: named.name.clone(),
             device: device.clone(),
             holds: crate::placed::runs(&holds),
             copy,
         });
+        arrangement
     };
     say(
         me,
@@ -1884,10 +1997,11 @@ fn run_copy(
     );
     // The batch it runs, and the one given to it while it ran that one.
     let (mut batch, mut next): (VecDeque<u64>, Vec<u64>) = Default::default();
-    // The items it began since it last pulled.
-    let mut ran: Vec<u64> = Vec::new();
-    pull(&batch, &next, &mut ran);
-    let mut asked = true;
+    // The items it began since it last pulled, and those it ran that the pulls with no answer yet
+    // named.
+    let (mut ran, mut unheard): (Vec<u64>, Vec<u64>) = Default::default();
+    // The arrangement its last pull was said under, while it has no answer.
+    let mut asked = Some(pull(&batch, &next, &mut ran, &mut unheard));
     // The device is kept fed: the next item's inputs are read, and each step's results sent, on
     // threads of their own while the unit steps. A device fed one step at a time with a pause
     // between them may run them at a lower clock: on an Apple M6, a pause of 0.3 ms after each
@@ -1914,17 +2028,17 @@ fn run_copy(
         // takes one item's results while it sends another's: a copy whose results cannot be sent
         // stops stepping two items later, as one that sent them itself stopped at a full outbox,
         // rather than holding the results of all it is given.
-        let (made, to_send) = mpsc::sync_channel::<(u64, Vec<(usize, HostTensor)>)>(1);
+        let (made, to_send) = mpsc::sync_channel::<(u64, u64, Vec<(usize, HostTensor)>)>(1);
         scope.spawn(move || {
             let mut outboxes = Outboxes::default();
-            for (item, outputs) in to_send {
+            for (item, arrangement, outputs) in to_send {
                 for (k, value) in outputs {
                     let edge = &graph.edges[k];
                     let tensor = Tensor {
                         from: named.name.clone(),
                         to: edge.to.clone(),
                         step: item,
-                        arrangement: work.arrangement,
+                        arrangement,
                         dtype: value.dtype,
                         shape: value.shape,
                         bytes: edge.bytes,
@@ -1933,7 +2047,7 @@ fn run_copy(
                         context,
                         stop,
                         &mut outboxes.0,
-                        (job, (work.submission, work.arrangement), places),
+                        (job, under),
                         k,
                         tensor,
                         value.bytes,
@@ -1960,9 +2074,8 @@ fn run_copy(
             }
             // No batch after the one it runs: it pulls the next as soon as it begins this one; one
             // whose results are taken, once it has run what it holds.
-            if next.is_empty() && !asked && (!one || batch.is_empty()) {
-                pull(&batch, &next, &mut ran);
-                asked = true;
+            if next.is_empty() && asked.is_none() && (!one || batch.is_empty()) {
+                asked = Some(pull(&batch, &next, &mut ran, &mut unheard));
             }
             let told = if batch.is_empty() {
                 match inbox.recv_timeout(LOOK) {
@@ -1978,7 +2091,8 @@ fn run_copy(
                     // Items it holds already, from a pull said again around a join whose first
                     // answer came after all, are not taken twice: each would run twice.
                     Told::Given(items) => {
-                        asked = false;
+                        asked = None;
+                        unheard.clear();
                         for item in items {
                             if !batch.contains(&item) && !next.contains(&item) {
                                 next.push(item);
@@ -1986,7 +2100,17 @@ fn run_copy(
                         }
                     }
                     // Its pull may have been said on the channel that ended, or on none.
-                    Told::Joined if asked => pull(&batch, &next, &mut ran),
+                    Told::Joined if asked.is_some() => {
+                        asked = Some(pull(&batch, &next, &mut ran, &mut unheard));
+                    }
+                    // It runs on, its settled window again. Its pull, said under an arrangement
+                    // before, waits in no queue now; one it said under this one already does.
+                    Told::Arranged => {
+                        settling.begin_again();
+                        if asked.is_some_and(|said| said != under.arrangement()) {
+                            asked = Some(pull(&batch, &next, &mut ran, &mut unheard));
+                        }
+                    }
                     Told::Joined | Told::Batch(..) => {}
                 }
                 continue;
@@ -2033,14 +2157,7 @@ fn run_copy(
                         }
                     }
                     Some(Err(why)) => {
-                        return fail(
-                            context,
-                            (job, work.submission, work.arrangement),
-                            places,
-                            &part.name,
-                            Some(item),
-                            why,
-                        );
+                        return under.fail(context, job, &part.name, Some(item), why);
                     }
                     None => return,
                 }
@@ -2068,21 +2185,14 @@ fn run_copy(
             let inputs = match inputs {
                 Some(Ok(inputs)) => inputs.into_iter().map(Value::Host).collect(),
                 Some(Err(why)) => {
-                    return fail(
-                        context,
-                        (job, work.submission, work.arrangement),
-                        places,
-                        &part.name,
-                        Some(item),
-                        why,
-                    );
+                    return under.fail(context, job, &part.name, Some(item), why);
                 }
                 None => return,
             };
-            let Some(outputs) = step_part(
+            let Some((outputs, arrangement)) = step_part(
                 context,
                 work,
-                places,
+                under,
                 (p, device, copy),
                 (unit.as_mut(), &|_| false, false),
                 (&mut settling, turn),
@@ -2098,7 +2208,7 @@ fn run_copy(
                 .unwrap_or_else(|e| e.into_inner())
                 .queued
                 .insert(item);
-            if made.send((item, outputs)).is_err() {
+            if made.send((item, arrangement, outputs)).is_err() {
                 return;
             }
         }
@@ -2262,9 +2372,10 @@ fn make_unit(
 /// item `item` with `inputs`, under the version `version` of its weights
 /// ([`crate::rollouts`]), its seed said to the unit first if the job states one ([`Unit::seed`]),
 /// and says how long it took ([`Control::Stepped`]): what it made, by
-/// the index of the edge out that carries each, in the order of its edges out. `None` once the
-/// part has failed, its unit refusing the step or making outputs its edges do not carry, which is
-/// said ([`fail`]).
+/// the index of the edge out that carries each, in the order of its edges out, and the
+/// arrangement the step was said under, which its outputs say too. `None` once the part has failed,
+/// its unit refusing the step or making outputs its edges do not carry, which is said
+/// ([`Under::fail`]).
 ///
 /// What it made for an edge `kept` says is to a part on this member stays as the unit gave it, on
 /// the device if there; anything else is brought to host memory ([`hosted`]). An input on the
@@ -2312,6 +2423,13 @@ impl Settling {
             settle: n >= 1 && (n <= mag_mortar::TRIAL_STEPS || n.is_multiple_of(SETTLE_EVERY)),
         }
     }
+
+    /// Its runner runs on under another arrangement ([`copy_stays`]), which may be the first the
+    /// pool measures it under: the next [`mag_mortar::TRIAL_STEPS`] items are settled again. None
+    /// is the runner's first, whose kernels are made, but where it has run none.
+    fn begin_again(&mut self) {
+        self.items = self.items.min(1);
+    }
 }
 
 /// Waits for the device to finish what this thread gave it, where the build has one: the runner's
@@ -2358,25 +2476,18 @@ fn keeps_device(made: &[(usize, Value)]) -> bool {
 fn step_part(
     context: &Context,
     work: &Work,
-    places: &[Place],
+    under: &Under,
     (p, device, copy): (usize, &DeviceId, u32),
     (unit, kept, back): (&mut dyn Unit, &dyn Fn(usize) -> bool, bool),
     (settling, turn): (&mut Settling, Turn),
     (item, version): (u64, u64),
     mut inputs: Vec<Value>,
-) -> Option<Vec<(usize, Value)>> {
+) -> Option<(Vec<(usize, Value)>, u64)> {
     let graph = &work.graph;
     let job = graph.job.name.as_str();
     let part = &graph.parts[p];
     let failed = |reason: String| {
-        fail(
-            context,
-            (job, work.submission, work.arrangement),
-            places,
-            &part.name,
-            Some(item),
-            reason,
-        );
+        under.fail(context, job, &part.name, Some(item), reason);
     };
     // A settled item begins with nothing of the runner's queued on the device.
     if turn.settle && settling.queued {
@@ -2391,6 +2502,7 @@ fn step_part(
     if let Some(seed) = graph.job.seed {
         unit.seed(mag_by::item_seed(seed, item));
     }
+    let before = under.arrangement();
     hold_step();
     let began = Instant::now();
     if let Err(why) = hand_in(unit.takes_device(), &mut inputs) {
@@ -2443,20 +2555,23 @@ fn step_part(
         }
         Err(_) => false,
     };
+    // Its runner moved on to another arrangement meanwhile, the step is said under that one, and is
+    // no figure of it: another copy may have come onto the device, or left it.
+    let arrangement = under.arrangement();
     (context.tell)(Control::Stepped {
         job: job.into(),
         part: part.name.clone(),
         item,
         device: device.clone(),
-        arrangement: work.arrangement,
+        arrangement,
         seconds,
-        settled,
+        settled: settled && arrangement == before,
         copy,
         sent,
         version,
     });
     match made {
-        Ok((made, _)) => Some(made),
+        Ok((made, _)) => Some((made, arrangement)),
         Err(why) => {
             failed(why);
             None
@@ -2546,7 +2661,7 @@ fn empty_value() -> Value {
 /// `arrangement` made, failed, at the item `item` if it had begun one, for `reason`: said here, and
 /// to the coordinator, so that it ends the job as failed instead of waiting for results that will
 /// not come ([`Control::Failed`]).
-pub(crate) fn fail(
+fn fail(
     context: &Context,
     (job, submission, arrangement): (&str, u64, u64),
     places: &[Place],
@@ -2686,27 +2801,31 @@ fn item_tensor(
 /// once and kept in `outboxes`, which holds it until that member says it took it. While it may
 /// not, it looks again, until `stop`; false then. It looks once even when stopped: a step that
 /// ran, and was said to have run, hands on what it made if it can, rather than leave it to run
-/// again. False too once a receiver refused what the runner sent it for good: the runner, run on
-/// the placing `places`, has failed its part ([`Outbox::push`]). And false once the job's work
-/// here is another submission's or another arrangement's: what this runner made is not for it.
+/// again. False too once a receiver refused what the runner sent it for good: the runner has failed
+/// its part ([`Outbox::push`]). And false once the job's work here is another submission's, or
+/// another arrangement's that begins the part again or takes it from this member
+/// ([`Placed::runs_through`]): what this runner made is not for it.
 fn send(
     context: &Context,
     stop: &AtomicBool,
     outboxes: &mut BTreeMap<String, Outbox>,
-    (job, (submission, arrangement), places): (&str, (u64, u64), &[Place]),
+    (job, under): (&str, &Arc<Under>),
     edge: usize,
     tensor: Tensor,
     bytes: Vec<u8>,
 ) -> bool {
     let me = context.name.as_str();
+    let (submission, arrangement) = (under.submission, tensor.arrangement);
     let mut said = String::new();
     loop {
         let (to, first_pending) = {
             let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
-            // The job's work now another submission's, or another arrangement's: what this runner
-            // made is not for it, nor may it be sent as that work's edges allow.
+            // The job's work now another submission's, or another arrangement's, and this runner
+            // begun again or gone: what it made is not for it, nor may it be sent as that work's
+            // edges allow.
+            let stays = |part: &str| placed.runs_through(job, part) && placed.makes(job, part, me);
             if placed.submission(job) != Some(submission)
-                || placed.arranged(job) != Some(arrangement)
+                || (placed.arranged(job) != Some(arrangement) && !stays(&tensor.from))
             {
                 return false;
             }
@@ -2734,9 +2853,7 @@ fn send(
             Ok(to) => {
                 return outboxes
                     .entry(to.clone())
-                    .or_insert_with(|| {
-                        Outbox::new(context, (job, submission, arrangement), places, &to)
-                    })
+                    .or_insert_with(|| Outbox::new(context, job, under, &to))
                     .push(edge, tensor, bytes, stop);
             }
             Err(why) => why,
@@ -3327,6 +3444,49 @@ mod tests {
         mailbox.close();
         assert!(later.due());
     }
+
+    #[test]
+    fn a_runner_s_words_move_on_with_its_member_until_it_is_over() {
+        let on = |member: &str| {
+            Place::Copies(vec![DeviceId {
+                member: member.into(),
+                index: 0,
+            }])
+        };
+        let mut work = placed_at(1, 3).into_inner().unwrap().work.remove(0);
+        let under = Under::new(&work, &[on("laptop")]);
+        assert_eq!((under.submission, under.arrangement()), (1, 3));
+        assert!(under.moves_on(5, &[on("phone")]));
+        assert_eq!(under.arrangement(), 5);
+        assert_eq!(under.lock().places, [on("phone")]);
+        // Over, it goes on under no later one; told the one it ended under again, it stays over
+        // where it is, and is not begun again for it.
+        drop(Over(&under));
+        assert!(under.moves_on(5, &[on("phone")]));
+        assert!(!under.moves_on(6, &[on("laptop")]));
+        assert_eq!(under.arrangement(), 5);
+        assert_eq!(under.lock().places, [on("phone")]);
+        work.arrangement = 6;
+        assert!(Under::new(&work, &[on("laptop")]).moves_on(7, &[on("laptop")]));
+    }
+
+    #[test]
+    fn a_runner_that_runs_on_settles_a_window_again_and_makes_no_kernels_again() {
+        let settled = |settling: &mut Settling, n: u64| -> Vec<u64> {
+            (0..n).filter(|_| settling.next().settle).collect()
+        };
+        let window: Vec<u64> = (0..mag_mortar::TRIAL_STEPS).collect();
+        let mut settling = Settling::default();
+        // Told before its first item: that one still makes its kernels.
+        settling.begin_again();
+        assert!(settling.next().first);
+        assert_eq!(settled(&mut settling, SETTLE_EVERY - 1), window);
+        settling.begin_again();
+        assert_eq!(settled(&mut settling, SETTLE_EVERY - 1), window);
+        // Its first item is past: no later one is its runner's first.
+        settling.begin_again();
+        assert!(!settling.next().first);
+    }
 }
 
 /// The learner's runner ([`run_learner`]), alone: what it says and sends, given its batches.
@@ -3474,7 +3634,8 @@ mod learner_tests {
             let (told, inbox) = mpsc::channel();
             let stopped = stop.clone();
             let runs = thread::spawn(move || {
-                run_learner(&context, &work, &places, (1, &inbox), &stopped);
+                let under = Under::new(&work, &places);
+                run_learner(&context, &work, (&places, &under), (1, &inbox), &stopped);
             });
             Learner {
                 told,

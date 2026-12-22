@@ -185,7 +185,8 @@ places the jobs' parts on it as it joins, and the ledger wins on where parts are
   begins its runners again: the coordinator writes an entry for it, the loop not running on it and
   no part moving, and the job's arrangement number becomes that entry's place. Every member's
   runner of the job is replaced, its pending items are worked out again, and each item without a
-  result runs again from its first part, its result counted once;
+  result runs again from its first part, its result counted once; but a copy that shares the
+  items, or a learner, on another member runs on, and the items it holds run once;
 - every difference is written (`Change::Differs`, ledger version 3), and only the second changes a
   number (`Event::Differs` names the jobs it began again).
 

@@ -195,33 +195,29 @@ pub(crate) struct Wants {
 #[derive(Default)]
 struct WantsState {
     told: u64,
-    /// By job, submission and arrangement.
-    given: BTreeMap<(String, u64, u64), Vec<u64>>,
+    /// By job and submission.
+    given: BTreeMap<(String, u64), Vec<u64>>,
 }
 
 impl Wants {
-    /// The copies here were given `items` of `job`'s submission `submission`, under its
-    /// arrangement `arrangement`.
-    pub(crate) fn given(&self, (job, submission, arrangement): (&str, u64, u64), items: &[u64]) {
+    /// The copies here were given `items` of `job`'s submission `submission`.
+    pub(crate) fn given(&self, (job, submission): (&str, u64), items: &[u64]) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .given
-            .entry((job.to_string(), submission, arrangement))
+            .entry((job.to_string(), submission))
             .or_default()
             .extend_from_slice(items);
         state.told += 1;
         self.changed.notify_all();
     }
 
-    /// What is placed here changed: what was given under an arrangement of a job's work that is
-    /// not its work here now is dropped, since its copies began again.
+    /// What is placed here changed: what was given of a submission that is not the job's work here
+    /// now is dropped. Of another arrangement it is not: a copy that stays runs what it was given
+    /// before ([`crate::work`]).
     fn placed(&self, placed: &Placed) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.given.retain(|(job, submission, arrangement), _| {
-            placed
-                .work(job)
-                .is_some_and(|w| w.submission == *submission && w.arrangement == *arrangement)
-        });
+        (state.given).retain(|(job, submission), _| placed.submission(job) == Some(*submission));
         state.told += 1;
         self.changed.notify_all();
     }
@@ -238,11 +234,11 @@ impl Wants {
             .wait_timeout_while(state, IDLE, |s| s.told == told);
     }
 
-    fn given_items(&self, job: &str, submission: u64, arrangement: u64) -> Vec<u64> {
+    fn given_items(&self, job: &str, submission: u64) -> Vec<u64> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .given
-            .get(&(job.to_string(), submission, arrangement))
+            .get(&(job.to_string(), submission))
             .cloned()
             .unwrap_or_default()
     }
@@ -430,11 +426,7 @@ fn wanted(fetcher: &Fetcher, job: &str, holder: &str) -> (Vec<Holding>, Option<S
                     order.extend(&work.pending);
                 }
                 if parts.iter().any(|&p| shared(p)) {
-                    order.extend(
-                        fetcher
-                            .wants
-                            .given_items(job, work.submission, work.arrangement),
-                    );
+                    order.extend(fetcher.wants.given_items(job, work.submission));
                 }
                 let mut seen: BTreeSet<&str> = ordered.iter().map(|h| h.hash.as_str()).collect();
                 for item in order {
