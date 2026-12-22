@@ -83,11 +83,19 @@ impl Policy {
         config.max_positions = positions.min(config.max_positions);
         let mut model = Decoder::from_safetensors(&config, &read("model.safetensors")?, dtype)?;
         let tokenizer = Tokenizer::from_file(snapshot.join("tokenizer.json")).map_err(err)?;
-        let ends = ["<|im_end|>", "<|endoftext|>"]
+        let ends: Vec<i32> = ["<|im_end|>", "<|endoftext|>"]
             .iter()
             .filter_map(|t| tokenizer.token_to_id(t))
             .map(|id| id as i32)
             .collect();
+        if ends.is_empty() {
+            return Err(err(
+                "the tokenizer has neither <|im_end|> nor <|endoftext|>",
+            ));
+        }
+        if shape.rank == 0 {
+            return Err(err("an adapter of rank 0"));
+        }
         let scale = shape.alpha / shape.rank as f64;
         let mut rng = Rng::new(seed);
         for (path, layer) in model.linears_mut() {
@@ -134,18 +142,39 @@ impl Policy {
     }
 
     /// Puts an adapter in PEFT's format, as [`Policy::adapter`] gives it, in the place of this
-    /// one: a rollout member taking the learner's next version.
+    /// one: a rollout member taking the learner's next version, or a run starting from a saved
+    /// one. The adapter must hold a module for every projection of [`TARGETS`] and none other;
+    /// its configuration (rank, alpha) becomes the policy's, and the optimiser starts again, its
+    /// moments being those of the factors replaced.
     pub fn set_adapter(&mut self, config: &str, weights: &[u8]) -> Result<()> {
         let adapter = PeftAdapter::from_bytes(config, weights).map_err(err)?;
-        // The recorded step read the old factors' buffers.
-        self.stepper.reset();
+        let targets: Vec<String> = self
+            .model
+            .linears()
+            .into_iter()
+            .map(|(path, _)| path)
+            .filter(|path| TARGETS.iter().any(|t| path.ends_with(t)))
+            .collect();
+        let held: Vec<&str> = adapter.modules().map(|(path, _)| path).collect();
+        if held.len() != targets.len() || targets.iter().any(|t| !held.contains(&t.as_str())) {
+            return Err(err(format!(
+                "the adapter's {} modules are not the {} projections of {TARGETS:?}",
+                held.len(),
+                targets.len()
+            )));
+        }
         let layers: Vec<(String, &mut dash_mag::lora::LoraLinear)> = self
             .model
             .linears_mut()
             .into_iter()
             .filter(|(path, _)| TARGETS.iter().any(|t| path.ends_with(t)))
             .collect();
-        adapter.apply(layers, &()).map_err(err)
+        adapter.apply(layers, &()).map_err(err)?;
+        // The recorded step read the old factors' buffers.
+        self.stepper.reset();
+        self.adapter = adapter.config;
+        self.optimiser = AdamW::new((0.9, 0.999), 1e-8, 0.0);
+        Ok(())
     }
 
     /// `group` samples of one prompt, each up to `max_new` tokens or the end of the turn, drawn
@@ -291,6 +320,9 @@ impl Policy {
     ) -> Result<Stepped> {
         let (ids, at, targets) = self.batch(prompt, samples)?;
         let n = targets.size();
+        if n == 0 {
+            return Err(err("learn: no sampled tokens"));
+        }
         let mut per_token_advantage = Vec::with_capacity(n);
         for (s, &a) in samples.iter().zip(advantages) {
             per_token_advantage.extend(std::iter::repeat_n(a, s.len()));
@@ -322,6 +354,13 @@ impl Policy {
         for (i, (p, g)) in factors.iter().zip(&grads).enumerate() {
             next.push(self.optimiser.update(&format!("factor.{i}"), p, g, rate)?);
         }
+        // The step is computed here, not on the next read: on MLX, which computes lazily, the
+        // backward pass and the update would otherwise run inside the next rollouts' first read,
+        // counted in their time and holding this step's activations meanwhile.
+        let mut done: Vec<&Tensor> = next.iter().collect();
+        done.extend(self.optimiser.state());
+        done.extend(out.iter());
+        dash_mag::eval(&done)?;
         self.model.set_factors(&next)?;
         // The recorded step read the old factors' buffers.
         self.stepper.reset();
@@ -336,6 +375,10 @@ impl Policy {
 /// The advantages of a group's rewards: each less the group's mean, over its standard deviation
 /// (plus `1e-6`); all 0 where every reward is the same.
 pub fn advantages(rewards: &[f32]) -> Vec<f32> {
+    // Tested before the mean, whose rounding would leave a difference of an ulp to amplify.
+    if rewards.windows(2).all(|w| w[0] == w[1]) {
+        return vec![0.0; rewards.len()];
+    }
     let n = rewards.len() as f32;
     let mean = rewards.iter().sum::<f32>() / n;
     let var = rewards.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / n;
@@ -385,6 +428,8 @@ mod tests {
     #[test]
     fn a_group_all_alike_has_no_advantage() {
         assert_eq!(advantages(&[1.0, 1.0, 1.0]), [0.0, 0.0, 0.0]);
+        // Seven of 0.1 sum to 0.70000005, a mean an ulp off each.
+        assert_eq!(advantages(&[0.1; 7]), [0.0; 7]);
         let a = advantages(&[1.0, 0.0]);
         assert!(
             (a[0] - 1.0).abs() < 1e-5 && (a[1] + 1.0).abs() < 1e-5,

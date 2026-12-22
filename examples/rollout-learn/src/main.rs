@@ -49,6 +49,8 @@ struct Settings {
     dtype: DType,
     /// Where the adapter is written after the last step, in PEFT's format.
     save: Option<PathBuf>,
+    /// The positions a sequence holds, prompt and samples: the decoding step's capacity.
+    positions: usize,
     /// Whether the decoding step is recorded once and replayed (CUDA and ROCm).
     replay: bool,
     /// An adapter in PEFT's format to start from, in the place of a new one.
@@ -74,6 +76,7 @@ fn settings(args: &[String]) -> Result<Settings, String> {
         first: 0,
         dtype: DType::BF16,
         save: None,
+        positions: 1024,
         replay: true,
         from: None,
     };
@@ -93,6 +96,7 @@ fn settings(args: &[String]) -> Result<Settings, String> {
             "--seed" => s.seed = value.parse().map_err(|e| bad(&e))?,
             "--first" => s.first = value.parse().map_err(|e| bad(&e))?,
             "--save" => s.save = Some(value.into()),
+            "--positions" => s.positions = value.parse().map_err(|e| bad(&e))?,
             "--replay" => s.replay = value.parse().map_err(|e| bad(&e))?,
             "--from" => s.from = Some(value.into()),
             "--dtype" => {
@@ -121,15 +125,25 @@ fn group_seed(run: u64, step: usize, problem: usize) -> u64 {
     z ^ (z >> 31)
 }
 
+/// The larger of two gaps, NaN if either is: a NaN log-probability is the finding, and
+/// `f32::max` would drop it.
+fn worse(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() {
+        f32::NAN
+    } else {
+        a.max(b)
+    }
+}
+
 /// The gaps between two lists of log-probabilities of the same tokens: their largest, their mean
-/// and how many.
+/// and how many. A NaN gap makes both NaN.
 fn gaps(a: &[Vec<f32>], b: &[Vec<f32>]) -> (f32, f64, usize) {
     let mut worst = 0f32;
     let (mut sum, mut n) = (0f64, 0usize);
     for (x, y) in a.iter().zip(b) {
         for (p, q) in x.iter().zip(y) {
             let d = (p - q).abs();
-            worst = worst.max(d);
+            worst = worse(worst, d);
             sum += d as f64;
             n += 1;
         }
@@ -139,13 +153,21 @@ fn gaps(a: &[Vec<f32>], b: &[Vec<f32>]) -> (f32, f64, usize) {
 
 fn run(command: &str, s: &Settings) -> Result<(), String> {
     let problems = task::read(&s.train)?;
+    if problems.is_empty() || s.prompts == 0 || s.group == 0 || s.max_new == 0 {
+        return Err(format!(
+            "{} problems, {} prompts a step, groups of {} and {} new tokens: none may be 0",
+            problems.len(),
+            s.prompts,
+            s.group,
+            s.max_new
+        ));
+    }
     let shape = AdapterShape {
         rank: s.rank,
         alpha: s.alpha,
     };
-    let positions = 1024;
-    let mut policy =
-        Policy::load(&s.snapshot, s.dtype, positions, shape, s.seed, s.replay).map_err(|e| e.0)?;
+    let mut policy = Policy::load(&s.snapshot, s.dtype, s.positions, shape, s.seed, s.replay)
+        .map_err(|e| e.0)?;
     if let Some(dir) = &s.from {
         let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{e}"));
         let config = String::from_utf8(read(ADAPTER_CONFIG)?).map_err(|e| format!("{e}"))?;
@@ -160,7 +182,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
         let (mut rollout_s, mut score_s, mut learn_s) = (0f64, 0f64, 0f64);
         let (mut worst, mut mean_sum, mut scored) = (0f32, 0f64, 0usize);
         let (mut loss_sum, mut clipped_sum, mut finished) = (0f64, 0f64, 0usize);
-        let mut learned = 0usize;
+        let (mut learned, mut learned_prompts) = (0usize, 0usize);
         for k in 0..s.prompts {
             let index = (s.first + step * s.prompts + k) % problems.len();
             let problem = &problems[index];
@@ -189,7 +211,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             score_s += seconds(t);
             let rollout: Vec<Vec<f32>> = samples.iter().map(|x| x.logprobs.clone()).collect();
             let (w, m, n) = gaps(&rollout, &learner);
-            worst = worst.max(w);
+            worst = worse(worst, w);
             mean_sum += m * n as f64;
             scored += n;
             let advantage = advantages(&rewards);
@@ -204,6 +226,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             learn_s += seconds(t);
             loss_sum += stepped.loss as f64;
             learned += stepped.tokens;
+            learned_prompts += 1;
             clipped_sum += stepped.clipped as f64;
         }
         let rollouts = s.prompts * s.group;
@@ -221,8 +244,10 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             "score_seconds": score_s,
             "learn_seconds": learn_s,
             "learned_tokens": learned,
-            "loss": loss_sum / s.prompts as f64,
-            "clipped": clipped_sum / s.prompts as f64,
+            // Over the problems learned from: None where every group's samples scored alike.
+            "learned_prompts": learned_prompts,
+            "loss": (learned_prompts > 0).then(|| loss_sum / learned_prompts as f64),
+            "clipped": (learned_prompts > 0).then(|| clipped_sum / learned_prompts as f64),
             "gap_max": worst,
             "gap_mean": mean_sum / scored.max(1) as f64,
             "seconds": seconds(started),
@@ -258,6 +283,21 @@ fn main() -> ExitCode {
         Err(why) => {
             eprintln!("rollout-learn: {why}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gaps;
+
+    #[test]
+    fn a_nan_log_probability_shows_in_the_gaps() {
+        let (worst, mean, n) = gaps(&[vec![-1.0, -2.0]], &[vec![-1.5, -2.0]]);
+        assert_eq!((worst, mean, n), (0.5, 0.25, 2));
+        for odd in [f32::NAN, f32::NEG_INFINITY] {
+            let (worst, mean, _) = gaps(&[vec![-1.0, odd]], &[vec![-1.0, f32::NEG_INFINITY]]);
+            assert!(worst.is_nan() && mean.is_nan(), "{odd}: {worst} {mean}");
         }
     }
 }
