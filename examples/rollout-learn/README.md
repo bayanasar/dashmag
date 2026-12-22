@@ -236,8 +236,11 @@ items and 17 GB as the learner.
 
 Start each member in its directory, the CUDA machine's first, `MAG_START=start.json
 rollout-learn`, with `CUBECL_CUDA_TF32=0` on the CUDA machine and `MLX_ENABLE_TF32=0` on the
-Mac. On macOS not through `nohup`, `nice` or `caffeinate`: the system takes `DYLD_LIBRARY_PATH`
-from what those start, and `libmlx` is not found. Then at the CUDA machine's door:
+Mac. Built there with a prebuilt MLX (`MLX_SYS_PREBUILT`), the program looks for `libmlx` where
+the build found it, by the rpath `build.rs` adds. That has not been run on a Mac yet: where `libmlx`
+is not found, set `DYLD_LIBRARY_PATH` to its directory, and start the member through none of
+`nohup`, `nice` and `caffeinate`: macOS takes the variable from what those start. Then at the CUDA
+machine's door:
 
 ```sh
 mapfile -t args < RUN/submit.args
