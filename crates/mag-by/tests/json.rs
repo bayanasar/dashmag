@@ -530,13 +530,13 @@ fn a_loop_reads_and_writes_back_and_is_version_4s() {
 /// A change made to a file's JSON.
 type FileChange = fn(&mut serde_json::Value);
 
-/// Each of version 4's fields in a file of version 3 is refused for it, and the same file with
-/// none of them is read as version 3 read it: `learn`'s edge to no part a result, not a state.
+/// Each of version 4's fields in a file of version 2 or 3 is refused for it, and the same file with
+/// none of them is read as that version read it: `learn`'s edge to no part a result, not a state.
 #[test]
-fn a_file_of_version_3_with_a_field_of_version_4_is_refused() {
-    let three = |change: FileChange| {
+fn a_file_of_version_2_or_3_with_a_field_of_version_4_is_refused() {
+    let earlier = |version: u64, change: FileChange| {
         let mut v = rollout_and_learn();
-        v["version"] = 3.into();
+        v["version"] = version.into();
         change(&mut v);
         Graph::from_json(&v.to_string())
     };
@@ -564,25 +564,27 @@ fn a_file_of_version_3_with_a_field_of_version_4_is_refused() {
             v["edges"].as_array_mut().unwrap().pop();
         }),
     ];
-    for (what, change) in cases {
-        let err = three(change).unwrap_err();
-        assert!(
-            matches!(&err, ReadError::Json(_))
-                && err.to_string().contains(&format!(
-                    "{what} is a field of version 4, and the file is of an earlier version"
-                )),
-            "{what}: {err}"
-        );
+    for version in [2, 3] {
+        for (what, change) in cases {
+            let err = earlier(version, change).unwrap_err();
+            assert!(
+                matches!(&err, ReadError::Json(_))
+                    && err.to_string().contains(&format!(
+                        "{what} is a field of version 4, and the file is of an earlier version"
+                    )),
+                "{what} in version {version}: {err}"
+            );
+        }
+        let g = earlier(version, |v| {
+            let e = v["edges"][1].as_object_mut().unwrap();
+            e.remove("take");
+            e.remove("stale");
+            v["edges"].as_array_mut().unwrap().pop();
+            v["job"].as_object_mut().unwrap().remove("seed");
+        })
+        .unwrap();
+        assert!(!g.holds_state(1) && !g.is_state(2), "version {version}");
     }
-    let g = three(|v| {
-        let e = v["edges"][1].as_object_mut().unwrap();
-        e.remove("take");
-        e.remove("stale");
-        v["edges"].as_array_mut().unwrap().pop();
-        v["job"].as_object_mut().unwrap().remove("seed");
-    })
-    .unwrap();
-    assert!(!g.holds_state(1) && !g.is_state(2));
 }
 
 /// A refusal of a loop's edge reads back as the check's.

@@ -2340,6 +2340,31 @@ fn a_loop_s_versions_seeds_takes_and_stale_results_are_written_and_are_version_5
     }
 }
 
+/// A step's item has a seed or none, which is left out: a null one is refused, by the reader at its
+/// line and by the schema.
+#[test]
+fn a_step_s_null_seed_is_refused() {
+    let mut seeded = loop_step("rollout", 9);
+    let Change::Step { seed, .. } = &mut seeded.change else {
+        panic!("{seeded:?}")
+    };
+    *seed = Some(7);
+    let mut ledger = sample();
+    ledger.entries.push(seeded);
+    let lines = ledger.to_lines();
+    assert_eq!(Ledger::from_lines(&lines).unwrap().ledger, ledger);
+    let null = lines.replacen(r#""seed":7"#, r#""seed":null"#, 1);
+    assert_ne!(null, lines);
+    let err = Ledger::from_lines(&null).unwrap_err();
+    let last = 1 + ledger.entries.len();
+    assert!(
+        matches!(err, LedgerError::Json { line, .. } if line == last),
+        "{err}"
+    );
+    let line: Value = serde_json::from_str(null.lines().last().unwrap()).unwrap();
+    assert!(!validator().is_valid(&line), "{line}");
+}
+
 /// A submission of a job whose graph has any of graph version 4's words is version 5's, each
 /// refused under a header of version 4 for its own; the loop's graph is written and read back.
 #[test]

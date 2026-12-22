@@ -152,3 +152,19 @@ fn a_record_of_one_run() {
     ];
     assert_eq!(removals.len(), 7);
 }
+
+/// Why a copy is left out as late, in words: the seconds it takes first, then those it had.
+#[test]
+fn a_late_copy_s_words_give_its_seconds_and_then_its_bound() {
+    let late = Removal::Late {
+        part: "rollout".into(),
+        device: device("c", 0),
+        seconds: 3.5,
+        bound: 2.25,
+    };
+    assert_eq!(
+        late.to_string(),
+        "c/0's copy of rollout is late: its item and its version's lag take 3.5 s, and its results \
+         are taken in time only within 2.25 s"
+    );
+}
