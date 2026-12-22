@@ -189,26 +189,35 @@ fn an_item_of_a_learner_that_writes_no_result_is_done_once_its_rollout_is_taken(
     assert!(left.iter().all(|&n| n == 390), "{left:?}");
 }
 
-/// A service gives up copies for a loop's lost rollouts only where they are to go. `learn`, placed,
-/// needs nothing more of its device, so the service's copy beside it there stays: only a learner
-/// placed from waiting has a device to itself. `l` has room for `learn` twice over beside that
-/// copy, so its memory is not what decides.
+/// A service gives up copies for what a loop lost only where there is no room beside them. The
+/// loop's copies were on `a` alone, of `rollout` and of `score`, a second part that shares the
+/// items. `rollout` may go onto `x` alone, where the service's copy leaves no room, and `score`
+/// onto `l` alone, where there is room beside the service's copy and `learn`. The copy on `x` is
+/// given up and the one on `l` stays: only a learner placed from waiting is to have its device to
+/// itself, and `learn` is placed.
 #[test]
-fn a_loop_s_lost_copy_takes_no_service_s_copy_from_beside_its_placed_learner() {
-    let both = [("roll", 1.0), ("u", 1.0)];
+fn a_loop_s_lost_copies_take_no_service_s_copy_from_beside_its_placed_learner() {
+    let mut graph = looped();
+    let score = part("score", "mark", Mark::Replicable, 2);
+    graph.parts.push(score);
+    graph.edges.push(edge("x", Some("score")));
+    graph.edges.push(edge("score", None));
+    graph.check().unwrap();
     let mut pool = pool(&[
-        ("a", 2, &[("roll", 1.0)]),
-        ("l", 20, &[("learn", 0.5), ("u", 1.0)]),
-        ("x", 4, &both),
+        ("a", 4, &[("roll", 1.0), ("mark", 1.0)]),
+        ("l", 20, &[("learn", 0.5), ("mark", 1.0), ("u", 1.0)]),
+        ("x", 4, &[("roll", 1.0), ("u", 1.0)]),
         ("y", 4, &[("u", 1.0)]),
     ]);
-    // `x` carries `roll` only once the service has it.
-    let x_carries = |units: &[&str]| Change::Report {
-        member: only("x", units),
+    // `x` carries `roll`, and `l` `mark`, only once the service has copies there.
+    let carries = |name: &str, units: &[&str]| Change::Report {
+        member: only(name, units),
     };
-    told(&mut pool, x_carries(&["u"]), 0.0);
-    told(&mut pool, submit_items(looped(), 4000), 0.0);
-    assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
+    told(&mut pool, carries("x", &["u"]), 0.0);
+    told(&mut pool, carries("l", &["learn", "u"]), 0.0);
+    told(&mut pool, submit_items(graph, 4000), 0.0);
+    let on_a = [copies(&["a"]), on("l"), copies(&["a"])];
+    assert_eq!(places(&pool, "rl"), on_a);
     let serve = Change::Submit {
         graph: job(
             "serve",
@@ -225,10 +234,12 @@ fn a_loop_s_lost_copy_takes_no_service_s_copy_from_beside_its_placed_learner() {
     // Long past the deadline of a trial of the two on `l`: not measured, it is not judged.
     told(&mut pool, Change::Tick, 10_000.0);
     assert_eq!(places(&pool, "serve"), [copies(&["l", "x", "y"])]);
-    told(&mut pool, x_carries(&["roll", "u"]), 10_001.0);
-    assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
-    told(&mut pool, leaves("a"), 10_002.0);
-    assert_eq!(places(&pool, "rl"), [copies(&["x"]), on("l")]);
+    told(&mut pool, carries("x", &["roll", "u"]), 10_001.0);
+    told(&mut pool, carries("l", &["learn", "mark", "u"]), 10_002.0);
+    assert_eq!(places(&pool, "rl"), on_a);
+    told(&mut pool, leaves("a"), 10_003.0);
+    let placed = [copies(&["x"]), on("l"), copies(&["l"])];
+    assert_eq!(places(&pool, "rl"), placed);
     assert_eq!(places(&pool, "serve"), [copies(&["l", "y"])]);
 }
 
