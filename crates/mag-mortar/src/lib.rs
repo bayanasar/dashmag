@@ -192,10 +192,11 @@
 //!    for the steps already run on its items without a result, by the runners that begin again:
 //!    the seconds the ledger's steps say they took; and for the steps those have in flight, which
 //!    run again too: for each member that runs parts of the job, half a step of the costliest of
-//!    them there, and for each copy of a part whose copies share the items that does not stay,
-//!    which runs on its own, half a step on its device, with a band of the same half. The fetch is
-//!    charged as a stop of the whole job though the copies that stay run on through it: such a
-//!    move is priced above what it costs. The rate under the candidate counts the edges
+//!    them there (not of a learner that stays, which runs on), and for each copy of a part whose
+//!    copies share the items that does not stay, which runs on its own, half a step on its device,
+//!    with a band of the same half. The fetch is charged as a stop of the whole job though the
+//!    copies that stay run on through it: such a move is priced above what it costs. The rate under
+//!    the candidate counts the edges
 //!    between the job's parts that change: each edge is timed on the side where it crosses, its
 //!    bytes at the slowest rate of the members that take them, as a fetch's, and
 //!    [`CROSSING_SECONDS`], estimates both, and the rate is the model's rate now times the
@@ -1001,6 +1002,16 @@ fn copy_stays(
 /// it is, and a share's what it runs beside: any other change ends either.
 fn raised_stay(was: &Arrangement, now: &Arrangement, t: &OnTrial) -> bool {
     t.raise && (t.moved.iter()).all(|(p, d)| was.copies(*p, d) == now.copies(*p, d))
+}
+
+/// Whether part `p` of `graph` holds state and runs on as its job's arrangement `was` becomes
+/// `now`: it is left where it was, as a learner is by what moves only its job's copies.
+fn state_stays(graph: &Graph, (was, now): (&Arrangement, &Arrangement), p: usize) -> bool {
+    graph.holds_state(p)
+        && was
+            .places
+            .get(p)
+            .is_some_and(|at| now.places.get(p) == Some(at))
 }
 
 /// The steps told of a part or a unit on a device: how many, and their seconds summed and
@@ -2808,10 +2819,7 @@ impl Pool {
                 job.trace.retain(|(p, d), traced| {
                     let Some(was) = was else { return false };
                     if graph.holds_state(*p) {
-                        return was
-                            .places
-                            .get(*p)
-                            .is_some_and(|at| now.places.get(*p) == Some(at));
+                        return state_stays(graph, (was, &now), *p);
                     }
                     traced.begin_again();
                     copy_stays(graph, (was, &now), (*p, d, 0))
@@ -5541,8 +5549,9 @@ impl Pool {
     /// cost the rate model takes, `cost` giving it for a part and device from the cost stated or
     /// estimated. A member runs a job's parts with one runner, which steps one part at a time, and
     /// each copy of a part whose copies share the items ([`Graph::shares`]) with a runner of its
-    /// own; a move replaces them all but the copies that stay ([`copy_stays`]), so each other loses
-    /// its step in flight: half a step of the costliest part a member's runner runs, and half a
+    /// own; a move replaces them all but the copies that stay ([`copy_stays`]) and a part that
+    /// holds state, a learner, which stays ([`state_stays`]), so each other loses its step in
+    /// flight: half a step of the costliest part a member's runner runs, and half a
     /// step of each such copy on its device. Copies on one device step in turn, so at most one is
     /// running and the rest have at most begun: half a step each is an upper estimate of what runs
     /// again, careful for a price that restrains.
@@ -5550,6 +5559,9 @@ impl Pool {
         let mut costliest: BTreeMap<&str, f64> = BTreeMap::new();
         let mut copies = 0.0;
         for (p, place) in j.arrangement.places.iter().enumerate() {
+            if state_stays(&j.graph, (&j.arrangement, to), p) {
+                continue;
+            }
             let shares = j.graph.shares(p, place);
             // A part in copies that do not share runs on its first copy alone.
             let on = match place {

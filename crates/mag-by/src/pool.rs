@@ -765,9 +765,10 @@ pub struct Moved {
     /// the runners the move begins again: those steps run again.
     pub rerun_seconds: f64,
     /// Seconds of the steps in flight, which run again: for each member that runs parts of it
-    /// now, half a step of the costliest of them there, and for each copy of a part whose copies
-    /// share the items, which runs on its own, half a step on its device, unless it stays, since a
-    /// step may have just begun or be nearly done. Its band is as much again.
+    /// now, half a step of the costliest of them there (not of a learner that stays, which runs
+    /// on), and for each copy of a part whose copies share the items, which runs on its own, half
+    /// a step on its device, unless it stays, since a step may have just begun or be nearly done.
+    /// Its band is as much again.
     pub in_flight_seconds: f64,
     /// Seconds an item would spend on the edges between its parts that the move makes begin to
     /// cross from one member to another: each edge's bytes over the link's rate and a constant

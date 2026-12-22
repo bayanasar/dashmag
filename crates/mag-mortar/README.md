@@ -33,10 +33,11 @@ since a member's rate is one figure for every link it fetches on. The rate each 
 at is in the record (`Moved::fetch_rates`). The seconds stopped are also the steps already run on
 the items without a result by the runners that begin again, as the ledger's steps give their
 seconds; they run again; and the steps those have in flight, which run again too: for each member
-that runs parts of the job, half a step of the costliest of them there, and for each copy of a part
-whose copies share the items that does not stay, which runs on its own, half a step on its device,
-with a band of the same half. The fetch is charged as a stop of the whole job, though the copies
-that stay run on through it, so such a move is priced above what it costs. The job's rate there
+that runs parts of the job, half a step of the costliest of them there (not of a learner that stays,
+which runs on), and for each copy of a part whose copies share the items that does not stay, which
+runs on its own, half a step on its device, with a band of the same half. The fetch is charged as a
+stop of the whole job, though the copies that stay run on through it, so such a move is priced above
+what it costs. The job's rate there
 counts the edges between its parts that the move changes, each timed on the side where it crosses
 from one member to another: its bytes at the slowest rate of
 the members that take its tensors, as a fetch's, and 1 ms (proposed, standing in for a link's

@@ -2134,7 +2134,7 @@
           "type": "number"
         },
         "in_flight_seconds": {
-          "description": "Seconds of the steps in flight, which run again: for each member that runs parts of it\nnow, half a step of the costliest of them there, and for each copy of a part whose copies\nshare the items, which runs on its own, half a step on its device, unless it stays, since a\nstep may have just begun or be nearly done. Its band is as much again.",
+          "description": "Seconds of the steps in flight, which run again: for each member that runs parts of it\nnow, half a step of the costliest of them there (not of a learner that stays, which runs\non), and for each copy of a part whose copies share the items, which runs on its own, half\na step on its device, unless it stays, since a step may have just begun or be nearly done.\nIts band is as much again.",
           "format": "double",
           "type": "number"
         },

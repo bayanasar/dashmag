@@ -1442,3 +1442,20 @@ fn a_copy_its_learner_and_another_job_on_one_device_are_rated_at_what_each_was_m
         assert!(close(run.rate(), 4.0 / period), "{period}: {}", run.rate());
     }
 }
+
+/// A learner left where it is runs on through what moves only its job's copies, so a spread of
+/// them loses no step of it, however long its step: nothing the loop runs begins again, and the
+/// stop is what the new copy fetches.
+#[test]
+fn a_spread_of_a_loop_s_copies_is_charged_no_step_of_the_learner_that_stays() {
+    let mut run = Run::new(8.0, &[("a", 2, 10.0)]);
+    run.apply(submit_items(rl(4, 3), 400), 1.0);
+    run.steps("learn", "l", TRIAL_STEPS, 8.0);
+    run.items("a", MEASURED, 10.0);
+    let record = run.apply(joins("b", 2, 10.0), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["a", "b"]), on("l")]);
+    let moved = &record.candidates[record.chosen.unwrap()].moved[0];
+    assert_eq!(moved.in_flight_seconds, 0.0, "{moved:#?}");
+    assert_eq!(moved.stop_seconds, moved.fetch_seconds, "{moved:#?}");
+    assert!(moved.fetch_seconds > 0.0, "{moved:#?}");
+}
