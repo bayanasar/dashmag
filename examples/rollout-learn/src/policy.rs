@@ -243,6 +243,15 @@ impl Policy {
         Ok(())
     }
 
+    /// Gives back what the policy holds recorded, waiting until the device has let it go. CubeCL
+    /// waits for the replays of a recording before it lets one go, on its own thread and some time
+    /// after the drop, and such a wait spoils another unit's recording if it falls within it: so a
+    /// policy that has recorded is dropped after this, in its unit's turn on the device.
+    pub fn release(&mut self) {
+        self.stepper.reset();
+        let _ = dash_mag::synchronize();
+    }
+
     /// `group` samples of one prompt, each up to `max_new` tokens or the end of the turn, drawn
     /// at temperature 1 from `seed`, the counter advanced a step at a time. The steps after the
     /// prompt's run at the policy's fixed capacity, through its stepper: recorded once and

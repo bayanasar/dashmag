@@ -521,7 +521,7 @@ pub fn rewards(
 /// replay is recorded from the whole process (CUDA's global capture), so another unit's work on
 /// the device meanwhile spoils it (`CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`, on the CUDA card with
 /// the learner and a copy on one member). Each unit holds it while it makes itself, steps, takes
-/// a version and gives its state.
+/// a version and gives its state, and `rollout` while it lets go of the step it has recorded.
 static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// A unit's turn on the device, held until it is dropped.
@@ -664,6 +664,15 @@ impl Rollout {
             waited: 0.0,
             worked: 0.0,
         })
+    }
+}
+
+impl Drop for Rollout {
+    /// In its turn, as its steps are: letting a recording go waits on the device
+    /// ([`Policy::release`]). The learner has none to let go: it samples nothing.
+    fn drop(&mut self) {
+        let _turn = turn();
+        self.policy.release();
     }
 }
 
@@ -1635,6 +1644,34 @@ mod tests {
         );
     }
 
+    /// Another unit's turn, had now and held for a second on a thread of its own, which gives when
+    /// it was let go.
+    fn another_s_turn() -> std::thread::JoinHandle<Instant> {
+        let (had, is_had) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            let turn = turn();
+            had.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let let_go = Instant::now();
+            drop(turn);
+            let_go
+        });
+        is_had.recv().unwrap();
+        other
+    }
+
+    /// A copy taken away lets its recorded step go in its turn, not in the middle of another
+    /// unit's work.
+    #[test]
+    fn a_rollout_s_unit_is_let_go_in_its_turn() {
+        let files = Files::new("let-go", &small(1e-2));
+        let rollout = files.rollout();
+        let other = another_s_turn();
+        drop(rollout);
+        let gone = Instant::now();
+        assert!(gone >= other.join().unwrap(), "let go in another's turn");
+    }
+
     /// Each step says what it waited for the device, here another unit's for a second, apart from
     /// what it worked, and the learner's row carries its rollout's two figures.
     #[test]
@@ -1643,16 +1680,7 @@ mod tests {
         // The step's outputs, and the most seconds of its own it can have worked: those from the
         // other unit's letting go to the step's end.
         let behind_another = |unit: &mut dyn Unit, input: Value| -> (Vec<Value>, f32) {
-            let (had, is_had) = std::sync::mpsc::channel();
-            let other = std::thread::spawn(move || {
-                let turn = turn();
-                had.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_secs(1));
-                let let_go = Instant::now();
-                drop(turn);
-                let_go
-            });
-            is_had.recv().unwrap();
+            let other = another_s_turn();
             let out = unit.step(&[input]).unwrap();
             let end = Instant::now();
             (out, (end - other.join().unwrap()).as_secs_f32())
