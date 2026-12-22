@@ -46,6 +46,8 @@ struct Settings {
     dtype: DType,
     /// Where the adapter is written after the last step, in PEFT's format.
     save: Option<PathBuf>,
+    /// Whether the decoding step is recorded once and replayed (CUDA and ROCm).
+    replay: bool,
     /// An adapter in PEFT's format to start from, in the place of a new one.
     from: Option<PathBuf>,
 }
@@ -69,6 +71,7 @@ fn settings(args: &[String]) -> Result<Settings, String> {
         first: 0,
         dtype: DType::BF16,
         save: None,
+        replay: true,
         from: None,
     };
     let mut it = rest.iter();
@@ -87,6 +90,7 @@ fn settings(args: &[String]) -> Result<Settings, String> {
             "--seed" => s.seed = value.parse().map_err(|e| bad(&e))?,
             "--first" => s.first = value.parse().map_err(|e| bad(&e))?,
             "--save" => s.save = Some(value.into()),
+            "--replay" => s.replay = value.parse().map_err(|e| bad(&e))?,
             "--from" => s.from = Some(value.into()),
             "--dtype" => {
                 s.dtype = match value.as_str() {
@@ -138,7 +142,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
     };
     let positions = 1024;
     let mut policy =
-        Policy::load(&s.snapshot, s.dtype, positions, shape, s.seed).map_err(|e| e.0)?;
+        Policy::load(&s.snapshot, s.dtype, positions, shape, s.seed, s.replay).map_err(|e| e.0)?;
     if let Some(dir) = &s.from {
         let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{e}"));
         let config = String::from_utf8(read(ADAPTER_CONFIG)?).map_err(|e| format!("{e}"))?;

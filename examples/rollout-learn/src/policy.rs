@@ -10,6 +10,7 @@ use dash_mag::lora::{DEFAULT_ADAPTER, Lora, PeftAdapter, PeftConfig, set_adapter
 use dash_mag::ops::{LogprobOptions, SampleOptions, chosen_logprob, sample};
 use dash_mag::optim::AdamW;
 use dash_mag::random::Rng;
+use dash_mag::step::{State, StepOptions, Stepper};
 use dash_mag::{DType, Result, Tensor, vjp};
 use dash_models::decoder::{Decoder, DecoderConfig};
 use tokenizers::Tokenizer;
@@ -51,6 +52,11 @@ pub struct Policy {
     ends: Vec<i32>,
     adapter: PeftConfig,
     optimiser: AdamW,
+    /// The positions a sequence holds, prompt and samples together: the decoding step's fixed
+    /// capacity.
+    capacity: usize,
+    /// Runs the decoding step, recorded and replayed where `replay` asks it and the device does.
+    stepper: Stepper,
 }
 
 fn err(e: impl std::fmt::Display) -> dash_mag::Error {
@@ -59,7 +65,8 @@ fn err(e: impl std::fmt::Display) -> dash_mag::Error {
 
 impl Policy {
     /// The checkpoint in a transformers snapshot directory (`config.json`, `model.safetensors`,
-    /// `tokenizer.json`) at `dtype`, its rotation holding `positions`, with a new adapter of
+    /// `tokenizer.json`) at `dtype`, its rotation and its decoding step holding `positions`, the
+    /// step replayed if `replay` (on CUDA and ROCm), with a new adapter of
     /// `shape` drawn from `seed` as PEFT starts one: `lora_A` uniform in Kaiming's bounds,
     /// `lora_B` zero, so that the policy starts as the checkpoint.
     pub fn load(
@@ -68,6 +75,7 @@ impl Policy {
         positions: usize,
         shape: AdapterShape,
         seed: u64,
+        replay: bool,
     ) -> Result<Self> {
         let read = |name: &str| std::fs::read(snapshot.join(name)).map_err(err);
         let text = String::from_utf8(read("config.json")?).map_err(err)?;
@@ -103,6 +111,8 @@ impl Policy {
             ends,
             adapter: PeftConfig::new(shape.rank, shape.alpha, &TARGETS),
             optimiser: AdamW::new((0.9, 0.999), 1e-8, 0.0),
+            capacity: config.max_positions,
+            stepper: Stepper::new(StepOptions::default().with_replay(replay)),
         })
     }
 
@@ -127,6 +137,8 @@ impl Policy {
     /// one: a rollout member taking the learner's next version.
     pub fn set_adapter(&mut self, config: &str, weights: &[u8]) -> Result<()> {
         let adapter = PeftAdapter::from_bytes(config, weights).map_err(err)?;
+        // The recorded step read the old factors' buffers.
+        self.stepper.reset();
         let layers: Vec<(String, &mut dash_mag::lora::LoraLinear)> = self
             .model
             .linears_mut()
@@ -137,14 +149,23 @@ impl Policy {
     }
 
     /// `group` samples of one prompt, each up to `max_new` tokens or the end of the turn, drawn
-    /// at temperature 1 from `seed`, the counter advanced a step at a time.
+    /// at temperature 1 from `seed`, the counter advanced a step at a time. The steps after the
+    /// prompt's run at the policy's fixed capacity, through its stepper: recorded once and
+    /// replayed where it replays, for every prompt of that many samples.
     pub fn rollouts(
-        &self,
+        &mut self,
         prompt: &[i32],
         group: usize,
         seed: u64,
         max_new: usize,
     ) -> Result<Vec<Sampled>> {
+        if prompt.len() + max_new > self.capacity {
+            return Err(err(format!(
+                "a prompt of {} tokens and {max_new} more pass the capacity of {}",
+                prompt.len(),
+                self.capacity
+            )));
+        }
         let rows: Vec<i32> = prompt
             .iter()
             .copied()
@@ -152,9 +173,11 @@ impl Policy {
             .take(group * prompt.len())
             .collect();
         let ids = Tensor::from_i32(&rows, &[group, prompt.len()])?;
-        let (hidden, mut cache) = self.model.prefill(&ids)?;
+        let (hidden, cache) = self.model.prefill(&ids)?;
         let t = prompt.len();
-        let mut last = hidden.slice(1, t - 1..t)?.squeeze(1)?;
+        let last = hidden.slice(1, t - 1..t)?.squeeze(1)?;
+        let mut logits = Some(self.model.logits(&last)?);
+        let mut state: Option<State> = None;
         let mut out = vec![
             Sampled {
                 tokens: Vec::new(),
@@ -169,7 +192,14 @@ impl Policy {
                 offset: step as u64,
                 ..SampleOptions::default()
             };
-            let drawn = sample(&self.model.logits(&last)?, &options)?;
+            // The logits are the state's own after a replay: drawn from where they are, then
+            // let go before the next step, which writes over them.
+            let drawn = match (&logits, &state) {
+                (Some(l), _) => sample(l, &options)?,
+                (None, Some(st)) => sample(&st[st.len() - 1], &options)?,
+                (None, None) => unreachable!("the prompt's logits or a step's"),
+            };
+            logits = None;
             let tokens = drawn.tokens.to_i32()?;
             let logprobs = drawn.logprob.to_f32()?;
             for ((s, &token), &logprob) in out.iter_mut().zip(&tokens).zip(&logprobs) {
@@ -183,7 +213,18 @@ impl Policy {
             if out.iter().all(|s| s.finished) || step + 1 == max_new {
                 break;
             }
-            last = self.model.step(&drawn.tokens, &mut cache)?;
+            let next = match state.take() {
+                None => State::new(
+                    self.model
+                        .step_state(&cache, &drawn.tokens, self.capacity)?,
+                ),
+                Some(mut st) => {
+                    st.set(0, drawn.tokens);
+                    st
+                }
+            };
+            let model = &self.model;
+            state = Some(self.stepper.step(next, |s| model.step_tensors(s))?);
         }
         Ok(out)
     }
@@ -282,6 +323,8 @@ impl Policy {
             next.push(self.optimiser.update(&format!("factor.{i}"), p, g, rate)?);
         }
         self.model.set_factors(&next)?;
+        // The recorded step read the old factors' buffers.
+        self.stepper.reset();
         Ok(Stepped {
             loss: out[0].item()?,
             tokens: n,
