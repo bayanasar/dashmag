@@ -3660,7 +3660,8 @@ On `main`, and re-runnable by anyone who checks it out.
 - 2026-11-23 The chunked gated delta rule keeps fla's bf16 intermediates for bf16 inputs, and a
   caller who needs results that agree across devices passes f32 — because the bf16 path is fla's to
   the same accuracy, and f32 inputs throughout cost twice the memory.
-  This stands until the f32 path's time is known (Open).
+  It stands with the f32 path's time known (2026-12-22, below): no option keeps f32 intermediates
+  for bf16 inputs.
   Measured on 2026-11-22 (UTC) on an RTX 5070 Ti (CUDA 13.3, driver 617.14, `CUBECL_CUDA_TF32=0`)
   and a Radeon AI PRO R9700 (ROCm 7.2.1), Burn 0.22.1 and CubeCL 0.11.1, without fusion or autotune
   (both change which kernels run, and so the low bits this is about).
@@ -3687,6 +3688,14 @@ On `main`, and re-runnable by anyone who checks it out.
   - Memory, from dash-ops' `gated_delta_chunk_bench` (16384 tokens as one sequence, forward and
     backward): the CUDA memory pool grows by 911 MiB with bf16 inputs and 1807 MiB with f32 inputs
     throughout. f32 intermediates under bf16 inputs were not measured.
+  - Time, measured on 2026-12-22 by the same benchmark with `one` on the 5070 Ti, with no other
+    compute on it and the host busy (`cuda` alone, Burn 0.22.1, driver 617.14), as the kernels'
+    summed device time under nsys, the median of 20 calls after 3, two runs in turn: forward and
+    backward 7.39 and 7.07 ms with bf16 inputs, 23.83 and 24.70 ms with f32 (3.2 to 3.5 times);
+    forward alone 2.17 and 2.17 ms against 7.31 and 7.32 (3.4 times).
+    An option for f32 intermediates under bf16 inputs would run the same f32 kernels, so it would
+    cost that time and save at most the caller's f32 copies of the inputs; read from the code, not
+    measured. A caller has the same result today by passing f32.
 
   The mechanism is likely the delta rule's correction, `U - W S`, a difference of near-equal terms
   when keys are alike and `beta` is near 1, whose bf16 operands' rounding it amplifies; not
@@ -4231,10 +4240,6 @@ On `main`, and re-runnable by anyone who checks it out.
   5, a word added on a link wire version 4, a word added to a graph its version 4, each with its
   behaviour.
 ## Open
-- The chunked gated delta rule's time with f32 inputs against bf16, at 16384 tokens on an idle RTX
-  5070 Ti (2026-11-23 the card was in use by another process when it was taken, so nothing is
-  recorded), and whether an option that keeps the intermediates in f32 for bf16 inputs is worth it
-  once that time is known.
 - While a job waits, `Pool::wants` says no device, and not what stops it, when no kind it tries
   gains at every place its device's id could sort at, even grown to the memory of every waiting part
   (2026-12-04): past that memory what stops a kind is not its memory, and the host is not told what
