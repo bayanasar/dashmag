@@ -26,6 +26,13 @@
 //!   and tells it the version's hash (`mag_by::Control::Weights`). A copy runs under the version
 //!   it holds until its member holds every byte of a later one, and takes the latest so at an
 //!   item's boundary (`Versions`).
+//! - The learner's pull waits until the version its last step made is written: its next step
+//!   runs under that one, and by it the results are judged. The pull is a word and the version
+//!   may be megabytes, on a channel of its own, so the pull can come first. A channel cut in
+//!   between leaves the learner to pull again, and its version to be sent again. If its member
+//!   leaves, or its program begins again, the learner's state is gone with it, and the job ends
+//!   as failed, as any job with state does: no pull is left waiting. A learner that gives no
+//!   versions waits for none.
 //!
 //! The learner's step is its item: its steps are counted from 0, and the step's line says the
 //! items it took (`mag_by::Change::Step`'s `took`). Its version `v` is the one its step `v`
@@ -360,7 +367,7 @@ pub(crate) enum Outcome {
 }
 
 /// A batch given to the learner: its step's items, in order, and the blob their results are.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Batch {
     pub items: Vec<u64>,
     pub hash: String,
@@ -498,16 +505,24 @@ impl Loop {
         runs.entry((member.into(), arrangement)).or_default()
     }
 
+    /// Whether the learner waits for a batch: its pull is here, and so is the version its last
+    /// step made, which its next step runs under; if its steps make versions at all.
+    pub(crate) fn waits(&self) -> bool {
+        let given = self.batches.len() as u64;
+        self.pull.is_some() && (self.versions.is_empty() || self.current() >= given)
+    }
+
     /// What it does with the results it holds now, for a learner that takes `take` a step and
     /// `stale` versions old at most, of `items` items in all: each held result is given unless it
     /// is too old, the oldest version first and of one version in the order they came, until
     /// `take` are, or all that will come; too old, it is let go, and said stale. A batch is given
-    /// only to a pull held, and only once it is whole: `take` results, or every item left. The
-    /// oldest first, as a result one version older is one version nearer its bound: of those left
-    /// for the next step, none is older than one taken.
+    /// only to a learner that waits ([`Loop::waits`]), so judged by the version its step runs
+    /// under, and only once it is whole: `take` results, or every item left. The oldest first, as
+    /// a result one version older is one version nearer its bound: of those left for the next
+    /// step, none is older than one taken.
     pub(crate) fn next(&mut self, take: u64, stale: Option<u64>, items: u64) -> Next {
         let mut next = Next::default();
-        if self.pull.is_none() {
+        if !self.waits() {
             return next;
         }
         let current = self.current();
@@ -804,6 +819,34 @@ pub(crate) mod tests {
             assert_eq!(l.made(0, made("m", "h")), Outcome::Held);
             assert_eq!(l.held[&0].version, 3);
         }
+    }
+
+    /// A learner pulls as soon as it has sent its version, and is given no batch before that is
+    /// here: judged at the version before, a batch could hold a result one version older than its
+    /// step allows. A loop with no versions gives a batch to a pull at once.
+    #[test]
+    fn a_batch_waits_for_the_version_its_step_runs_under() {
+        let mut l = with(&[(0, 0), (1, 1), (2, 1)]);
+        l.versions = (0..3).map(|v| format!("v{v}")).collect();
+        assert_eq!((l.waits(), l.next(1, Some(2), 10)), (true, given(&[0])));
+        l.batches = vec![Batch::default(); 3];
+        // Its step 3 runs under version 3, and version 2 is current, by which the results of
+        // version 1 are within a bound of 1 still.
+        assert_eq!(
+            (l.waits(), l.next(1, Some(1), 10)),
+            (false, Next::default())
+        );
+        l.versions.push("v3".into());
+        assert!(l.waits());
+        let next = l.next(1, Some(1), 10);
+        assert_eq!((next.stale, next.given), (vec![(1, 1), (2, 1)], vec![]));
+        // With no pull, none waits; with no versions, a pull alone does.
+        l.pull = None;
+        assert!(!l.waits());
+        let mut l = with(&[(0, 0)]);
+        l.versions = vec![];
+        l.batches = vec![Batch::default(); 3];
+        assert_eq!((l.waits(), l.next(1, Some(2), 10)), (true, given(&[0])));
     }
 
     /// A member's run of an item is over once its result is here, whatever became of that, and

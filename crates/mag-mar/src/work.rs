@@ -1464,7 +1464,7 @@ fn run(
 /// and steps its unit on it as one tensor of shape `[n, elements]` of the `take` edge's dtype,
 /// `n` the batch's items; then it pulls again. Its step is counted from 0 and is the step's item
 /// ([`Control::Stepped`]), its seed said to the unit first, and the version it ran under is the
-/// step's: it makes the next.
+/// step's, as it makes the next; 0 throughout if it makes none.
 ///
 /// Its unit gives, in the order of its edges out but the state edge, the next version of the
 /// weight, as opaque bytes of any length, and its result, if it has one, of shape `[n, ...]`:
@@ -1662,7 +1662,7 @@ fn run_learner(
             settled: step > 0,
             copy: 0,
             sent: 0,
-            version: step,
+            version: shape.version.map_or(0, |_| step),
         });
         for (&k, t) in out.iter().zip(hosted) {
             let edge = &graph.edges[k];
@@ -3301,5 +3301,223 @@ mod tests {
         assert!(!later.due());
         mailbox.close();
         assert!(later.due());
+    }
+}
+
+/// The learner's runner ([`run_learner`]), alone: what it says and sends, given its batches.
+#[cfg(all(test, feature = "issue"))]
+mod learner_tests {
+    use super::*;
+    use crate::unit::UnitError;
+
+    /// How long the runner is given for each thing it is to do.
+    const WITHIN: Duration = Duration::from_secs(20);
+
+    /// A learner's unit: it gives each result back as it came, and one byte as its weight's next
+    /// version, if it makes any.
+    struct Learn {
+        versioned: bool,
+    }
+
+    impl Learn {
+        fn versioned(_: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+            Ok(Box::new(Learn { versioned: true }))
+        }
+
+        fn unversioned(_: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+            Ok(Box::new(Learn { versioned: false }))
+        }
+    }
+
+    impl Unit for Learn {
+        fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
+            let [Value::Host(results)] = inputs else {
+                panic!("one tensor in host memory, not {inputs:?}");
+            };
+            let version = self.versioned.then(|| HostTensor {
+                dtype: Dtype::Bytes,
+                shape: vec![1],
+                bytes: vec![7],
+            });
+            let back = HostTensor {
+                shape: vec![results.shape[0]],
+                ..results.clone()
+            };
+            Ok((version.into_iter().chain([back]))
+                .map(Value::Host)
+                .collect())
+        }
+
+        fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The learner of the loop [`crate::rollouts::tests::graph`], running on the member that is
+    /// the coordinator too, so that what it sends is delivered there.
+    struct Learner {
+        told: mpsc::Sender<Told>,
+        said: mpsc::Receiver<Control>,
+        sent: mpsc::Receiver<Arrived>,
+        store: Arc<Store>,
+        stop: Arc<AtomicBool>,
+        runs: Option<thread::JoinHandle<()>>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Learner {
+        /// Runs the learner of `graph` on `items` items, in a directory named by `name`.
+        fn run(name: &str, graph: Graph, items: u64) -> Learner {
+            let dir = std::env::temp_dir().join(format!("mag-mar-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let store = Arc::new(Store::open(dir.join("blobs")).unwrap());
+            let pool = crate::issue::Authority::new(1).unwrap();
+            let me = pool.issue("server", 1).unwrap();
+            let credentials = crate::Credentials::from_pem(
+                "server",
+                pool.certificate(),
+                &me.certificate,
+                &me.key,
+            )
+            .unwrap();
+            let mut registry = Registry::new();
+            let makes = match graph.edges.iter().any(|e| e.version_of.is_some()) {
+                true => Learn::versioned,
+                false => Learn::unversioned,
+            };
+            registry.register("learn", 1, makes);
+            let work = Work {
+                submission: 0,
+                arrangement: 0,
+                graph,
+                items: vec![],
+                pending: (0..items).collect(),
+                service: false,
+                interactive: vec![],
+            };
+            let placed = Placed {
+                work: vec![work.clone()],
+                ..Placed::default()
+            };
+            let (says, said) = mpsc::channel();
+            let (sends, sent) = mpsc::channel();
+            let says = Mutex::new(says);
+            let sends = Mutex::new(sends);
+            let context = Context {
+                name: "server".into(),
+                coordinator: "server".into(),
+                link: Arc::new(TlsLink::new(credentials).unwrap()),
+                peers: vec![],
+                store: store.clone(),
+                registry: Arc::new(registry),
+                placed: Arc::new(Mutex::new(placed)),
+                mailboxes: Mailboxes::default(),
+                deliver: Arc::new(move |arrived| {
+                    let _ = sends.lock().unwrap().send(arrived);
+                    Count::Now
+                }),
+                tell: Arc::new(move |word| {
+                    let _ = says.lock().unwrap().send(word);
+                }),
+                wants: None,
+                heard: None,
+                versions: Arc::default(),
+            };
+            let device = DeviceId {
+                member: "server".into(),
+                index: 0,
+            };
+            let places = [Place::Copies(vec![]), Place::On(device)];
+            let stop = Arc::new(AtomicBool::new(false));
+            let (told, inbox) = mpsc::channel();
+            let stopped = stop.clone();
+            let runs = thread::spawn(move || {
+                run_learner(&context, &work, &places, (1, &inbox), &stopped);
+            });
+            Learner {
+                told,
+                said,
+                sent,
+                store,
+                stop,
+                runs: Some(runs),
+                dir,
+            }
+        }
+
+        /// The next word it says.
+        fn says(&self) -> Control {
+            self.said.recv_timeout(WITHIN).expect("it says a word")
+        }
+
+        /// It pulls its next batch.
+        fn pulls(&self) {
+            let word = self.says();
+            assert!(matches!(word, Control::Pull { .. }), "{word:?}");
+        }
+
+        /// It says it ran a step: which, and under what version.
+        fn steps(&self) -> (u64, u64) {
+            match self.says() {
+                Control::Stepped { item, version, .. } => (item, version),
+                word => panic!("{word:?}"),
+            }
+        }
+
+        /// It is given the batch of `items`, a blob of `bytes`.
+        fn given(&self, items: &[u64], bytes: &[u8]) {
+            let (_, hash, _) = self.store.put(&mut &bytes[..]).unwrap();
+            self.told.send(Told::Batch(items.to_vec(), hash)).unwrap();
+        }
+
+        /// The numbers it gives back for `n` items, each its item and its number.
+        fn back(&self, n: usize) -> Vec<(u64, f32)> {
+            let results = std::iter::from_fn(|| self.sent.recv_timeout(WITHIN).ok())
+                .filter(|a| a.tensor.dtype == Dtype::F32);
+            results
+                .take(n)
+                .map(|a| {
+                    let bytes = a.bytes.try_into().expect("one number");
+                    (a.tensor.step, f32::from_le_bytes(bytes))
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Learner {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let ended = self.runs.take().map(|runs| runs.join());
+            let _ = std::fs::remove_dir_all(&self.dir);
+            if !thread::panicking() {
+                ended.expect("it ran").expect("it did not panic");
+            }
+        }
+    }
+
+    /// The blob of a batch whose results are `results`.
+    fn batch(results: &[f32]) -> Vec<u8> {
+        results.iter().flat_map(|r| r.to_le_bytes()).collect()
+    }
+
+    /// Its step `v` runs under the version `v`, which its step before made: said so, or 0 of
+    /// every step where it makes none, as the coordinator then writes none to name, if a loop of
+    /// such a learner is run ([`crate::rollouts::refused`]).
+    #[test]
+    fn a_learner_s_step_names_the_version_it_ran_under_and_0_if_it_makes_none() {
+        for versioned in [true, false] {
+            let graph = crate::rollouts::tests::graph(1, versioned);
+            if !versioned && crate::rollouts::refused(&graph).is_some() {
+                continue;
+            }
+            let l = Learner::run("learner-version", graph, 3);
+            for step in 0..3 {
+                l.pulls();
+                l.given(&[step], &batch(&[step as f32]));
+                let version = if versioned { step } else { 0 };
+                assert_eq!(l.steps(), (step, version));
+            }
+            assert_eq!(l.back(3), [(0, 0.0), (1, 1.0), (2, 2.0)]);
+        }
     }
 }

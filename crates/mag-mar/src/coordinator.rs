@@ -4295,7 +4295,9 @@ impl Keeper {
     /// step `step` ([`crate::rollouts`]): the version `step + 1`, kept by hash in the store and
     /// written ([`Change::Weights`]). Each member running a copy of the part is named a reader of
     /// it in place of the version before, and told its hash; the coordinator's own copies hold
-    /// it at once ([`Change::WeightsGiven`]). A version it has, or one not next, is not taken.
+    /// it at once ([`Change::WeightsGiven`]). The learner's pull may have waited for it, and is
+    /// then given its batch. A version it has, or one not next, is not taken; one it cannot keep
+    /// fails the job, as its learner sends it no more and no batch would be given after it.
     fn take_version(
         &mut self,
         job: &str,
@@ -4306,7 +4308,10 @@ impl Keeper {
         let Some(graph) = self.data.get(job).and_then(|d| d.graph.clone()) else {
             return Ok(());
         };
-        let Some((q, blob)) = Shape::of(&graph).and_then(|s| s.versioned(&graph)) else {
+        let Some(shape) = Shape::of(&graph) else {
+            return Ok(());
+        };
+        let Some((q, blob)) = shape.versioned(&graph) else {
             return Ok(());
         };
         let (Some(run), Some(store)) = (self.runs.get_mut(job), self.store.as_ref()) else {
@@ -4327,11 +4332,13 @@ impl Keeper {
         let hash = match store.put_unsynced(&mut &bytes[..]) {
             Ok((_, hash, _)) => hash,
             Err(e) => {
-                say(
-                    &self.name,
-                    format_args!("did not keep version {version} of `{job}`'s weight ({e})"),
-                );
-                return Ok(());
+                let failure = Failure {
+                    part: graph.parts[shape.learner].name.clone(),
+                    item: Some(step),
+                    member: self.name.clone(),
+                    reason: format!("version {version} of its weight was not kept ({e})"),
+                };
+                return self.end_failed(job, failure);
             }
         };
         let before = run.rollouts.versions.last().cloned();
@@ -4389,7 +4396,7 @@ impl Keeper {
                  `{peer}`, made by its step {step}: {hash}"
             ),
         );
-        Ok(())
+        self.next_batch(job)
     }
 
     /// Gives a loop's learner its next batch if it can ([`crate::rollouts::Loop::next`]): the
@@ -8831,7 +8838,9 @@ mod tests {
     struct Looped {
         keeper: Keeper,
         /// Its store's and its ledger's directory, removed with it.
-        _temp: Temp,
+        temp: Temp,
+        /// Whether its learner's steps make versions.
+        versioned: bool,
     }
 
     /// What the ledger says of the results that came ([`Looped::judged`]).
@@ -8843,8 +8852,8 @@ mod tests {
     const PHONE: (&str, u32) = ("phone", 0);
 
     impl Looped {
-        /// The loop of `items` items, whose learner takes `take` results a step, at most 2
-        /// versions old, and gives the versions of `rollout`'s weight if `versioned`.
+        /// The loop of `items` items, whose learner takes `take` results a step and, if
+        /// `versioned`, gives the versions of `rollout`'s weight, no result over 2 old taken.
         fn new(name: &str, items: u64, take: u32, versioned: bool) -> Looped {
             let temp = Temp::new(name);
             let unit = |name: &str| mag_by::Unit {
@@ -8920,7 +8929,8 @@ mod tests {
             assert_eq!(places, &[Place::Copies(copies.into()), Place::On(learner)]);
             Looped {
                 keeper,
-                _temp: temp,
+                temp,
+                versioned,
             }
         }
 
@@ -9057,6 +9067,29 @@ mod tests {
                 bytes: value.to_le_bytes().to_vec(),
             };
             self.keeper.result(arrived, Arc::default()).unwrap();
+        }
+
+        /// `copy` ran `rollout` on `item` under `version`, and its result came after it.
+        fn runs(&mut self, copy: (&str, u32), item: u64, version: u64) {
+            self.ran(copy, item, version);
+            self.made(copy.0, item, version as f32);
+        }
+
+        /// Hears that the learner ran its step `step`, whose version has not come.
+        fn learned(&mut self, step: u64) {
+            let word = Control::Stepped {
+                job: "loop".into(),
+                part: "learn".into(),
+                item: step,
+                device: Looped::device(("server", 0)),
+                arrangement: self.arrangement(),
+                seconds: 1.0,
+                settled: true,
+                copy: 0,
+                sent: 0,
+                version: if self.versioned { step } else { 0 },
+            };
+            self.keeper.stepped("server", word).unwrap();
         }
 
         /// Takes the weight's versions up to `version`, as the learner's steps gave them.
@@ -9196,6 +9229,100 @@ mod tests {
         assert_eq!(l.counts(), (0, 1));
         l.made("phone", 0, 2.0);
         assert_eq!(l.batches(), [vec![0]]);
+    }
+
+    /// The learner's pull comes before the version its last step made: no batch is given until
+    /// that is written, and then one judged by it. Judged by the version before, the phone's
+    /// result, 2 versions old then and 3 at the step that takes it, would be taken.
+    #[test]
+    fn a_learner_s_pull_waits_for_the_version_its_last_step_made() {
+        let mut l = Looped::new("version-awaited", 8, 1, true);
+        for step in 0..3 {
+            l.at_version(step);
+            l.runs(LAPTOP, step + 1, step);
+            assert_eq!(l.learner_pulls(), [vec![step + 1]]);
+            l.learned(step);
+        }
+        l.runs(PHONE, 0, 0);
+        assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+        assert!(
+            l.judged().0.is_empty(),
+            "judged before its version is written"
+        );
+        l.at_version(3);
+        assert_eq!(l.batches(), Vec::<Vec<u64>>::new());
+        assert_eq!(l.judged().0, [(0, 0, 3)]);
+        // Run again within the bound, it is given to the pull, which waits still.
+        l.runs(LAPTOP, 0, 3);
+        assert_eq!(l.batches(), [vec![0]]);
+        assert_eq!(l.judged().0.len(), 1);
+    }
+
+    /// The learner's member leaves after its step and before the version that step made has come:
+    /// its state is gone with it, and the job ends as failed at once, its pull with it. The
+    /// version coming after is of no job.
+    #[test]
+    fn a_learner_s_member_that_leaves_before_its_version_comes_ends_the_job_as_failed() {
+        let mut l = Looped::new("version-lost", 2, 1, true);
+        l.runs(PHONE, 0, 0);
+        assert_eq!(l.learner_pulls(), [vec![0]]);
+        l.learned(0);
+        assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+        let device = Looped::device(("server", 0));
+        l.keeper.record(vec![Change::Leave { device }]).unwrap();
+        let failure = l.keeper.done["loop"].failed.clone().expect("failed");
+        assert_eq!((&*failure.part, &*failure.member), ("learn", "server"));
+        assert!(!l.keeper.runs.contains_key("loop"));
+        let entries = l.keeper.len();
+        (l.keeper.take_version("loop", "server", 0, vec![1])).unwrap();
+        assert_eq!((l.batches().len(), l.keeper.len()), (0, entries));
+    }
+
+    /// A version the coordinator cannot keep is lost, as its sender is told it came: the job
+    /// ends, and says so, where its learner's pull would wait for ever.
+    #[test]
+    fn a_version_the_coordinator_cannot_keep_ends_the_job_and_says_why() {
+        let mut l = Looped::new("version-not-kept", 2, 1, true);
+        l.runs(PHONE, 0, 0);
+        assert_eq!(l.learner_pulls(), [vec![0]]);
+        l.learned(0);
+        // A directory stands where its blob would be kept.
+        let hash = crate::store::hash_of(&1u64.to_le_bytes());
+        let kept = l
+            .temp
+            .0
+            .join("blobs")
+            .join(&hash[crate::store::SHA256.len()..]);
+        std::fs::create_dir(kept).unwrap();
+        l.at_version(1);
+        let failure = l.keeper.done["loop"].failed.clone().expect("failed");
+        assert_eq!((&*failure.part, failure.item), ("learn", Some(0)));
+        let why = "version 1 of its weight was not kept";
+        assert!(failure.reason.contains(why), "{}", failure.reason);
+    }
+
+    /// A loop whose learner makes no versions waits for none: every batch is given to its pull,
+    /// the results all of version 0, and each step of the learner is recorded with what it took.
+    #[test]
+    fn a_loop_whose_learner_gives_no_versions_runs_to_its_end() {
+        let mut l = Looped::new("no-versions", 5, 2, false);
+        for step in 0..3u64 {
+            let items = Vec::from_iter(step * 2..(step * 2 + 2).min(5));
+            assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+            for &item in &items {
+                l.runs(PHONE, item, 0);
+            }
+            assert_eq!(l.batches(), std::slice::from_ref(&items));
+            l.learned(step);
+            let took = l.written().filter_map(|c| match c {
+                Change::Step {
+                    part, item, took, ..
+                } if part == "learn" => Some((*item, took.clone())),
+                _ => None,
+            });
+            assert_eq!(took.last(), Some((step, items)));
+        }
+        assert!(l.judged().0.is_empty());
     }
 
     /// `tally`'s 50 items run on `laptop/0`, at a second a step; then `joins` offers `split`, the
