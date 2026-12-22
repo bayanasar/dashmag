@@ -3217,26 +3217,21 @@ impl Pool {
         self.offers.retain(|o| &o.device != device);
         self.forget_ahead(device);
         // A job with a part that holds state on it ends: its state there is gone with it. A job
-        // with state that held only parts with no state there loses those places alone, each
-        // placed again by the run that follows around the parts that hold state, where they
-        // are; any other job on it waits whole, to be placed again, as before parts held state.
+        // with state that held only parts with no state there loses those places alone, as every
+        // place that may no longer be where it is ([`Pool::unplace_unsound`]), each placed again
+        // by the run that follows around the parts that hold state, where they are; any other job
+        // on it waits whole, to be placed again, as before parts held state.
         let mut lost: Vec<(String, String)> = Vec::new();
         for j in &mut self.jobs {
             let on = |p: &Place| devices_of(p).contains(&device);
-            let Some(i) = j.arrangement.places.iter().position(on) else {
+            if !j.arrangement.places.iter().any(on) {
                 continue;
-            };
+            }
             if let Some(s) = failed_at(j, |p| on(&j.arrangement.places[p])) {
                 lost.push((j.graph.job.name.clone(), j.graph.parts[s].name.clone()));
                 continue;
             }
             if j.state.iter().any(|&s| s) {
-                let off: Vec<usize> = (i..j.arrangement.places.len())
-                    .filter(|&p| on(&j.arrangement.places[p]))
-                    .collect();
-                for p in off {
-                    take_off(j, p, device);
-                }
                 continue;
             }
             j.arrangement
@@ -3250,7 +3245,8 @@ impl Pool {
                 format!("its device `{device}` left the pool, and its state there with it");
             self.lose(&job, &part, &device.member, reason);
         }
-        // Its costs gone, those estimated for devices that never measured a unit may rise.
+        // The device gone, no place on it stands; its costs gone, those estimated for devices that
+        // never measured a unit may rise.
         self.unplace_unsound();
         self.rebase();
         self.run(
