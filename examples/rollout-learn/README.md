@@ -257,30 +257,66 @@ Once `door status` says the job is done:
 
 ```sh
 MAG_START=start.json rollout-learn door result rollout-learn RUN/results
-rollout-learn report ledger.jsonl RUN/results
+rollout-learn report ledger.jsonl RUN/results --standalone workstation/0=A \
+    --standalone server/0=B --standalone laptop/0=C
 ```
 
-**The report** ([`src/report.rs`](src/report.rs)) reads the ledger through mag-by's reader, which
-refuses a learner's step that took an item it could not have, and the learner's rows, and prints
-one JSON line a finding, then a short table on standard error. It fails if a check does not hold.
+A, B and C are the three `bench` figures, in tokens a second.
 
-1. Each rollout taken: its version and seed, the device, as its step's line names them, the
-   learner's step that took it, its staleness there and whether it was over `stale` (none may
-   be), and whether the learner's row names the same version, seed and step.
-2. Each member and version: how many times the coordinator gave the member every byte of it
-   (`weights_given`), at most once.
-3. Each pair of a rollout's device and the learner's: the gaps' count, mean, p50, p90, p99 and
-   largest, and the NaNs apart.
-4. The rollouts' throughput, each device's and the run's: the tokens sampled in the rollouts
-   taken, over their steps' seconds and over the span from the first step's beginning to the
-   last step's line. The run's over the span is what is held against the sum of the standalone
-   figures.
-5. Each item whose rollout ran more than once: its steps, those written stale, those lost (the
-   member left, or the result never came), and that it has one result and is taken by one step.
-   An item a copy was given and had not begun when its member left has no step in the ledger,
-   and so is not among them.
+**Reading a run** ([`src/report.rs`](src/report.rs)). `report` says of the run whole, and of each
+of M-2's five conditions, whether it holds, does not hold, or is not judged, with the first line of
+the ledger that breaks it or why it is not judged. It reads the ledger through mag-by's reader,
+which refuses a learner's step that took an item it could not have, and the results, the learner's
+and the rollouts', each only if its bytes' hash is the one the ledger counts it by. It reads the
+last submission of the job alone, so a job sent again under its name is judged by its second run. A
+table goes to standard error; on standard output go one JSON line a finding, one a thing that is
+broken (`broken`), and the `summary`. It exits with 1 if anything it judged is broken. A condition
+that is not judged is no failure to it, and no pass either: M-2 is accepted when all five hold, in
+one run or two.
 
-Its steps with the learner's loss, reward and its seconds scoring under older versions follow.
+- **The run whole**: the job is done, with every step its items make, each item counted once and
+  taken once, and a loss that is a number wherever a step learned.
+- **1, versions, seeds and staleness**: every rollout's step, also of one thrown away, has its
+  item's seed and a version written before it; none was taken over `stale` versions old; and each
+  batch was made after the version its step began under, so that its results' ages were judged by
+  that one. An item that ran more than once has a line, `again`, with each of its steps and what
+  became of it.
+- **2, each version once**: counted a membership. A member that left and joined again may be given
+  a version it had before, and its `weights_given` line says `before`. A member started again
+  within its grace has not left: with its state directory lost it is given its version again, and
+  the condition does not hold. Version 0 is the submitted adapter, and the ledger has no line of
+  its giving.
+- **3, the gaps**: one line a pair of devices, with the share of tokens the learner's clip acted
+  on. The pair of a device with itself is the baseline: the decoding step against the whole
+  sequence's forward, with no other device's arithmetic in it. A gap that is no number, one worked
+  under another version than the rollout's, or fewer gaps than tokens break the condition; a gap's
+  size does not, since M-2 sets no bound on it: it is for the reader to judge.
+- **4, throughput**: the tokens of the rollouts taken, from the first rollout's beginning to the
+  last taken one's end, against what each device makes alone in the time it was in the pool. Not
+  judged unless every device of the pool has its `--standalone`. Below 90% the condition does not
+  hold as it stands, and M-2 takes the gap if its mechanism is named; the report says where it
+  went: `behind`, waiting for the card behind the learner; `idle`, with no rollout to run, and how
+  much of that while the learner stepped; `again`, on rollouts too old or run twice;
+  `nothing_ran`, while no device ran anything, each such span of a second or more with a line; and
+  `slower`, fewer tokens a second than alone while it worked, the decoding step's recording after
+  each version among it. A member killed is in the pool until its `Leave` line, so its grace
+  counts as idle.
+- **5, a member's leaving**: a line `went` for each member that left or came back, with the items
+  it had in flight, the results that were on their way, and whatever else was lost by it, its own
+  or another member's, which breaks the condition. Not judged where no member left with a rollout
+  in flight. A member started again before its `Leave` is written has not left: wait for that line
+  first.
+
+What the ledger cannot show: it has no line of an item given out, only of a step ended. An item in
+flight on a member that died is told by a later item's having begun while it had not, and by the
+copy that ran it next having run others meanwhile, since the lowest item free is given first and a
+copy holds one at a time. If nothing was given out after it, it cannot be told from one never
+given, and the report shows none; and if the copy that ran it next had stood idle since, it may
+have been that copy's from the start, which `or_another_s` says. A result's line names its item
+and member and not its step. Of two steps of one item on one member, the report takes the first
+under one arrangement, as the coordinator does, and between two arrangements the one whose version
+the rollout's own row says. And a step that was not taken has no row in the results, so its wait
+for the device is counted with its work.
 
 **What is held, and where.** On Flex, in the workflow, over the small Qwen2-shaped decoder
 dash-models' tests hold to transformers' (f32) and a tokenizer of its ids word by word, so that
