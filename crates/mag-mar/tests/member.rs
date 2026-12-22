@@ -59,12 +59,15 @@ impl<R: Receiver> Hears for R {
     }
 }
 
-/// The members' time to give their devices back, in seconds.
+/// The members' time to give their devices back, in seconds, in the tests of that time, or of a
+/// member's grace, which is then the least, 5 s ([`brief`]).
 const GIVE_BACK: f64 = 2.0;
 
-/// A time to give back that no load on the machine reaches, for the tests of a leave the
-/// coordinator records: within [`GIVE_BACK`] a member under load can end at its deadline before
-/// the coordinator's answer comes, which is also right, and the test would see the other ending.
+/// The members' time in every other test: one that no load on the machine reaches. An end of a
+/// control channel takes the other for cut off once it has heard nothing for half the grace, and
+/// a member that leaves goes without the coordinator's answer once its time is up: both right,
+/// and within [`GIVE_BACK`] a machine that holds a program, or the test that speaks for a member,
+/// still for 2 s or so makes them, and the test sees that ending and not its own.
 const PATIENT: f64 = 60.0;
 
 /// How long a test waits for what must come before it says that it never did. It is no claim
@@ -227,15 +230,15 @@ fn offer(member: &str, index: u32, memory_bytes: u64) -> Offer {
     }
 }
 
-/// The pool: the coordinator, and two members that give back within [`GIVE_BACK`], each
-/// offering its CPU, and the server a second device.
+/// The pool: the coordinator, and two members that give back within [`PATIENT`], each offering
+/// its CPU, and the server a second device.
 fn description() -> Description {
     Description {
         at: 0.0,
         members: vec![
             member("workstation", Trust::Owner, 30.0),
-            member("server", Trust::Owner, GIVE_BACK),
-            member("laptop", Trust::Site, GIVE_BACK),
+            member("server", Trust::Owner, PATIENT),
+            member("laptop", Trust::Site, PATIENT),
         ],
         offers: vec![
             offer("workstation", 0, 8 << 30),
@@ -248,14 +251,13 @@ fn description() -> Description {
     }
 }
 
-/// The pool with members that give back within [`PATIENT`] in their own start files. The
-/// coordinator, on [`description`], holds them to the shorter time, as it takes the shorter
-/// of the two.
-fn patient() -> Description {
+/// The same pool with members that give back within [`GIVE_BACK`], for the tests of that time,
+/// and of the least grace, which it leaves them ([`mag_mar::coordinator::LEAST_GRACE`]).
+fn brief() -> Description {
     let mut pool = description();
     for member in &mut pool.members {
         if member.name != "workstation" {
-            member.give_back_seconds = PATIENT;
+            member.give_back_seconds = GIVE_BACK;
         }
     }
     pool
@@ -608,7 +610,12 @@ fn within(limit: Duration, mut run: impl FnMut() -> Duration) {
 fn a_member_binds_joins_with_its_offers_and_leaves_on_sigterm_once_recorded() {
     let pool = Pool::new("joins");
     let (coordinator, seen) = stand_in(&pool, &["server"], AfterLeave::Answer);
-    let start = pool.start_in("server", Some("127.0.0.1:0"), Some(&coordinator), patient());
+    let start = pool.start_in(
+        "server",
+        Some("127.0.0.1:0"),
+        Some(&coordinator),
+        description(),
+    );
     let mut program = Program::start(Some(&start));
 
     // It binds its `listen` address, and answers there.
@@ -660,7 +667,7 @@ fn sigterm_ends_a_member_within_its_give_back_seconds_when_the_coordinator_stops
     within(limit(), || {
         let pool = Pool::new("stalled");
         let (coordinator, seen) = stand_in(&pool, &["server"], AfterLeave::Stall);
-        let start = pool.start("server", Some("127.0.0.1:0"), Some(&coordinator));
+        let start = pool.start_in("server", Some("127.0.0.1:0"), Some(&coordinator), brief());
         let mut program = Program::start(Some(&start));
         assert!(matches!(next(&seen), Seen::Opened { .. }));
         assert!(matches!(next(&seen), Seen::Word(Control::Join { .. })));
@@ -689,7 +696,7 @@ fn sigterm_ends_a_member_still_opening_its_channel_to_a_coordinator_that_never_a
         // for its own deadline, 10 s.
         let silent = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = silent.local_addr().unwrap().to_string();
-        let start = pool.start_in("server", None, Some(&address), patient());
+        let start = pool.start_in("server", None, Some(&address), description());
         let mut program = Program::start(Some(&start));
         let (_held, _) = silent.accept().unwrap();
 
@@ -716,7 +723,7 @@ fn a_start_file_without_a_listen_address_dials_only() {
         Seen::Word(Control::Join {
             member: m, offers, ..
         }) => {
-            assert_eq!(m, reported("laptop", Trust::Site, GIVE_BACK));
+            assert_eq!(m, reported("laptop", Trust::Site, PATIENT));
             assert_eq!(offers, vec![offer("laptop", 0, 4 << 30)]);
         }
         other => panic!("{other:?}"),
@@ -899,6 +906,12 @@ fn coordinator(pool: &Pool) -> (Program, String) {
     coordinator_from(Program::command(Some(&start)))
 }
 
+/// The same, holding its members to the short time ([`brief`]).
+fn brief_coordinator(pool: &Pool) -> (Program, String) {
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
+    coordinator_from(Program::command(Some(&start)))
+}
+
 /// A member's program dialling the coordinator at `at`, with `pool` as its start file's pool,
 /// once it has joined.
 fn joined(pool: &Pool, name: &str, at: &str, description: Description) -> Program {
@@ -938,17 +951,17 @@ fn the_coordinator_records_its_members_joins_in_its_ledger_one_entry_per_device(
         changes(&ledger),
         [
             (
-                Some(reported("server", Trust::Owner, GIVE_BACK)),
+                Some(reported("server", Trust::Owner, PATIENT)),
                 device("server", 0),
                 true
             ),
             (
-                Some(reported("server", Trust::Owner, GIVE_BACK)),
+                Some(reported("server", Trust::Owner, PATIENT)),
                 device("server", 1),
                 true
             ),
             (
-                Some(reported("laptop", Trust::Site, GIVE_BACK)),
+                Some(reported("laptop", Trust::Site, PATIENT)),
                 device("laptop", 0),
                 true
             ),
@@ -983,7 +996,7 @@ fn the_coordinator_records_its_members_joins_in_its_ledger_one_entry_per_device(
 fn a_member_leaving_on_sigterm_is_recorded_before_it_is_told_and_the_ledger_replays() {
     let pool = Pool::new("records-leave");
     let (mut coordinating, at) = coordinator(&pool);
-    let mut server = joined(&pool, "server", &at, patient());
+    let mut server = joined(&pool, "server", &at, description());
     let _laptop = joined(&pool, "laptop", &at, description());
     ledger_of(&pool, 3);
 
@@ -1147,7 +1160,7 @@ fn refused(channel: &mut (impl Receiver + Sender)) -> Refused {
 #[test]
 fn a_join_whose_names_are_not_its_certificates_or_whose_member_is_held_is_refused() {
     let pool = Pool::new("refused-join");
-    let (mut coordinating, at) = coordinator(&pool);
+    let (mut coordinating, at) = brief_coordinator(&pool);
     let join = |name: &str, devices: &[(&str, u32)]| Control::Join {
         member: member(name, Trust::Owner, GIVE_BACK),
         offers: devices.iter().map(|(m, i)| offer(m, *i, 1 << 30)).collect(),
@@ -1260,9 +1273,7 @@ fn an_unlisted_member_is_recorded_at_outside_and_a_listed_one_at_the_lower_trust
     // A member that joins later: in no start file the coordinator has, with a certificate from
     // the same authority, saying it is trusted as an owner.
     let mut later = description();
-    later
-        .members
-        .push(member("rented", Trust::Owner, GIVE_BACK));
+    later.members.push(member("rented", Trust::Owner, PATIENT));
     later.offers.push(offer("rented", 0, 80 << 30));
     let _rented = joined(&pool, "rented", &at, later);
     // The laptop, which the coordinator lists at `site`, saying it is an owner's.
@@ -1277,12 +1288,12 @@ fn an_unlisted_member_is_recorded_at_outside_and_a_listed_one_at_the_lower_trust
         joins,
         [
             (
-                Some(reported("laptop", Trust::Site, GIVE_BACK)),
+                Some(reported("laptop", Trust::Site, PATIENT)),
                 device("laptop", 0),
                 true
             ),
             (
-                Some(reported("rented", Trust::Outside, GIVE_BACK)),
+                Some(reported("rented", Trust::Outside, PATIENT)),
                 device("rented", 0),
                 true
             ),
@@ -1295,7 +1306,7 @@ fn a_member_with_no_offers_is_recorded_by_its_report_and_its_leave_is_answered()
     let pool = Pool::new("no-offers");
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
     let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
-    let mut bare = patient();
+    let mut bare = description();
     bare.offers.retain(|o| o.device.member != "server");
     let mut server = joined(&pool, "server", &at, bare);
     coordinating.says("`server` joined with 0 devices");
@@ -1344,8 +1355,8 @@ fn a_member_joins_at_once_while_peers_that_say_nothing_hold_connections_to_the_c
 fn a_member_gone_without_leaving_is_recorded_as_left_at_the_end_of_its_grace() {
     within(Duration::from_secs(8), || {
         let pool = Pool::new("gone");
-        let (mut coordinating, at) = coordinator(&pool);
-        let mut laptop = joined(&pool, "laptop", &at, description());
+        let (mut coordinating, at) = brief_coordinator(&pool);
+        let mut laptop = joined(&pool, "laptop", &at, brief());
         ledger_of(&pool, 1);
         // Timed from before the kill: the coordinator's grace begins once it notices, which is
         // after, while its line saying so can reach this test late.
@@ -2066,10 +2077,10 @@ fn offered(d: &Description) -> Vec<DeviceId> {
 #[test]
 fn a_device_taken_back_by_need_is_written_its_member_told_and_the_door_answered() {
     let pool = Pool::new("take-back");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
     let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
-    let mut server = joined(&pool, "server", &at, description());
-    let mut laptop = joined(&pool, "laptop", &at, description());
+    let mut server = joined(&pool, "server", &at, brief());
+    let mut laptop = joined(&pool, "laptop", &at, brief());
     ledger_of(&pool, 3);
     // A job kept at `owner`, so not on the laptop: on the first of the server's devices.
     let graph = graph_file(&pool, "tally", false);
@@ -2174,7 +2185,7 @@ fn a_device_taken_back_by_need_is_written_its_member_told_and_the_door_answered(
 #[test]
 fn a_need_nothing_meets_and_a_take_back_by_name_are_refused_and_the_coordinators_own_is_last() {
     let pool = Pool::new("take-back-refused");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
     let (mut coordinating, _) = coordinator_from(Program::command(Some(&start)));
     coordinating.says("serves the door at");
 
@@ -2243,7 +2254,7 @@ fn a_need_nothing_meets_and_a_take_back_by_name_are_refused_and_the_coordinators
 #[test]
 fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadline() {
     let pool = Pool::new("take-back-late");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
     let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
     // A member held by the test, which joins and then never answers.
     let mut server = join_as(
@@ -2618,7 +2629,7 @@ fn a_ledger_this_version_wrote_that_does_not_replay_is_refused_and_left_as_it_is
 #[test]
 fn a_member_that_joins_again_within_its_grace_keeps_its_devices_and_one_gone_past_it_leaves() {
     let pool = Pool::new("grace");
-    let (mut coordinating, at) = coordinator(&pool);
+    let (mut coordinating, at) = brief_coordinator(&pool);
     let join = |devices: &[u32]| Control::Join {
         member: member("laptop", Trust::Site, GIVE_BACK),
         offers: devices
@@ -2749,7 +2760,7 @@ fn a_member_whose_join_is_refused_for_good_dials_no_more() {
         let pool = Pool::new("refused-for-good");
         let link = TlsLink::bind(pool.credentials("workstation"), "127.0.0.1:0").unwrap();
         let address = link.local_addr().unwrap().to_string();
-        let start = pool.start_in("server", None, Some(&address), patient());
+        let start = pool.start_in("server", None, Some(&address), description());
         let mut program = Program::start(Some(&start));
         let mut channel = link.accept(&["server"]).unwrap();
         refuse_probe(&link, &["server"]);
@@ -2801,9 +2812,9 @@ fn a_second_coordinator_on_a_ledger_another_one_writes_is_refused() {
 fn a_coordinator_started_again_joins_its_own_devices_as_they_are_and_records_one_not_back_as_left()
 {
     let pool = Pool::new("not-back");
-    let start = pool.start("workstation", Some(&steady_address()), None);
+    let start = pool.start_in("workstation", Some(&steady_address()), None, brief());
     let (mut first, at) = coordinator_from(Program::command(Some(&start)));
-    let mut laptop = joined(&pool, "laptop", &at, description());
+    let mut laptop = joined(&pool, "laptop", &at, brief());
     ledger_of(&pool, 1);
     kill(&mut first);
     // The laptop does not come back.
@@ -2811,7 +2822,7 @@ fn a_coordinator_started_again_joins_its_own_devices_as_they_are_and_records_one
     laptop.child.wait().unwrap();
 
     // Started again with a device of its own more, and its first offering more memory.
-    let mut own = description();
+    let mut own = brief();
     own.offers[0].memory_bytes = 12 << 30;
     own.offers.push(offer("workstation", 1, 2 << 30));
     let start = pool.start_in("workstation", Some(&at), None, own);
@@ -3094,7 +3105,7 @@ fn running(join: Control, work: &mag_by::Work, parts: &[&str]) -> Control {
 /// `name`'s join with its device 0, of `memory_bytes`, answering at `port` if given.
 fn join_with(name: &str, trust: Trust, memory_bytes: u64, port: Option<u16>) -> Control {
     Control::Join {
-        member: member(name, trust, GIVE_BACK),
+        member: member(name, trust, PATIENT),
         offers: vec![offer(name, 0, memory_bytes)],
         port,
         runs: vec![],
@@ -3905,7 +3916,7 @@ fn a_rate_a_joined_member_says_is_written_as_its_report_once_for_each_rate() {
             m,
             &Member {
                 fetch_bytes_per_second: Some(want),
-                ..member("laptop", Trust::Site, GIVE_BACK)
+                ..member("laptop", Trust::Site, PATIENT)
             }
         );
         // A report weighs no move.
@@ -4814,7 +4825,7 @@ fn a_member_told_its_jobs_work_again_without_its_items_runs_on_with_those_it_was
         on_server.clone(),
         &at,
         &Control::Join {
-            member: member("server", Trust::Owner, GIVE_BACK),
+            member: member("server", Trust::Owner, PATIENT),
             offers: vec![offer("server", 0, 16 << 30), offer("server", 1, 24 << 30)],
             port: Some(port),
             runs: vec![],
@@ -5850,7 +5861,7 @@ fn with_stand_in(name: &str, n: usize) -> WithStandIn {
     let (coordinating, at) = coordinator_from(Program::command(Some(&start)));
     // Patient: given notice, it ends with its leave recorded, not at its deadline, whatever the
     // load on the machine.
-    let laptop_start = pool.start_in("laptop", None, Some(&at), patient());
+    let laptop_start = pool.start_in("laptop", None, Some(&at), description());
     with_state(&pool, &laptop_start);
     let mut laptop = Program::start(Some(&laptop_start));
     laptop.says("joined the pool");
@@ -6250,7 +6261,7 @@ fn a_member_is_told_its_steps_are_recorded_and_a_step_said_again_is_recorded_onc
 /// The pool of [`description`], with a fourth member, the phone, at `site`, offering its CPU.
 fn with_phone() -> Description {
     let mut pool = description();
-    pool.members.push(member("phone", Trust::Site, GIVE_BACK));
+    pool.members.push(member("phone", Trust::Site, PATIENT));
     pool.offers.push(offer("phone", 0, 4 << 30));
     pool
 }
@@ -6984,12 +6995,17 @@ fn a_receiver_told_late_refuses_what_is_made_under_a_later_arrangement_until_tol
     let pool = Pool::new("told-late");
     // Patient members: a word the relay holds for seconds is late, not a cut, which half a
     // grace of silence would be.
-    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, patient());
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, description());
     with_state(&pool, &start);
     let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
     // The server dials the coordinator through a relay the test holds.
     let relay = Relay::to(&at);
-    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&relay.at), patient());
+    let server_start = pool.start_in(
+        "server",
+        Some("127.0.0.1:0"),
+        Some(&relay.at),
+        description(),
+    );
     with_state(&pool, &server_start);
     let mut server = Program::start(Some(&server_start));
     server.says("joined the pool");
@@ -6998,7 +7014,7 @@ fn a_receiver_told_late_refuses_what_is_made_under_a_later_arrangement_until_tol
     let on_laptop = pool.credentials("laptop");
     let backends = [Backend::Mlx, Backend::Rocm];
     let laptop_join = Control::Join {
-        member: member("laptop", Trust::Site, GIVE_BACK),
+        member: member("laptop", Trust::Site, PATIENT),
         offers: (0..2)
             .map(|i| Offer {
                 backend: backends[i as usize],
@@ -7031,9 +7047,11 @@ fn a_receiver_told_late_refuses_what_is_made_under_a_later_arrangement_until_tol
     };
     let kind = [r#"{"backend":"mlx"}"#, r#"{"backend":"rocm"}"#][on.index as usize];
     relay.hold(true);
+    // A deadline longer than the members' time, or the door refuses it; the laptop gives the
+    // device at once.
     let asking = {
         let start = start.clone();
-        thread::spawn(move || take_back(&start, kind, "10"))
+        thread::spawn(move || take_back(&start, kind, "90"))
     };
     let placed = loop {
         match laptop.word().unwrap() {
@@ -7109,10 +7127,10 @@ fn a_receiver_told_late_refuses_what_is_made_under_a_later_arrangement_until_tol
 #[test]
 fn a_receiver_told_another_arrangement_counts_what_it_held_ahead_under_the_one_before() {
     let pool = Pool::new("told-first");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
     with_state(&pool, &start);
     let (_coordinating, at) = coordinator_from(Program::command(Some(&start)));
-    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), brief());
     with_state(&pool, &server_start);
     let mut server = Program::start(Some(&server_start));
     server.says("joined the pool");
@@ -7521,7 +7539,7 @@ fn a_join_is_weighed_against_the_ledger_and_only_a_runner_gone_begins_the_jobs_r
     drop(laptop);
     coordinating.says_times("`laptop` went without leaving", 5);
     let elsewhere = Control::Join {
-        member: member("laptop", Trust::Site, GIVE_BACK),
+        member: member("laptop", Trust::Site, PATIENT),
         offers: vec![offer("laptop", 1, 4 << 30)],
         port: None,
         runs: vec![runs("two", (submission, entry), &["split"])],
@@ -7648,9 +7666,7 @@ fn with_copies(name: &str, job: &str, n: usize) -> WithCopies {
     with_copies_on(name, job, n, 2)
 }
 
-/// The server's join, offering `devices` devices. It says [`PATIENT`], and joins a pool that is
-/// [`patient`]: these tests' server is a thread of the test, which the machine can hold still for
-/// longer than half the least grace, and the coordinator would take it for cut off.
+/// The server's join, offering `devices` devices.
 fn join_server(devices: u32) -> Control {
     Control::Join {
         member: member("server", Trust::Owner, PATIENT),
@@ -7677,7 +7693,7 @@ fn with_copies_held(
     held: bool,
 ) -> (WithCopies, Hold, PathBuf) {
     let pool = Pool::new(name);
-    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, patient());
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, description());
     with_state(&pool, &start);
     let hold = Hold(pool.dir.join("hold"));
     let mut command = Program::command(Some(&start));
@@ -8186,7 +8202,7 @@ fn while_a_sync_is_held_a_pull_waits_for_a_decision_taken_before_it() {
 #[test]
 fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_placement_wait() {
     let pool = Pool::new("held-door");
-    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, patient());
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, description());
     with_state(&pool, &start);
     let hold = Hold(pool.dir.join("hold"));
     let mut command = Program::command(Some(&start));
@@ -8259,7 +8275,7 @@ fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_place
 #[test]
 fn while_a_sync_is_held_a_member_s_time_to_give_a_device_back_does_not_run() {
     let pool = Pool::new("held-give-back");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
     let hold = Hold(pool.dir.join("hold"));
     let mut command = Program::command(Some(&start));
     command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
@@ -8324,7 +8340,7 @@ fn taken_back(start: &Path, device: &DeviceId) {
 #[test]
 fn a_member_gone_before_it_is_told_to_give_a_device_back_is_answered_for_at_the_deadline() {
     let pool = Pool::new("held-give-back-gone");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
     let hold = Hold(pool.dir.join("hold"));
     let mut command = Program::command(Some(&start));
     command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
@@ -8472,7 +8488,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
         pool.credentials("server"),
         &at,
         &Control::Join {
-            member: member("server", Trust::Owner, GIVE_BACK),
+            member: member("server", Trust::Owner, PATIENT),
             offers: vec![offer_of_sum("server", 16 << 30, 1.0, false)],
             port: None,
             runs: vec![],
@@ -8489,7 +8505,7 @@ fn members_are_told_at_once_when_a_step_ends_a_trial_by_going_back_with_no_door_
         pool.credentials("laptop"),
         &at,
         &Control::Join {
-            member: member("laptop", Trust::Site, GIVE_BACK),
+            member: member("laptop", Trust::Site, PATIENT),
             offers: vec![offer_of_sum("laptop", 4 << 30, 0.5, true)],
             port: None,
             runs: vec![],
@@ -9063,7 +9079,7 @@ fn a_member_cut_off_stops_its_parts_at_half_its_grace_before_the_pool_places_the
 /// How long after the member last heard the coordinator it said it stops its parts.
 fn a_member_cut_off() -> Duration {
     let pool = Pool::new("cut-off");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
     with_state(&pool, &start);
     let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
     let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
@@ -9074,7 +9090,12 @@ fn a_member_cut_off() -> Duration {
     // Its own start file gives it 60 s to give a device back; the coordinator's, 2 s, which the
     // pool holds it to and tells it as it joins.
     let relay = Relay::to(&at);
-    let laptop_start = pool.start_in("laptop", Some("127.0.0.1:0"), Some(&relay.at), patient());
+    let laptop_start = pool.start_in(
+        "laptop",
+        Some("127.0.0.1:0"),
+        Some(&relay.at),
+        description(),
+    );
     with_state(&pool, &laptop_start);
     let hold = pool.dir.join("hold-step");
     let mut command = Program::command(Some(&laptop_start));
@@ -9176,7 +9197,7 @@ fn a_member_cut_off() -> Duration {
 fn a_service_whose_member_is_killed_runs_on_the_rest_each_request_in_flight_answered_once() {
     // The server states `sum` at 1 s a step on each of its devices, the workstation at 10 s: the
     // service goes to the server.
-    let mut described = description();
+    let mut described = brief();
     described.offers[0] = offer_of_sum("workstation", 8 << 30, 10.0, false);
     described.offers[1] = offer_of_sum("server", 16 << 30, 1.0, false);
     described.offers[2] = Offer {
@@ -9245,14 +9266,14 @@ fn a_service_whose_member_is_killed_runs_on_the_rest_each_request_in_flight_answ
 #[test]
 fn a_service_whose_pinned_member_is_killed_pauses_with_its_reason_and_answers_once_back() {
     let pool = Pool::new("killed-pauses");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, brief());
     with_state(&pool, &start);
     let (mut coordinating, at) = coordinator_from(Program::command(Some(&start)));
-    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), description());
+    let server_start = pool.start_in("server", Some("127.0.0.1:0"), Some(&at), brief());
     with_state(&pool, &server_start);
     let mut server = Program::start(Some(&server_start));
     server.says("joined the pool");
-    let laptop_start = pool.start_in("laptop", Some("127.0.0.1:0"), Some(&at), description());
+    let laptop_start = pool.start_in("laptop", Some("127.0.0.1:0"), Some(&at), brief());
     with_state(&pool, &laptop_start);
     let hold = pool.dir.join("hold-step");
     let laptop_command = || {
