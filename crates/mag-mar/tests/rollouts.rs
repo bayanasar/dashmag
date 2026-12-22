@@ -332,15 +332,16 @@ mod test {
     }
 
     /// The pool of three running, the phone's rollouts `t_phone` s: the members' programs, in
-    /// order, and the coordinator's start file.
-    fn three(files: &Files, t_phone: f64) -> ([Program; 3], PathBuf) {
+    /// order, and the coordinator's start file. The phone's member holds each step it begins
+    /// while the file `hold` names is there, if one is named (`mag_mar::member::HOLD_STEP`).
+    fn three(files: &Files, t_phone: f64, hold: Option<&Path>) -> ([Program; 3], PathBuf) {
         let pool = pool(t_phone);
         let at = free_address();
         let start = files.start_among(&pool, "workstation", (&at, None), &["laptop", "phone"]);
         let lag = format!("{}", lag());
         let mut workstation = Program::start(&start, true, &[(LEARN_SECONDS, &format!("{L}"))]);
         workstation.says("serves the door");
-        let copy = |member: &str, seconds: f64| {
+        let copy = |member: &str, seconds: f64, hold: Option<&Path>| {
             let start = files.start_among(
                 &pool,
                 member,
@@ -354,19 +355,21 @@ mod test {
                     },
                 ],
             );
-            let mut program = Program::start(
-                &start,
-                true,
-                &[
-                    (ROLL_SECONDS, &format!("{seconds}")),
-                    (mag_mar::rollouts::VERSION_LAG, &lag),
-                ],
-            );
+            let seconds = format!("{seconds}");
+            let mut env = vec![
+                (ROLL_SECONDS, seconds.as_str()),
+                (mag_mar::rollouts::VERSION_LAG, lag.as_str()),
+            ];
+            let hold = hold.map(|h| h.to_str().unwrap().to_string());
+            if let Some(hold) = &hold {
+                env.push((mag_mar::member::HOLD_STEP, hold.as_str()));
+            }
+            let mut program = Program::start(&start, true, &env);
             program.says("joined the pool");
             program
         };
-        let laptop = copy("laptop", T_LAPTOP);
-        let phone = copy("phone", t_phone);
+        let laptop = copy("laptop", T_LAPTOP, None);
+        let phone = copy("phone", t_phone, hold);
         ([workstation, laptop, phone], start)
     }
 
@@ -621,7 +624,7 @@ mod test {
         let n = 120;
         let t = t_phone(-0.05);
         assert!(t > 0.05, "{t}");
-        let (mut programs, start) = three(&files, t);
+        let (mut programs, start) = three(&files, t, None);
         submit(&files, &start, n as usize);
         done(&files, &mut programs, 120);
         let l = holds(&files, &start, n);
@@ -650,7 +653,7 @@ mod test {
         let files = Files::new("rollouts", "past");
         let n = 120;
         let t = t_phone(1.0);
-        let (mut programs, start) = three(&files, t);
+        let (mut programs, start) = three(&files, t, None);
         submit(&files, &start, n as usize);
         done(&files, &mut programs, 120);
         let l = holds(&files, &start, n);
@@ -688,26 +691,36 @@ mod test {
     /// again on the laptop, and is taken once, and every result the phone made before is taken
     /// as it was. The learner runs on where it is, its steps one after another, through the
     /// arrangement that took the phone's copy away. The phone's rollout takes what the device
-    /// rule leaves it, so that it leaves inside one: a twentieth of a period under it, as at the
-    /// bound, while the test reads the ledger every 10 ms.
+    /// rule leaves it, a twentieth of a period under it, as at the bound. So that it leaves
+    /// holding an item, whatever the ledger's lag behind its steps, its member holds each step it
+    /// begins once the test lays a file down, and it leaves once it is given an item after.
     pub fn a_copy_s_member_leaving_loses_only_the_rollout_it_holds() {
         let files = Files::new("rollouts", "leaving");
         let n = 120;
         let t = t_phone(-0.05);
-        let (mut programs, start) = three(&files, t);
+        let hold = files.dir.join("hold-the-phone");
+        let (mut programs, start) = three(&files, t, Some(&hold));
         submit(&files, &start, n as usize);
-        // Once the phone has made some results, it leaves while it holds an item.
+        // Once the phone has made some results, its steps are held, and it leaves holding the
+        // item it is given next.
         let limit = Instant::now() + Duration::from_secs(60);
-        let held = loop {
+        while lines(&files)
+            .rolls
+            .iter()
+            .filter(|r| r.1 == "phone")
+            .count()
+            < 5
+        {
             assert!(Instant::now() < limit, "the phone made no results");
-            let l = lines(&files);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let before = given_the_phone(&mut programs[0]).len();
+        std::fs::write(&hold, b"").unwrap();
+        let held = loop {
+            assert!(Instant::now() < limit, "the phone was given nothing more");
             let given = given_the_phone(&mut programs[0]);
-            let made = l.rolls.iter().filter(|r| r.1 == "phone").count();
-            if let Some(&last) = given.last()
-                && made >= 5
-                && !l.rolls.iter().any(|r| r.0 == last && r.1 == "phone")
-            {
-                break last;
+            if given.len() > before {
+                break given[given.len() - 1];
             }
             thread::sleep(Duration::from_millis(10));
         };
