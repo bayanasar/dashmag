@@ -1725,6 +1725,7 @@ pub(crate) fn runs(items: &[u64]) -> Vec<[u64; 2]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timed::HUNG;
     use mag_by::{Held, Trust};
 
     fn device(member: &str, index: u32) -> DeviceId {
@@ -2745,7 +2746,7 @@ mod tests {
                 }
             }
         });
-        let next = || counts.recv_timeout(Duration::from_secs(5));
+        let next = || counts.recv_timeout(HUNG);
         let none = || counts.recv_timeout(Duration::from_millis(300)).is_err();
         let mailbox = Arc::new(Mailbox::new(0, false));
         counter.push(Count::Now, 0).unwrap();
@@ -2809,9 +2810,9 @@ mod tests {
             .unwrap();
         assert!(!counter.admits(40 * MIB));
         held.reach(1);
-        let limit = Instant::now() + Duration::from_secs(5);
+        let limit = Instant::now() + HUNG;
         while !counter.admits(40 * MIB) {
-            assert!(Instant::now() < limit, "not counted within 5 s");
+            assert!(Instant::now() < limit, "never counted");
             thread::sleep(Duration::from_millis(10));
         }
     }

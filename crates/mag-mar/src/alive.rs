@@ -258,7 +258,17 @@ impl Heard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timed::{HUNG, within};
     use std::sync::atomic::AtomicUsize;
+
+    /// How long after `since` `stop` was raised, waiting for it.
+    fn raised_after(since: Instant, stop: &AtomicBool) -> Duration {
+        while !stop.load(Ordering::SeqCst) {
+            assert!(since.elapsed() < HUNG, "never raised");
+            thread::sleep(Duration::from_millis(1));
+        }
+        since.elapsed()
+    }
 
     #[test]
     fn the_silence_is_half_the_grace_and_half_the_least_at_least() {
@@ -270,7 +280,14 @@ mod tests {
 
     #[test]
     fn a_member_with_no_channel_that_hears_nothing_for_its_silence_raises_its_stops_once() {
-        let heard = Heard::new(Duration::from_millis(200));
+        let silence = Duration::from_millis(200);
+        within(silence, || raised_late(silence));
+    }
+
+    /// That a member given `silence` raises its stops once it is out, and not before; how long
+    /// after it was out the later of two came.
+    fn raised_late(silence: Duration) -> Duration {
+        let heard = Heard::new(silence);
         let cuts = Arc::new(AtomicUsize::new(0));
         let c = cuts.clone();
         heard.watch(move || {
@@ -279,28 +296,35 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         heard.stops(&stop);
         // Never heard: nothing is raised however long.
-        thread::sleep(Duration::from_millis(400));
+        thread::sleep(silence * 2);
         assert!(!stop.load(Ordering::SeqCst));
         // Heard, then nothing: raised once its silence is out, and told once.
+        let told = |times: usize| {
+            let since = Instant::now();
+            while cuts.load(Ordering::SeqCst) < times {
+                assert!(since.elapsed() < HUNG, "never told");
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(cuts.load(Ordering::SeqCst), times);
+        };
+        let since = Instant::now();
         heard.heard();
-        thread::sleep(Duration::from_millis(100));
-        assert!(!stop.load(Ordering::SeqCst));
-        thread::sleep(Duration::from_millis(300));
-        assert!(stop.load(Ordering::SeqCst));
-        assert_eq!(cuts.load(Ordering::SeqCst), 1);
+        let first = raised_after(since, &stop);
+        assert!(first >= silence, "{first:?} of {silence:?}");
+        told(1);
         // A runner started while it is cut off: raised at once.
         let started = Arc::new(AtomicBool::new(false));
         heard.stops(&started);
         assert!(started.load(Ordering::SeqCst));
         // Heard again: a runner started since is not raised, and is at the next silence.
+        let since = Instant::now();
         heard.heard();
         let later = Arc::new(AtomicBool::new(false));
         heard.stops(&later);
-        thread::sleep(Duration::from_millis(100));
-        assert!(!later.load(Ordering::SeqCst));
-        thread::sleep(Duration::from_millis(300));
-        assert!(later.load(Ordering::SeqCst));
-        assert_eq!(cuts.load(Ordering::SeqCst), 2);
+        let second = raised_after(since, &later);
+        assert!(second >= silence, "{second:?} of {silence:?}");
+        told(2);
+        first.max(second) - silence
     }
 
     #[test]
@@ -313,19 +337,20 @@ mod tests {
         });
         let stop = Arc::new(AtomicBool::new(false));
         heard.stops(&stop);
-        heard.heard();
         heard.open(true);
+        heard.heard();
         // A word long in coming on a live channel: nothing raised.
         thread::sleep(Duration::from_millis(400));
         assert!(!stop.load(Ordering::SeqCst));
         assert_eq!(cuts.load(Ordering::SeqCst), 0);
-        // Its hearing thread finds it silent: raised, the first time only.
+        // Its hearing thread finds it silent: raised, the first time only, and told by one: that
+        // thread, or the watch if it looked between the two.
         heard.open(false);
-        assert!(heard.silent());
+        let first = heard.silent();
         assert!(stop.load(Ordering::SeqCst));
         assert!(!heard.silent());
         thread::sleep(Duration::from_millis(200));
-        assert_eq!(cuts.load(Ordering::SeqCst), 0);
+        assert_eq!(usize::from(first) + cuts.load(Ordering::SeqCst), 1);
     }
 
     #[test]

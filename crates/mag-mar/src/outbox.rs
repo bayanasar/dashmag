@@ -628,6 +628,7 @@ fn read_taken(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timed::HUNG;
     use mag_by::{Announced, Arrangement, DeviceId, Dtype, Place, Trust, Work};
     use std::sync::mpsc;
 
@@ -777,36 +778,27 @@ mod tests {
         let outbox = idle();
         // The first of 40 MiB is held at once; the second waits, 80 MiB being more than an
         // outbox holds, until the first is counted.
-        assert_eq!(
-            pushing(&outbox, 40 * MIB).recv_timeout(Duration::from_secs(5)),
-            Ok(true)
-        );
+        assert_eq!(pushing(&outbox, 40 * MIB).recv_timeout(HUNG), Ok(true));
         let second = pushing(&outbox, 40 * MIB);
         assert!(second.recv_timeout(Duration::from_millis(300)).is_err());
         count_one(&outbox);
-        assert_eq!(second.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert_eq!(second.recv_timeout(HUNG), Ok(true));
         // 24 MiB more fits beside it, to the byte; one byte past that does not.
-        assert_eq!(
-            pushing(&outbox, 24 * MIB).recv_timeout(Duration::from_secs(5)),
-            Ok(true)
-        );
+        assert_eq!(pushing(&outbox, 24 * MIB).recv_timeout(HUNG), Ok(true));
         let past = pushing(&outbox, 1);
         assert!(past.recv_timeout(Duration::from_millis(300)).is_err());
         count_one(&outbox);
         count_one(&outbox);
-        assert_eq!(past.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert_eq!(past.recv_timeout(HUNG), Ok(true));
         count_one(&outbox);
         // A tensor larger than the bound is held alone: at once to an outbox that holds none,
         // and nothing beside it.
         assert_eq!(WINDOW_BYTES, 64 * MIB);
-        assert_eq!(
-            pushing(&outbox, 65 * MIB).recv_timeout(Duration::from_secs(5)),
-            Ok(true)
-        );
+        assert_eq!(pushing(&outbox, 65 * MIB).recv_timeout(HUNG), Ok(true));
         let behind = pushing(&outbox, 1);
         assert!(behind.recv_timeout(Duration::from_millis(300)).is_err());
         count_one(&outbox);
-        assert_eq!(behind.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert_eq!(behind.recv_timeout(HUNG), Ok(true));
     }
 
     #[test]
@@ -814,25 +806,19 @@ mod tests {
         let outbox = idle();
         assert_eq!(WINDOW, 128);
         for _ in 0..WINDOW {
-            assert_eq!(
-                pushing(&outbox, 4).recv_timeout(Duration::from_secs(5)),
-                Ok(true)
-            );
+            assert_eq!(pushing(&outbox, 4).recv_timeout(HUNG), Ok(true));
         }
         let next = pushing(&outbox, 4);
         assert!(next.recv_timeout(Duration::from_millis(300)).is_err());
         count_one(&outbox);
-        assert_eq!(next.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert_eq!(next.recv_timeout(HUNG), Ok(true));
     }
 
     #[test]
     fn an_outbox_whose_part_failed_is_handed_nothing_more() {
         let outbox = idle();
         outbox.shared.lock().failed = true;
-        assert_eq!(
-            pushing(&outbox, 4).recv_timeout(Duration::from_secs(5)),
-            Ok(false)
-        );
+        assert_eq!(pushing(&outbox, 4).recv_timeout(HUNG), Ok(false));
         assert!(outbox.shared.lock().unsent.is_empty());
     }
 

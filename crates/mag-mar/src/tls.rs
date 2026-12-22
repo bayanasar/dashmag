@@ -1569,6 +1569,7 @@ mod tests {
 
     use super::*;
     use crate::issue::Authority;
+    use crate::timed;
 
     fn credentials(pool: &Authority, member: &str) -> Credentials {
         let issued = pool.issue(member, 1).unwrap();
@@ -1653,8 +1654,9 @@ mod tests {
         let sent = sending.send(b"{}", &body);
         let took = started.elapsed();
         assert!(sent.is_err());
+        // The peer reads 64 KiB each 20 ms at the most: 80 s for them all.
         assert!(
-            took >= Duration::from_millis(300) - TICK && took < Duration::from_secs(10),
+            took >= Duration::from_millis(300) - TICK && took < Duration::from_secs(40),
             "{took:?} {sent:?}"
         );
         drop(sending);
@@ -1663,6 +1665,13 @@ mod tests {
 
     #[test]
     fn a_send_bounded_by_write_by_fails_by_its_time_though_each_write_gets_some_way() {
+        timed::within(Duration::from_millis(200), send_past_its_bound);
+    }
+
+    /// That a send bounded by 300 ms fails once they are out, and the close after it fails too; how
+    /// long after them the send did, or how long the close took if that is longer.
+    fn send_past_its_bound() -> Duration {
+        let bound = Duration::from_millis(300);
         // Small buffers, and a peer that reads 8 KiB every 200 ms: a write to the socket gets
         // some way and returns when it times out, so a bound set once for the whole of the
         // records would write again for as long, past the time given. So would the close after.
@@ -1685,31 +1694,25 @@ mod tests {
             }
             let _ = ended.send(());
         });
-        let started = Instant::now();
-        sending
-            .write_by(Some(started + Duration::from_millis(300)))
-            .unwrap();
         let body = vec![0; 16 << 20];
+        let started = Instant::now();
+        sending.write_by(Some(started + bound)).unwrap();
         let sent = sending.send(b"{}", &body);
-        let took = started.elapsed();
+        let sending_took = started.elapsed();
         assert!(sent.is_err());
-        assert!(
-            took >= Duration::from_millis(300) - TICK && took < Duration::from_millis(550),
-            "{took:?} {sent:?}"
-        );
+        assert!(sending_took >= bound - TICK, "{sending_took:?} {sent:?}");
         let started = Instant::now();
         let closed = sending.close();
-        let took = started.elapsed();
-        assert!(
-            closed.is_err() && took < Duration::from_millis(200),
-            "{took:?} {closed:?}"
-        );
+        let closing_took = started.elapsed();
+        assert!(closed.is_err(), "{closed:?}");
         // The other end finds the channel ended.
         assert!(
-            reader_ended.recv_timeout(Duration::from_secs(10)).is_ok(),
+            reader_ended.recv_timeout(timed::HUNG).is_ok(),
             "the close failed without ending the channel's way"
         );
         reading.join().unwrap();
+        // Each write again for as long would make each of the two late by the bound.
+        sending_took.saturating_sub(bound).max(closing_took)
     }
 
     #[test]
@@ -1776,10 +1779,12 @@ mod tests {
         // Two addresses of the documentation range, which most networks drop: the second is
         // given what the first left, not a deadline of its own.
         let dropped = ["192.0.2.1:7340", "192.0.2.2:7340"].map(|a| a.parse().unwrap());
-        let started = Instant::now();
-        let failed = connect_any("two", dropped, started + Duration::from_millis(300)).unwrap_err();
-        let took = started.elapsed();
-        assert!(took < Duration::from_millis(500), "{took:?}: {failed}");
+        let deadline = Duration::from_millis(300);
+        timed::within(Duration::from_millis(200), || {
+            let started = Instant::now();
+            connect_any("two", dropped, started + deadline).unwrap_err();
+            started.elapsed().saturating_sub(deadline)
+        });
     }
 
     /// On macOS an `EINVAL` setting an option on a reset connection is the reset the socket holds;

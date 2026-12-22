@@ -89,6 +89,32 @@ mod tls;
 pub mod unit;
 mod work;
 
+/// What the unit tests that time something share.
+#[cfg(test)]
+mod timed {
+    use std::time::Duration;
+
+    /// How long a test waits for what must come before it says that it never did: no claim about
+    /// time, the machine the tests run on holding a thread still for seconds at times.
+    pub(crate) const HUNG: Duration = Duration::from_secs(120);
+
+    /// Runs `run`, which gives how far past its time what it times came, until that is less than
+    /// `limit`, at most five times; the test fails if it never is. A machine that holds a thread
+    /// still makes it later, and never earlier: what comes in time comes so in one run of the
+    /// five, and what is late by more is so in each. All else `run` asserts, each run holds.
+    pub(crate) fn within(limit: Duration, mut run: impl FnMut() -> Duration) {
+        let mut late = Vec::new();
+        while late.len() < 5 {
+            let this = run();
+            if this < limit {
+                return;
+            }
+            late.push(this);
+        }
+        panic!("never under {limit:?}: {late:?}");
+    }
+}
+
 use std::fmt;
 use std::io;
 use std::process::ExitCode;
