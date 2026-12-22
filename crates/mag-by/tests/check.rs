@@ -682,6 +682,35 @@ fn a_take_or_a_stale_is_refused_unless_it_is_as_the_edge_s_docs_say() {
     }
 }
 
+/// A `take` enters no part of a `with` pair, though both of its parts hold state: neither the
+/// forward part nor the back part, whose edge to no part is the pair's state edge, nor a forward
+/// part with an edge of that form of its own, which is a result there, as in version 3.
+#[test]
+fn a_take_into_a_part_of_a_pair_is_refused() {
+    let taking = |to: &str| {
+        let mut g = training();
+        g.parts.push(part("rollout", Mark::Replicable));
+        g.edges.push(edge("frames", Some("rollout")));
+        g.edges.push(Edge {
+            take: Some(4),
+            ..edge("rollout", Some(to))
+        });
+        g
+    };
+    let in_pair = |name: &str| {
+        Err(Refusal::BadTake {
+            edge: 8,
+            why: TakeFault::InPair { name: name.into() },
+        })
+    };
+    assert_eq!(taking("f0").check(), in_pair("f0"));
+    assert_eq!(taking("f0.back").check(), in_pair("f0.back"));
+    let mut g = taking("f0");
+    g.edges.push(state("f0"));
+    assert_eq!(g.check(), in_pair("f0"));
+    assert!(!g.is_state(9));
+}
+
 #[test]
 fn a_version_of_is_refused_unless_it_is_as_the_edge_s_docs_say() {
     let cases: Vec<(Change, usize, VersionOfFault)> = vec![

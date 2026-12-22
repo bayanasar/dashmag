@@ -439,9 +439,12 @@ pub struct Edge {
     pub release: Option<Trust>,
     /// How many items' results one step of the edge's part takes (version 4): K, at least 1. Such
     /// an edge goes from a replicable part, whose copies share the job's items, into an atomic part
-    /// that holds state ([`Graph::holds_state`]), such as a learner that takes K rollouts a step;
-    /// a part has at most one edge with a `take` into it. The copies still share the items with
-    /// it: their results go to the coordinator, which gives them to the part K at a time.
+    /// that holds state of its own ([`Graph::holds_state`]), such as a learner that takes K
+    /// rollouts a step; a part has at most one edge with a `take` into it. It enters no part of a
+    /// `with` pair ([`Part::with`]): a pair steps once an item, forward and back, and its edges
+    /// carry one item's values, so that a step of it over K items has no meaning. The copies
+    /// still share the items with it: their results go to the coordinator, which gives them to
+    /// the part K at a time.
     #[cfg_attr(
         feature = "graph",
         serde(
@@ -574,7 +577,10 @@ pub enum TakeFault {
     NotReplicable { name: String },
     /// It goes to no part.
     ToNoPart,
-    /// It enters `name`, which is not an atomic part that holds state ([`Graph::holds_state`]).
+    /// It enters `name`, a part of a `with` pair ([`Part::with`]), whose step is an item's.
+    InPair { name: String },
+    /// It enters `name`, which is not an atomic part that holds state of its own
+    /// ([`Graph::holds_state`]).
     NoState { name: String },
     /// Another edge with a `take` enters `name` too.
     Twice { name: String },
@@ -596,11 +602,15 @@ impl fmt::Display for TakeFault {
                 "it has a `take` and leaves `{name}`, which is not a replicable part"
             ),
             TakeFault::ToNoPart => write!(f, "it has a `take` and goes to no part"),
+            TakeFault::InPair { name } => write!(
+                f,
+                "it has a `take` and enters `{name}`, a part of a `with` pair, which steps once an \
+                 item"
+            ),
             TakeFault::NoState { name } => write!(
                 f,
                 "it has a `take` and enters `{name}`, which is not an atomic part that holds state: \
-                 a part of a `with` pair, or one with one state edge, to no part, of `bytes` and 0 \
-                 bytes"
+                 one with one state edge, to no part, of `bytes` and 0 bytes"
             ),
             TakeFault::Twice { name } => write!(
                 f,
@@ -974,14 +984,12 @@ impl Graph {
                 let Some(to) = &edge.to else {
                     return Err(bad(TakeFault::ToNoPart));
                 };
-                let holds = match names.get(to.as_str()) {
-                    Some(&Named::Part(t)) => {
-                        self.parts[t].mark == Mark::Atomic && self.holds_state(t)
+                match names.get(to.as_str()) {
+                    Some(&Named::Part(t)) if self.own_state(t) => {}
+                    Some(&Named::Part(t)) if self.in_pair(t) => {
+                        return Err(bad(TakeFault::InPair { name: to.clone() }));
                     }
-                    _ => false,
-                };
-                if !holds {
-                    return Err(bad(TakeFault::NoState { name: to.clone() }));
+                    _ => return Err(bad(TakeFault::NoState { name: to.clone() })),
                 }
                 if entered.insert(to.as_str(), ()).is_some() {
                     return Err(bad(TakeFault::Twice { name: to.clone() }));
@@ -1136,27 +1144,28 @@ impl Graph {
     /// older graph means what it meant, read from the graph and not from the file's version, as
     /// [`Graph::shares_items`] is.
     pub fn holds_state(&self, part: usize) -> bool {
-        let Some(p) = self.parts.get(part) else {
-            return false;
-        };
-        p.with.is_some()
-            || (self.parts.iter()).any(|b| b.with.as_deref() == Some(p.name.as_str()))
-            || self.own_state(part)
+        part < self.parts.len() && (self.in_pair(part) || self.own_state(part))
     }
 
-    /// Whether the part of index `part` holds state of its own, with no `with` pair, as
-    /// [`Graph::holds_state`] says.
+    /// Whether the part of index `part` is one of a `with` pair: a back part, or the forward part
+    /// one names ([`Part::with`]).
+    fn in_pair(&self, part: usize) -> bool {
+        let p = &self.parts[part];
+        p.with.is_some() || (self.parts.iter()).any(|b| b.with.as_deref() == Some(p.name.as_str()))
+    }
+
+    /// Whether the part of index `part` holds state of its own, in no `with` pair, as
+    /// [`Graph::holds_state`] says: what an edge with a `take` may enter ([`Edge::take`]).
     fn own_state(&self, part: usize) -> bool {
         let p = &self.parts[part];
         let name = p.name.as_str();
-        let named = (self.parts.iter()).any(|b| b.with.as_deref() == Some(name));
         let taken = (self.edges.iter()).any(|e| e.take.is_some() && e.to.as_deref() == Some(name));
         let states = (self.edges.iter())
             .filter(|e| {
                 e.from == name && e.to.is_none() && e.version_of.is_none() && is_state_form(e)
             })
             .count();
-        p.with.is_none() && !named && p.mark == Mark::Atomic && taken && states == 1
+        !self.in_pair(part) && p.mark == Mark::Atomic && taken && states == 1
     }
 
     /// Every name, with what it refers to; refuses an empty or repeated one.
