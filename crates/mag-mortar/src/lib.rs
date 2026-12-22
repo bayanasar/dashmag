@@ -2303,14 +2303,17 @@ impl Pool {
             .map(|j| (j.graph.job.name.clone(), j.arrangement.clone()))
             .collect();
         // A change told past a trial's deadline ends it before the loop runs on the change; a
-        // step or a result of the job, past its seconds too, once it is counted.
+        // step or a result of the job, past its seconds too, once it is counted; a submission or
+        // an ask once nothing refuses it ([`Pool::arrive`], [`Pool::ask`]), as one refused changes
+        // nothing.
         let stepped = match &change {
             Change::Step { job, .. } | Change::Result { job, .. } => Some(job.clone()),
             _ => None,
         };
-        let mut trials = match stepped {
-            None => self.end_trials(at, None),
-            Some(_) => Vec::new(),
+        let mut trials = match &change {
+            Change::Submit { .. } | Change::Ask { .. } => Vec::new(),
+            _ if stepped.is_some() => Vec::new(),
+            _ => self.end_trials(at, None),
         };
         let mut record = match &change {
             Change::Submit {
@@ -2320,14 +2323,15 @@ impl Pool {
                 service,
             } => {
                 let count = items.first().map(|i| i.items.len() as u64);
-                self.arrive(graph.clone(), stamp.clone(), (count, *service), at)?
+                let of = (count, *service);
+                self.arrive(graph.clone(), stamp.clone(), of, at, &mut trials)?
             }
             Change::Ask {
                 job,
                 key,
                 items,
                 interactive,
-            } => self.ask(job, key, items, *interactive, at)?,
+            } => self.ask(job, key, items, *interactive, at, &mut trials)?,
             Change::End { job } => self.finish(job, at),
             Change::Join { member, offer } => self.add_device(member.clone(), offer.clone(), at),
             Change::Leave { device } => self.remove_device(device, at),
@@ -2800,12 +2804,15 @@ impl Pool {
         )
     }
 
+    /// A job arrives with `items` items, or as a service. Refused, it changes nothing: the trials
+    /// a change at `at` ends are ended, into `trials`, once nothing refuses it.
     fn arrive(
         &mut self,
         graph: Graph,
         stamp: Stamp,
         (items, service): (Option<u64>, bool),
         at: f64,
+        trials: &mut Vec<Trial>,
     ) -> Result<Record, ChangeError> {
         let keeps = graph.keeps().map_err(ChangeError::Graph)?;
         if stamp.priority_ceiling == Some(0) {
@@ -2854,6 +2861,7 @@ impl Pool {
             cuts: BTreeMap::new(),
         };
         self.versions_trusted(&live)?;
+        trials.extend(self.end_trials(at, None));
         live.cuts = self.division(&live);
         live.best_alone = self.best_alone(&live);
         self.advance(at);
@@ -2894,6 +2902,7 @@ impl Pool {
     }
 
     /// Items asked of the service `job` under `key`: numbered on from its items, kept by key.
+    /// Refused, they change nothing, as a job that arrives does ([`Pool::arrive`]).
     fn ask(
         &mut self,
         job: &str,
@@ -2901,6 +2910,7 @@ impl Pool {
         items: &[InputItems],
         interactive: bool,
         at: f64,
+        trials: &mut Vec<Trial>,
     ) -> Result<Record, ChangeError> {
         let Some(j) = self.jobs.iter().find(|j| j.graph.job.name == job) else {
             return Err(ChangeError::NoJob { job: job.into() });
@@ -2915,6 +2925,7 @@ impl Pool {
             });
         }
         let count = asked_count(&j.graph, items).map_err(|reason| ChangeError::Asked { reason })?;
+        trials.extend(self.end_trials(at, None));
         self.advance(at);
         let j = self
             .jobs
