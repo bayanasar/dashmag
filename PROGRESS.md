@@ -2443,12 +2443,14 @@ On `main`, and re-runnable by anyone who checks it out.
   less the queue's wait in learner periods (`QUEUE_PERIODS`, 1), recording why (`Removal::Late`).
   Copies are given items only while those out and the results held are fewer than K, and fewer than
   `stale` times K while the learner waits, so that a result waits for `stale` less one batches at
-  most, and at a staleness of 2 for the first after it came. The rule aims and `Stale` holds: in
-  `mag-mar`'s pool test, on CPU over loopback, no result was taken over its staleness; in 60 runs
-  under load none came stale of a copy a quarter of a period inside the bound; one period past the
-  bound the slow copy was taken off; and a member leaving lost only its item in flight, run again
-  elsewhere and counted once. Not measured: anything on a GPU, or across machines; M-2's run does
-  both. Sealed with M-2.
+  most, and at a staleness of 2 for the first after it came. An item is out until its result is at
+  the coordinator, which a copy's pulls say by naming it, so none of several copies has more than
+  its share of `stale` less one times K out, 2 at least: a copy with a slow way up would hold them
+  all. The rule aims and `Stale` holds: in `mag-mar`'s pool test, on CPU over loopback, no result
+  was taken over its staleness; in 60 runs under load none came stale of a copy a quarter of a
+  period inside the bound; one period past the bound the slow copy was taken off; and a member
+  leaving lost only its item in flight, run again elsewhere and counted once. Not measured: anything
+  on a GPU, or across machines; M-2's run does both. Sealed with M-2.
 - After a member is cut off, a job's results may come from it and from the member its parts were
   placed on again, the first counted: the coordinator counts each part's result for an item once
   and refuses a later one (`take_result`), and ignores a failure said by a member a part no longer
