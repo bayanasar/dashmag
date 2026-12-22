@@ -1189,6 +1189,8 @@ pub mod tiny {
 
 #[cfg(test)]
 mod tests {
+    use dash_mag::optim::AdamW;
+
     use super::*;
 
     fn layout() -> Layout {
@@ -1622,6 +1624,61 @@ mod tests {
                 moved = (ours.iter().zip(&before)).fold(moved, |m, (a, b)| m.max((a - b).abs()));
             }
             assert!(moved > 1e-3, "step {step} moved no factor past {moved}");
+        }
+    }
+
+    /// The learner's state is what its next step begins from: AdamW made anew of its moments and
+    /// its count takes that step on the factors held, bit for bit; and its adapter and its version
+    /// are the last version's.
+    #[test]
+    fn a_learner_s_state_is_what_its_next_step_begins_from() {
+        let run = small(1e-2);
+        let files = Files::new("state", &run);
+        let (mut rollout, mut learn) = (files.rollout(), files.learner());
+        let mut roll = |i| {
+            let mut group = rollout.roll(&turn(), i, seed(i)).unwrap();
+            group.rewards = vec![1.0, 0.0, 0.0, 0.0];
+            [group]
+        };
+        step_on(&mut learn, &roll(0)).unwrap();
+        let (_, version_2) = step_on(&mut learn, &roll(1)).unwrap();
+        let state: BTreeMap<String, HostTensor> = learn.state().unwrap().into_iter().collect();
+        let adapter = safetensors::SafeTensors::deserialize(&version_2).unwrap();
+        for (name, tensor) in adapter.tensors() {
+            assert_eq!(state[&name].bytes, tensor.data(), "{name}");
+        }
+        let count = |name: &str| i64::from_le_bytes(state[name].bytes[..].try_into().unwrap());
+        assert_eq!(count("version"), 2);
+        let mut optimiser = AdamW::new((0.9, 0.999), 1e-8, 0.0);
+        optimiser.step = count("adamw.step") as u64;
+        let factors = |learn: &Learn| learn.policy.get(&turn()).factors();
+        let held = factors(&learn);
+        for i in 0..held.len() {
+            let [m, v] = ["m", "v"].map(|moment| {
+                let t = state[&format!("adamw.{moment}.factor.{i}")].clone();
+                let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+                let (_, values) = f32s(LEARN, &[Value::Host(t)]).unwrap();
+                Tensor::from_f32(&values, &shape).unwrap()
+            });
+            optimiser.set_state(&format!("factor.{i}"), m, v).unwrap();
+        }
+        let next = roll(2);
+        let [r] = &next;
+        let tokens: Vec<&[i32]> = r.samples.iter().map(|s| s.tokens.as_slice()).collect();
+        let old: Vec<Vec<f32>> = r.samples.iter().map(|s| s.logprobs.clone()).collect();
+        let advantage = advantages(&r.rewards);
+        let policy = &learn.policy;
+        let g = (policy.get(&turn()))
+            .gradient(&r.prompt, &tokens, &old, &advantage, run.clip)
+            .unwrap();
+        optimiser.begin_step();
+        let by_hand: Vec<Tensor> = (held.iter().zip(&g.grads).enumerate())
+            .map(|(i, (f, g))| (optimiser.update(&format!("factor.{i}"), f, g, run.rate)).unwrap())
+            .collect();
+        step_on(&mut learn, &next).unwrap();
+        for (i, (ours, by_hand)) in factors(&learn).iter().zip(&by_hand).enumerate() {
+            let (ours, by_hand) = (ours.to_f32().unwrap(), by_hand.to_f32().unwrap());
+            assert_eq!(ours, by_hand, "factor {i}");
         }
     }
 
