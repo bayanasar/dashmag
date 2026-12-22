@@ -8,7 +8,7 @@
 //! rollout-learn standalone SNAPSHOT TRAIN.jsonl [--steps N] [--prompts P] [--group G] ...
 //!     [--save DIR] [--from DIR]
 //! rollout-learn bench SNAPSHOT TRAIN.jsonl [--prompts P] [--group G] [--max-new M]
-//! rollout-learn eval SNAPSHOT TEST.jsonl [--prompts P] [--group G] [--from DIR]
+//! rollout-learn eval SNAPSHOT TEST.jsonl [--prompts P] [--group G] [--from DIR] [--against LINE]
 //! ```
 //!
 //! `SNAPSHOT` is a transformers snapshot directory of the checkpoint, `TRAIN.jsonl` GSM8K's
@@ -18,8 +18,11 @@
 //! times and the gap between the two log-probabilities of each token. `bench` samples alone, for
 //! the device's standalone rollout throughput. `eval` samples and scores `P` problems from
 //! `--first` without learning, one line for all: the mean reward of an adapter, or of the
-//! checkpoint alone, on problems held out. `--save` writes the adapter after the last step,
-//! in PEFT's format, and `--from` starts from one.
+//! checkpoint alone, on problems held out, with each problem's mean reward. `--against` names a
+//! file holding another `eval`'s line of the same problems and seeds, and adds the paired
+//! difference, this run's less that one's, its mean over the problems and its standard error.
+//! `--save` writes the adapter after the last step, in PEFT's format, and `--from` starts from
+//! one.
 
 mod policy;
 mod task;
@@ -55,6 +58,8 @@ struct Settings {
     replay: bool,
     /// An adapter in PEFT's format to start from, in the place of a new one.
     from: Option<PathBuf>,
+    /// A file whose first line is another `eval`'s, for the paired difference.
+    against: Option<PathBuf>,
 }
 
 fn settings(args: &[String]) -> Result<Settings, String> {
@@ -79,6 +84,7 @@ fn settings(args: &[String]) -> Result<Settings, String> {
         positions: 1024,
         replay: true,
         from: None,
+        against: None,
     };
     let mut it = rest.iter();
     while let Some(flag) = it.next() {
@@ -99,6 +105,7 @@ fn settings(args: &[String]) -> Result<Settings, String> {
             "--positions" => s.positions = value.parse().map_err(|e| bad(&e))?,
             "--replay" => s.replay = value.parse().map_err(|e| bad(&e))?,
             "--from" => s.from = Some(value.into()),
+            "--against" => s.against = Some(value.into()),
             "--dtype" => {
                 s.dtype = match value.as_str() {
                     "bf16" => DType::BF16,
@@ -151,7 +158,40 @@ fn gaps(a: &[Vec<f32>], b: &[Vec<f32>]) -> (f32, f64, usize) {
     (worst, sum / n.max(1) as f64, n)
 }
 
+/// The mean of the problems' differences, `ours` less `theirs`, and its standard error: the
+/// differences' sample standard deviation over the square root of their count.
+fn paired(ours: &[f64], theirs: &[f64]) -> Result<(f64, f64), String> {
+    if ours.len() != theirs.len() || ours.len() < 2 {
+        return Err(format!(
+            "--against: {} problems here and {} there; the same problems, at least 2",
+            ours.len(),
+            theirs.len()
+        ));
+    }
+    let n = ours.len() as f64;
+    let d: Vec<f64> = ours.iter().zip(theirs).map(|(a, b)| a - b).collect();
+    let mean = d.iter().sum::<f64>() / n;
+    let var = d.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    Ok((mean, (var / n).sqrt()))
+}
+
+/// Each problem's mean reward, from the first line of an `eval`'s output.
+fn problem_rewards(path: &std::path::Path) -> Result<Vec<f64>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let line: serde_json::Value = serde_json::from_str(text.lines().next().unwrap_or(""))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    line["problem_rewards"]
+        .as_array()
+        .and_then(|a| a.iter().map(|v| v.as_f64()).collect())
+        .ok_or_else(|| format!("{}: no problem_rewards, not an eval's", path.display()))
+}
+
 fn run(command: &str, s: &Settings) -> Result<(), String> {
+    if s.against.is_some() && command != "eval" {
+        return Err("--against is eval's".into());
+    }
+    // Read before the run, so that a file that is not an eval's line stops it at once.
+    let against = s.against.as_deref().map(problem_rewards).transpose()?;
     let problems = task::read(&s.train)?;
     if problems.is_empty() || s.prompts == 0 || s.group == 0 || s.max_new == 0 {
         return Err(format!(
@@ -183,6 +223,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
         let (mut worst, mut mean_sum, mut scored) = (0f32, 0f64, 0usize);
         let (mut loss_sum, mut clipped_sum, mut finished) = (0f64, 0f64, 0usize);
         let (mut learned, mut learned_prompts) = (0usize, 0usize);
+        let mut per_problem = Vec::with_capacity(s.prompts);
         for k in 0..s.prompts {
             let index = (s.first + step * s.prompts + k) % problems.len();
             let problem = &problems[index];
@@ -216,6 +257,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             scored += n;
             let advantage = advantages(&rewards);
             rewards_all.extend_from_slice(&rewards);
+            per_problem.push(rewards.iter().map(|&r| r as f64).sum::<f64>() / rewards.len() as f64);
             if command == "eval" || advantage.iter().all(|&a| a == 0.0) {
                 continue;
             }
@@ -230,7 +272,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             clipped_sum += stepped.clipped as f64;
         }
         let rollouts = s.prompts * s.group;
-        let line = serde_json::json!({
+        let mut line = serde_json::json!({
             "step": step,
             "rollouts": rollouts,
             "finished": finished,
@@ -252,6 +294,14 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             "gap_mean": mean_sum / scored.max(1) as f64,
             "seconds": seconds(started),
         });
+        if command == "eval" {
+            line["problem_rewards"] = serde_json::json!(per_problem);
+            if let Some(theirs) = &against {
+                let (mean, se) = paired(&per_problem, theirs)?;
+                line["paired_difference"] = serde_json::json!(mean);
+                line["paired_standard_error"] = serde_json::json!(se);
+            }
+        }
         println!("{line}");
     }
     if let Some(dir) = &s.save {
@@ -289,7 +339,16 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::gaps;
+    use super::{gaps, paired};
+
+    #[test]
+    fn a_paired_difference_has_its_mean_and_standard_error() {
+        let (mean, se) = paired(&[1.0, 0.5, 0.0, 1.0], &[0.5, 0.5, 0.0, 0.0]).unwrap();
+        // The differences 0.5, 0, 0 and 1: their mean 0.375, their sample variance 0.6875 / 3.
+        assert!((mean - 0.375).abs() < 1e-12, "{mean}");
+        assert!((se - (0.6875f64 / 3.0 / 4.0).sqrt()).abs() < 1e-12, "{se}");
+        assert!(paired(&[1.0, 0.0], &[1.0]).is_err());
+    }
 
     #[test]
     fn a_nan_log_probability_shows_in_the_gaps() {
