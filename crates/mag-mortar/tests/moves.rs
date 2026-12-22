@@ -428,6 +428,43 @@ fn a_part_that_stays_is_charged_no_fetch() {
     assert_eq!(run.places("two"), [on("c"), on("b")]);
 }
 
+/// A part that stays where it is as another part of its job moves begins again all the same: it
+/// shares no items, so what it holds of one came from the runner that is gone. Its steps on items
+/// without a result are charged with those of the part that moves, and once: they are no steps of
+/// the arrangement after.
+#[test]
+fn the_steps_of_a_part_that_stays_run_again_as_another_part_moves() {
+    let mut run = Run::new();
+    run.pool = Pool::new(
+        vec![member("a", Owner), member("b", Owner), member("c", Owner)],
+        vec![
+            offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.4), ("v", 4.0)]),
+            offer(device("b", 0), Backend::Cuda, 16, &[("u", 4.0), ("v", 0.1)]),
+        ],
+    );
+    let two = job(
+        "two",
+        1,
+        vec![input("x", Outside)],
+        vec![
+            part("f", "u", Mark::Atomic, 1),
+            part("g", "v", Mark::Atomic, 1),
+        ],
+        vec![edge("x", Some("f")), edge("f", Some("g")), edge("g", None)],
+    );
+    run.submit(two, Some(1000));
+    assert_eq!(run.places("two"), [on("a"), on("b")]);
+    run.steps("two", "f", "a", 0..3, 0.4);
+    run.steps("two", "g", "b", 0..2, 0.1);
+    let r = run.join("c", &[("u", 0.2), ("v", 4.0)]);
+    let m = placing(&r, "two", &[on("c"), on("b")]);
+    assert!(close(m.rerun_seconds, 3.0 * 0.4 + 2.0 * 0.1), "{m:?}");
+    assert_eq!(run.places("two"), [on("c"), on("b")]);
+    let r = run.join("d", &[("u", 0.05), ("v", 4.0)]);
+    let m = placing(&r, "two", &[on("d"), on("b")]);
+    assert_eq!(m.rerun_seconds, 0.0, "{m:?}");
+}
+
 #[test]
 fn the_step_in_flight_on_each_member_is_charged_and_an_edge_that_stops_crossing_credited() {
     // `f` and `g` on `a`, `h` on `b`, as fast as each other.
