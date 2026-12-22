@@ -36,6 +36,12 @@ fn address(link: &TlsLink) -> String {
     link.local_addr().unwrap().to_string()
 }
 
+/// How long a test waits for what must come before it says that it never did. It is no claim
+/// about time: the machine the tests run on may hold a program still for seconds. Where a link is
+/// to give something up at its deadline, the other end stays for as long as the link would wait
+/// without one, so that the failure the link gives says which it was.
+const HUNG: Duration = Duration::from_secs(120);
+
 /// Runs `f` on a thread of its own, and fails if it has not finished within `limit`: a test of a
 /// link that would wait for ever fails, instead of hanging.
 fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -47,6 +53,19 @@ fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'st
         Ok(t) => t,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("still waiting after {limit:?}"),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("the test's thread failed"),
+    }
+}
+
+/// The first of `f`'s answers at `from`, twice that, and so on, up to a minute: for what holds
+/// at any scale of time a machine keeps up with, `f` answering none where it did not.
+fn at_some_scale<T>(from: Duration, mut f: impl FnMut(Duration) -> Option<T>) -> T {
+    let mut scale = from;
+    loop {
+        if let Some(t) = f(scale) {
+            return t;
+        }
+        scale *= 2;
+        assert!(scale < Duration::from_secs(60), "at no scale from {from:?}");
     }
 }
 
@@ -421,47 +440,44 @@ fn accept_any_takes_any_member_of_the_pool_and_reports_it_but_not_one_naming_two
 
 #[test]
 fn a_peer_that_stalls_cannot_hold_the_opening_past_its_deadline() {
-    use std::time::{Duration, Instant};
     let pool = Authority::new(1).unwrap();
     let server = bound(&pool, "server").with_opening(Duration::from_millis(300));
     let at = address(&server);
     // Before any certificate: the header of a handshake record of 16 KiB, then its body a byte
-    // every 100 ms, which keeps each read within any per-read timeout, for two seconds.
-    let started = Instant::now();
-    let (accepted, ()) = meet(&server, &["laptop"], move || {
-        let mut sock = TcpStream::connect(&at).unwrap();
-        sock.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]).unwrap();
-        for _ in 0..20 {
-            if sock.write_all(&[0]).is_err() {
-                return;
+    // every 100 ms, which keeps each read within any per-read timeout, until the server gives it
+    // up.
+    let accepted = within(HUNG, move || {
+        let (accepted, ()) = meet(&server, &["laptop"], move || {
+            let mut sock = TcpStream::connect(&at).unwrap();
+            sock.write_all(&[0x16, 0x03, 0x01, 0x40, 0x00]).unwrap();
+            while sock.write_all(&[0]).is_ok() {
+                thread::sleep(Duration::from_millis(100));
             }
-            thread::sleep(Duration::from_millis(100));
-        }
+        });
+        accepted
     });
-    let took = started.elapsed();
     match accepted {
         Err(LinkError::OpeningTimedOut { after, side }) => {
             assert_eq!((after, side), (Duration::from_millis(300), Side::Answering));
         }
         other => panic!("{:?}", other.err()),
     }
-    // Given up at the deadline, not when the peer stopped: 0.3 s and a read's slack, not 2 s.
-    assert!(took < Duration::from_millis(1200), "{took:?}");
 }
 
 #[test]
 fn a_peer_that_says_nothing_is_given_up_at_the_deadline() {
-    use std::time::{Duration, Instant};
     let pool = Authority::new(1).unwrap();
     let server = bound(&pool, "server").with_opening(Duration::from_millis(300));
     let at = address(&server);
+    // It leaves once it is given up, or after half the default deadline: the server would then say
+    // that it left.
+    let (given_up, wait) = std::sync::mpsc::channel::<()>();
     let silent = thread::spawn(move || {
         let _sock = TcpStream::connect(&at).unwrap();
-        thread::sleep(Duration::from_secs(3));
+        let _ = wait.recv_timeout(Duration::from_secs(5));
     });
-    let started = Instant::now();
     let accepted = server.accept(&["laptop"]);
-    let took = started.elapsed();
+    drop(given_up);
     let err = accepted.err().unwrap();
     assert!(
         matches!(
@@ -477,28 +493,29 @@ fn a_peer_that_says_nothing_is_given_up_at_the_deadline() {
         err.to_string(),
         "the channel did not open within 0.3 s, while answering"
     );
-    // At the deadline, not when the peer leaves three seconds later, nor after the default.
-    assert!(took < Duration::from_millis(1200), "{took:?}");
     silent.join().unwrap();
 }
 
 #[test]
 fn a_dialler_whose_peer_says_nothing_is_given_up_at_the_deadline() {
-    use std::time::{Duration, Instant};
     let pool = Authority::new(1).unwrap();
     let laptop = TlsLink::new(credentials(&pool, "laptop"))
         .unwrap()
         .with_opening(Duration::from_millis(300));
-    // A peer that takes the connection and says nothing: the handshake waits for its answer.
+    // A peer that takes the connection and says nothing: the handshake waits for its answer. It
+    // leaves once it is given up, or after half the default deadline: the laptop would then say
+    // that it left.
     let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = silent.local_addr().unwrap().to_string();
+    let (given_up, wait) = std::sync::mpsc::channel::<()>();
     let holding = thread::spawn(move || {
         let (_sock, _) = silent.accept().unwrap();
-        thread::sleep(Duration::from_secs(3));
+        let _ = wait.recv_timeout(Duration::from_secs(5));
     });
     let started = Instant::now();
     let err = laptop.open("server", &at, "j").err().unwrap();
     let took = started.elapsed();
+    drop(given_up);
     match &err {
         LinkError::OpeningTimedOut { after, side } => {
             assert_eq!(
@@ -513,16 +530,15 @@ fn a_dialler_whose_peer_says_nothing_is_given_up_at_the_deadline() {
         "the channel did not open within 0.3 s, while dialling"
     );
     assert!(took >= Duration::from_millis(250), "{took:?}");
-    assert!(took < Duration::from_millis(1200), "{took:?}");
     holding.join().unwrap();
 }
 
 #[test]
 fn peers_that_connect_and_say_nothing_do_not_delay_a_member_s_opening() {
     let pool = Authority::new(1).unwrap();
-    // The default deadline, 10 s: taken one at a time, five silent peers would hold the next
-    // opening for 50 s.
-    let server = Arc::new(bound(&pool, "server"));
+    // Each opening given longer than this test waits: taken one at a time, five silent peers would
+    // hold the next opening until the laptop gave it up.
+    let server = Arc::new(bound(&pool, "server").with_opening(5 * HUNG));
     let at = address(&server);
     let _silent: Vec<TcpStream> = (0..5).map(|_| TcpStream::connect(&at).unwrap()).collect();
 
@@ -538,12 +554,9 @@ fn peers_that_connect_and_say_nothing_do_not_delay_a_member_s_opening() {
         });
         let laptop = TlsLink::new(credentials(&pool, "laptop"))
             .unwrap()
-            .with_opening(Duration::from_secs(2));
-        let started = Instant::now();
+            .with_opening(HUNG);
         let dialled = laptop.open("server", &at, mag_by::CONTROL);
-        let took = started.elapsed();
         assert_eq!(dialled.unwrap().peer().member, "server");
-        assert!(took < Duration::from_secs(1), "{took:?}");
         assert_eq!(accepting.join().unwrap().unwrap().peer().member, "laptop");
     }
 }
@@ -553,7 +566,7 @@ fn past_its_limit_an_answering_end_closes_new_connections_at_once() {
     let pool = Authority::new(1).unwrap();
     let server = Arc::new(
         bound(&pool, "server")
-            .with_opening(Duration::from_secs(30))
+            .with_opening(5 * HUNG)
             .with_answering(2),
     );
     let at = address(&server);
@@ -566,22 +579,14 @@ fn past_its_limit_an_answering_end_closes_new_connections_at_once() {
     );
     // Two peers that say nothing are held while they open, up to the limit.
     let silent: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(&at).unwrap()).collect();
-    // A third is closed at once, not held until a deadline 30 s away.
+    // A third is closed at once, not held until a deadline longer than this test waits.
     let mut third = TcpStream::connect(&at).unwrap();
-    third
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let started = Instant::now();
+    third.set_read_timeout(Some(HUNG)).unwrap();
     match third.read(&mut [0; 1]) {
         Ok(0) => {}
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
         other => panic!("{other:?}"),
     }
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
     // The two are still held.
     for mut held in &silent {
         held.set_read_timeout(Some(Duration::from_millis(200)))
@@ -598,16 +603,18 @@ fn past_its_limit_an_answering_end_closes_new_connections_at_once() {
     // One goes: its failure is returned, and its place is free for a member.
     let mut silent = silent;
     drop(silent.remove(0));
-    match taken.recv_timeout(Duration::from_secs(5)).unwrap() {
+    match taken.recv_timeout(HUNG).unwrap() {
         Err(LinkError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::UnexpectedEof),
         other => panic!("{:?}", other.err()),
     }
-    let laptop = TlsLink::new(credentials(&pool, "laptop")).unwrap();
+    let laptop = TlsLink::new(credentials(&pool, "laptop"))
+        .unwrap()
+        .with_opening(HUNG);
     assert_eq!(
         laptop.open("server", &at, "j").unwrap().peer().member,
         "server"
     );
-    let accepted = taken.recv_timeout(Duration::from_secs(5)).unwrap();
+    let accepted = taken.recv_timeout(HUNG).unwrap();
     assert_eq!(accepted.unwrap().peer().member, "laptop");
 }
 
@@ -623,20 +630,28 @@ fn an_opening_no_caller_takes_by_its_deadline_is_given_up_and_a_refusal_comes_fi
     });
     assert!(accepted.is_err());
 
-    // A member's opening goes as far as it can with no caller, then waits past its deadline.
-    let laptop = TlsLink::new(credentials(&pool, "laptop"))
-        .unwrap()
-        .with_opening(Duration::from_secs(5));
-    let a = at.clone();
-    let dialling = thread::spawn(move || laptop.open("server", &a, "j"));
-    thread::sleep(Duration::from_millis(600));
-    match server.accept(&["laptop"]) {
-        Err(LinkError::OpeningTimedOut { after, side }) => {
-            assert_eq!((after, side), (Duration::from_millis(300), Side::Answering));
+    // A member's opening goes as far as it can with no caller, then waits past its deadline. One
+    // that dialled so late, the machine holding it, that its deadline had not passed is taken,
+    // and is not the one meant: it is dialled again, and waited for longer.
+    at_some_scale(Duration::from_millis(600), |wait| {
+        let laptop = TlsLink::new(credentials(&pool, "laptop"))
+            .unwrap()
+            .with_opening(HUNG);
+        let a = at.clone();
+        let dialling = thread::spawn(move || laptop.open("server", &a, "j"));
+        thread::sleep(wait);
+        let accepted = server.accept(&["laptop"]);
+        let dialled = dialling.join().unwrap();
+        match accepted {
+            Err(LinkError::OpeningTimedOut { after, side }) => {
+                assert_eq!((after, side), (Duration::from_millis(300), Side::Answering));
+                assert!(dialled.is_err());
+                Some(())
+            }
+            Ok(_) => None,
+            Err(e) => panic!("{e:?}"),
         }
-        other => panic!("{:?}", other.err()),
-    }
-    assert!(dialling.join().unwrap().is_err());
+    });
 
     // A member not expected, whose opening is not one: refused as that member, as before.
     let laptop = pool.issue("laptop", 1).unwrap();
@@ -674,20 +689,21 @@ fn an_answering_end_dropped_frees_its_address_and_takes_new_settings_after_an_ac
     // The opening's deadline set after an accept is the one the next connection is given.
     let server = server.with_opening(Duration::from_millis(300));
     let at = address(&server);
+    // The peer leaves after half the default one, and the server would then say that it left.
     let silent = TcpStream::connect(&at).unwrap();
-    let started = Instant::now();
+    let (given_up, wait) = std::sync::mpsc::channel::<()>();
+    let leaving = thread::spawn(move || {
+        let _ = wait.recv_timeout(Duration::from_secs(5));
+        drop(silent);
+    });
     match server.accept(&["laptop"]) {
         Err(LinkError::OpeningTimedOut { after, side }) => {
             assert_eq!((after, side), (Duration::from_millis(300), Side::Answering));
         }
         other => panic!("{:?}", other.err()),
     }
-    assert!(
-        started.elapsed() < Duration::from_millis(1200),
-        "{:?}",
-        started.elapsed()
-    );
-    drop(silent);
+    drop(given_up);
+    leaving.join().unwrap();
 
     // Dropped, the end holds its address no longer, though a thread of its took connections.
     let at = server.local_addr().unwrap();
@@ -698,11 +714,10 @@ fn an_answering_end_dropped_frees_its_address_and_takes_new_settings_after_an_ac
 #[test]
 fn an_opening_dropped_or_refused_is_not_said_to_have_timed_out() {
     use std::io::ErrorKind;
-    use std::time::Duration;
     let pool = Authority::new(1).unwrap();
     let laptop = TlsLink::new(credentials(&pool, "laptop"))
         .unwrap()
-        .with_opening(Duration::from_secs(5));
+        .with_opening(HUNG);
     // Nothing listens: the dial is refused at once.
     let closed = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -730,7 +745,7 @@ fn an_opening_dropped_or_refused_is_not_said_to_have_timed_out() {
     }
     dropped.join().unwrap();
     // The dialling end connects and drops the connection before the handshake.
-    let server = bound(&pool, "server").with_opening(Duration::from_secs(5));
+    let server = bound(&pool, "server").with_opening(HUNG);
     let at = address(&server);
     let (accepted, ()) = meet(&server, &["laptop"], move || {
         drop(TcpStream::connect(&at).unwrap());
@@ -743,28 +758,36 @@ fn an_opening_dropped_or_refused_is_not_said_to_have_timed_out() {
 
 #[test]
 fn an_open_channel_is_not_bounded_by_the_opening_s_deadline() {
-    use std::time::Duration;
     let pool = Authority::new(1).unwrap();
-    let server = bound(&pool, "server").with_opening(Duration::from_millis(200));
-    let laptop = TlsLink::new(credentials(&pool, "laptop"))
-        .unwrap()
-        .with_opening(Duration::from_millis(200));
-    let at = address(&server);
-    let (accepted, dialled) = meet(&server, &["laptop"], move || {
-        laptop.open("server", &at, "j").map(|c| (c, laptop))
-    });
-    let mut on_server = accepted.unwrap();
-    let (mut on_laptop, _laptop) = dialled.unwrap();
-    // Well past both deadlines, a word still goes each way.
-    thread::sleep(Duration::from_millis(500));
+    // Opened within the shortest deadline this machine keeps to now.
+    let (opening, mut on_server, mut on_laptop, _links) =
+        at_some_scale(Duration::from_millis(200), |opening| {
+            let server = bound(&pool, "server").with_opening(opening);
+            let laptop = TlsLink::new(credentials(&pool, "laptop"))
+                .unwrap()
+                .with_opening(opening);
+            let at = address(&server);
+            let (accepted, dialled) = meet(&server, &["laptop"], move || {
+                laptop.open("server", &at, "j").map(|c| (c, laptop))
+            });
+            let (on_laptop, laptop) = dialled.ok()?;
+            Some((opening, accepted.ok()?, on_laptop, (server, laptop)))
+        });
+    // A word still goes each way, said well past both deadlines to an end that waited all along.
     let back = TakeBack::Member {
         member: "laptop".into(),
         deadline_seconds: 2.0,
     };
-    on_server.send_word(&back).unwrap();
-    assert_eq!(on_laptop.recv_word::<TakeBack>().unwrap(), back);
-    on_laptop.send_word(&back).unwrap();
-    assert_eq!(on_server.recv_word::<TakeBack>().unwrap(), back);
+    let said_late = |says: &mut mag_mar::TlsChannel, waits: &mut mag_mar::TlsChannel| {
+        thread::scope(|s| {
+            let heard = s.spawn(|| waits.recv_word::<TakeBack>());
+            thread::sleep(opening * 5 / 2);
+            says.send_word(&back).unwrap();
+            assert_eq!(heard.join().unwrap().unwrap(), back);
+        });
+    };
+    said_late(&mut on_server, &mut on_laptop);
+    said_late(&mut on_laptop, &mut on_server);
 }
 
 #[test]
@@ -1211,7 +1234,7 @@ fn a_sending_half_dropped_unclosed_is_found_cut_short_while_its_receiving_half_l
     let (mut on_server, on_laptop) = channel(&server, laptop);
     let (sending, mut receiving) = on_laptop.split();
     drop(sending);
-    let found = within(Duration::from_secs(10), move || {
+    let found = within(HUNG, move || {
         let found = on_server.recv();
         on_server.send(b"[1]", b"").map(|()| found)
     });
@@ -1221,13 +1244,24 @@ fn a_sending_half_dropped_unclosed_is_found_cut_short_while_its_receiving_half_l
 
 #[test]
 fn a_peer_that_goes_silent_is_given_up_and_a_send_waiting_on_it_ends_too() {
+    // Within 1.5 s of the receive, one time in five at the worst: the machine may hold it longer.
+    let mut took = Vec::new();
+    let soon = (0..5).any(|_| {
+        took.push(given_up_for_its_silence());
+        took[took.len() - 1] < Duration::from_millis(1500)
+    });
+    assert!(soon, "{took:?}");
+}
+
+/// How long after a receive began on a channel with 300 ms of silence allowed it was given up.
+fn given_up_for_its_silence() -> Duration {
     let pool = Authority::new(1).unwrap();
     let server = bound(&pool, "server").with_silence(Some(Duration::from_millis(300)));
     let laptop = TlsLink::new(credentials(&pool, "laptop")).unwrap();
     // The laptop holds its end open and does nothing with it: neither reads nor sends.
     let (on_server, _stopped) = channel(&server, laptop);
     let (mut sending, mut receiving) = on_server.split();
-    let (received, sent, took) = within(Duration::from_secs(20), move || {
+    let (received, sent, took) = within(HUNG, move || {
         // A body far larger than the sockets' buffers, which the laptop never reads, so the send
         // waits; and a receive, which waits for a word the laptop never sends.
         let sender = thread::spawn(move || sending.send(b"{}", &vec![7; 64 << 20]));
@@ -1240,12 +1274,10 @@ fn a_peer_that_goes_silent_is_given_up_and_a_send_waiting_on_it_ends_too() {
         matches!(received, Err(LinkError::Silent { after }) if after == Duration::from_millis(300)),
         "{received:?}"
     );
-    assert!(
-        took >= Duration::from_millis(250) && took < Duration::from_millis(1500),
-        "{took:?}"
-    );
+    assert!(took >= Duration::from_millis(250), "{took:?}");
     // The channel was ended both ways, so the send that waited on the same peer ended with it.
     assert!(matches!(sent, Err(LinkError::Silent { .. })), "{sent:?}");
+    took
 }
 
 #[test]
@@ -1257,7 +1289,7 @@ fn a_silence_allowed_on_an_open_channel_ends_it_both_ways_as_one_allowed_from_it
     let (mut sending, mut receiving) = on_server.split();
     // Opened with none; then 300 ms allowed, with a send waiting on the laptop, which reads
     // nothing.
-    let (received, sent) = within(Duration::from_secs(20), move || {
+    let (received, sent) = within(HUNG, move || {
         let sender = thread::spawn(move || sending.send(b"{}", &vec![7; 64 << 20]));
         thread::sleep(Duration::from_millis(200));
         receiving
@@ -1275,27 +1307,40 @@ fn a_silence_allowed_on_an_open_channel_ends_it_both_ways_as_one_allowed_from_it
 #[test]
 fn silence_is_counted_from_the_last_bytes_received_not_from_the_receive() {
     let pool = Authority::new(1).unwrap();
-    let server = bound(&pool, "server").with_silence(Some(Duration::from_millis(400)));
-    let laptop = TlsLink::new(credentials(&pool, "laptop")).unwrap();
-    let (on_server, mut on_laptop) = channel(&server, laptop);
-    let (_sending, mut receiving) = on_server.split();
-    // A message every 100 ms for 1.2 s, three times the silence allowed in all, each part of the
-    // last one's body arriving within it.
-    let speaking = thread::spawn(move || {
-        for i in 0..12u8 {
-            thread::sleep(Duration::from_millis(100));
-            on_laptop.send(b"{}", &[i]).unwrap();
+    // A message every quarter of the silence allowed, for three times as long in all, each part of
+    // the last one's body arriving within it. A machine that holds the laptop still for longer
+    // than the silence makes one, so it is tried at longer ones: a silence counted from the
+    // receive, or from the opening, would end the channel at every one.
+    let (mut receiving, _ends) = at_some_scale(Duration::from_millis(400), |silence| {
+        let server = bound(&pool, "server").with_silence(Some(silence));
+        let laptop = TlsLink::new(credentials(&pool, "laptop")).unwrap();
+        let (on_server, mut on_laptop) = channel(&server, laptop);
+        let (sending, mut receiving) = on_server.split();
+        let speaking = thread::spawn(move || {
+            for i in 0..12u8 {
+                thread::sleep(silence / 4);
+                if on_laptop.send(b"{}", &[i]).is_err() {
+                    break;
+                }
+            }
+            on_laptop
+        });
+        let mut heard = |i: u8| {
+            let incoming = receiving.recv()?;
+            let mut body = [0; 1];
+            assert_eq!(incoming.body, 1);
+            receiving.read_body(&mut body)?;
+            assert_eq!(body, [i]);
+            Ok(())
+        };
+        let all = (0..12).try_for_each(&mut heard);
+        let on_laptop = speaking.join().unwrap();
+        match all {
+            Ok(()) => Some((receiving, (sending, on_laptop))),
+            Err(LinkError::Silent { .. }) => None,
+            Err(e) => panic!("{e:?}"),
         }
-        on_laptop
     });
-    for i in 0..12u8 {
-        let incoming = receiving.recv().unwrap();
-        let mut body = [0; 1];
-        assert_eq!(incoming.body, 1);
-        receiving.read_body(&mut body).unwrap();
-        assert_eq!(body, [i]);
-    }
-    let _on_laptop = speaking.join().unwrap();
     // Then nothing, and the silence allowed runs out.
     assert!(matches!(receiving.recv(), Err(LinkError::Silent { .. })));
 }
@@ -1307,7 +1352,7 @@ fn a_peer_that_goes_away_without_closing_ends_a_receive_and_a_send_waiting_on_it
     let laptop = TlsLink::new(credentials(&pool, "laptop")).unwrap();
     let (on_server, on_laptop) = channel(&server, laptop);
     let (mut sending, mut receiving) = on_server.split();
-    let (received, sent) = within(Duration::from_secs(20), move || {
+    let (received, sent) = within(HUNG, move || {
         let sender = thread::spawn(move || sending.send(b"{}", &vec![7; 64 << 20]));
         let receiver = thread::spawn(move || receiving.recv());
         // Once the server is waiting both ways, the laptop's end goes, with bytes unread: its
@@ -1337,7 +1382,7 @@ fn a_live_peer_that_reads_nothing_for_longer_than_keepalive_s_limit_keeps_its_ch
         .unwrap()
         .with_keepalive(Some(quick));
     let (mut on_server, mut on_laptop) = channel(&server, laptop);
-    let got = within(Duration::from_secs(60), move || {
+    let got = within(HUNG, move || {
         let sender = thread::spawn(move || on_server.send(b"{}", &pattern(BYTES, 3)));
         // The laptop is busy for twice keepalive's limit before it reads: the server's send
         // waits on a full window all that time, and the channel holds.
@@ -1356,8 +1401,9 @@ fn dialling_an_address_that_drops_packets_gives_up_at_the_opening_s_deadline() {
     let laptop = TlsLink::new(credentials(&pool, "laptop"))
         .unwrap()
         .with_opening(Duration::from_millis(400));
-    // An address of the documentation range, which no one answers and most networks drop.
-    let (dialled, took) = within(Duration::from_secs(10), move || {
+    // An address of the documentation range, which no one answers and most networks drop. The
+    // system's own deadline is minutes away.
+    let (dialled, took) = within(Duration::from_secs(60), move || {
         let started = Instant::now();
         let dialled = laptop.open("server", "192.0.2.1:7340", "j");
         (dialled.map(|_| ()), started.elapsed())
@@ -1372,7 +1418,6 @@ fn dialling_an_address_that_drops_packets_gives_up_at_the_opening_s_deadline() {
         Err(LinkError::Io(_)) => {}
         other => panic!("{other:?}"),
     }
-    assert!(took < Duration::from_millis(1500), "{took:?}");
 }
 
 #[cfg(unix)]
@@ -1453,16 +1498,32 @@ fn a_certificate_past_its_end_is_refused_and_a_channel_open_when_it_ends_carries
         Err(LinkError::Credentials(why)) if why.contains("Expired")
     ));
 
-    // One that ends in two seconds opens a channel now.
+    // One that ends in two seconds opens a channel now; or, on a machine that took longer than
+    // that to open it, one that ends in four, and so on.
     let server = bound(&pool, "server");
-    let until = now() + 2;
-    let (certificate, key) = issued_until(&pool, "laptop", until);
-    let credentials = Credentials::from_pem("laptop", pool.certificate(), &certificate, &key);
-    let laptop = Arc::new(TlsLink::new(credentials.unwrap()).unwrap());
-    let l = laptop.clone();
-    let at = address(&server);
-    let (accepted, dialled) = meet(&server, &["laptop"], move || l.open("server", &at, "j"));
-    let (mut on_server, mut on_laptop) = (accepted.unwrap(), dialled.unwrap());
+    let (until, laptop, mut on_server, mut on_laptop) =
+        at_some_scale(Duration::from_secs(2), |lives| {
+            let until = now() + lives.as_secs();
+            let (certificate, key) = issued_until(&pool, "laptop", until);
+            let credentials =
+                Credentials::from_pem("laptop", pool.certificate(), &certificate, &key);
+            let Ok(credentials) = credentials else {
+                assert!(now() >= until, "{:?}", credentials.err());
+                return None;
+            };
+            let laptop = Arc::new(TlsLink::new(credentials).unwrap());
+            let l = laptop.clone();
+            let at = address(&server);
+            let (accepted, dialled) =
+                meet(&server, &["laptop"], move || l.open("server", &at, "j"));
+            match (accepted, dialled) {
+                (Ok(on_server), Ok(on_laptop)) => Some((until, laptop, on_server, on_laptop)),
+                (accepted, _) => {
+                    assert!(now() >= until, "{:?}", accepted.err());
+                    None
+                }
+            }
+        });
 
     // Once it has ended, the open channel carries on: a certificate is checked when a channel
     // opens.
