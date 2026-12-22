@@ -5,15 +5,18 @@
 //!
 //! - A copy of the source part sends each result on its `take` edge to the coordinator, which
 //!   holds it and writes no line for it yet. The learner pulls (`mag_by::Control::Pull`) and is
-//!   given (`mag_by::Control::Given`) K results at a time, its step's items, in the order they
-//!   came; each taken result's line is written as it is given (`mag_by::Change::Result`), once.
+//!   given (`mag_by::Control::Given`) K results at a time, its step's items, the oldest version
+//!   first and of one version in the order they came; each taken result's line is written as it
+//!   is given (`mag_by::Change::Result`), once.
 //!   The K results' bytes, one after another in the order given, are one blob in the
 //!   coordinator's store, which the learner's member is named a reader of, and which the `Given`
 //!   names by its hash (`batch`): the member fetches it as it fetches an item (`Batch`), and a
 //!   batch given before the last is fetched is told from it by its word alone.
 //! - A result is too old to be taken when more versions were given since its step began than the
 //!   edge's `stale` allows: it is not given, `mag_by::Change::Stale` is written, and its item is
-//!   free again under its own number, so that its seed is the same.
+//!   free again under its own number, so that its seed is the same. Its step is the one that made
+//!   it, not another of its item: near a job's end an item runs on two members at once, under a
+//!   version each. A result is held once that step is heard (`Loop`).
 //! - The coordinator gives a copy an item only while the results made and not yet taken and
 //!   those out to copies are together fewer than K while the learner steps, and than `stale`
 //!   times K while its pull waits for results: more would only make results older by the
@@ -302,13 +305,58 @@ impl Versions {
     }
 }
 
-/// A result the coordinator holds for the learner and has not given it yet.
-#[derive(Clone, Debug)]
-pub(crate) struct Held {
+/// A result that came for the learner: its blob, the tensor it is, the member that made it, and
+/// the arrangement that member's copy ran under, as the result says.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Made {
     pub hash: String,
     pub dtype: Dtype,
     pub shape: Vec<u64>,
     pub member: String,
+    pub arrangement: u64,
+}
+
+/// A result the coordinator holds for the learner and has not given it yet, with the version the
+/// step that made it began under.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub made: Made,
+    pub version: u64,
+}
+
+/// What is kept of one member's runs of an item under one arrangement, until a batch is given the
+/// item. A step and its result go together once both are here, so of `steps` and `made` one is
+/// empty.
+#[derive(Clone, Debug, Default)]
+struct Runs {
+    /// The version each step began under, of those heard whose results are not here, in order;
+    /// none for a step whose word was not taken.
+    steps: VecDeque<Option<u64>>,
+    /// The results whose steps are not heard, in order.
+    made: VecDeque<Made>,
+    /// The results come and not held, or let go as too old. Each may come once more: one whose
+    /// count was lost with its channel is sent again.
+    dropped: Vec<Made>,
+    /// The last result was taken for one sent again. If a later run made the same bytes, it was
+    /// that one's: the step first here, or the next heard, then has no result to come.
+    doubt: bool,
+}
+
+/// What a step heard, or a result come, makes of its item ([`Loop::ran`], [`Loop::made`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Outcome {
+    /// Nothing yet: the run's other word is not here. The item is as it was, out or free.
+    Waits,
+    /// Both are here, and the result is held: the item runs no more.
+    Held,
+    /// A result of the item is held already: this one is not.
+    Twice,
+    /// Both are here, and the step's word was not taken: nothing says the version the result was
+    /// made under. It is not held, and its item is to run again.
+    Unjudged,
+    /// Its bytes are those of one dropped before: it is taken for that one, sent again, and not
+    /// held. Its item is to run again, as a later run may have made the same bytes.
+    Again,
 }
 
 /// A batch given to the learner: its step's items, in order, and the blob their results are.
@@ -318,16 +366,25 @@ pub(crate) struct Batch {
     pub hash: String,
 }
 
-/// What the coordinator holds of a job's loop: the results held for the learner, the version of
-/// each item's step, the batches given, the learner's pull, and the weight's versions.
+/// What the coordinator holds of a job's loop: the results held for the learner, what it heard of
+/// the runs of the items not given, the batches given, the learner's pull, and the weight's
+/// versions.
+///
+/// An item may run on two members at once, as the last of a job's do, and runs again when its
+/// result is too old: each run began under a version of its own. So a result is judged by the
+/// step that made it and by no other of its item. The step's word and the result come on channels
+/// of their own, and either may be first. Both name their member and its arrangement, a copy says
+/// its step before it sends the result, and an item is out to one copy of a member at a time
+/// ([`crate::queue`]): so of one member's runs of an item the first step is the first result's. A
+/// result is held once its step is heard. Until then its item stays in the queue, so that a word
+/// that never comes, its member gone, holds nothing up.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Loop {
-    /// The results held and not given, by item, and the items in the order they came.
+    /// The results held and not given, by item, and the items in the order they were held.
     pub held: BTreeMap<u64, Held>,
     pub came: VecDeque<u64>,
-    /// The version each item's latest step began under, as its member said it
-    /// ([`mag_by::Control::Stepped`]): a result is given only once its step is heard.
-    pub stepped: BTreeMap<u64, u64>,
+    /// The runs of each item not given, by the member and the arrangement they ran under.
+    runs: BTreeMap<u64, BTreeMap<(String, u64), Runs>>,
     /// The batches given, by the learner's step.
     pub batches: Vec<Batch>,
     /// How many items the batches given hold.
@@ -359,13 +416,86 @@ impl Loop {
         self.versions.len().saturating_sub(1) as u64
     }
 
+    /// Hears that `member` ran a step on `item` under the arrangement `arrangement`, begun under
+    /// `version`; or that it said so and the word was not taken, `version` none.
+    pub(crate) fn ran(
+        &mut self,
+        item: u64,
+        member: &str,
+        arrangement: u64,
+        version: Option<u64>,
+    ) -> Outcome {
+        let runs = self.runs_of(item, member, arrangement);
+        if let Some(made) = runs.made.pop_front() {
+            runs.doubt = false;
+            return self.hold(item, made, version);
+        }
+        if runs.doubt && runs.steps.pop_front().is_some() {
+            runs.doubt = false;
+        }
+        runs.steps.push_back(version);
+        Outcome::Waits
+    }
+
+    /// Takes the result `made` of `item`, which no batch was given.
+    pub(crate) fn made(&mut self, item: u64, made: Made) -> Outcome {
+        let held = (self.held.get(&item)).is_some_and(|held| held.made == made);
+        let runs = self.runs_of(item, &made.member, made.arrangement);
+        if held {
+            runs.doubt = true;
+            return Outcome::Twice;
+        }
+        if let Some(at) = runs.dropped.iter().position(|dropped| *dropped == made) {
+            runs.dropped.remove(at);
+            runs.doubt = true;
+            return Outcome::Again;
+        }
+        if runs.made.contains(&made) {
+            return Outcome::Waits;
+        }
+        let Some(version) = runs.steps.pop_front() else {
+            runs.made.push_back(made);
+            return Outcome::Waits;
+        };
+        runs.doubt = false;
+        self.hold(item, made, version)
+    }
+
+    /// Holds the result `made` of `item`, its step begun under `version`, unless one is held or
+    /// the version is not known.
+    fn hold(&mut self, item: u64, made: Made, version: Option<u64>) -> Outcome {
+        let outcome = match version {
+            _ if self.held.contains_key(&item) => Outcome::Twice,
+            None => Outcome::Unjudged,
+            Some(version) => {
+                self.held.insert(item, Held { made, version });
+                self.came.push_back(item);
+                return Outcome::Held;
+            }
+        };
+        self.drop_result(item, made);
+        outcome
+    }
+
+    /// Keeps the result `made` of `item`, not held any more or never, to know it by if it is sent
+    /// again.
+    fn drop_result(&mut self, item: u64, made: Made) {
+        let runs = self.runs_of(item, &made.member, made.arrangement);
+        runs.dropped.push(made);
+    }
+
+    fn runs_of(&mut self, item: u64, member: &str, arrangement: u64) -> &mut Runs {
+        let runs = self.runs.entry(item).or_default();
+        runs.entry((member.into(), arrangement)).or_default()
+    }
+
     /// What it does with the results it holds now, for a learner that takes `take` a step and
-    /// `stale` versions old at most, of `items` items in all: each held result whose step is
-    /// heard is given unless it is too old, the oldest version first and of one version in the
-    /// order they came, until `take` are, or all that will come; too old, it is let go, and
-    /// said stale. A batch is given only to a pull held, and only once it is whole: `take`
-    /// results, or every item left. The oldest first, as a result one version older is one
-    /// version nearer its bound: of those left for the next step, none is older than one taken.
+    /// `stale` versions old at most, of `items` items in all: each held result is given unless it
+    /// is too old, the oldest version first and of one version in the order they came, until
+    /// `take` are, or all that will come; too old, it is let go, and said stale. A batch is given
+    /// only to a pull held, and only once it is whole: `take` results, or every item left. The
+    /// oldest first, as a result one version older is one version nearer its bound: of those left
+    /// for the next step, none is older than one taken.
     pub(crate) fn next(&mut self, take: u64, stale: Option<u64>, items: u64) -> Next {
         let mut next = Next::default();
         if self.pull.is_none() {
@@ -376,10 +506,11 @@ impl Loop {
         // The stale first: each let go, wherever it came.
         let mut keep = VecDeque::new();
         for item in std::mem::take(&mut self.came) {
-            match self.stepped.get(&item) {
-                Some(&v) if too_old(v) => {
-                    self.held.remove(&item);
-                    self.stepped.remove(&item);
+            match self.held.get(&item).map(|h| h.version) {
+                Some(v) if too_old(v) => {
+                    if let Some(held) = self.held.remove(&item) {
+                        self.drop_result(item, held.made);
+                    }
                     next.stale.push((item, v));
                 }
                 _ => keep.push_back(item),
@@ -389,7 +520,7 @@ impl Loop {
         let left = items.saturating_sub(self.given);
         let want = take.min(left);
         let mut ready: Vec<(u64, usize, u64)> = (self.came.iter().enumerate())
-            .filter_map(|(at, i)| Some((*self.stepped.get(i)?, at, *i)))
+            .filter_map(|(at, i)| Some((self.held.get(i)?.version, at, *i)))
             .collect();
         ready.sort_unstable();
         let ready: Vec<u64> = ready.iter().take(want as usize).map(|r| r.2).collect();
@@ -397,6 +528,9 @@ impl Loop {
             return next;
         }
         self.came.retain(|i| !ready.contains(i));
+        for item in &ready {
+            self.runs.remove(item);
+        }
         self.given += ready.len() as u64;
         next.given = ready;
         next
@@ -410,17 +544,50 @@ impl Loop {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use mag_by::{Edge, Part, VersionOf};
 
     use super::*;
 
-    fn held() -> Held {
-        Held {
-            hash: "h".into(),
+    /// The loop `loop`: from its input `x`, `rollout` makes one number an item, of which `learn`
+    /// takes `take` a step, and gives one back for each; if `versioned`, it gives the versions
+    /// of `rollout`'s weight, and takes no result over 2 of them old.
+    pub(crate) fn graph(take: u32, versioned: bool) -> Graph {
+        let (stale, versions) = match versioned {
+            false => ("", ""),
+            true => (
+                r#","stale":2"#,
+                r#"{"from":"learn","dtype":"bytes","bytes":0,
+                    "version_of":{"part":"rollout","blob":0}},"#,
+            ),
+        };
+        let text = format!(
+            r#"{{"format":"mag-graph","version":4,"job":{{"name":"loop","priority":1,"seed":7}},
+          "inputs":[{{"name":"x","bytes":4,"keep":"owner"}}],
+          "parts":[
+            {{"name":"rollout","unit":{{"name":"roll","version":1}},"mark":"replicable",
+             "step":"item","memory_bytes":1024,"tolerance":"f32",
+             "weights":[{{"hash":"sha256:v0","bytes":8,"keep":"owner"}}]}},
+            {{"name":"learn","unit":{{"name":"learn","version":1}},"mark":"atomic",
+             "step":"item","memory_bytes":1024,"tolerance":"f32","weights":[]}}],
+          "chains":[],
+          "edges":[
+            {{"from":"x","to":"rollout","dtype":"f32","bytes":4}},
+            {{"from":"rollout","to":"learn","dtype":"f32","bytes":4,"take":{take}{stale}}},
+            {{"from":"learn","dtype":"bytes","bytes":0}},{versions}
+            {{"from":"learn","dtype":"f32","bytes":4}}]}}"#
+        );
+        Graph::from_json(&text).unwrap()
+    }
+
+    /// A result `member` made under the arrangement 4, told from its others by `of`.
+    fn made(member: &str, of: &str) -> Made {
+        Made {
+            hash: of.into(),
             dtype: Dtype::F32,
             shape: vec![1],
-            member: "m".into(),
+            member: member.into(),
+            arrangement: 4,
         }
     }
 
@@ -438,11 +605,31 @@ mod tests {
             ..Loop::default()
         };
         for &(item, version) in items {
-            l.held.insert(item, held());
-            l.came.push_back(item);
-            l.stepped.insert(item, version);
+            assert_eq!(l.ran(item, "m", 4, Some(version)), Outcome::Waits);
+            assert_eq!(l.made(item, made("m", "h")), Outcome::Held);
         }
         l
+    }
+
+    /// `l`'s learner taking one result a step, at most 2 versions old, once `current` is.
+    fn at(l: &mut Loop, current: u64) -> Next {
+        l.versions = (0..=current).map(|v| format!("v{v}")).collect();
+        l.next(1, Some(2), 10)
+    }
+
+    /// The results of `items` too old, or given.
+    fn stale(item: u64, version: u64) -> Next {
+        Next {
+            stale: vec![(item, version)],
+            given: vec![],
+        }
+    }
+
+    fn given(items: &[u64]) -> Next {
+        Next {
+            stale: vec![],
+            given: items.to_vec(),
+        }
     }
 
     #[test]
@@ -450,11 +637,10 @@ mod tests {
         let mut l = with(&[(4, 0), (1, 0)]);
         // Two of three: not whole.
         assert_eq!(l.next(3, Some(2), 10), Next::default());
-        l.held.insert(7, held());
-        l.came.push_back(7);
         // Its step not heard yet: not given.
+        assert_eq!(l.made(7, made("m", "h")), Outcome::Waits);
         assert_eq!(l.next(3, Some(2), 10), Next::default());
-        l.stepped.insert(7, 0);
+        assert_eq!(l.ran(7, "m", 4, Some(0)), Outcome::Held);
         assert_eq!(
             l.next(3, Some(2), 10),
             Next {
@@ -491,6 +677,141 @@ mod tests {
         assert_eq!(l.next(4, None, 10).given, vec![9]);
         l.pull = None;
         assert_eq!(l.next(4, None, 10), Next::default());
+    }
+
+    /// An item run on two members, as the last of a job's are, under two versions: each result is
+    /// judged by the step of the member that made it, in whatever order the four words come.
+    #[test]
+    fn a_result_is_judged_by_the_step_that_made_it_and_no_other_of_its_item() {
+        // The phone's, made under version 0, is held when the laptop's step, under 3, is heard.
+        let mut l = with(&[]);
+        assert_eq!(l.ran(0, "phone", 4, Some(0)), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "p")), Outcome::Held);
+        assert_eq!(l.ran(0, "laptop", 4, Some(3)), Outcome::Waits);
+        assert_eq!(at(&mut l, 3), stale(0, 0));
+        // Its item is free again, and the laptop's result comes: its own step's.
+        assert_eq!(l.made(0, made("laptop", "l")), Outcome::Held);
+        assert_eq!((l.held[&0].version, l.untaken()), (3, 1));
+        assert_eq!(at(&mut l, 3), given(&[0]));
+        // The laptop's step is heard before the phone's result, whose own is not yet: it waits
+        // for its own, and is not held till then.
+        let mut l = with(&[]);
+        assert_eq!(l.ran(0, "laptop", 4, Some(3)), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "p")), Outcome::Waits);
+        assert_eq!((at(&mut l, 3), l.untaken()), (Next::default(), 0));
+        assert_eq!(l.ran(0, "phone", 4, Some(0)), Outcome::Held);
+        assert_eq!(at(&mut l, 3), stale(0, 0));
+        // A step under another arrangement is of another run of the same member.
+        let mut l = with(&[]);
+        assert_eq!(l.ran(0, "phone", 3, Some(0)), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "p")), Outcome::Waits);
+        assert_eq!(l.ran(0, "phone", 4, Some(2)), Outcome::Held);
+        assert_eq!(l.held[&0].version, 2);
+        // The one that comes second is not held, and its step goes with it: run again by that
+        // member, once the first is too old, the item's result is the later step's.
+        let mut l = with(&[(0, 0)]);
+        assert_eq!(l.ran(0, "laptop", 4, Some(1)), Outcome::Waits);
+        assert_eq!(l.made(0, made("laptop", "l")), Outcome::Twice);
+        assert_eq!(l.made(0, made("phone", "p")), Outcome::Waits);
+        assert_eq!(l.ran(0, "phone", 4, Some(1)), Outcome::Twice);
+        assert_eq!(at(&mut l, 3), stale(0, 0));
+        for member in ["laptop", "phone"] {
+            let mut l = l.clone();
+            assert_eq!(l.ran(0, member, 4, Some(3)), Outcome::Waits);
+            assert_eq!(l.made(0, made(member, "again")), Outcome::Held);
+            assert_eq!(l.held[&0].version, 3);
+        }
+    }
+
+    /// Two runs of an item on one member, one after the other, on one copy or two: the first
+    /// step heard is the first result's, and the next the next's.
+    #[test]
+    fn one_members_runs_of_an_item_are_told_apart_by_their_order() {
+        let mut l = with(&[]);
+        assert_eq!(l.ran(0, "phone", 4, Some(0)), Outcome::Waits);
+        assert_eq!(l.ran(0, "phone", 4, Some(3)), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "first")), Outcome::Held);
+        assert_eq!(at(&mut l, 3), stale(0, 0));
+        assert_eq!(l.made(0, made("phone", "second")), Outcome::Held);
+        assert_eq!(at(&mut l, 3), given(&[0]));
+        // Given, nothing of the item is kept.
+        assert!(l.runs.is_empty(), "{:?}", l.runs);
+    }
+
+    /// A result comes again when its count was lost with its channel: it is held once, and one
+    /// that was dropped is not taken for the result of its item's next run.
+    #[test]
+    fn a_result_sent_again_is_no_later_runs() {
+        // Held, and waiting for its step.
+        let mut l = with(&[(0, 0)]);
+        assert_eq!(l.made(0, made("m", "h")), Outcome::Twice);
+        assert_eq!(l.made(1, made("m", "h")), Outcome::Waits);
+        assert_eq!(l.made(1, made("m", "h")), Outcome::Waits);
+        assert_eq!(l.ran(1, "m", 4, Some(1)), Outcome::Held);
+        assert_eq!((l.untaken(), l.came.len()), (2, 2));
+        // Let go: its item runs again on that member, and the old one comes, before the word of
+        // the later step and after it.
+        for after in [false, true] {
+            let mut l = with(&[(0, 0)]);
+            assert_eq!(at(&mut l, 3), stale(0, 0));
+            if after {
+                assert_eq!(l.ran(0, "m", 4, Some(3)), Outcome::Waits);
+            }
+            assert_eq!(l.made(0, made("m", "h")), Outcome::Again);
+            if !after {
+                assert_eq!(l.ran(0, "m", 4, Some(3)), Outcome::Waits);
+            }
+            assert_eq!(at(&mut l, 3), Next::default());
+            assert_eq!(l.made(0, made("m", "new")), Outcome::Held);
+            assert_eq!((&*l.held[&0].made.hash, l.held[&0].version), ("new", 3));
+        }
+        // So too one never held, another's being held.
+        let mut l = with(&[(0, 0)]);
+        assert_eq!(l.ran(0, "phone", 4, Some(1)), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "p")), Outcome::Twice);
+        assert_eq!(at(&mut l, 3), stale(0, 0));
+        assert_eq!(l.made(0, made("phone", "p")), Outcome::Again);
+        assert_eq!(l.ran(0, "phone", 4, Some(3)), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "new")), Outcome::Held);
+        assert_eq!((&*l.held[&0].made.hash, l.held[&0].version), ("new", 3));
+    }
+
+    /// A later run of an item may make the bytes of the one before. Taken once for that one sent
+    /// again, its item runs once more, and the result then is its own step's, not the step's
+    /// whose result was not held.
+    #[test]
+    fn a_later_run_that_makes_the_same_result_is_held_the_second_time() {
+        for step_first in [false, true] {
+            let mut l = with(&[(0, 0)]);
+            assert_eq!(at(&mut l, 3), stale(0, 0));
+            if step_first {
+                assert_eq!(l.ran(0, "m", 4, Some(1)), Outcome::Waits);
+            }
+            assert_eq!(l.made(0, made("m", "h")), Outcome::Again);
+            if !step_first {
+                assert_eq!(l.ran(0, "m", 4, Some(1)), Outcome::Waits);
+            }
+            assert_eq!(l.ran(0, "m", 4, Some(3)), Outcome::Waits);
+            assert_eq!(l.made(0, made("m", "h")), Outcome::Held);
+            assert_eq!(l.held[&0].version, 3);
+        }
+    }
+
+    /// A step whose word was not taken judges nothing: its result is not held, whichever comes
+    /// first, and does not count as one made; another member's of the item is as it was.
+    #[test]
+    fn a_result_whose_step_was_not_taken_is_not_held() {
+        let mut l = with(&[]);
+        assert_eq!(l.ran(0, "phone", 4, None), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "p")), Outcome::Unjudged);
+        assert_eq!(l.made(0, made("phone", "q")), Outcome::Waits);
+        assert_eq!(l.ran(0, "phone", 4, None), Outcome::Unjudged);
+        assert_eq!((l.untaken(), l.came.len()), (0, 0));
+        assert_eq!(l.ran(0, "laptop", 4, Some(0)), Outcome::Waits);
+        assert_eq!(l.made(0, made("laptop", "l")), Outcome::Held);
+        assert_eq!(l.ran(0, "phone", 4, None), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "r")), Outcome::Twice);
+        assert_eq!(at(&mut l, 0), given(&[0]));
     }
 
     /// The smallest loop with every edge of one: `r`, replicable, reads `x` and holds two weights;
