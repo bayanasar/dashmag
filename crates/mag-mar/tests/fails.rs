@@ -24,6 +24,10 @@ fn main() -> std::process::ExitCode {
                 test::a_learner_whose_unit_panics_fails_its_job,
             ),
             (
+                "a_learner_whose_unit_panics_as_it_is_told_the_versions_fails_its_job",
+                test::a_learner_whose_unit_panics_as_it_is_told_the_versions_fails_its_job,
+            ),
+            (
                 "a_part_whose_unit_panics_in_a_step_or_as_it_is_made_fails_its_job",
                 test::a_part_whose_unit_panics_in_a_step_or_as_it_is_made_fails_its_job,
             ),
@@ -86,17 +90,35 @@ mod test {
         }
     }
 
+    /// `told`, version 1: `learn`, which panics as it is told the versions of its batch.
+    struct Told;
+
+    impl Unit for Told {
+        fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
+            Learn.step(inputs)
+        }
+
+        fn versions(&mut self, _: &[u64]) {
+            panic!("{WHY}");
+        }
+
+        fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
+            Learn.state()
+        }
+    }
+
     fn unmade(_: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
         panic!("{WHY}");
     }
 
-    /// The units of the program this binary is: `mag-mar`'s own, `roll`, `same`, `learn` and
-    /// `unmade`, which panics as it is made.
+    /// The units of the program this binary is: `mag-mar`'s own, `roll`, `same`, `learn`, `told`
+    /// and `unmade`, which panics as it is made.
     pub fn units() -> Registry {
         let mut units = Registry::builtin();
         units.register("roll", 1, |_| Ok(Box::new(Same)));
         units.register("same", 1, |_| Ok(Box::new(Same)));
         units.register("learn", 1, |_| Ok(Box::new(Learn)));
+        units.register("told", 1, |_| Ok(Box::new(Told)));
         units.register("unmade", 1, unmade);
         units
     }
@@ -116,11 +138,12 @@ mod test {
     }
 
     /// The graph file of the job `loop`: `roll`, in copies, on the input `numbers` of one f32 an
-    /// item, taken two at a time by `learn`, which writes each item's result.
-    fn loops(files: &Files) -> PathBuf {
-        let part = |name: &str, mark: &str, memory: u64| {
+    /// item, taken two at a time by `learn`, of the unit `learner`, which writes each item's
+    /// result.
+    fn loops(files: &Files, learner: &str) -> PathBuf {
+        let part = |name: &str, unit: &str, mark: &str, memory: u64| {
             serde_json::json!({
-                "name": name, "unit": { "name": name, "version": 1 }, "mark": mark,
+                "name": name, "unit": { "name": unit, "version": 1 }, "mark": mark,
                 "step": "item", "memory_bytes": memory, "weights": [], "tolerance": "f32"
             })
         };
@@ -129,7 +152,10 @@ mod test {
             "version": 4,
             "job": { "name": "loop", "priority": 1 },
             "inputs": [{ "name": "numbers", "bytes": 4, "keep": "site" }],
-            "parts": [part("roll", "replicable", 1 << 20), part("learn", "atomic", 512 << 20)],
+            "parts": [
+                part("roll", "roll", "replicable", 1 << 20),
+                part("learn", learner, "atomic", 512 << 20)
+            ],
             "chains": [],
             "edges": [
                 { "from": "numbers", "to": "roll", "dtype": "f32", "bytes": 4 },
@@ -181,7 +207,7 @@ mod test {
         let (_programs, start) = running(&files);
         let mut items: Vec<Vec<f32>> = (0..8).map(|i| vec![i as f32]).collect();
         items[5] = vec![ROLL_PANICS];
-        let failure = fails(&files, (&start, "loop"), &loops(&files), &items);
+        let failure = fails(&files, (&start, "loop"), &loops(&files, "learn"), &items);
         assert_eq!(
             (&failure["part"], &failure["item"]),
             (&"roll".into(), &5.into())
@@ -200,7 +226,7 @@ mod test {
         let (_programs, start) = running(&files);
         let mut items: Vec<Vec<f32>> = (0..8).map(|i| vec![i as f32]).collect();
         items[5] = vec![LEARN_PANICS];
-        let failure = fails(&files, (&start, "loop"), &loops(&files), &items);
+        let failure = fails(&files, (&start, "loop"), &loops(&files, "learn"), &items);
         assert_eq!(
             (&failure["part"], &failure["member"]),
             (&"learn".into(), &"laptop".into())
@@ -208,6 +234,26 @@ mod test {
         let reason = failure["reason"].as_str().unwrap();
         assert!(
             reason.contains("its unit refused the step: it panicked"),
+            "{reason}"
+        );
+        assert!(reason.contains(WHY), "{reason}");
+        runs_on(&files, &start);
+    }
+
+    /// The versions its batch's results were made under are told the unit in a call of its own,
+    /// before the step: a panic there fails the job as one in the step does.
+    pub fn a_learner_whose_unit_panics_as_it_is_told_the_versions_fails_its_job() {
+        let files = Files::new("fails", "versions");
+        let (_programs, start) = running(&files);
+        let items: Vec<Vec<f32>> = (0..4).map(|i| vec![i as f32]).collect();
+        let failure = fails(&files, (&start, "loop"), &loops(&files, "told"), &items);
+        assert_eq!(
+            (&failure["part"], &failure["member"]),
+            (&"learn".into(), &"laptop".into())
+        );
+        let reason = failure["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("its unit did not take its batch's versions: it panicked"),
             "{reason}"
         );
         assert!(reason.contains(WHY), "{reason}");
