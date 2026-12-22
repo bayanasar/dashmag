@@ -296,7 +296,10 @@ a sample's reward is 1 or 0 about as often.
   gives; refused, by name and with nothing learned, a result of a version older than `stale`, a
   row that says another version than the learner is told, and a log-probability, a loss or a
   gradient that is not finite; and each step's seconds, waited and worked.
-- `tests/pool.rs`, a pool of two members running the program. A run nothing disturbs: `prepare`,
-  the door's submission of `submit.args`, 4 learner steps of K = 2 at a `stale` of 2, and
-  `report` on its ledger and results, every check holding and each pair's gaps within 1e-4. And
-  a run at a rate of 1e25, which ends as failed and says so.
+- `tests/pool.rs`, pools of two and three members running the program. A run nothing disturbs:
+  `prepare`, the door's submission of `submit.args`, 4 learner steps of K = 2 at a `stale` of 2,
+  and `report` on its ledger and results, every check holding and each pair's gaps within 1e-4.
+  A run at a rate of 1e25, which ends as failed and says so. And a member killed in the middle
+  of a rollout, the other copy in the middle of its own when the leave is written, once for good
+  and once started again: the rollout it held is made by the other and taken once, no other runs
+  again, and the learner runs on.
