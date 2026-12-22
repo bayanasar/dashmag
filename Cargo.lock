@@ -5931,6 +5931,9 @@ version = "0.0.1"
 dependencies = [
  "dash-mag",
  "dash-models",
+ "mag-by",
+ "mag-mar",
+ "safetensors 0.8.0",
  "serde_json",
  "tokenizers",
 ]

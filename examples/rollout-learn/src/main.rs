@@ -9,6 +9,10 @@
 //!     [--save DIR] [--from DIR]
 //! rollout-learn bench SNAPSHOT TRAIN.jsonl [--prompts P] [--group G] [--max-new M]
 //! rollout-learn eval SNAPSHOT TEST.jsonl [--prompts P] [--group G] [--from DIR] [--against LINE]
+//! rollout-learn prepare DIR SNAPSHOT TRAIN.jsonl --stale S [--k K] [--group G] [--steps N] ...
+//! MAG_START=start.json rollout-learn          # a member of a pool, as `mag-mar` is started
+//! rollout-learn door ...                      # the door's command, as `mag-mar door`
+//! rollout-learn report LEDGER RESULTS [--job JOB]
 //! ```
 //!
 //! `SNAPSHOT` is a transformers snapshot directory of the checkpoint, `TRAIN.jsonl` GSM8K's
@@ -23,11 +27,18 @@
 //! difference, this run's less that one's, its mean over the problems and its standard error.
 //! `--save` writes the adapter after the last step, in PEFT's format, and `--from` starts from
 //! one.
+//!
+//! Over a pool, M-2's loop ([`pool`]): `prepare` writes a run's files and graph ([`prepare`]),
+//! the program started as a member carries the loop's two units, and `report` reads a finished
+//! run's ledger and the learner's results for what M-2's acceptance reads ([`mod@report`]).
 
 mod policy;
+mod pool;
+mod prepare;
+mod report;
 mod task;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -320,20 +331,49 @@ const ADAPTER_WEIGHTS: &str = "adapter_model.safetensors";
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("rollout-learn standalone|bench|eval SNAPSHOT PROBLEMS.jsonl [settings]");
-        return ExitCode::from(2);
+        return mag_mar::program(pool::units());
     };
-    if !matches!(command.as_str(), "standalone" | "bench" | "eval") {
-        eprintln!("{command}: standalone, bench or eval");
-        return ExitCode::from(2);
-    }
-    let result = settings(rest).and_then(|s| run(command, &s));
+    let result = match command.as_str() {
+        "door" => return mag_mar::program(pool::units()),
+        "prepare" => prepare::prepare(rest),
+        "report" => report(rest),
+        "standalone" | "bench" | "eval" => settings(rest).and_then(|s| run(command, &s)),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("rollout-learn: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+const USAGE: &str = "usage: rollout-learn standalone|bench|eval SNAPSHOT PROBLEMS.jsonl [settings]
+       rollout-learn prepare DIR SNAPSHOT TRAIN.jsonl --stale S [settings]
+       rollout-learn report LEDGER RESULTS [--job JOB]
+       rollout-learn, with MAG_START naming a member's start file
+       rollout-learn door ...";
+
+/// `report LEDGER RESULTS [--job JOB]`: the report's lines on standard output, its table on
+/// standard error; a failure if a check does not hold.
+fn report(args: &[String]) -> Result<(), String> {
+    let (ledger, results, job) = match args {
+        [ledger, results] => (ledger, results, None),
+        [ledger, results, flag, job] if flag == "--job" => (ledger, results, Some(job.as_str())),
+        _ => return Err("report LEDGER RESULTS [--job JOB]".into()),
+    };
+    let (lines, holds) = report::report(Path::new(ledger), Path::new(results), job)?;
+    for line in &lines {
+        println!("{line}");
+    }
+    eprint!("{}", report::table(&lines));
+    match holds {
+        true => Ok(()),
+        false => Err("a check of M-2's does not hold: see `summary`".into()),
     }
 }
 

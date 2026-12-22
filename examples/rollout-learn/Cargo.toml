@@ -2,7 +2,8 @@
 name = "rollout-learn"
 description = "M-2's rollout-and-learn example: a public decoder and its LoRA adapter, rollouts sampled from GSM8K's prompts and a learner that scores them and steps, on one device and over a mag pool."
 # Never published: an example of an algorithm over dashmag, not part of it. The algorithm is the
-# example's, not dashmag's.
+# example's, not dashmag's. It is where dash-models meets mag-mar, as train-resnet is, so that no
+# mag- crate depends on dash-models.
 publish = false
 version.workspace = true
 edition.workspace = true
@@ -14,12 +15,24 @@ rust-version.workspace = true
 dash-models = { workspace = true }
 # Without its default device: the backend features below choose it.
 dash-mag = { path = "../../crates/dash-mag", version = "0.0.1", default-features = false }
+# The member program the units of the pool's loop are carried in, and the ledger it writes.
+mag-mar = { workspace = true }
+mag-by = { workspace = true, features = ["graph"] }
+# A version of the adapter is one file: PEFT's weights, its configuration in their metadata.
+safetensors = "0.8"
 serde_json = "1"
 # Hugging Face's tokenizer, pure Rust: its regex through fancy-regex, no C library.
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
 [features]
-# The device the program runs on, one a build: `cuda` over `rocm` over Flex; on macOS, MLX.
-flex = ["dash-mag/flex"]
-cuda = ["dash-mag/cuda"]
-rocm = ["dash-mag/rocm"]
+# The device the program runs on, one a build: `cuda` over `rocm` over Flex; on macOS, MLX, which
+# the standalone commands take without a feature and a member with `mlx`. Each is passed through
+# to mag-mar, so that a member offers that backend's device.
+flex = ["dash-mag/flex", "mag-mar/flex"]
+cuda = ["dash-mag/cuda", "mag-mar/cuda"]
+rocm = ["dash-mag/rocm", "mag-mar/rocm"]
+mlx = ["mag-mar/mlx"]
+
+[dev-dependencies]
+# Issuing the test pool's certificates.
+mag-mar = { workspace = true, features = ["issue"] }

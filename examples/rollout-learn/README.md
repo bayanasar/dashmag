@@ -2,10 +2,11 @@
 
 M-2's example: a small public language model sampled on public problems and trained on its own
 samples' rewards. The model and the task are published ones, and the algorithm is the example's
-own, not a dashmag crate's. What runs today is one device and no pool: the learner's steps in
-turn, each sampling a group of rollouts of each problem, scoring every sampled token again, and
-taking a step on the adapter. M-2's loop places the rollouts on the pool's members and the
-learner on one of them.
+own, not a dashmag crate's. It runs on one device, the learner's steps in turn, each sampling a
+group of rollouts of each problem, scoring every sampled token again, and taking a step on the
+adapter; and over a mag pool, as M-2's loop: the same program is the member program, carrying a
+unit that samples a problem's group and one that learns, the rollouts placed in copies on the
+pool's members and the learner on one of them ([below](#over-a-pool-m-2s-loop)).
 
 ## What it uses
 
@@ -94,3 +95,133 @@ On the CUDA machine's RTX 5070 Ti, in bf16, the decoding step replayed:
   to 64 samples, are near that second way's, and these replace them. The 45 ms at one sample
   and 50 at 64 given with the fixed-capacity step were the step against the growing cache,
   before it: a step whose shapes changed every position, and so could not be replayed.
+
+## Over a pool: M-2's loop
+
+The program is also a member program of its own over `mag-mar`, as `train-resnet` is: started with
+`MAG_START` naming a start file it is a member, and `rollout-learn door ...` is the door's
+command. It carries two units ([`src/pool.rs`](src/pool.rs)), each at version 1, on the device
+the build chose:
+
+- **`rollout-learn.rollout`**, the part `rollout`, replicable. Its weights are the snapshot's
+  `model.safetensors`, `config.json` and `tokenizer.json`, the training split as published, the
+  run's settings (`run.json`) and a version of the adapter, the last of the six. An item is one
+  problem, its index in the split as one `f32`. It samples the problem's group of `G` from the
+  item's seed, which the pool gives it, the same each time the item runs, under the version it
+  holds, and gives one row: the problem, the version, the seed, the prompt, each sample's tokens,
+  their log-probabilities on its device, and its reward. The device that made it is the ledger's:
+  the step's line names it.
+- **`rollout-learn.learn`**, the part `learn`, atomic and holding state. Its weights are the same
+  three files, the settings and the adapter's first version. A step takes K rows, makes the next
+  version of the adapter on its `version_of` edge, and gives one row an item. Its state, written
+  at the job's end, is the adapter, AdamW's moments and its count of steps.
+
+The graph (graph version 4): the input `problem` into `rollout`, whose rows `learn` takes K at a
+time (`take`), at most `stale` versions old; `learn`'s state edge, the adapter's versions
+(`version_of` the sixth weight of `rollout`), and its rows, each item's result. The job states a
+seed, so each item's seed is in the ledger with its step. A version of the adapter is one file:
+PEFT's `adapter_model.safetensors`, with `adapter_config.json`'s text and the version's number in
+its metadata (`adapter_config`, `version`), which PEFT reads as its weights file.
+
+**The learner's step in the pool.** It is the one-device learner's algorithm, the advantages
+normalised within each group and the clipped surrogate (clip 0.2) over the sampled tokens, with
+two differences, both for staleness. Its `old` is the rollout device's log-probabilities, those
+in the row, under the version the rollout ran under: the ratio of the learner's probability now
+to it corrects for a rollout up to `stale` versions old, and the clip acts on it. On one device
+`old` is the learner's own score of the adapter it then holds, so the ratio is 1, the clip never
+acts, and it is a plain policy gradient. And the gradient of each of the K groups with an
+advantage is taken under the version the step begins under, the gradients averaged and one AdamW
+step taken on them, so that one learner step is one version; on one device each problem's group
+is a step of AdamW of its own.
+
+**The gap, M-2's third item.** For each row the learner has each sampled token's
+log-probability under the rollout's version, so that the gap to the rollout's own is the two
+devices' arithmetic alone, no update between them: from the gradient's forward where the rollout
+ran under the version held and its group has an advantage, from a score under that version where
+it has none, and from a score under the older version's factors otherwise. The learner keeps the
+factors of the version it holds and of the `stale` before it, its own outputs, in memory, and
+drops one older than that, as a member drops the versions it runs no more. The scores under older
+versions are in the learner's seconds; each row says the step's seconds and groups so scored.
+
+**Running it on three machines.** The CUDA machine coordinates and runs the learner; the ROCm
+machine and the Mac run copies, as the CUDA machine may beside its learner. Each builds the
+program for its backend, from the repository's root:
+
+```sh
+cargo build --locked --release -p rollout-learn --features cuda   # the CUDA machine
+cargo build --locked --release -p rollout-learn --features rocm   # the ROCm machine
+cargo build --locked --release -p rollout-learn --features mlx    # the Mac
+```
+
+Each machine's standalone rollout throughput first, on its card alone, with the run's group and
+length, `bench` at the same settings: M-2 asks the pool's at least 90% of their sum.
+
+```sh
+B=target/release/rollout-learn
+CUBECL_CUDA_TF32=0 $B bench $SNAP train.jsonl --prompts 16 --group 8 --max-new 384
+```
+
+The start files are the list-of-machines recipe's ([`three-machines.py write`](../machine-list)):
+the CUDA machine as `workstation`, the ROCm machine as `server`, the Mac as `laptop`. Each
+offer there is 1 GiB at `f32`; for this run give each the memory the card has free for it, and
+`bf16` among its tolerances for a run in bf16 (the parts' tolerance is the run's dtype). On the
+CUDA machine, the run's files, the staleness bound from the dated entry that sets it from
+measured figures (`--stale` has no default; the device rule, T + F within (s - 1) × P, gives a
+copy's bound from its rollout's seconds T, a version's lag F and the version period P):
+
+```sh
+$B prepare RUN $SNAP train.jsonl --k 4 --group 8 --steps 100 --max-new 384 --rate 2e-5 \
+    --stale S
+```
+
+It writes in RUN the settings, the adapter's first version, an item for each of the 400
+problems, the graph `rollout-learn.json`, and `submit.args`, the door's arguments that submit
+them with the six weights, the snapshot's files by their paths on this machine; and it prints each
+part's memory as read on this card, which the graph states. Start each member in its directory,
+the CUDA machine's first, `MAG_START=start.json rollout-learn`, with `CUBECL_CUDA_TF32=0` on the
+CUDA machine and `MLX_ENABLE_TF32=0` on the Mac. Then at the CUDA machine's door:
+
+```sh
+mapfile -t args < RUN/submit.args
+MAG_START=start.json rollout-learn door submit "${args[@]}"
+```
+
+For M-2's fifth item, a member leaving: SIGTERM to the ROCm machine's member while the job runs.
+Once `door status` says the job is done:
+
+```sh
+MAG_START=start.json rollout-learn door result rollout-learn RUN/results
+rollout-learn report ledger.jsonl RUN/results
+```
+
+**The report** ([`src/report.rs`](src/report.rs)) reads the ledger through mag-by's reader, which
+refuses a learner's step that took an item it could not have, and the learner's rows, and prints
+one JSON line a finding, then a short table on standard error. It fails if a check does not hold.
+
+1. Each rollout taken: its version and seed, the device, as its step's line names them, the
+   learner's step that took it, its staleness there and whether it was over `stale` (none may
+   be), and whether the learner's row names the same version, seed and step.
+2. Each member and version: how many times the coordinator gave the member every byte of it
+   (`weights_given`), at most once.
+3. Each pair of a rollout's device and the learner's: the gaps' count, mean, p50, p90, p99 and
+   largest, and the NaNs apart.
+4. The rollouts' throughput, each device's and the run's: the tokens sampled in the rollouts
+   taken, over their steps' seconds and over the span from the first step's beginning to the
+   last step's line. The run's over the span is what is held against the sum of the standalone
+   figures.
+5. Each item whose rollout ran more than once: its steps, those written stale, those lost (the
+   member left, or the result never came), and that it has one result and is taken by one step.
+   An item a copy was given and had not begun when its member left has no step in the ledger,
+   and so is not among them.
+
+Its steps with the learner's loss, reward and its seconds scoring under older versions follow.
+
+**What is held, and where.** On Flex, in the workflow, over the small Qwen2-shaped decoder
+dash-models' tests hold to transformers' (f32) and a tokenizer of its ids word by word, so that a
+sample's reward is 1 or 0 about as often: the units in the program's own tests, two groups
+learned under the version they were sampled under, two under an older one, scored under its
+factors kept, a rollout taking version 1, and a result of a version older than `stale` refused;
+every gap within 1e-4 (measured 4.8e-7). And `tests/pool.rs`, a pool of two members running the
+program: `prepare`, the door's submission of `submit.args`, 4 learner steps of K = 2 at a
+`stale` of 2, and `report` on its ledger and results, every check holding and each pair's gaps
+within 1e-4.

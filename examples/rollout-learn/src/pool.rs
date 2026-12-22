@@ -1,0 +1,1217 @@
+//! M-2's loop over a mag pool: the policy as two units of a member program of its own, the
+//! files a run reads, and the graph that joins them (graph version 4).
+//!
+//! - `rollout-learn.rollout`, version 1, the part `rollout`, replicable: its weights the
+//!   snapshot's three files, the problems as GSM8K publishes them, the run's settings
+//!   ([`Run`]) and a version of the adapter, the last ([`ADAPTER`]), which the learner gives new
+//!   versions of. An item is one problem, its index among the problems as one `f32`. Its step
+//!   samples the problem's group of `group` rollouts from the item's seed (`Unit::seed`) under
+//!   the adapter it holds, scores each, and gives them as one row of [`Rolled`]: the problem,
+//!   the version it ran under, the seed, the prompt, each sample's tokens, its log-probability
+//!   of each token on the device that drew it, and its reward. The device is the ledger's: the
+//!   step's line names it.
+//! - `rollout-learn.learn`, version 1, the part `learn`, atomic and holding state: its weights the
+//!   snapshot's three files, the settings and the adapter's first version. Its step takes the K
+//!   rows of a batch, and makes the next version: each group's advantages from its rewards, the
+//!   clipped policy gradient of each group with an advantage under the version the step begins
+//!   under, the rollout device's log-probabilities its `old`, the gradients summed over the groups
+//!   and one AdamW step on their mean. For each row it also scores the sampled tokens under the
+//!   version the rollout ran under, so that the gap to the rollout's own log-probabilities is
+//!   the two devices' arithmetic alone: from the gradient's forward where that version is the
+//!   one held, a score where the group had no advantage, and a score under that version's
+//!   factors, which the unit keeps, where it is older. Its result is one row of [`Learned`] an
+//!   item. Its state, written at the job's end, is the adapter, the optimiser's moments and its
+//!   count of steps.
+//!
+//! A version of the adapter is one file: PEFT's `adapter_model.safetensors`, with
+//! `adapter_config.json`'s text and the version's number in its metadata ([`adapter_blob`]).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::time::Instant;
+
+use dash_mag::{DType, Tensor};
+use mag_by::Dtype;
+use mag_mar::unit::{HostTensor, Registry, Unit, UnitError, Value, Weight};
+use serde_json::json;
+
+use crate::policy::{AdapterShape, Policy, Sampled, Snapshot, advantages, by_sample};
+use crate::task::{self, Problem};
+
+/// The units, each at version 1.
+pub const ROLLOUT: &str = "rollout-learn.rollout";
+pub const LEARN: &str = "rollout-learn.learn";
+
+/// `rollout`'s weights, in order, and the index of the adapter's, the blob the learner gives
+/// versions of.
+pub const ROLLOUT_WEIGHTS: [&str; 6] =
+    ["model", "config", "tokenizer", "problems", "run", "adapter"];
+pub const ADAPTER: usize = 5;
+
+/// `learn`'s weights, in order.
+pub const LEARN_WEIGHTS: [&str; 5] = ["model", "config", "tokenizer", "run", "adapter"];
+
+/// The settings of a run, the same for both units: one weight of each, `run.json`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    /// Samples of each problem.
+    pub group: usize,
+    /// New tokens a sample at most.
+    pub max_new: usize,
+    /// The positions a sequence holds, at most the checkpoint's.
+    pub positions: usize,
+    pub dtype: DType,
+    pub rank: usize,
+    pub alpha: f64,
+    pub clip: f32,
+    /// AdamW's learning rate.
+    pub rate: f64,
+    /// Whether the decoding step is recorded once and replayed (CUDA and ROCm).
+    pub replay: bool,
+    /// The graph's `stale`: how many versions older than the current the learner keeps.
+    pub stale: u32,
+}
+
+impl Run {
+    pub fn to_json(&self) -> String {
+        let dtype = match self.dtype {
+            DType::F32 => "f32",
+            _ => "bf16",
+        };
+        let run = json!({
+            "group": self.group,
+            "max_new": self.max_new,
+            "positions": self.positions,
+            "dtype": dtype,
+            "rank": self.rank,
+            "alpha": self.alpha,
+            "clip": self.clip,
+            "rate": self.rate,
+            "replay": self.replay,
+            "stale": self.stale,
+        });
+        serde_json::to_string_pretty(&run).expect("settings serialise")
+    }
+
+    pub fn from_json(text: &str) -> Result<Run, String> {
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("run: {e}"))?;
+        let field = |name: &str| v.get(name).ok_or_else(|| format!("run: no {name}"));
+        let count = |name: &str| -> Result<usize, String> {
+            (field(name)?.as_u64())
+                .map(|n| n as usize)
+                .ok_or_else(|| format!("run: {name} is not a count"))
+        };
+        let number = |name: &str| -> Result<f64, String> {
+            (field(name)?.as_f64()).ok_or_else(|| format!("run: {name} is not a number"))
+        };
+        let dtype = match field("dtype")?.as_str() {
+            Some("f32") => DType::F32,
+            Some("bf16") => DType::BF16,
+            _ => return Err("run: dtype is bf16 or f32".into()),
+        };
+        Ok(Run {
+            group: count("group")?,
+            max_new: count("max_new")?,
+            positions: count("positions")?,
+            dtype,
+            rank: count("rank")?,
+            alpha: number("alpha")?,
+            clip: number("clip")? as f32,
+            rate: number("rate")?,
+            replay: (field("replay")?.as_bool()).ok_or("run: replay is true or false")?,
+            stale: count("stale")? as u32,
+        })
+    }
+
+    fn read(path: &Path) -> Result<Run, String> {
+        Run::from_json(&std::fs::read_to_string(path).map_err(|e| format!("{path:?}: {e}"))?)
+    }
+
+    fn shape(&self) -> AdapterShape {
+        AdapterShape {
+            rank: self.rank,
+            alpha: self.alpha,
+        }
+    }
+}
+
+/// The sizes of a run's rows: samples a group, new tokens a sample, and the longest prompt, the
+/// policy's capacity less the new tokens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layout {
+    pub group: usize,
+    pub max_new: usize,
+    pub prompt: usize,
+}
+
+/// The `f32`s before a [`Rolled`] row's lists, and before a [`Learned`] row's gaps.
+const ROLLED_HEAD: usize = 8;
+pub const LEARNED_HEAD: usize = 20;
+
+impl Layout {
+    pub fn of(run: &Run, capacity: usize) -> Result<Layout, String> {
+        let prompt = capacity
+            .checked_sub(run.max_new)
+            .filter(|&p| p > 0)
+            .ok_or_else(|| {
+                format!(
+                    "{} new tokens leave no room for a prompt in {capacity} positions",
+                    run.max_new
+                )
+            })?;
+        Ok(Layout {
+            group: run.group,
+            max_new: run.max_new,
+            prompt,
+        })
+    }
+
+    /// `f32`s a rollout's row.
+    pub fn rolled(&self) -> usize {
+        ROLLED_HEAD + 3 * self.group + self.prompt + 2 * self.group * self.max_new
+    }
+
+    /// `f32`s a learner's row, an item's.
+    pub fn learned(&self) -> usize {
+        LEARNED_HEAD + self.group * self.max_new
+    }
+}
+
+/// A seed as four `f32`s of 16 bits each, the lowest first: an `f32` holds 24 bits whole.
+fn seed_f32s(seed: u64) -> [f32; 4] {
+    std::array::from_fn(|i| ((seed >> (16 * i)) & 0xffff) as f32)
+}
+
+fn seed_of(pieces: &[f32]) -> u64 {
+    (pieces.iter().enumerate()).fold(0, |s, (i, &p)| s | ((p as u64) << (16 * i)))
+}
+
+/// One problem's group as `rollout` gives it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rolled {
+    pub problem: u64,
+    /// The adapter's version it was sampled under.
+    pub version: u64,
+    pub seed: u64,
+    pub prompt: Vec<i32>,
+    pub samples: Vec<Sampled>,
+    pub rewards: Vec<f32>,
+}
+
+impl PartialEq for Sampled {
+    fn eq(&self, other: &Sampled) -> bool {
+        (self.tokens == other.tokens && self.finished == other.finished)
+            && (self.logprobs.iter().map(|v| v.to_bits()))
+                .eq(other.logprobs.iter().map(|v| v.to_bits()))
+    }
+}
+
+impl Rolled {
+    /// Its row: the problem, the version, the seed's four pieces, the prompt's length and the
+    /// tokens sampled; each sample's length, whether it finished, its reward; the prompt; each
+    /// sample's tokens, then each one's log-probabilities, `max_new` a sample, the rest 0.
+    pub fn row(&self, at: Layout) -> Result<Vec<f32>, String> {
+        let (g, m) = (at.group, at.max_new);
+        if self.samples.len() != g || self.rewards.len() != g || self.prompt.len() > at.prompt {
+            return Err(format!(
+                "a group of {} samples and a prompt of {} tokens, for rows of {g} and {}",
+                self.samples.len(),
+                self.prompt.len(),
+                at.prompt
+            ));
+        }
+        let mut row = vec![0f32; at.rolled()];
+        row[0] = self.problem as f32;
+        row[1] = self.version as f32;
+        row[2..6].copy_from_slice(&seed_f32s(self.seed));
+        row[6] = self.prompt.len() as f32;
+        row[7] = self.samples.iter().map(|s| s.tokens.len()).sum::<usize>() as f32;
+        let lists = ROLLED_HEAD + 3 * g;
+        for (k, s) in self.samples.iter().enumerate() {
+            if s.tokens.len() > m || s.logprobs.len() != s.tokens.len() {
+                return Err(format!("a sample of {} tokens, for {m}", s.tokens.len()));
+            }
+            row[ROLLED_HEAD + k] = s.tokens.len() as f32;
+            row[ROLLED_HEAD + g + k] = f32::from(s.finished);
+            row[ROLLED_HEAD + 2 * g + k] = self.rewards[k];
+            let tokens = lists + at.prompt + k * m;
+            let logprobs = lists + at.prompt + g * m + k * m;
+            for (i, (&t, &l)) in s.tokens.iter().zip(&s.logprobs).enumerate() {
+                row[tokens + i] = t as f32;
+                row[logprobs + i] = l;
+            }
+        }
+        for (i, &t) in self.prompt.iter().enumerate() {
+            row[lists + i] = t as f32;
+        }
+        Ok(row)
+    }
+
+    /// The group a row holds, as [`Rolled::row`] wrote it.
+    pub fn from_row(row: &[f32], at: Layout) -> Result<Rolled, String> {
+        let (g, m) = (at.group, at.max_new);
+        if row.len() != at.rolled() {
+            return Err(format!("a row of {} f32s, for {}", row.len(), at.rolled()));
+        }
+        let count = |v: f32, most: usize, what: &str| -> Result<usize, String> {
+            let n = v as usize;
+            match v >= 0.0 && v.fract() == 0.0 && n <= most {
+                true => Ok(n),
+                false => Err(format!("{what} {v}, of at most {most}")),
+            }
+        };
+        let lists = ROLLED_HEAD + 3 * g;
+        let prompt_len = count(row[6], at.prompt, "a prompt of")?;
+        let mut samples = Vec::with_capacity(g);
+        for k in 0..g {
+            let n = count(row[ROLLED_HEAD + k], m, "a sample of")?;
+            let tokens = lists + at.prompt + k * m;
+            let logprobs = lists + at.prompt + g * m + k * m;
+            samples.push(Sampled {
+                tokens: row[tokens..tokens + n].iter().map(|&t| t as i32).collect(),
+                logprobs: row[logprobs..logprobs + n].to_vec(),
+                finished: row[ROLLED_HEAD + g + k] != 0.0,
+            });
+        }
+        Ok(Rolled {
+            problem: row[0] as u64,
+            version: row[1] as u64,
+            seed: seed_of(&row[2..6]),
+            prompt: (row[lists..lists + prompt_len].iter())
+                .map(|&t| t as i32)
+                .collect(),
+            samples,
+            rewards: row[ROLLED_HEAD + 2 * g..ROLLED_HEAD + 3 * g].to_vec(),
+        })
+    }
+}
+
+/// How a learner's row's log-probabilities under the rollout's version were had.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Under {
+    /// The gradient's forward: the version was the one held, and the group had an advantage.
+    Gradient = 0,
+    /// A score under the version held, for a group with no advantage.
+    Held = 1,
+    /// A score under an older version, kept for it.
+    Older = 2,
+}
+
+/// One item's row of `learn`'s result. The step's figures are the same in each row of a step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Learned {
+    pub problem: u64,
+    /// The rollout's version.
+    pub version: u64,
+    pub seed: u64,
+    /// The learner's step, and the version it began under.
+    pub step: u64,
+    /// The tokens sampled, and so scored.
+    pub tokens: usize,
+    /// Whether the group had an advantage, and so a gradient.
+    pub learned: bool,
+    /// The group's mean reward.
+    pub reward: f32,
+    /// The group's loss and its share of tokens clipped: NaN where it had no gradient.
+    pub loss: f32,
+    pub clipped: f32,
+    /// The step's mean loss over its groups with a gradient (NaN with none) and its mean reward.
+    pub step_loss: f32,
+    pub step_reward: f32,
+    /// The mean and the largest of the gaps; NaN if a gap is.
+    pub gap_mean: f32,
+    pub gap_max: f32,
+    pub under: Under,
+    /// The step's seconds scoring under older versions, and the groups so scored; its seconds
+    /// scoring groups with no advantage under the version held.
+    pub older_seconds: f32,
+    pub older_groups: usize,
+    pub held_seconds: f32,
+    /// Each sampled token's gap, `|rollout's - learner's|`, in the samples' order.
+    pub gaps: Vec<f32>,
+}
+
+impl Learned {
+    pub fn row(&self, at: Layout) -> Result<Vec<f32>, String> {
+        if self.gaps.len() != self.tokens || self.tokens > at.group * at.max_new {
+            return Err(format!(
+                "{} gaps of {} tokens",
+                self.gaps.len(),
+                self.tokens
+            ));
+        }
+        let mut row = vec![0f32; at.learned()];
+        row[0] = self.problem as f32;
+        row[1] = self.version as f32;
+        row[2..6].copy_from_slice(&seed_f32s(self.seed));
+        row[6] = self.step as f32;
+        row[7] = self.tokens as f32;
+        row[8] = f32::from(self.learned);
+        row[9] = self.reward;
+        row[10] = self.loss;
+        row[11] = self.clipped;
+        row[12] = self.step_loss;
+        row[13] = self.step_reward;
+        row[14] = self.gap_mean;
+        row[15] = self.gap_max;
+        row[16] = self.under as u8 as f32;
+        row[17] = self.older_seconds;
+        row[18] = self.older_groups as f32;
+        row[19] = self.held_seconds;
+        row[LEARNED_HEAD..LEARNED_HEAD + self.tokens].copy_from_slice(&self.gaps);
+        Ok(row)
+    }
+
+    /// The row as [`Learned::row`] wrote it, of any layout: its gaps are the `tokens` after the
+    /// head.
+    pub fn from_row(row: &[f32]) -> Result<Learned, String> {
+        if row.len() < LEARNED_HEAD {
+            return Err(format!("a learner's row of {} f32s", row.len()));
+        }
+        let tokens = row[7] as usize;
+        if row[7] < 0.0 || LEARNED_HEAD + tokens > row.len() {
+            return Err(format!("{} tokens in a row of {}", row[7], row.len()));
+        }
+        let under = match row[16] as u8 {
+            0 => Under::Gradient,
+            1 => Under::Held,
+            2 => Under::Older,
+            _ => return Err(format!("scored under {}", row[16])),
+        };
+        Ok(Learned {
+            problem: row[0] as u64,
+            version: row[1] as u64,
+            seed: seed_of(&row[2..6]),
+            step: row[6] as u64,
+            tokens,
+            learned: row[8] != 0.0,
+            reward: row[9],
+            loss: row[10],
+            clipped: row[11],
+            step_loss: row[12],
+            step_reward: row[13],
+            gap_mean: row[14],
+            gap_max: row[15],
+            under,
+            older_seconds: row[17],
+            older_groups: row[18] as usize,
+            held_seconds: row[19],
+            gaps: row[LEARNED_HEAD..LEARNED_HEAD + tokens].to_vec(),
+        })
+    }
+}
+
+/// The policy's adapter as one file, of the version `version`: PEFT's weights, with
+/// `adapter_config.json`'s text under `adapter_config` and the version under `version` in its
+/// metadata, beside PEFT's `format`. PEFT reads it as its weights file.
+pub fn adapter_blob(policy: &Policy, version: u64) -> Result<Vec<u8>, String> {
+    let (config, weights) = policy.adapter().map_err(|e| e.0)?;
+    let read = safetensors::SafeTensors::deserialize(&weights).map_err(|e| e.to_string())?;
+    let mut views = Vec::new();
+    for (name, view) in read.tensors() {
+        let view =
+            safetensors::tensor::TensorView::new(view.dtype(), view.shape().to_vec(), view.data())
+                .map_err(|e| e.to_string())?;
+        views.push((name, view));
+    }
+    let metadata = HashMap::from([
+        ("format".to_string(), "pt".to_string()),
+        ("adapter_config".to_string(), config),
+        ("version".to_string(), version.to_string()),
+    ]);
+    safetensors::serialize(views, Some(metadata)).map_err(|e| e.to_string())
+}
+
+/// Puts the adapter of the file `path`, as [`adapter_blob`] wrote it, in the policy's place;
+/// its version.
+pub fn take_adapter(policy: &mut Policy, path: &Path) -> Result<u64, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{path:?}: {e}"))?;
+    let (_, header) = safetensors::SafeTensors::read_metadata(&bytes).map_err(|e| e.to_string())?;
+    let metadata = header.metadata().clone().unwrap_or_default();
+    let (Some(config), Some(version)) = (metadata.get("adapter_config"), metadata.get("version"))
+    else {
+        return Err("an adapter with no adapter_config or version in its metadata".into());
+    };
+    let version: u64 = version
+        .parse()
+        .map_err(|e| format!("version {version}: {e}"))?;
+    policy.set_adapter(config, &bytes).map_err(|e| e.0)?;
+    Ok(version)
+}
+
+/// The policy of the snapshot's three files, wherever each is, at the settings `run`; its adapter
+/// a new one, which the caller replaces with the version it is given.
+fn policy(model: &Path, config: &Path, tokenizer: &Path, run: &Run) -> Result<Policy, String> {
+    let files = Snapshot {
+        config,
+        model,
+        tokenizer,
+    };
+    Policy::from_files(files, run.dtype, run.positions, run.shape(), 0, run.replay).map_err(|e| e.0)
+}
+
+/// Each sample's reward on `problem`: its text, decoded, scored by the task.
+pub fn rewards(
+    policy: &Policy,
+    samples: &[Sampled],
+    problem: &Problem,
+) -> Result<Vec<f32>, String> {
+    let mut rewards = Vec::with_capacity(samples.len());
+    for x in samples {
+        let text = policy.decode(&x.tokens).map_err(|e| e.0)?;
+        rewards.push(task::reward(&text, &problem.answer));
+    }
+    Ok(rewards)
+}
+
+fn device(unit: &'static str) -> impl Fn(String) -> UnitError {
+    move |why| UnitError::Device { unit, why }
+}
+
+fn weights<'a, const N: usize>(
+    unit: &'static str,
+    given: &'a [Weight<'a>],
+) -> Result<[&'a Path; N], UnitError> {
+    match given.len() == N {
+        true => Ok(std::array::from_fn(|i| given[i].path)),
+        false => Err(UnitError::Weights {
+            unit,
+            holds: N,
+            given: given.len(),
+        }),
+    }
+}
+
+/// The `f32`s of a host input.
+fn f32s(unit: &'static str, inputs: &[Value]) -> Result<(Vec<u64>, Vec<f32>), UnitError> {
+    match inputs {
+        [Value::Host(t)] if t.dtype == Dtype::F32 => Ok((
+            t.shape.clone(),
+            (t.bytes.as_chunks::<4>().0.iter())
+                .map(|b| f32::from_le_bytes(*b))
+                .collect(),
+        )),
+        [_] => Err(UnitError::Input {
+            unit,
+            index: 0,
+            why: "not f32s in host memory".into(),
+        }),
+        _ => Err(UnitError::Inputs {
+            unit,
+            takes: 1,
+            given: inputs.len(),
+        }),
+    }
+}
+
+fn host(dtype: Dtype, shape: Vec<u64>, bytes: Vec<u8>) -> Value {
+    Value::Host(HostTensor {
+        dtype,
+        shape,
+        bytes,
+    })
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// `rollout-learn.rollout`.
+pub struct Rollout {
+    policy: Policy,
+    problems: Vec<Problem>,
+    run: Run,
+    layout: Layout,
+    version: u64,
+    seed: Option<u64>,
+}
+
+impl Rollout {
+    pub fn make(given: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+        Ok(Box::new(Rollout::new(given)?))
+    }
+
+    pub fn new(given: &[Weight<'_>]) -> Result<Rollout, UnitError> {
+        let [model, config, tokenizer, problems, run, adapter] = weights::<6>(ROLLOUT, given)?;
+        let on = device(ROLLOUT);
+        let run = Run::read(run).map_err(&on)?;
+        let mut policy = policy(model, config, tokenizer, &run).map_err(&on)?;
+        let version = take_adapter(&mut policy, adapter).map_err(&on)?;
+        let layout = Layout::of(&run, policy.capacity()).map_err(&on)?;
+        Ok(Rollout {
+            problems: task::read(problems).map_err(&on)?,
+            policy,
+            run,
+            layout,
+            version,
+            seed: None,
+        })
+    }
+
+    /// The group of the problem `index`, sampled from `seed`.
+    pub fn roll(&mut self, index: u64, seed: u64) -> Result<Rolled, String> {
+        let problem = (self.problems.get(index as usize))
+            .ok_or_else(|| format!("problem {index} of {}", self.problems.len()))?;
+        let prompt = (self.policy.encode(&task::prompt(&problem.question))).map_err(|e| e.0)?;
+        let samples = (self
+            .policy
+            .rollouts(&prompt, self.run.group, seed, self.run.max_new))
+        .map_err(|e| e.0)?;
+        let rewards = rewards(&self.policy, &samples, problem)?;
+        Ok(Rolled {
+            problem: index,
+            version: self.version,
+            seed,
+            prompt,
+            samples,
+            rewards,
+        })
+    }
+}
+
+impl Unit for Rollout {
+    fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
+        let (_, item) = f32s(ROLLOUT, inputs)?;
+        let [index] = item[..] else {
+            return Err(UnitError::Input {
+                unit: ROLLOUT,
+                index: 0,
+                why: format!("{} f32s, and a problem is one", item.len()),
+            });
+        };
+        let on = device(ROLLOUT);
+        let seed =
+            (self.seed.take()).ok_or_else(|| on("no seed said: the job states none".into()))?;
+        let row = (self
+            .roll(index as u64, seed)
+            .and_then(|r| r.row(self.layout)))
+        .map_err(&on)?;
+        Ok(vec![host(
+            Dtype::F32,
+            vec![row.len() as u64],
+            f32_bytes(&row),
+        )])
+    }
+
+    fn seed(&mut self, seed: u64) {
+        self.seed = Some(seed);
+    }
+
+    fn weight(&mut self, blob: usize, weight: Weight<'_>) -> Result<bool, UnitError> {
+        if blob != ADAPTER {
+            return Ok(false);
+        }
+        self.version = take_adapter(&mut self.policy, weight.path).map_err(device(ROLLOUT))?;
+        Ok(true)
+    }
+}
+
+/// `rollout-learn.learn`.
+pub struct Learn {
+    policy: Policy,
+    run: Run,
+    layout: Layout,
+    /// The version held, which its next step begins under.
+    version: u64,
+    /// The factors of the versions it may be given results of: the one held and the `stale`
+    /// before it, by version.
+    kept: BTreeMap<u64, Vec<Tensor>>,
+}
+
+impl Learn {
+    pub fn make(given: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+        Ok(Box::new(Learn::new(given)?))
+    }
+
+    pub fn new(given: &[Weight<'_>]) -> Result<Learn, UnitError> {
+        let [model, config, tokenizer, run, adapter] = weights::<5>(LEARN, given)?;
+        let on = device(LEARN);
+        let run = Run::read(run).map_err(&on)?;
+        let mut policy = policy(model, config, tokenizer, &run).map_err(&on)?;
+        let version = take_adapter(&mut policy, adapter).map_err(&on)?;
+        let layout = Layout::of(&run, policy.capacity()).map_err(&on)?;
+        let kept = BTreeMap::from([(version, policy.factors())]);
+        Ok(Learn {
+            policy,
+            run,
+            layout,
+            version,
+            kept,
+        })
+    }
+
+    /// One step on `batch`, the groups taken: each item's row, and the next version's file.
+    pub fn learn(&mut self, batch: &[Rolled]) -> Result<(Vec<Learned>, Vec<u8>), String> {
+        let e = |e: dash_mag::Error| e.0;
+        let (clip, rate) = (self.run.clip, self.run.rate);
+        let held = self.version;
+        let mut summed: Option<Vec<Tensor>> = None;
+        let mut rows = Vec::with_capacity(batch.len());
+        let (mut older_seconds, mut older_groups, mut held_seconds) = (0f64, 0usize, 0f64);
+        let mut losses = Vec::new();
+        for r in batch {
+            let tokens: Vec<&[i32]> = r.samples.iter().map(|s| s.tokens.as_slice()).collect();
+            let old: Vec<Vec<f32>> = r.samples.iter().map(|s| s.logprobs.clone()).collect();
+            let advantage = advantages(&r.rewards);
+            let learned = advantage.iter().any(|&a| a != 0.0);
+            let n: usize = tokens.iter().map(|t| t.len()).sum();
+            let (mut loss, mut clipped, mut now) = (f32::NAN, f32::NAN, None);
+            if learned && n > 0 {
+                let g = (self
+                    .policy
+                    .gradient(&r.prompt, &tokens, &old, &advantage, clip))
+                .map_err(e)?;
+                summed = Some(match summed.take() {
+                    None => g.grads,
+                    Some(sum) => (sum.iter().zip(&g.grads))
+                        .map(|(a, b)| a.add(b))
+                        .collect::<dash_mag::Result<_>>()
+                        .map_err(e)?,
+                });
+                // Each group's sum computed before the next's forward, so that a lazy side
+                // (MLX) holds one group's work at a time.
+                let sum = summed.as_ref().expect("summed");
+                dash_mag::eval(&sum.iter().collect::<Vec<_>>()).map_err(e)?;
+                loss = g.loss.item().map_err(e)?;
+                clipped = g.clipped.item().map_err(e)?;
+                losses.push(loss);
+                if r.version == held {
+                    now = Some(by_sample(g.now.to_f32().map_err(e)?, &tokens));
+                }
+            }
+            let (scored, under) = match (now, r.version == held) {
+                (Some(now), _) => (now, Under::Gradient),
+                (None, true) => {
+                    let t = Instant::now();
+                    let scored = self.policy.score(&r.prompt, &tokens).map_err(e)?;
+                    held_seconds += t.elapsed().as_secs_f64();
+                    (scored, Under::Held)
+                }
+                (None, false) => {
+                    let factors = self.kept.get(&r.version).ok_or_else(|| {
+                        format!(
+                            "a result of version {}, which it does not hold, at {held}",
+                            r.version
+                        )
+                    })?;
+                    let t = Instant::now();
+                    let scored =
+                        (self.policy.score_under(factors, &r.prompt, &tokens)).map_err(e)?;
+                    older_seconds += t.elapsed().as_secs_f64();
+                    older_groups += 1;
+                    (scored, Under::Older)
+                }
+            };
+            let gaps: Vec<f32> = (old.iter().flatten().zip(scored.iter().flatten()))
+                .map(|(a, b)| (a - b).abs())
+                .collect();
+            let gap_max = gaps
+                .iter()
+                .fold(0f32, |w, &g| match w.is_nan() || g.is_nan() {
+                    true => f32::NAN,
+                    false => w.max(g),
+                });
+            let gap_mean = gaps.iter().map(|&g| g as f64).sum::<f64>() / gaps.len().max(1) as f64;
+            rows.push(Learned {
+                problem: r.problem,
+                version: r.version,
+                seed: r.seed,
+                step: held,
+                tokens: n,
+                learned,
+                reward: r.rewards.iter().sum::<f32>() / r.rewards.len().max(1) as f32,
+                loss,
+                clipped,
+                step_loss: f32::NAN,
+                step_reward: f32::NAN,
+                gap_mean: gap_mean as f32,
+                gap_max,
+                under,
+                older_seconds: 0.0,
+                older_groups: 0,
+                held_seconds: 0.0,
+                gaps,
+            });
+        }
+        if let Some(sum) = summed {
+            let mean = 1.0 / losses.len() as f64;
+            let grads: Vec<Tensor> = (sum.iter().map(|g| g.mul_scalar(mean)))
+                .collect::<dash_mag::Result<_>>()
+                .map_err(e)?;
+            self.policy.apply(&grads, rate, &[]).map_err(e)?;
+        }
+        let step_loss = match losses.is_empty() {
+            true => f32::NAN,
+            false => losses.iter().sum::<f32>() / losses.len() as f32,
+        };
+        let rewards: Vec<f32> = batch
+            .iter()
+            .flat_map(|r| r.rewards.iter().copied())
+            .collect();
+        let step_reward = rewards.iter().sum::<f32>() / rewards.len().max(1) as f32;
+        for row in &mut rows {
+            row.step_loss = step_loss;
+            row.step_reward = step_reward;
+            row.older_seconds = older_seconds as f32;
+            row.older_groups = older_groups;
+            row.held_seconds = held_seconds as f32;
+        }
+        self.version += 1;
+        self.kept.insert(self.version, self.policy.factors());
+        let first = self.version.saturating_sub(u64::from(self.run.stale));
+        self.kept.retain(|&v, _| v >= first);
+        let blob = adapter_blob(&self.policy, self.version)?;
+        Ok((rows, blob))
+    }
+
+    /// The adapter's tensors by PEFT's names, the optimiser's moments of each factor
+    /// (`adamw.m.factor.I`, `adamw.v.factor.I`), its count of steps (`adamw.step`) and the
+    /// version held (`version`).
+    pub fn tensors(&self) -> Result<Vec<(String, HostTensor)>, String> {
+        let (_, weights) = self.policy.adapter().map_err(|e| e.0)?;
+        let read = safetensors::SafeTensors::deserialize(&weights).map_err(|e| e.to_string())?;
+        let mut named = Vec::new();
+        for (name, view) in read.tensors() {
+            let dtype = match view.dtype() {
+                safetensors::Dtype::F32 => Dtype::F32,
+                safetensors::Dtype::BF16 => Dtype::Bf16,
+                safetensors::Dtype::F16 => Dtype::F16,
+                other => return Err(format!("`{name}` is {other:?}")),
+            };
+            named.push((
+                name.clone(),
+                HostTensor {
+                    dtype,
+                    shape: view.shape().iter().map(|&d| d as u64).collect(),
+                    bytes: view.data().to_vec(),
+                },
+            ));
+        }
+        let optimiser = self.policy.optimiser();
+        for (name, m, v) in optimiser.named_state() {
+            for (moment, t) in [("m", m), ("v", v)] {
+                named.push((
+                    format!("adamw.{moment}.{name}"),
+                    HostTensor {
+                        dtype: Dtype::F32,
+                        shape: t.shape().iter().map(|&d| d as u64).collect(),
+                        bytes: f32_bytes(&t.to_f32().map_err(|e| e.0)?),
+                    },
+                ));
+            }
+        }
+        for (name, n) in [("adamw.step", optimiser.step), ("version", self.version)] {
+            named.push((
+                name.into(),
+                HostTensor {
+                    dtype: Dtype::I64,
+                    shape: vec![1],
+                    bytes: (n as i64).to_le_bytes().to_vec(),
+                },
+            ));
+        }
+        Ok(named)
+    }
+}
+
+impl Unit for Learn {
+    fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
+        let (shape, values) = f32s(LEARN, inputs)?;
+        let on = device(LEARN);
+        let width = self.layout.rolled();
+        if shape.len() != 2 || shape[1] as usize != width {
+            return Err(UnitError::Input {
+                unit: LEARN,
+                index: 0,
+                why: format!("a batch of shape {shape:?}, and a row is {width} f32s"),
+            });
+        }
+        let batch: Vec<Rolled> = (values.chunks(width))
+            .map(|row| Rolled::from_row(row, self.layout))
+            .collect::<Result<_, _>>()
+            .map_err(&on)?;
+        let (rows, blob) = self.learn(&batch).map_err(&on)?;
+        let mut flat = Vec::with_capacity(rows.len() * self.layout.learned());
+        for row in &rows {
+            flat.extend(row.row(self.layout).map_err(&on)?);
+        }
+        Ok(vec![
+            host(Dtype::Bytes, vec![blob.len() as u64], blob),
+            host(
+                Dtype::F32,
+                vec![rows.len() as u64, self.layout.learned() as u64],
+                f32_bytes(&flat),
+            ),
+        ])
+    }
+
+    fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
+        self.tensors().map_err(device(LEARN))
+    }
+}
+
+/// The units this program carries: `mag-mar`'s own, and the two of the loop.
+pub fn units() -> Registry {
+    let mut units = Registry::builtin();
+    units.register(ROLLOUT, 1, Rollout::make);
+    units.register(LEARN, 1, Learn::make);
+    units
+}
+
+/// A blob of the graph: a file's hash and size, kept at `site`.
+fn blob(path: &Path) -> Result<serde_json::Value, String> {
+    let (hash, bytes) = mag_mar::store::hash_file(path).map_err(|e| format!("{path:?}: {e}"))?;
+    Ok(json!({ "hash": hash, "bytes": bytes, "keep": "site" }))
+}
+
+/// What a graph of the loop is made of.
+pub struct Parts<'a> {
+    pub job: &'a str,
+    pub seed: u64,
+    pub take: u32,
+    pub stale: u32,
+    pub layout: Layout,
+    pub dtype: DType,
+    /// `rollout`'s weights' files, in [`ROLLOUT_WEIGHTS`]'s order, and its memory; `learn`'s
+    /// are those of the same names.
+    pub weights: [&'a Path; 6],
+    pub memory: (u64, u64),
+}
+
+/// The loop's graph, of version 4: the input `problem`, one `f32` an item, into `rollout`, whose
+/// rows `learn` takes `take` at a time, at most `stale` versions old; `learn`'s state, the
+/// adapter's next version on its `version_of` edge, and each item's row its result.
+pub fn graph(p: &Parts<'_>) -> Result<String, String> {
+    let all: Vec<serde_json::Value> = p
+        .weights
+        .iter()
+        .map(|w| blob(w))
+        .collect::<Result<_, _>>()?;
+    let learner: Vec<serde_json::Value> = (LEARN_WEIGHTS.iter())
+        .map(|name| {
+            all[ROLLOUT_WEIGHTS
+                .iter()
+                .position(|w| w == name)
+                .expect("a weight of both")]
+            .clone()
+        })
+        .collect();
+    let tolerance = match p.dtype {
+        DType::F32 => "f32",
+        _ => "bf16",
+    };
+    let graph = json!({
+        "format": "mag-graph",
+        "version": 4,
+        "job": { "name": p.job, "priority": 1, "seed": p.seed },
+        "inputs": [{ "name": "problem", "bytes": 4, "keep": "site" }],
+        "parts": [
+            {
+                "name": "rollout",
+                "unit": { "name": ROLLOUT, "version": 1 },
+                "mark": "replicable",
+                "step": "item",
+                "memory_bytes": p.memory.0,
+                "weights": all,
+                "tolerance": tolerance
+            },
+            {
+                "name": "learn",
+                "unit": { "name": LEARN, "version": 1 },
+                "mark": "atomic",
+                "step": "item",
+                "memory_bytes": p.memory.1,
+                "weights": learner,
+                "tolerance": tolerance
+            }
+        ],
+        "chains": [],
+        "edges": [
+            { "from": "problem", "to": "rollout", "dtype": "f32", "bytes": 4 },
+            {
+                "from": "rollout", "to": "learn", "dtype": "f32",
+                "bytes": p.layout.rolled() * 4, "take": p.take, "stale": p.stale
+            },
+            { "from": "learn", "dtype": "bytes", "bytes": 0 },
+            {
+                "from": "learn", "dtype": "bytes", "bytes": 0,
+                "version_of": { "part": "rollout", "blob": ADAPTER }
+            },
+            { "from": "learn", "dtype": "f32", "bytes": p.layout.learned() * 4 }
+        ]
+    });
+    let text = serde_json::to_string_pretty(&graph).map_err(|e| e.to_string())?;
+    mag_by::Graph::from_json(&text)
+        .map_err(|e| e.to_string())?
+        .check()
+        .map_err(|e| e.to_string())?;
+    Ok(text)
+}
+
+/// A safetensors file of one `f32` tensor, `name`, of `values`.
+pub fn f32_file(path: &Path, name: &str, values: &[f32]) -> Result<(), String> {
+    let bytes = f32_bytes(values);
+    let view =
+        safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![values.len()], &bytes)
+            .map_err(|e| e.to_string())?;
+    let data = safetensors::serialize([(name, view)], None).map_err(|e| e.to_string())?;
+    std::fs::write(path, data).map_err(|e| format!("{path:?}: {e}"))
+}
+
+/// A snapshot of the small Qwen2-shaped decoder dash-models' tests hold to transformers', with a
+/// tokenizer of its 128 ids, word by word, whose words of every third id hold `\boxed{1}` and of
+/// the next `\boxed{2}`; and problems whose answer is 1. A sample's reward is so 1 or 0 about
+/// as often, and a group's samples seldom all alike.
+#[cfg(test)]
+pub mod tiny {
+    use std::path::Path;
+
+    pub fn snapshot(dir: &Path) {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/dash-models/tests/fixtures/decoder/qwen2");
+        std::fs::create_dir_all(dir).unwrap();
+        for file in ["config.json", "model.safetensors"] {
+            std::fs::copy(fixture.join(file), dir.join(file)).unwrap();
+        }
+        let mut vocab = serde_json::Map::new();
+        for id in 0..128u32 {
+            let word = match id {
+                0 => "<unk>".to_string(),
+                1 => "<|im_end|>".into(),
+                2 => "<|endoftext|>".into(),
+                _ if id % 3 == 0 => format!("a{id}\\boxed{{1}}"),
+                _ if id % 3 == 1 => format!("b{id}\\boxed{{2}}"),
+                _ => format!("w{id}"),
+            };
+            vocab.insert(word, id.into());
+        }
+        let tokenizer = serde_json::json!({
+            "version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": { "type": "WhitespaceSplit" },
+            "post_processor": null, "decoder": null,
+            "model": { "type": "WordLevel", "vocab": vocab, "unk_token": "<unk>" }
+        });
+        std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
+    }
+
+    /// `n` problems in GSM8K's form, each a word long and its answer 1.
+    pub fn problems(path: &Path, n: usize) {
+        let lines: Vec<String> = (0..n)
+            .map(|i| {
+                serde_json::json!({ "question": format!("q{i}?"), "answer": "so\n#### 1" })
+                    .to_string()
+            })
+            .collect();
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> Layout {
+        Layout {
+            group: 2,
+            max_new: 3,
+            prompt: 4,
+        }
+    }
+
+    #[test]
+    fn a_rollout_s_row_reads_back_as_written() {
+        let rolled = Rolled {
+            problem: 7,
+            version: 3,
+            seed: 0xdead_beef_0123_4567,
+            prompt: vec![5, 6, 7],
+            samples: vec![
+                Sampled {
+                    tokens: vec![1, 2, 3],
+                    logprobs: vec![-0.5, -1.0, f32::NEG_INFINITY],
+                    finished: false,
+                },
+                Sampled {
+                    tokens: vec![9],
+                    logprobs: vec![-2.0],
+                    finished: true,
+                },
+            ],
+            rewards: vec![0.0, 1.0],
+        };
+        let row = rolled.row(layout()).unwrap();
+        assert_eq!(row.len(), layout().rolled());
+        assert_eq!(Rolled::from_row(&row, layout()).unwrap(), rolled);
+        // A prompt too long for the layout, or a sample, is refused.
+        let mut long = rolled.clone();
+        long.prompt = vec![0; 5];
+        assert!(long.row(layout()).is_err());
+        long = rolled.clone();
+        long.samples[1].tokens = vec![0; 4];
+        long.samples[1].logprobs = vec![0.0; 4];
+        assert!(long.row(layout()).is_err());
+        assert!(Rolled::from_row(&row[1..], layout()).is_err());
+    }
+
+    #[test]
+    fn a_learner_s_row_reads_back_as_written() {
+        let learned = Learned {
+            problem: 4,
+            version: 2,
+            seed: u64::MAX,
+            step: 5,
+            tokens: 4,
+            learned: true,
+            reward: 0.5,
+            loss: -0.25,
+            clipped: 0.0,
+            step_loss: -0.125,
+            step_reward: 0.25,
+            gap_mean: 0.375,
+            gap_max: 1.0,
+            under: Under::Older,
+            older_seconds: 0.5,
+            older_groups: 1,
+            held_seconds: 0.25,
+            gaps: vec![0.0, 0.5, 1.0, 0.0],
+        };
+        let row = learned.row(layout()).unwrap();
+        assert_eq!(row.len(), layout().learned());
+        assert_eq!(Learned::from_row(&row).unwrap(), learned);
+    }
+
+    #[test]
+    fn settings_read_back_as_written() {
+        let run = Run {
+            group: 8,
+            max_new: 384,
+            positions: 1024,
+            dtype: DType::BF16,
+            rank: 16,
+            alpha: 32.0,
+            clip: 0.2,
+            rate: 5e-5,
+            replay: true,
+            stale: 3,
+        };
+        assert_eq!(Run::from_json(&run.to_json()).unwrap(), run);
+    }
+
+    /// The largest gap a test takes between two devices' log-probabilities of a token on one
+    /// side in f32: the decoder's states through the cache are within 1e-5 of the whole
+    /// forward's size, and a log-probability is a logit less their log-sum-exp.
+    const TOLERANCE: f32 = 1e-4;
+
+    #[test]
+    fn the_units_roll_learn_and_score_each_group_under_its_version() {
+        let dir = std::env::temp_dir().join(format!("rollout-learn-units-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let snap = dir.join("snapshot");
+        tiny::snapshot(&snap);
+        tiny::problems(&dir.join("train.jsonl"), 6);
+        let run = Run {
+            group: 4,
+            max_new: 8,
+            positions: 64,
+            dtype: DType::F32,
+            rank: 4,
+            alpha: 8.0,
+            clip: 0.2,
+            rate: 1e-2,
+            replay: false,
+            stale: 2,
+        };
+        std::fs::write(dir.join("run.json"), run.to_json()).unwrap();
+        let first = Policy::load(&snap, DType::F32, 64, run.shape(), 3, false).unwrap();
+        std::fs::write(dir.join("adapter-0"), adapter_blob(&first, 0).unwrap()).unwrap();
+        let files = [
+            snap.join("model.safetensors"),
+            snap.join("config.json"),
+            snap.join("tokenizer.json"),
+            dir.join("train.jsonl"),
+            dir.join("run.json"),
+            dir.join("adapter-0"),
+        ];
+        let blob = mag_by::Blob {
+            hash: "00".into(),
+            bytes: 1,
+            keep: mag_by::Trust::Site,
+        };
+        let weight = |path| Weight { blob: &blob, path };
+        let given: Vec<Weight<'_>> = files.iter().map(|f| weight(f.as_path())).collect();
+        let mut rollout = Rollout::new(&given).unwrap();
+        let learner: Vec<Weight<'_>> = [0, 1, 2, 4, 5].iter().map(|&i| given[i]).collect();
+        let mut learn = Learn::new(&learner).unwrap();
+        let seed = |i: u64| mag_by::item_seed(9, i);
+        let rolled: Vec<Rolled> = (0..4).map(|i| rollout.roll(i, seed(i)).unwrap()).collect();
+        let worst = |rows: &[Learned]| rows.iter().map(|r| r.gap_max).fold(0f32, f32::max);
+        // Step 0, under version 0, as the groups were sampled: each gap from the gradient's
+        // forward or a score under the version held.
+        let (rows, blob1) = learn.learn(&rolled[..2]).unwrap();
+        assert!(
+            rows.iter().all(|r| r.step == 0 && r.under != Under::Older),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|r| r.learned), "no group had an advantage");
+        let gaps = [worst(&rows), 0.0, 0.0];
+        // Step 1, under version 1, of groups sampled under 0: each scored under version 0, kept.
+        let (rows, _) = learn.learn(&rolled[2..]).unwrap();
+        assert!(
+            rows.iter()
+                .all(|r| r.under == Under::Older && r.older_groups == 2)
+        );
+        let gaps = [gaps[0], worst(&rows), 0.0];
+        // The rollout takes version 1 at its item's boundary.
+        std::fs::write(dir.join("adapter-1"), &blob1).unwrap();
+        assert!(
+            rollout
+                .weight(ADAPTER, weight(&dir.join("adapter-1")))
+                .unwrap()
+        );
+        let again = rollout.roll(0, seed(0)).unwrap();
+        assert_eq!(again.version, 1);
+        assert_ne!(
+            again.samples, rolled[0].samples,
+            "version 1 samples as version 0 did"
+        );
+        let (rows, _) = learn.learn(std::slice::from_ref(&again)).unwrap();
+        assert_eq!((rows[0].step, rows[0].under), (2, Under::Older));
+        let gaps = [gaps[0], gaps[1], worst(&rows)];
+        println!("the largest gap of each step: {gaps:?}");
+        assert!(gaps.iter().all(|&g| g <= TOLERANCE), "{gaps:?}");
+        // At version 3 with a `stale` of 2 it holds versions 1 to 3, and refuses one of 0.
+        let why = learn.learn(&rolled[..1]).unwrap_err();
+        assert!(
+            why.contains("version 0, which it does not hold, at 3"),
+            "{why}"
+        );
+        // Through the unit: a batch of two rows, the next version and a row an item.
+        let mut unit: Box<dyn Unit> = Box::new(learn);
+        let layout = Layout::of(&run, 64).unwrap();
+        let held = [again, rollout.roll(1, seed(1)).unwrap()];
+        let batch: Vec<f32> = (held.iter()).flat_map(|r| r.row(layout).unwrap()).collect();
+        let out = unit
+            .step(&[host(
+                Dtype::F32,
+                vec![2, layout.rolled() as u64],
+                f32_bytes(&batch),
+            )])
+            .unwrap();
+        let [Value::Host(version), Value::Host(result)] = &out[..] else {
+            panic!("{out:?}");
+        };
+        assert_eq!(version.dtype, Dtype::Bytes);
+        assert_eq!(result.shape, [2, layout.learned() as u64]);
+        let state = unit.state().unwrap();
+        let names: Vec<&str> = state.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            names.contains(&"adamw.step") && names.contains(&"version"),
+            "{names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with("q_proj.lora_A.weight")),
+            "{names:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
