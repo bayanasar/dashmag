@@ -442,6 +442,18 @@ fn rollouts_spread_onto_a_device_freed() {
 
 /// A step of `part` of `rl` on `device`, settled, told at `at`.
 fn step(pool: &mut Pool, part: &str, device: mag_by::DeviceId, item: u64, seconds: f64, at: f64) {
+    step_of(pool, part, (device, 0), item, seconds, at);
+}
+
+/// [`step`], told by the copy `copy` of those on `device`: the record.
+fn step_of(
+    pool: &mut Pool,
+    part: &str,
+    (device, copy): (mag_by::DeviceId, u32),
+    item: u64,
+    seconds: f64,
+    at: f64,
+) -> Record {
     let step = Change::Step {
         job: "rl".into(),
         part: part.into(),
@@ -450,13 +462,13 @@ fn step(pool: &mut Pool, part: &str, device: mag_by::DeviceId, item: u64, second
         arrangement: pool.arranged("rl").unwrap(),
         seconds,
         settled: true,
-        copy: 0,
+        copy,
         sent: 0,
         version: 0,
         seed: Some(mag_by::item_seed(7, item)),
         took: vec![],
     };
-    pool.apply(step, at).unwrap();
+    pool.apply(step, at).unwrap().clone()
 }
 
 /// A device that holds only copies of `rollout`, measured there alone, has their count raised on
@@ -1057,4 +1069,177 @@ fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
     let record = settle(&mut pool, &slow, &mut at);
     assert_eq!(late(&record), []);
     assert_eq!(places(&pool, "rl")[0], copies(&["a", "x"]));
+}
+
+/// [`step_of`] for `rollout`, and the item's results of both parts with it, so that a raise has no
+/// item to run again.
+fn made(pool: &mut Pool, on: (mag_by::DeviceId, u32), item: u64, seconds: f64, at: f64) -> Record {
+    let record = step_of(pool, "rollout", on, item, seconds, at);
+    for part in ["rollout", "learn"] {
+        let result = Change::Result {
+            job: "rl".into(),
+            part: part.into(),
+            item,
+            member: "l".into(),
+            hash: format!("sha256:{item:064x}"),
+            dtype: Dtype::Bf16,
+            shape: vec![1],
+        };
+        pool.apply(result, at).unwrap();
+    }
+    record
+}
+
+/// A loop of K = 4 placed on the devices `l`, for `learn` alone, whose step takes `learner`
+/// seconds, `a`, with room for two copies of `rollout`, and each of `others`, with room for one;
+/// every copy told the steps a raise asks for (J11), an item each in the seconds given, and the
+/// time then.
+fn measured_loop(learner: f64, a: f64, others: &[(&str, f64)]) -> (Pool, f64) {
+    let all: Vec<(&str, f64)> = std::iter::once(("a", a))
+        .chain(others.iter().copied())
+        .collect();
+    let mut members = vec![member("l", Owner)];
+    let mut offers = vec![offer(
+        device("l", 0),
+        Backend::Cuda,
+        6,
+        &[("learn", learner)],
+    )];
+    for &(m, seconds) in &all {
+        let gib = if m == "a" { 5 } else { 2 };
+        members.push(member(m, Owner));
+        offers.push(offer(
+            device(m, 0),
+            Backend::Cuda,
+            gib,
+            &[("roll", seconds)],
+        ));
+    }
+    let mut pool = Pool::new(members, offers);
+    let graph = rollout_and_learn("rl", (4, 40), (2, 6));
+    pool.apply(submit_items(graph, 4000), 0.0).unwrap();
+    let mut at = 0.0;
+    for (n, &(m, seconds)) in all.iter().enumerate() {
+        for i in 0..TRIAL_STEPS + SHARE_STEPS {
+            at += seconds;
+            made(
+                &mut pool,
+                (device(m, 0), 0),
+                1000 * n as u64 + i,
+                seconds,
+                at,
+            );
+        }
+    }
+    (pool, at + 1.0)
+}
+
+/// The count of copies of `rollout` on `a`.
+fn on_a(pool: &Pool) -> u32 {
+    pool.arrangement("rl").unwrap().copies(0, &device("a", 0))
+}
+
+/// Copies a learner takes from are raised only where the loop could run faster so, each at best at
+/// the seconds an item takes it now. Beside two copies of 1 s under K = 4, one of 20 s raised to
+/// two adds a twentieth of an item a second and holds one more of the K items the pacing gives
+/// out: with a step of 1.5 s the period would be 2.41 s for 2.21, and no raise is weighed, nor a
+/// tick asked for. With a step of 0.1 s the pacing costs next to nothing, and the raise is made.
+/// That pacing run in virtual time says the same of both.
+#[test]
+fn a_raise_the_pacing_would_eat_is_not_made() {
+    for (learner, raised) in [(1.5, false), (0.1, true)] {
+        let once = period(4, learner, None, &[20.0, 1.0, 1.0]);
+        let twice = period(4, learner, None, &[20.0, 20.0, 1.0, 1.0]);
+        assert_eq!(twice < once, raised, "L {learner}: {twice} for {once}");
+        let ran = |rollouts: &[f64]| paced(4, learner, None, rollouts);
+        let faster = ran(&[20.0, 20.0, 1.0, 1.0]) < ran(&[20.0, 1.0, 1.0]);
+        assert_eq!(faster, raised, "L {learner}");
+        let (mut pool, at) = measured_loop(learner, 20.0, &[("b", 1.0), ("c", 1.0)]);
+        assert_eq!(pool.raise_due(), raised, "L {learner}");
+        let record = pool.apply(Change::Tick, at).unwrap().clone();
+        assert_eq!(record.chosen.is_some(), raised, "L {learner}");
+        assert_eq!(on_a(&pool), if raised { 2 } else { 1 }, "L {learner}");
+        let weighed =
+            (record.candidates.iter()).any(|c| c.arrangements.iter().any(|a| !a.counts.is_empty()));
+        assert_eq!(weighed, raised, "L {learner}: {record:#?}");
+    }
+}
+
+/// Where the learner's step is the period already more copies make the loop no faster, and none
+/// is raised: a copy of 1 s makes K = 4 results in 4 s, within a step of 4.5 s and not of 3 s.
+#[test]
+fn copies_are_not_raised_where_the_learner_s_step_is_the_period() {
+    for (learner, raised) in [(4.5, false), (3.0, true)] {
+        let (mut pool, at) = measured_loop(learner, 1.0, &[]);
+        assert_eq!(pool.raise_due(), raised, "L {learner}");
+        pool.apply(Change::Tick, at).unwrap();
+        assert_eq!(on_a(&pool), if raised { 2 } else { 1 }, "L {learner}");
+    }
+}
+
+/// A raise's trial of copies a learner takes from is judged by the rate their loop runs at, which
+/// its record says, before and measured. Beside copies of 1.3 and 1.7 s under K = 4 with a step of
+/// 1.3 s, one of 1 s raised to two of 1.9 s runs 5% more items a second there, and the loop fewer,
+/// its period 2.04 s for 1.90: the count goes back. To two of 1.2 s, the period is 1.80 s, and it
+/// stays. So does one of 2 s alone raised to two of 2 s with a step of 4.4 s, in which the two
+/// make K between them: the step is the period, for 8 s. That pacing run in virtual time says the
+/// same of each.
+#[test]
+fn a_raise_of_rollouts_is_judged_by_the_rate_their_loop_runs_at() {
+    let beside = [("b", 1.3), ("c", 1.7)];
+    for (learner, alone, others, seconds, goes_back) in [
+        (1.3, 1.0, &beside[..], 1.9, true),
+        (1.3, 1.0, &beside[..], 1.2, false),
+        (4.4, 2.0, &[], 2.0, false),
+    ] {
+        let with = |raised: &[f64]| -> Vec<f64> {
+            (raised.iter().copied())
+                .chain(others.iter().map(|o| o.1))
+                .collect()
+        };
+        let (one, two) = (with(&[alone]), with(&[seconds, seconds]));
+        let once = period(4, learner, None, &one);
+        let twice = period(4, learner, None, &two);
+        assert!(2.0 / seconds > 1.0 / alone, "the copies alone run faster");
+        assert_eq!(twice > once, goes_back, "{twice} for {once}");
+        let slower = paced(4, learner, None, &two) > paced(4, learner, None, &one);
+        assert_eq!(slower, goes_back);
+        let (mut pool, mut at) = measured_loop(learner, alone, others);
+        pool.apply(Change::Tick, at).unwrap();
+        assert_eq!(on_a(&pool), 2);
+        let mut ended = Vec::new();
+        for n in 0..2 * (TRIAL_STEPS + SHARE_STEPS) {
+            at += seconds / 2.0;
+            let copy = (device("a", 0), (n % 2) as u32);
+            ended.extend(made(&mut pool, copy, 3000 + n, seconds, at).trials);
+        }
+        let [t] = &ended[..] else {
+            panic!("{ended:#?}")
+        };
+        assert_eq!(t.went_back, goes_back, "{t:#?}");
+        assert!(
+            close(t.rate_before, 4.0 / once) && close(t.rate_measured, 4.0 / twice),
+            "{t:#?}"
+        );
+        assert_eq!(on_a(&pool), if goes_back { 1 } else { 2 });
+        assert_eq!(Pool::replay(pool.ledger()).unwrap().ledger(), pool.ledger());
+    }
+}
+
+/// A raise's trial of copies a learner takes from that told no step at the count raised by its
+/// deadline is not judged, as any raise's is not: its record measures no rate, the one before
+/// being their loop's, and the count stays.
+#[test]
+fn a_raise_of_rollouts_that_told_no_step_is_not_judged() {
+    let (mut pool, at) = measured_loop(1.3, 1.0, &[("b", 1.3), ("c", 1.7)]);
+    pool.apply(Change::Tick, at).unwrap();
+    assert_eq!(on_a(&pool), 2);
+    let record = pool.apply(Change::Tick, at + 1e5).unwrap().clone();
+    let [t] = &record.trials[..] else {
+        panic!("{record:#?}")
+    };
+    let once = period(4, 1.3, None, &[1.0, 1.3, 1.7]);
+    assert!(close(t.rate_before, 4.0 / once), "{t:#?}");
+    assert_eq!((t.rate_measured, t.went_back), (0.0, false));
+    assert_eq!(on_a(&pool), 2);
 }

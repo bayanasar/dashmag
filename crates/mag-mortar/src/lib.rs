@@ -298,7 +298,10 @@
 //!    the trace, each of k copies' steps costs the device a k-th of its time. A count not measured
 //!    is priced from a count of more than one measured there, at no gain over it; from one copy, at
 //!    the part's cost. A job that leaves its devices leaves its counts, and a squeeze takes a
-//!    device with all its copies there.
+//!    device with all its copies there. Copies a learner takes results from (M-2) are raised only
+//!    where their loop could run faster so, an item taking each the seconds it takes now, and are
+//!    judged by the rate their loop runs at with what they ran, not by their own: the more copies,
+//!    the more the pacing below holds back, so they may run more items there and the loop fewer.
 //! 4. **Commit** the best candidate if it scores above leaving things as they are, and **record**
 //!    the run. Of equal scores, the candidate built first is kept.
 //! 5. **Fetch ahead** (D): on a device's join, where the candidate the run would commit with every
@@ -522,8 +525,9 @@ use mag_by::{
 /// for the parts that hold state, a learner's among them, places, spreads, raises and places
 /// again a job's parts with no state as any job's, rates a learner and the copies it takes from
 /// in the items it takes, the copy beside it losing its share of the device and the others what
-/// the pacing holds back while it steps, and counts, places and keeps a copy only while its
-/// results are young enough to take (M-2.3).
+/// the pacing holds back while it steps, raises those copies only where, and as long as, their
+/// loop runs faster so, and counts, places and keeps a copy only while its results are young
+/// enough to take (M-2.3).
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.21");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
@@ -1282,6 +1286,24 @@ impl Taking {
             true => rate - fewer / self.period(counted),
             false => 0.0,
         }
+    }
+
+    /// The rate the loop runs at, in items a second: K over the period of the copies the device
+    /// rule counts, which is the lesser of theirs and the learner's.
+    fn rate(&self) -> f64 {
+        let counted = self.counted();
+        self.k / self.period(&|d| counted.contains(d))
+    }
+
+    /// The take with `count` copies on `device`, each an item in `seconds`, or in the seconds it
+    /// takes now where that is none, and every other copy as it is.
+    fn with(&self, device: &DeviceId, count: u32, seconds: Option<f64>) -> Taking {
+        let mut with = self.clone();
+        for c in with.copies.iter_mut().filter(|c| &c.device == device) {
+            c.count = f64::from(count);
+            c.seconds = seconds.unwrap_or(c.seconds);
+        }
+        with
     }
 
     /// The learner's rate in the items it takes: K times its steps a second.
@@ -3751,7 +3773,8 @@ impl Pool {
     /// and the device's memory holds it. A raise predicts no gain, k copies taking k turns of the
     /// device a round, with [`ESTIMATE_BAND`], so it is always tried ([`Pool::raise_to_try`]), for
     /// a share's seconds: its window and [`SHARE_STEPS`] past it at the slower of a step of the
-    /// device and an item of the job, as the sum predicts them.
+    /// device and an item of the job, as the sum predicts them. A raise of copies a learner takes
+    /// from is weighed only where it could run the loop faster ([`Pool::raise_gains`]).
     fn raises(&self, i: usize, touched: usize) -> Vec<Built> {
         let name = &self.jobs[i].graph.job.name;
         let mut out = Vec::new();
@@ -3812,7 +3835,7 @@ impl Pool {
                 let more = j.graph.parts[p].memory_bytes * u64::from(next - now);
                 let fits = (self.offer(d))
                     .is_some_and(|o| memory_used(&self.jobs, d) + more <= o.memory_bytes);
-                if !tried && fits {
+                if !tried && fits && self.raise_gains(i, p, d, next) {
                     // A copy's step raised, as the sum gives it from the count's figure.
                     let step = measured.mean() * f64::from(next) / f64::from(now);
                     out.push((p, d.clone(), next, step));
@@ -3820,6 +3843,18 @@ impl Pool {
             }
         }
         out
+    }
+
+    /// Whether `next` copies of part `p` of job `i` on `d` could run its loop faster than the
+    /// copies there now do, where a learner takes their results (M-2): at best each takes an item
+    /// in the seconds a copy there takes now. They could not where the learner's step is the
+    /// period, nor where they add less than the pacing then holds back, as more copies on a slow
+    /// device do ([`Taking::made`]): each copy's item is one of the K the hold counts, however
+    /// long it takes. True of a part no learner takes from.
+    fn raise_gains(&self, i: usize, p: usize, d: &DeviceId, next: u32) -> bool {
+        (self.takings_now(i).iter())
+            .filter(|t| t.source == p)
+            .all(|t| t.with(d, next, None).rate() > t.rate())
     }
 
     /// Whether a count of a part's copies may be raised on a tick (J11): what a coordinator's
@@ -4878,6 +4913,22 @@ impl Pool {
         Some(((rate, band), fewest))
     }
 
+    /// The rate the loop of job `i` runs at ([`Taking::rate`]) with `count` copies of part `p` on
+    /// `d` that run `rate` items a second there between them, every other copy as it is now. None
+    /// where no learner takes the part's results.
+    fn loop_rate(
+        &self,
+        i: usize,
+        p: usize,
+        d: &DeviceId,
+        (count, rate): (u32, f64),
+    ) -> Option<f64> {
+        (self.takings_now(i).iter())
+            .filter(|t| t.source == p)
+            .map(|t| t.with(d, count, Some(f64::from(count) / rate)).rate())
+            .reduce(f64::min)
+    }
+
     /// Ends the raise's trial `t` of job `i` (J11): judged as a share's trial of the part beside
     /// its own copies, by the copies raised alone ([`Pool::copies_rate`]). Where another job's
     /// part runs on a device raised, or the copies there have fewer than two steps at the count
@@ -4886,15 +4937,31 @@ impl Pool {
     /// count before, measured: where that is less, or the job's need breaks at its rate now, the
     /// count goes back, and the job's trace with it, its steps at the count raised no measure of
     /// the count it goes back to. A count judged is tried there, and not raised to again.
+    ///
+    /// Copies a learner takes from are judged by the rate their loop runs at with each of those
+    /// three figures ([`Pool::loop_rate`]), and not by their own: more copies are held back more
+    /// while the learner steps, so they may run more items a second there and the loop fewer.
     fn end_raise_trial(&mut self, i: usize, t: OnTrial) -> Trial {
         const LEAST: u64 = 2;
         let measured = self.copies_rate(i, &t.moved, LEAST);
         let judged = measured.is_some();
         let ((rate, band), _) = measured.unwrap_or(((0.0, 0.0), 0));
         let j = &self.jobs[i];
+        // What it is judged by, of the copies raised running `rate` items a second there at the
+        // counts `counts`: that, or their loop's rate where a learner takes their results.
+        let by = |counts: &[CopyCount], rate: f64| match &t.moved[..] {
+            [(p, d)] if rate > 0.0 => {
+                let count = copies_counted(counts, *p, d);
+                self.loop_rate(i, *p, d, (count, rate)).unwrap_or(rate)
+            }
+            _ => rate,
+        };
+        let before = by(&t.counts, t.rate_before.0);
+        let now = by(&j.arrangement.counts, rate);
+        let top = by(&j.arrangement.counts, rate * (1.0 + band));
         let need = (j.graph.job.need.rate_per_second)
             .is_some_and(|need| self.rate_traced(i, LEAST).0 < need);
-        let went_back = judged && (need || rate * (1.0 + band) < t.rate_before.0);
+        let went_back = judged && (need || top < before);
         let mut costs = Vec::new();
         let mut seen = BTreeSet::new();
         for (p, d) in &t.moved {
@@ -4910,8 +4977,8 @@ impl Pool {
             job: j.graph.job.name.clone(),
             rate_predicted: t.rate_predicted.0,
             rate_predicted_band: t.rate_predicted.1,
-            rate_measured: rate,
-            rate_before: t.rate_before.0,
+            rate_measured: now,
+            rate_before: before,
             costs,
             back: None,
             went_back,
@@ -6040,6 +6107,15 @@ impl Pool {
             .map(Tally::mean)
     }
 
+    /// The takes of job `i` as the pool's jobs are placed now ([`Pool::takings`]).
+    fn takings_now(&self, i: usize) -> Vec<Taking> {
+        if !self.jobs[i].graph.edges.iter().any(|e| e.take.is_some()) {
+            return Vec::new();
+        }
+        let load = self.loads_by(&self.jobs, None);
+        self.takings(&self.jobs, i, (&load, None), (&[], SHARE_STEPS))
+    }
+
     /// The copies of job `jobs[k]` the device rule takes off ([`Taking::late`]), each its part and
     /// device, as the job is placed in `jobs`.
     fn late_copies(&self, jobs: &[Live], k: usize) -> Vec<(usize, DeviceId, Removal)> {
@@ -6693,21 +6769,21 @@ fn runs_on<'d>(j: &Live, i: usize, place: &'d Place) -> Vec<&'d DeviceId> {
 /// How many copies of part `i` of `j` its arrangement counts on `d`: one where it says none
 /// ([`Arrangement::counts`]).
 fn copies_on(j: &Live, i: usize, d: &DeviceId) -> u32 {
-    (j.arrangement.counts.iter())
-        .find(|c| c.part == i && &c.device == d)
+    copies_counted(&j.arrangement.counts, i, d)
+}
+
+/// How many copies of part `p` on `d` the counts `counts` say: one where they say none.
+fn copies_counted(counts: &[CopyCount], p: usize, d: &DeviceId) -> u32 {
+    (counts.iter())
+        .find(|c| c.part == p && &c.device == d)
         .map_or(1, |c| c.copies)
 }
 
 /// The copies counts `after` raised from `before` (J11): each part with the device it holds
 /// more copies on than `before` said.
 fn raised(before: &[CopyCount], after: &[CopyCount]) -> Vec<(usize, DeviceId)> {
-    let was = |c: &CopyCount| {
-        (before.iter())
-            .find(|o| o.part == c.part && o.device == c.device)
-            .map_or(1, |o| o.copies)
-    };
     (after.iter())
-        .filter(|c| c.copies > was(c))
+        .filter(|c| c.copies > copies_counted(before, c.part, &c.device))
         .map(|c| (c.part, c.device.clone()))
         .collect()
 }
