@@ -8,7 +8,7 @@ mod common;
 
 use common::*;
 use mag_by::{Backend, Change, Dtype, Graph, Mark, Place, Record, Removal};
-use mag_mortar::{ChangeError, Pool, QUEUE_PERIODS, SHARE_STEPS, TRIAL_STEPS};
+use mag_mortar::{ChangeError, Pool, SHARE_STEPS, TRIAL_STEPS};
 
 /// [`rollout_and_learn`] with K = 4, a staleness of 2, `rollout` of 2 GiB and `learn` of 6.
 fn looped(name: &str) -> Graph {
@@ -639,8 +639,8 @@ fn a_loop_runs_at_the_lesser_of_its_copies_sum_and_k_times_its_learner_s_steps()
 /// A copy on the learner's device loses the learner's share of the device's time: L of every
 /// period P. With the designer's figures, copies of 4.9 s, 4.9 s beside the learner and 9.8 s,
 /// a learner's step of 2.5 s and K = 4, P solves to (4 + 2.5 / 4.9) / (2 / 4.9 + 1 / 9.8), about
-/// 8.84 s, and the job runs at K / P. A staleness of 3, as those figures need for the copy of
-/// 9.8 s to count by the device rule: 9.8 s and its fetch are within 2 periods, not within 1.
+/// 8.84 s, and the job runs at K / P. At a staleness of 3 the device rule counts the copy of 9.8 s:
+/// that, its fetch and the step are well within 3 periods.
 #[test]
 fn the_copy_beside_the_learner_loses_the_learner_s_share_of_its_device() {
     let costs = |roll: f64| [("roll", roll), ("learn", 2.5)];
@@ -997,13 +997,12 @@ fn a_late_copy_s_figures_are_finite_whatever_its_member_says() {
 }
 
 /// At the least staleness the check takes, a copy whose items take almost no time is placed and
-/// counted, and stays once its figure settles: what the check takes, the loop can place. Below
-/// it the staleness less a result's wait in the queue leaves no time at all.
+/// counted, and stays once its figure settles: what the check takes, the loop can place. The
+/// learner bounds the loop here, so that one below it would leave the copy no time at all.
 #[test]
 fn at_the_least_staleness_the_check_takes_a_fast_copy_is_placed_and_stays() {
-    assert!(f64::from(mag_by::STALE_FLOOR) - QUEUE_PERIODS > 0.0);
-    assert!(f64::from(mag_by::STALE_FLOOR - 1) - QUEUE_PERIODS <= 0.0);
-    // The learner's step of 0.5 s is the period; the copy's item and lag are within one.
+    // The learner's step of 0.5 s is the period: the bound is the staleness less one of them.
+    assert_eq!(mag_by::STALE_FLOOR, 2);
     let mut pool = rated(0.5, &[("a", 0.001)]);
     let graph = rollout_and_learn("rl", (4, mag_by::STALE_FLOOR), (2, 6));
     pool.apply(submit_items(graph, 400), 0.0).unwrap();
@@ -1016,11 +1015,11 @@ fn at_the_least_staleness_the_check_takes_a_fast_copy_is_placed_and_stays() {
     assert!(!pool.late_due());
 }
 
-/// A copy counts while its item and its version's lag are within the staleness less a result's
-/// wait, in periods worked with it counted: of copies of 1 s and 9 s under K = 4, the period is
-/// 3.6 s. At a staleness of 2 the copy of 9 s breaks it and is left out, the job rated at the
-/// other's 1 item a second: placed while its figure is the offer's, to be measured, and taken off
-/// once its own figure says the same, the record of the run that takes it off saying why, its
+/// A copy counts while its item, its version's lag and the learner's step are within the staleness,
+/// in periods worked with it counted: of copies of 1 s and 9 s under K = 4 and a step of 0.5 s, the
+/// period is 3.6 s. At a staleness of 2 the copy of 9 s breaks it and is left out, the job rated at
+/// the other's 1 item a second: placed while its figure is the offer's, to be measured, and taken
+/// off once its own figure says the same, the record of the run that takes it off saying why, its
 /// item and lag against its bound. At 4 it keeps it, is counted, and stays.
 #[test]
 fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_past_it() {
@@ -1030,10 +1029,8 @@ fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_p
         pool.apply(submit_items(graph, 400), 0.0).unwrap();
         assert_eq!(places(&pool, "rl"), [copies(&["a", "b"]), on("l")]);
         let period = 4.0 / (1.0 + 1.0 / 9.0);
-        assert_eq!(
-            9.0 + lag() <= (f64::from(stale) - QUEUE_PERIODS) * period,
-            counted
-        );
+        let bound = f64::from(stale) * period - 0.5;
+        assert_eq!(9.0 + lag() <= bound, counted);
         let (rate, _) = pool.rate("rl").unwrap();
         let want = if counted { 1.0 + 1.0 / 9.0 } else { 1.0 };
         assert!(close(rate, want), "stale {stale}: {rate} against {want}");
@@ -1041,7 +1038,6 @@ fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_p
 
         let mut at = 0.0;
         let record = settle(&mut pool, 0.5, &[("a", 1.0), ("b", 9.0)], &mut at);
-        let bound = (f64::from(stale) - QUEUE_PERIODS) * period;
         match counted {
             true => assert_eq!(late(&record), []),
             false => {
@@ -1070,22 +1066,23 @@ fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_p
 }
 
 /// A device at the edge of the rule has one answer, either side of it. Copies on `e`, `f` and a
-/// slow `x` (20 s) under K = 4 at a staleness of 2, `f` of 1 s and `e` measured at 2.9 s or 3.1 s:
-/// worked with `x` counted the period is under 2.92 s either way, and `e` would break it; worked
-/// without `x`, which breaks it by far and is left out first, it is 2.97 s with `e` at 2.9 s and
-/// 3.02 s at 3.1 s, its item and lag 2.92 s and 3.12 s. So `e` at 2.9 s is placed and stays, and
-/// `x` taken off does not move it; at 3.1 s it is taken off with `x`, and the loop places neither
-/// again, not on a timer, not for a job of the same parts after, whose candidates leave them out
-/// as late, as the record that took them off says, `x` first, each with its bound.
+/// slow `x` (20 s) under K = 4 at a staleness of 2 and a step of 0.5 s, `f` of 1 s and `e` measured
+/// at 6.3 s or 6.5 s: worked with `x` counted two periods less the step are under 6.15 s either
+/// way, and `e` would break it; worked without `x`, which breaks it by far and is left out first,
+/// they are 6.40 s with `e` at 6.3 s and 6.43 s at 6.5 s, its item and lag 6.32 s and 6.52 s. So
+/// `e` at 6.3 s is placed and stays, and `x` taken off does not move it; at 6.5 s it is taken off
+/// with `x`, and the loop places neither again, not on a timer, not for a job of the same parts
+/// after, whose candidates leave them out as late, as the record that took them off says, `x`
+/// first, each with its bound.
 #[test]
 fn a_device_at_the_edge_is_placed_once_and_stays_or_is_not_placed_again() {
-    for (e, stays) in [(2.9, true), (3.1, false)] {
+    for (e, stays) in [(6.3, true), (6.5, false)] {
         let mut pool = rated(0.5, &[("e", 1.0), ("f", 1.0), ("x", 1.0)]);
         pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
         assert_eq!(places(&pool, "rl"), [copies(&["e", "f", "x"]), on("l")]);
         // The figures as the test reads them.
-        let all = 4.0 / (1.0 / e + 1.0 + 1.0 / 20.0);
-        let without_x = 4.0 / (1.0 / e + 1.0);
+        let all = 2.0 * 4.0 / (1.0 / e + 1.0 + 1.0 / 20.0) - 0.5;
+        let without_x = 2.0 * 4.0 / (1.0 / e + 1.0) - 0.5;
         assert!(e + lag() > all && 20.0 > without_x);
         assert_eq!(e + lag() <= without_x, stays);
 
@@ -1137,27 +1134,59 @@ fn a_device_at_the_edge_is_placed_once_and_stays_or_is_not_placed_again() {
     }
 }
 
-/// The device rule's period counts what the pacing holds back, as the rate's does. Twelve copies
-/// of 26.4 s at a staleness of 4: an item and its lag are past three periods of the 8.8 s there
-/// would be with nothing held, and within three of the 8.909 s there are, so every copy counts
-/// and stays once its figure settles. And a copy taken off is held to the bound so worked: of
-/// copies of 2, 3 and 20 s at a staleness of 2 that of 20 s, one period of them 4.574 s, and
-/// 4.528 s with nothing held. A step longer than its copies take is the period: a copy of 12 s
-/// beside one of 1 s under K = 3, which make 3 results in 2.91 s, is within four steps of 3.2 s
-/// at a staleness of 5, and not within four of their periods.
+/// Of three copies alike the rule counts two, and not one: items of 3.41 s, a version 0.31 s on its
+/// way, K = 2, a staleness of 2 and a learner's step of 1.35 s. With all three a period is 2.45 s,
+/// and an item, its lag and the step, 5.07 s, are past two of it; with two it is 3.54 s, and they
+/// are well within. A rule that counts a whole period for a result's wait, T + F ≤ (s − 1) × P,
+/// would leave out the second as well, for half of the rate.
+#[test]
+fn of_three_copies_alike_past_the_rule_together_two_are_counted() {
+    let three = [("a", 3.41), ("b", 3.41), ("c", 3.41)];
+    let mut pool = rated(1.35, &three);
+    let member = mag_by::Member {
+        fetch_bytes_per_second: Some(f64::from(1u32 << 20) / 0.3),
+        ..member("l", Owner)
+    };
+    pool.apply(Change::Report { member }, 0.0).unwrap();
+    let graph = rollout_and_learn("rl", (2, 2), (2, 6));
+    pool.apply(submit_items(graph, 400), 0.0).unwrap();
+    let mut at = 0.0;
+    let record = settle(&mut pool, 1.35, &three, &mut at);
+    let left: Vec<String> = late(&record).into_iter().map(|l| l.0).collect();
+    assert_eq!(left, ["c"]);
+    assert_eq!(places(&pool, "rl"), [copies(&["a", "b"]), on("l")]);
+    // Each of the two, but the one that made the batch whole, may end an item in the step.
+    let period = (2.0 + 1.35 * 1.35 / (2.0 * 3.41 * 3.41)) / (2.0 / 3.41);
+    let (rate, _) = pool.rate("rl").unwrap();
+    assert!(close(rate, 2.0 / period), "{rate}");
+    assert!(!pool.late_due());
+}
+
+/// The device rule's period counts what the pacing holds back, as the rate's does. Fourteen copies
+/// of 17.3 s at a staleness of 4 and a step of 2.5 s: an item, its lag and the step are past four
+/// periods of the 4.943 s there would be with nothing held, and within four of the 5.111 s there
+/// are, so every copy counts and stays once its figure settles. And a copy taken off is held to the
+/// bound so worked: of copies of 2, 3 and 20 s at a staleness of 2 and a step of 1.8 s that of
+/// 20 s, two periods of them 4.574 s each, and 4.528 s with nothing held, less the step. A step
+/// longer than its copies take is the period: a copy of 12 s beside one of 1 s under K = 3, which
+/// make 3 results in 2.91 s, is with the step within five steps of 3.2 s at a staleness of 5, and
+/// not within five of their periods.
 #[test]
 fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
-    let names: Vec<String> = (0..12).map(|n| format!("c{n:02}")).collect();
-    let twelve: Vec<(&str, f64)> = names.iter().map(|n| (n.as_str(), 26.4)).collect();
-    let mut pool = rated(2.5, &twelve);
+    let names: Vec<String> = (0..14).map(|n| format!("c{n:02}")).collect();
+    let fourteen: Vec<(&str, f64)> = names.iter().map(|n| (n.as_str(), 17.3)).collect();
+    let mut pool = rated(2.5, &fourteen);
     let graph = rollout_and_learn("rl", (4, 4), (2, 6));
     pool.apply(submit_items(graph, 4000), 0.0).unwrap();
-    let period = 8.8 + 2.5 * 2.5 / (2.0 * 26.4) * 11.0 / 12.0;
-    assert!(26.4 + lag() > 3.0 * 8.8 && 26.4 + lag() < 3.0 * period);
+    let unheld: f64 = 4.0 * 17.3 / 14.0;
+    let period = unheld + 2.5 * 2.5 / (2.0 * 17.3) * 13.0 / 14.0;
+    assert!((unheld - 4.943).abs() < 0.0005 && (period - 5.111).abs() < 0.0005);
+    let aged = 17.3 + lag() + 2.5;
+    assert!(aged > 4.0 * unheld && aged < 4.0 * period);
     let (rate, _) = pool.rate("rl").unwrap();
     assert!(close(rate, 4.0 / period), "{rate}");
     let mut at = 0.0;
-    let record = settle(&mut pool, 2.5, &twelve, &mut at);
+    let record = settle(&mut pool, 2.5, &fourteen, &mut at);
     assert_eq!(late(&record), []);
     let on: Vec<&str> = names.iter().map(String::as_str).collect();
     assert_eq!(places(&pool, "rl")[0], copies(&on));
@@ -1170,8 +1199,9 @@ fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
     let idled: f64 = ([2.0, 3.0, 20.0].iter())
         .map(|s| left * left / (2.0 * s * s) * (1.0 - 1.0 / (s * rate)))
         .sum();
-    let bound = (4.0 + idled) / rate;
-    assert!((bound - 4.574).abs() < 0.0005 && (4.0 / rate - 4.528).abs() < 0.0005);
+    let period = (4.0 + idled) / rate;
+    assert!((period - 4.574).abs() < 0.0005 && (4.0 / rate - 4.528).abs() < 0.0005);
+    let bound = 2.0 * period - 1.8;
     let mut at = 0.0;
     let record = settle(
         &mut pool,
@@ -1195,7 +1225,8 @@ fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
         + left * left / (2.0 * 12.0 * 12.0) * (1.0 - 1.0 / (12.0 * rate));
     let made = (3.0 + idled) / rate;
     assert!((made - 2.91).abs() < 0.005, "{made}");
-    assert!(12.0 + lag() > 4.0 * made && 12.0 + lag() < 4.0 * 3.2);
+    let aged = 12.0 + lag() + 3.2;
+    assert!(aged > 5.0 * made && aged < 5.0 * 3.2);
     let mut at = 0.0;
     let record = settle(&mut pool, 3.2, &slow, &mut at);
     assert_eq!(late(&record), []);

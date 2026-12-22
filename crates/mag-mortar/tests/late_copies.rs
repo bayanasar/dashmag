@@ -368,11 +368,11 @@ fn a_loop_with_a_copy_beside_its_learner_runs_at_what_it_is_rated_at() {
     }
 }
 
-/// The copy beside the learner has what the learner's steps leave of the staleness: of 3 s beside
-/// a step of 4 s, with four copies of 2 s elsewhere and K = 4, a period is 4.3 s, and leaves it
-/// 0.3 s. Within the others' bound, one period, it is past its own and is taken off: kept, it
-/// holds one of the K places through steps of the learner's, half its results come too old, and
-/// the loop runs at 0.8 items a second for 1.
+/// The copy beside the learner has what the learner's steps leave of the staleness: of 3 s beside a
+/// step of 4 s, with four copies of 2 s elsewhere and K = 4, a period is 4.3 s, and leaves it 0.3
+/// s. Within the others' bound, two periods less the step, it is past its own and is taken off:
+/// kept, it holds one of the K places through steps of the learner's, half its results come too
+/// old, and the loop runs at 0.8 items a second for 1.
 #[test]
 fn a_copy_the_learner_leaves_no_time_is_late_within_the_others_bound() {
     let of = Loop {
@@ -591,13 +591,13 @@ fn a_late_copy_comes_back_once_the_rule_would_count_it() {
 }
 
 /// A figure that moves by steps told alone, no device coming or going, brings a late copy back on
-/// the timer, and does not take it off again before it has run: of 2.5 s beside one of 0.5 s it is
-/// late, and with that one's mean past 0.84 s it is not. That mean back at 0.5 s, the rule would
+/// the timer, and does not take it off again before it has run: of 2.5 s beside one of 0.2 s it is
+/// late, and with that one's mean past 0.38 s it is not. That mean back at 0.23 s, the rule would
 /// have the copy off at once; it runs its [`TRIAL_STEPS`] steps first, so that figures that go to
 /// and fro move it no faster than that.
 #[test]
 fn a_figure_that_moves_brings_a_late_copy_back_for_its_settled_steps_at_least() {
-    let two = [("a", 2.5), ("b", 0.5)];
+    let two = [("a", 2.5), ("b", 0.2)];
     let mut pool = rated(0.1, &two);
     pool.apply(submit_items(looped(4, 2), 1_000_000), 0.0)
         .unwrap();
@@ -613,14 +613,14 @@ fn a_figure_that_moves_brings_a_late_copy_back_for_its_settled_steps_at_least() 
             step(pool, ROLL, m, item, seconds, *at);
         }
     };
-    // Eight steps of 0.5 s and eight of 2 s: 1.25 s.
-    told(&mut pool, "b", TRIAL_STEPS, 2.0, &mut at);
+    // Eight steps of 0.2 s and eight of 0.9 s: 0.55 s.
+    told(&mut pool, "b", TRIAL_STEPS, 0.9, &mut at);
     assert_eq!(rollouts(&pool), ["b"], "no step runs the loop");
     assert_eq!(ticks(&mut pool, 5, &mut at), (1, 1));
     assert_eq!(rollouts(&pool), ["a", "b"]);
 
-    // Forty of 0.2 s beside them: 0.5 s.
-    told(&mut pool, "b", 5 * TRIAL_STEPS, 0.2, &mut at);
+    // Forty of 0.1 s beside them: 0.23 s.
+    told(&mut pool, "b", 5 * TRIAL_STEPS, 0.1, &mut at);
     assert_eq!(ticks(&mut pool, 5, &mut at), (0, 0), "`a` has told no step");
     told(&mut pool, "a", TRIAL_STEPS - 1, 2.5, &mut at);
     assert_eq!(ticks(&mut pool, 5, &mut at), (0, 0), "nor its eighth");
@@ -640,7 +640,7 @@ fn other(on: &str) -> Graph {
 }
 
 /// What a device takes beside another job's part is no figure of the part alone. A copy measured
-/// at 2 s beside `o` is late once a third device joins, and is taken off; `o` ends, and it runs
+/// at 4 s beside `o` is late once a third device joins, and is taken off; `o` ends, and it runs
 /// there again, its own figure not known to break the rule.
 #[test]
 fn a_copy_late_beside_another_job_comes_back_when_that_job_ends() {
@@ -666,8 +666,8 @@ fn a_copy_late_beside_another_job_comes_back_when_that_job_ends() {
             step(pool, LEARN, "l", i, 0.1, *at);
             step(pool, ROLL, "b", 2000 + i, 1.0, *at);
             step(pool, ("o", "p"), "a", i, 2.0, *at);
-            *at += 1.0;
-            step(pool, ROLL, "a", 1000 + i, 2.0, *at);
+            *at += 3.0;
+            step(pool, ROLL, "a", 1000 + i, 4.0, *at);
         }
     };
     beside(&mut pool, 4 * TRIAL_STEPS, &mut at);

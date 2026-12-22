@@ -1843,11 +1843,11 @@ struct Kept {
 ///   the s − 1 after it, within which an item ends on a copy that keeps the device rule. No bound
 ///   where the edge states no staleness.
 ///
-/// So a batch leaves at most (s − 1) × K held or out, however many copies there are and in
-/// whatever order their words come, and a result waits for s − 1 batches at most. At a staleness
-/// of 2 every result is in the first batch given after it came, which is what the device rule's
-/// c stands for (`mag_mortar::QUEUE_PERIODS`). Counted by items out and not by copies: a copy's
-/// pull is heard before the result it has just made, whose item is out until that comes.
+/// So a batch leaves at most (s − 1) × K held or out, however many copies there are and in whatever
+/// order their words come, and a result waits for s − 1 batches at most. At a staleness of 2 every
+/// result is in the first batch given after it came, which is the premise of the device rule
+/// (`mag-mortar`'s doc). Counted by items out and not by copies: a copy's pull is heard before the
+/// result it has just made, whose item is out until that comes.
 ///
 /// With no bound while the learner waits, the rule before, every pull was then given an item: with
 /// more copies than K, as once the pool raises a device's, more than K were left by a batch, and

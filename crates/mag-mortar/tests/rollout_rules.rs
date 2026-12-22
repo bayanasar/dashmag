@@ -202,11 +202,12 @@ fn late(record: &Record) -> Vec<(String, f64, f64)> {
 }
 
 /// The device rule weighs a copy's item with its version's lag, not its item alone: copies of 1 s
-/// on `a` and `b` under K = 4 make a period of 2 s, and at a staleness of 2 a copy is bound to
-/// one. `b` fetches a version from the coordinator in 3 s, and the learner's member gives it there
-/// in 0.1 s: `b`'s item is well within the bound and its results are too old all the same. It is
-/// not counted, and is taken off once its figure settles, its item and both hops of its lag said
-/// against the bound. Where `b` fetches as fast as any, it is counted and stays.
+/// on `a` and `b` under K = 4 make a period of 2 s, and at a staleness of 2 a copy is bound to two
+/// of them less the learner's step of 0.5 s. `b` fetches a version from the coordinator in 3 s, and
+/// the learner's member gives it there in 0.1 s: `b`'s item is well within the bound and its
+/// results are too old all the same. It is not counted, and is taken off once its figure settles,
+/// its item and both hops of its lag said against the bound. Where `b` fetches as fast as any, it
+/// is counted and stays.
 #[test]
 fn a_copy_whose_item_is_within_the_bound_and_its_version_s_lag_past_it_is_taken_off() {
     for (fetch, stays) in [(3.0, false), (VERSION / FETCH_BYTES_PER_SECOND, true)] {
@@ -422,31 +423,31 @@ fn a_learner_s_steps_go_on_being_counted_through_a_move_of_its_copies() {
 }
 
 /// Two copies on a device take turns of it, so where they gain nothing each takes twice as long an
-/// item: `d` runs one in 10 s, and two in 19.5 s each, 1.03 of what one ran. Under K = 16 beside
-/// `a`'s 1 s the period is 14.5 s, and at a staleness of 2 an item may take one: at one copy `d`
-/// is within it, and at two, though it runs no fewer items, every one is too old to take. The
-/// raise goes back once it is measured; `d` keeps its one copy, counted, and is not raised again,
-/// however long the job runs on.
+/// item: `d` runs one in 16 s, and two in 31.2 s each, 1.03 of what one ran. Under K = 16 beside
+/// `a`'s 1 s the period is 15 s, and at a staleness of 2 an item may take two of them less the
+/// learner's step, 29.6 s: at one copy `d` is within it, and at two, though it runs no fewer items,
+/// every one is too old to take. The raise goes back once it is measured; `d` keeps its one copy,
+/// counted, and is not raised again, however long the job runs on.
 #[test]
 fn a_raise_that_puts_a_device_s_items_past_the_bound_goes_back() {
-    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("d", 5, 10.0)]);
+    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("d", 5, 16.0)]);
     run.apply(submit_items(rl(16, 2), 4000), 1.0);
     let placed = [copies(&["a", "d"]), on("l")];
     assert_eq!(run.places("rl"), placed);
     run.steps("learn", "l", TRIAL_STEPS, 0.5);
     run.items("a", MEASURED, 1.0);
-    run.items("d", MEASURED, 10.0);
-    assert!(close(run.rate(), 1.0 + 1.0 / 10.0), "{}", run.rate());
+    run.items("d", MEASURED, 16.0);
+    assert!(close(run.rate(), 1.0 + 1.0 / 16.0), "{}", run.rate());
     run.tick();
     assert_eq!(run.count("d"), 2, "raised, on trial");
 
-    run.items("d", 2 * MEASURED, 19.5);
+    run.items("d", 2 * MEASURED, 31.2);
     run.tick();
     assert_eq!(run.count("d"), 1, "its items past the bound at two copies");
     assert_eq!(run.places("rl"), placed);
-    assert!(close(run.rate(), 1.0 + 1.0 / 10.0), "{}", run.rate());
+    assert!(close(run.rate(), 1.0 + 1.0 / 16.0), "{}", run.rate());
     for _ in 0..3 {
-        run.items("d", MEASURED, 10.0);
+        run.items("d", MEASURED, 16.0);
         run.tick();
         assert_eq!(run.count("d"), 1);
         assert_eq!(run.places("rl"), placed);
@@ -470,25 +471,25 @@ fn joins(name: &str, gib: u64, seconds: f64) -> Change {
 }
 
 /// Two copies within the bound when they were raised, and kept, are past it once the period is
-/// shorter: `d` alone makes one of 156 s, and with `a`, ten times as fast, which joins, one of
-/// 14.5 s. Once `a`'s own figure has settled the loop's next run, which is due, takes the count
+/// shorter: `d` alone makes one of 250 s, and with `a`, 16 times as fast, which joins, one of
+/// 15 s. Once `a`'s own figure has settled the loop's next run, which is due, takes the count
 /// back to one and says so as of any late copy, a copy's item and lag at two against the bound;
 /// `d` stays, counted, at one.
 #[test]
 fn copies_raised_within_the_bound_go_back_once_a_shorter_period_puts_them_past_it() {
-    let mut run = Run::new(0.5, &[("d", 5, 10.0)]);
+    let mut run = Run::new(0.5, &[("d", 5, 16.0)]);
     run.apply(submit_items(rl(16, 2), 4000), 1.0);
     run.steps("learn", "l", TRIAL_STEPS, 0.5);
-    run.items("d", MEASURED, 10.0);
+    run.items("d", MEASURED, 16.0);
     run.tick();
-    run.items("d", 2 * MEASURED, 19.5);
+    run.items("d", 2 * MEASURED, 31.2);
     run.tick();
     assert_eq!(run.count("d"), 2, "the raise pays, and stays");
     assert!(!run.pool.late_due());
     run.apply(joins("a", 2, 1.0), 1.0);
     assert_eq!(run.places("rl"), [copies(&["a", "d"]), on("l")]);
 
-    run.items("d", 2 * TRIAL_STEPS, 19.5);
+    run.items("d", 2 * TRIAL_STEPS, 31.2);
     assert!(!run.pool.late_due(), "`a` has told no step");
     run.items("a", TRIAL_STEPS, 1.0);
     assert!(run.pool.late_due());
@@ -498,13 +499,13 @@ fn copies_raised_within_the_bound_go_back_once_a_shorter_period_puts_them_past_i
     };
     assert_eq!(member, "d");
     let lag = 2.0 * VERSION / FETCH_BYTES_PER_SECOND;
-    assert!(close(*seconds, 19.5 + lag), "{seconds}");
-    assert!(10.0 < *bound && *bound < 19.5, "{bound}");
+    assert!(close(*seconds, 31.2 + lag), "{seconds}");
+    assert!(16.0 < *bound && *bound < 31.2, "{bound}");
     // The count alone changed: `d` was not taken off and spread onto again.
     assert_eq!(record.chosen, None);
     assert_eq!(run.count("d"), 1);
     assert_eq!(run.places("rl"), [copies(&["a", "d"]), on("l")]);
-    assert!(close(run.rate(), 1.0 + 1.0 / 10.0), "{}", run.rate());
+    assert!(close(run.rate(), 1.0 + 1.0 / 16.0), "{}", run.rate());
     assert!(!run.pool.late_due());
 }
 
@@ -513,33 +514,33 @@ fn copies_raised_within_the_bound_go_back_once_a_shorter_period_puts_them_past_i
 /// tried, so that the next run does not raise it to be measured late again.
 #[test]
 fn a_count_gone_back_as_late_is_not_raised_to_again_though_no_trial_judged_it() {
-    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("d", 5, 10.0)]);
+    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("d", 5, 16.0)]);
     run.apply(submit_items(rl(16, 2), 4000), 1.0);
     run.steps("learn", "l", TRIAL_STEPS, 0.5);
     run.items("a", MEASURED, 1.0);
-    run.items("d", MEASURED, 10.0);
+    run.items("d", MEASURED, 16.0);
     run.tick();
     let record = run.apply(Change::Tick, 100_000.0);
     assert_eq!(record.trials.len(), 1, "{:#?}", record.trials);
     assert!(!record.trials[0].went_back);
     assert_eq!(run.count("d"), 2, "not judged");
     // One step short of the count's figure, nothing is late; with it, the copies are.
-    run.items("d", 2 * MEASURED - 1, 19.5);
+    run.items("d", 2 * MEASURED - 1, 31.2);
     assert!(!run.pool.late_due());
-    run.items("d", 1, 19.5);
+    run.items("d", 1, 31.2);
     assert!(run.pool.late_due());
     run.tick();
     assert_eq!(run.count("d"), 1);
     for _ in 0..3 {
-        run.items("d", MEASURED, 10.0);
+        run.items("d", MEASURED, 16.0);
         run.tick();
         assert_eq!(run.count("d"), 1);
     }
 }
 
-/// A count goes back to the one before it and no further than the rule asks: of 4.35 s an item
-/// alone, 8.6 s at two copies and 17.1 s at four, beside `a`'s 1 s under K = 16, a period of about
-/// 13 s, `d` is past the bound at four and within it at two, and stays at two.
+/// A count goes back to the one before it and no further than the rule asks: of 8 s an item
+/// alone, 15.8 s at two copies and 31.3 s at four, beside `a`'s 1 s under K = 16, a period of about
+/// 14 s, `d` is past the bound at four and within it at two, and stays at two.
 #[test]
 fn four_copies_past_the_bound_go_back_to_two_that_are_within_it() {
     // `d` would hold `learn` too, and does not carry its unit.
@@ -552,7 +553,7 @@ fn four_copies_past_the_bound_go_back_to_two_that_are_within_it() {
         vec![
             offer(device("l", 0), Backend::Cuda, 6, &[("learn", 0.5)]),
             offer(device("a", 0), Backend::Cuda, 2, &[("roll", 1.0)]),
-            offer(device("d", 0), Backend::Cuda, 9, &[("roll", 4.35)]),
+            offer(device("d", 0), Backend::Cuda, 9, &[("roll", 8.0)]),
         ],
     ));
     run.apply(submit_items(rl(16, 2), 4000), 1.0);
@@ -560,31 +561,31 @@ fn four_copies_past_the_bound_go_back_to_two_that_are_within_it() {
     assert_eq!(run.places("rl"), placed);
     run.steps("learn", "l", TRIAL_STEPS, 0.5);
     run.items("a", MEASURED, 1.0);
-    run.items("d", MEASURED, 4.35);
+    run.items("d", MEASURED, 8.0);
     run.tick();
     assert_eq!(run.count("d"), 2);
-    run.items("d", 2 * MEASURED, 8.6);
+    run.items("d", 2 * MEASURED, 15.8);
     run.tick();
     assert_eq!(run.count("d"), 4, "two were judged, and stayed");
     // Its trial left unjudged, the rule alone sends the count back.
     let record = run.apply(Change::Tick, 100_000.0);
     assert!(!record.trials[0].went_back);
-    run.items("d", 4 * MEASURED, 17.1);
+    run.items("d", 4 * MEASURED, 31.3);
     assert_eq!(run.count("d"), 4);
     for _ in 0..3 {
         run.tick();
         assert_eq!(run.count("d"), 2);
         assert_eq!(run.places("rl"), placed);
-        run.items("d", 2 * MEASURED, 8.6);
+        run.items("d", 2 * MEASURED, 15.8);
     }
-    assert!(close(run.rate(), 1.0 + 2.0 / 8.6), "{}", run.rate());
+    assert!(close(run.rate(), 1.0 + 2.0 / 15.8), "{}", run.rate());
 }
 
 /// The last device of a loop is never taken off, and more than one copy on it goes back all the
 /// same: `d` runs an item in 10 s alone, and two in 19.5 s each. Under K = 1 and a staleness of 2
-/// one copy is about at its bound, a period of its own item, and stays past it; two are twice
-/// past theirs, a period of 9.75 s. The count goes back to one, is not raised again, and the one
-/// copy stays.
+/// one copy is within its bound, two periods of its own item less the learner's step; two are past
+/// theirs, of two periods of 9.75 s less the step. The count goes back to one, is not raised again,
+/// and the one copy stays.
 #[test]
 fn two_copies_past_the_bound_on_the_last_device_go_back_to_one() {
     let mut run = Run::new(0.5, &[("d", 5, 10.0)]);
@@ -1123,12 +1124,13 @@ fn a_loop_ended_with_its_learner_s_device_names_the_learner() {
 
 /// Two copies on a loop's last device whose item and version's lag come to the bound exactly are in
 /// time, as one is, and stay. The figures are sums of powers of two, so that both sides are exact:
-/// a version fetched in 1 s to the coordinator and in 1 s from it, a lag of 2 s; two copies of 2 s
-/// under K = 4, a period of 4 s, and at a staleness of 2 a bound of 4 s, against 2 + 2. At 1.5 s
-/// each the period is 3 s, and they are half a second past it: the count goes back.
+/// a version fetched in 1 s to the coordinator and in 1 s from it, a lag of 2 s; two copies of 1 s
+/// under K = 4, a period of 2 s, and at a staleness of 2 and a learner's step of 1 s a bound of
+/// 3 s, against 1 + 2. At 0.75 s each two periods less the step are 2.03 s, and they are 0.72 s
+/// past it: the count goes back.
 #[test]
 fn two_copies_exactly_at_the_bound_on_the_last_device_stay() {
-    for (one, two, count) in [(1.5, 2.0, 2), (1.0, 1.5, 1)] {
+    for (one, two, count) in [(0.75, 1.0, 2), (0.5, 0.75, 1)] {
         let members = ["l", "d"].map(|m| mag_by::Member {
             fetch_bytes_per_second: Some(VERSION),
             ..member(m, Owner)
@@ -1136,12 +1138,12 @@ fn two_copies_exactly_at_the_bound_on_the_last_device_stay() {
         let mut run = Run::of(Pool::new(
             members.to_vec(),
             vec![
-                offer(device("l", 0), Backend::Cuda, 6, &[("learn", 0.5)]),
+                offer(device("l", 0), Backend::Cuda, 6, &[("learn", 1.0)]),
                 offer(device("d", 0), Backend::Cuda, 5, &[("roll", one)]),
             ],
         ));
         run.apply(submit_items(rl(4, 2), 4000), 1.0);
-        run.steps("learn", "l", TRIAL_STEPS, 0.5);
+        run.steps("learn", "l", TRIAL_STEPS, 1.0);
         run.items("d", MEASURED, one);
         run.tick();
         assert_eq!(run.count("d"), 2, "raised, on trial");
@@ -1699,7 +1701,7 @@ fn a_device_that_joins_a_running_loop_with_no_cost_stated_is_measured() {
     // The slowest that stands for `c` is `d`'s, within the bound beside `a` alone, and past it with
     // a third as slow: the guess puts neither itself nor `d` out of what the loop is rated at. Of
     // two as slow the rule leaves out the last by name, so `d` is named after `c`.
-    let mut run = Run::new(0.1, &[("a", 2, 1.0), ("d", 2, 2.2)]);
+    let mut run = Run::new(0.1, &[("a", 2, 1.0), ("d", 2, 6.5)]);
     run.apply(submit_items(rl(4, 2), 100_000), 0.0);
     let before = run.rate();
     run.apply(unstated, 0.001);
@@ -1708,13 +1710,13 @@ fn a_device_that_joins_a_running_loop_with_no_cost_stated_is_measured() {
 }
 
 /// Copies raised on a device that states no cost are no guess where one copy there was measured:
-/// at 10 s an item, two take 20 s each until they are measured, past the 14.5 s an item may take
-/// here, and the loop is rated on the raise's trial without them, as where the 10 s were stated.
+/// at 16 s an item, two take 32 s each until they are measured, past the 29.6 s an item may take
+/// here, and the loop is rated on the raise's trial without them, as where the 16 s were stated.
 #[test]
 fn copies_raised_where_no_cost_is_stated_are_rated_by_the_figure_of_one() {
-    // `z` is too small for a rollout: its 10 s stand for the cost `d` does not state.
-    for costs in [&[][..], &[("roll", 10.0)]] {
-        let mut run = Run::new(0.5, &[("a", 2, 1.0), ("z", 1, 10.0)]);
+    // `z` is too small for a rollout: its 16 s stand for the cost `d` does not state.
+    for costs in [&[][..], &[("roll", 16.0)]] {
+        let mut run = Run::new(0.5, &[("a", 2, 1.0), ("z", 1, 16.0)]);
         let d = Change::Join {
             member: Some(member("d", Owner)),
             offer: offer(device("d", 0), Backend::Cuda, 5, costs),
@@ -1723,8 +1725,8 @@ fn copies_raised_where_no_cost_is_stated_are_rated_by_the_figure_of_one() {
         run.apply(submit_items(rl(16, 2), 4000), 1.0);
         run.steps("learn", "l", TRIAL_STEPS, 0.5);
         run.items("a", MEASURED, 1.0);
-        run.items("d", MEASURED, 10.0);
-        assert!(close(run.rate(), 1.0 + 1.0 / 10.0), "{}", run.rate());
+        run.items("d", MEASURED, 16.0);
+        assert!(close(run.rate(), 1.0 + 1.0 / 16.0), "{}", run.rate());
         run.tick();
         assert_eq!(run.count("d"), 2, "raised, on trial");
         assert!(close(run.rate(), 1.0), "{}", run.rate());

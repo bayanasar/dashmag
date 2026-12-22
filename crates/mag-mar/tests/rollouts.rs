@@ -23,10 +23,10 @@
 //!   and its item run again under its own number.
 //! - Each result is in the first batch given after it came, however long that was: at most K are
 //!   made or being made while the learner steps (the coordinator's `cap`), so that a batch leaves
-//!   none held. It is what the device rule's c, `mag_mortar::QUEUE_PERIODS`, stands for. The wait
+//!   none held. It is the premise of the device rule (`mag-mortar`'s doc). The wait
 //!   of each result, from its step's line to the line that takes it or writes it stale, is
 //!   printed, in periods.
-//! - A quarter of a period inside the device rule's bound, `T + F` within `(s − c) × P`, the
+//! - A quarter of a period inside the device rule's bound, `T + F + L` within `s × P`, the
 //!   phone's copy is not taken off for its true speed: a run that takes it off as late does so for
 //!   what its steps and its fetches took there, by the ledger's own lines.
 //! - A period past it, the pool takes the phone's copy off once its rollouts' figure settles,
@@ -883,11 +883,11 @@ mod test {
         ADAPTER as f64 / COORDINATOR_RATE + ADAPTER as f64 / rate
     }
 
-    /// Holds that a copy the pool left out as late, where it did one, was past the bound, `(s − c)`
-    /// periods, none shorter than L, and for what it took there: its figure is the mean of its
-    /// settled steps' seconds by the ledger's own lines, with its version's lag.
+    /// Holds that a copy the pool left out as late, where it did one, was past the bound, `s`
+    /// periods, none shorter than L, less L, and for what it took there: its figure is the mean of
+    /// its settled steps' seconds by the ledger's own lines, with its version's lag.
     fn late_by_its_steps(l: &Lines) {
-        let bound = (f64::from(STALE) - mag_mortar::QUEUE_PERIODS) * L;
+        let bound = f64::from(STALE) * L - L;
         for late in &l.late {
             let settled: Vec<f64> = (l.rolls.iter())
                 .filter(|r| r.member == late.member && r.settled && r.line < late.line)
@@ -913,9 +913,9 @@ mod test {
     const INSIDE: f64 = 0.25;
 
     /// The phone's rollout `notch` periods of L past the device rule's bound, `T + F` against
-    /// `(s − c) × P`, P being L here.
+    /// `s × P − L`, P being L here.
     fn t_phone(notch: f64) -> f64 {
-        (f64::from(STALE) - mag_mortar::QUEUE_PERIODS + notch) * L - lag()
+        (f64::from(STALE) + notch) * L - L - lag()
     }
 
     /// The loop's end, as the tests print it: its period and the waits in it, in periods; what

@@ -1054,14 +1054,14 @@ not taken off for its true speed. A copy's member that leaves loses the item it 
 again on the other copy, and no result it made before.
 
 How long a result waited in the coordinator's queue, from its step's line to the line that took it
-or wrote it stale, is printed in mean periods, not held to: `mag-mortar`'s `QUEUE_PERIODS`, 1,
-stands for it, and its doc says what bounds it. At its longest it was 0.84 to 1.11 mean periods in
-20 runs on a machine at other work. On two CPUs with eight busy loops it was 0.81 to 1.13 in 34 runs
-of 40, and 2.69 to 2.89 in the six in which no line came into the ledger for 4 s. Of the copy inside
-the bound no result came stale in any of the 60 (2026-12-22, the ROCm machine's CPU under WSL2).
-Before the copies were held as the learner waits too, not only as it steps, a result made just after
-K others waited for a second step, up to 1.49 periods with nothing standing still, and came stale.
-That pacing is tested on the coordinator's own code on a virtual clock
+or wrote it stale, is printed in mean periods, not held to: the device rule's premise is that the
+first batch given after it came takes it (`mag-mortar`'s doc). At its longest it was 0.84 to 1.11
+mean periods in 20 runs on a machine at other work. On two CPUs with eight busy loops it was 0.81 to
+1.13 in 34 runs of 40, and 2.69 to 2.89 in the six in which no line came into the ledger for 4 s. Of
+the copy inside the bound no result came stale in any of the 60 (2026-12-22, the ROCm machine's CPU
+under WSL2). Before the copies were held as the learner waits too, not only as it steps, a result
+made just after K others waited for a second step, up to 1.49 periods with nothing standing still,
+and came stale. That pacing is tested on the coordinator's own code on a virtual clock
 (`coordinator/tests/paced.rs`), for its waits and for what it costs a loop of its rate.
 
 ## Not built yet

@@ -343,19 +343,20 @@
 //! of its device's time, since it steps once a version and not on every turn of the device. The
 //! copies run at their summed rate R as any copies do, less the E items a version period P they
 //! stand still for in the learner's step of L seconds, so P is the greater of L and (K + E) / R,
-//! and the job runs at the lesser of the copies' rate and the learner's, K / P. The copy beside
-//! the learner stands still for the whole step, L over its item's seconds. The others stand still
-//! for the pacing: a coordinator gives a copy no item while the learner steps once the items out
-//! and the results not taken are K, so that a result is not old before it is taken
-//! ([`QUEUE_PERIODS`]). While the learner waits it gives none once they are s × K, s the edge's
-//! staleness: of (s − 1) × K copies or fewer that stops none, and the device rule below counts at
-//! most (s − 1) × (K + E). So each of the C copies has an item as the step begins; the first K − C
-//! to end theirs in it are given another, and in the step's last w = L − (K − C) / R' seconds, R'
-//! the rate of the copies not beside the learner, a copy that ends its item stands idle to the
-//! step's end: on average w² / 2T seconds a period, T its item's seconds, or w − T / 2 where T is
-//! less. One of them, each in its share r / R of the rate, made the batch whole and began its item
-//! with the step, so each loses 1 − r / R of that. Where the copies, none beside the learner, each
-//! beginning an item with the step, make K in it, no item of theirs longer than L, P is L.
+//! and the job runs at the lesser of the copies' rate and the learner's, K / P. The copy beside the
+//! learner stands still for the whole step, L over its item's seconds. The others stand still for
+//! the pacing: a coordinator gives a copy no item while the learner steps once the items out and
+//! the results not taken are K, so that a result is not old before it is taken. While the learner
+//! waits it gives none once they are s × K, s the edge's staleness: of (s − 1) × K copies or fewer
+//! that stops none. Of copies that bound the loop the device rule below may count more, though
+//! fewer than s × (K + E), and what they then stand idle for as the learner waits is not in the
+//! rate. So each of the C copies has an item as the step begins; the first K − C to end theirs in
+//! it are given another, and in the step's last w = L − (K − C) / R' seconds, R' the rate of the
+//! copies not beside the learner, a copy that ends its item stands idle to the step's end: on
+//! average w² / 2T seconds a period, T its item's seconds, or w − T / 2 where T is less. One of
+//! them, each in its share r / R of the rate, made the batch whole and began its item with the
+//! step, so each loses 1 − r / R of that. Where the copies, none beside the learner, each beginning
+//! an item with the step, make K in it, no item of theirs longer than L, P is L.
 //!
 //! So a loop loses nothing to the pacing where K is at least its copies and the items they end in
 //! one step, C + R' × L. K at least the copies is not enough: copies of 2, 3 and 4 s under K = 4
@@ -379,19 +380,40 @@
 //! raised for its wait, which no figure here is of.
 //!
 //! Where the edge states a staleness s ([`mag_by::Edge::stale`]), a copy on device d is counted and
-//! placed only while its item's seconds T_d and its version's lag F_d are within s less a result's
-//! wait in the queue ([`QUEUE_PERIODS`]) periods, the period worked with d counted:
-//! T_d + F_d ≤ (s − c) × P_d. A copy well past it makes results too old to take, and adds nothing
-//! to the rate. One just past it makes one of every (s − c) × K results, few of them too old, so
-//! where the copies and not the learner's step make the period, the rule gives up about that share
-//! of the rate with it: at a staleness of 2, a half with K = 2, a quarter with K = 4, an eighth
-//! with K = 8. Of copies alike it may leave out more than one: of three with K = 2 it may count
-//! one, at 0.4 of the rate the three run at, though few results of theirs would be too old. The
-//! copy beside the learner has the s periods less the learner's steps in them, its own seconds held
-//! to T_d + F_d ≤ s × (P_d − L): it runs in no other part of a period, and its result waits for no
-//! batch. The copies breaking the rule are left out slowest first, the period worked again each
-//! time, so that one device has one answer however the others go; the last is counted whatever its
-//! figure, as a loop with one copy waits for it and passes no version by.
+//! placed only while its item's seconds T_d, its version's lag F_d and the learner's step L are
+//! within s version periods, the period worked with d counted: T_d + F_d + L ≤ s × P_d.
+//!
+//! It follows from how a result ages. An item begins under version m, at the latest, as its copy
+//! changes to m + 1: F after the end of the learner's step that made m + 1. That step's own batch
+//! was given as it began, and the s-th batch after that one is s periods later, when the version is
+//! m + s. Of those s periods the step takes L, the way of its version F and the item T, and a
+//! result there by then is taken, s versions old and no more. So L is the learner's step in
+//! progress as the copy began its item, and not a wait of the result's after it came.
+//!
+//! The premise is that a result is in the first batch given after it came. The pacing makes it so
+//! at a staleness of 2, however many copies there are and in whatever order their words come: with
+//! s × K items out or held at most, a batch leaves (s − 1) × K, which the next one takes. Above 2
+//! it does not: a result may be passed over by s − 2 batches, each a step of the learner's more to
+//! wait. Of 750 loops drawn at random, each at the least staleness that keeps the rule, 50 batches
+//! run by the coordinator's own code on a virtual clock, 239 of 96,439 results came too old where
+//! that is over 2, and 14 of 50,414 where it is 2.
+//!
+//! And it compares means, where items spread and an interval between two batches may be longer than
+//! the mean one. So results do come too old near the bound; each is written
+//! `mag_by::Change::Stale`, not taken, and its item runs again. Of a copy's results in 400 random
+//! loops in virtual time 0.2 to 0.3% were too old where T + F + L was 0.8 to 0.9 of s × P, and 3 to
+//! 4% where it was 0.9 to 1.0 of it, their items spread by 5% and 10%; with items spread by 30% it
+//! was 6% and 13%. That is what to expect of a copy near its bound, and no defect: nothing is kept
+//! back from the bound for it, as a result too old costs its copy one item's time, and a copy left
+//! out costs all that it would make. Of copies alike the rule may leave out some and count the
+//! others: of three of 3.41 s with K = 2, a staleness of 2 and a step of 1.35 s it counts two, 0.8
+//! of the rate the three run at.
+//!
+//! The copy beside the learner has the s periods less the learner's steps in them, its own seconds
+//! held to T_d + F_d ≤ s × (P_d − L): it runs in no other part of a period, and its result waits
+//! for no batch. The copies breaking the rule are left out slowest first, the period worked again
+//! each time, so that one device has one answer however the others go; the last is counted whatever
+//! its figure, as a loop with one copy waits for it and passes no version by.
 //!
 //! A copy is judged late against settled figures alone, its own, the learner's and those of the
 //! other copies that have one ([`Pool::late_due`]): one without is placed, at the rate model's
@@ -652,42 +674,6 @@ pub const TRIAL_SHARE: f64 = 0.05;
 /// at to begin, and is judged at a rate of at most `1 / (2 × seconds)`, under the rate before
 /// whenever more than 10 items are left: it goes back wherever going back pays its own stop.
 pub const TRIAL_DEADLINE: f64 = 2.0;
-
-/// The wait of a result in its learner's queue, in version periods, that the device rule counts
-/// besides a copy's item and its version's lag (M-2).
-///
-/// What bounds the wait is how a coordinator paces the copies (`cap` in `mag-mar`'s coordinator). A
-/// copy is given an item only while the items out and the results held for the learner are together
-/// fewer than K, what it takes a step, while it steps, and fewer than s × K, s being the staleness,
-/// while its pull waits for results. So a batch leaves at most (s − 1) × K of them, however many
-/// copies there are, and a result waits for s − 1 batches at most: the learner's step, L, for each
-/// that passes it over, and one interval between two batches. In periods, P, that is 1 + (s − 2) ×
-/// L / P at most, and 1 at a staleness of 2, where every result is in the first batch given after
-/// it came. The interval is the one it falls in, not the mean: as the copies' items end unevenly, a
-/// result in the first batch after it came may have waited more than a mean period, up to 1.25 of
-/// one with three copies and K = 4 on a virtual clock. Results on their way as the pool arranges
-/// the copies anew come besides.
-///
-/// Above a staleness of 2 this is less than the bound, on purpose, as the two errors are not alike.
-/// Counted too short, some results come too old: each is written `mag_by::Change::Stale`, not
-/// taken, and its item runs again. Counted too long, every copy pays, always: it has that much less
-/// for its item and its version's lag, and devices that would have served are taken off. So the
-/// rule aims, and `Stale` is what holds: a copy inside the bound may still have a result come
-/// stale, as where batches come unevenly or a member stands still for a while, and none is taken
-/// over its staleness.
-///
-/// Measured in `mag-mar`'s pool test of the loop (`tests/rollouts.rs`), from the line of a result's
-/// step to the one that takes it, with K = 2, a staleness of 2, a step of 1.2 s and a copy a
-/// quarter of a period inside the rule's bound: with other work on the machine, up to 1.11 mean
-/// periods in 20 runs; on two CPUs with eight busy loops, up to 1.13 in 34 runs of 40, and 2.69 to
-/// 2.89 in the six in which no line came into the ledger for 4 s; and no result came stale in any.
-/// Before the copies were held as the learner waits too, it was up to 1.49 with nothing standing
-/// still, and that result came stale.
-///
-/// With [`mag_by::STALE_FLOOR`] it keeps a graph the check takes one the loop can place: at the
-/// least staleness the check takes, a copy whose item and fetch take almost no time is counted and
-/// placed, its bound `(STALE_FLOOR − QUEUE_PERIODS)` periods of at least the learner's step.
-pub const QUEUE_PERIODS: f64 = 1.0;
 
 /// The member of the device a trial of a wanted kind adds: no member's name, since a member is
 /// named in lower case. Where the device falls among the pool's is where the trial puts its offer,
@@ -1459,20 +1445,22 @@ impl Taking {
         }
     }
 
-    /// The devices whose copies are counted, by the device rule (M-2): a copy on device d
-    /// is counted only while T_d + F_d ≤ (s − c) × P_d, its item's seconds T_d and its version's
-    /// lag F_d within the staleness s less the wait of [`QUEUE_PERIODS`] c, in periods P_d. A
-    /// result begun under a version is taken stale once s versions are given after it, and its
-    /// age when taken is the three: the lag of the version its copy held, its item, and its wait
-    /// in the queue. P_d is the period with d's copy counted ([`Taking::period`]): one device has
-    /// one answer, for placing and for taking off alike, and a copy taken off does not raise its
-    /// own bound. Of several that break it, the one whose item and lag are longest is left out
-    /// first, the period worked again without it, until every copy counted keeps the rule: what a
-    /// slow copy left out takes from the sum is not held against a faster one. Every copy counts
-    /// where the edge states no staleness.
+    /// The devices whose copies are counted, by the device rule (M-2): a copy on device d is
+    /// counted only while T_d + F_d + L ≤ s × P_d, its item's seconds T_d, its version's lag F_d
+    /// and the learner's step L within the staleness s, in periods P_d. A result begun under a
+    /// version is taken stale once more than s versions are given after it, and what its age when
+    /// taken is made of is the three: the learner's step in progress as its item began, the way of
+    /// that step's version to its copy, and the item (the crate's doc derives it).
+    ///
+    /// P_d is the period with d's copy counted ([`Taking::period`]): one device has one answer, for
+    /// placing and for taking off alike, and a copy taken off does not raise its own bound. Of
+    /// several that break it, the one whose item and lag are longest is left out first, the period
+    /// worked again without it, until every copy counted keeps the rule: what a slow copy left out
+    /// takes from the sum is not held against a faster one. Every copy counts where the edge states
+    /// no staleness.
     ///
     /// The copy beside the learner has another s periods to be learnt from in: it stands still for
-    /// the learner's step L in each, and its result, which comes only while the learner waits, is
+    /// the learner's step in each, and its result, which comes only while the learner waits, is
     /// in the next batch and waits for none. So its item's own seconds and its lag are held to
     /// s × (P_d − L). With the others' bound in its place a copy that has little of each period
     /// left to run in would be counted, and its results come too old.
@@ -1513,7 +1501,7 @@ impl Taking {
         };
         let bound = |c: &CopyOn, period: f64| match c.device == self.device {
             true => stale * (period - self.learner_seconds),
-            false => (stale - QUEUE_PERIODS) * period,
+            false => stale * period - self.learner_seconds,
         };
         while counted.len() > 1 {
             let period = self.period(&|d| counted.contains(d));

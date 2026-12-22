@@ -332,22 +332,23 @@ fn settled(
 /// The bound is the last moment at which a result is in time, not the first at which it is late: a
 /// copy whose item and lag come to it exactly is counted, and stays once its figure settles. Every
 /// figure here is a sum of powers of two, so that both sides are exact: a version of 1 MiB fetched
-/// in 1 s to the coordinator and in 1 s from it, a lag of 2 s; copies of 1 s and 2 s under K = 3, a
-/// period of 3 / 1.5 = 2 s, longer than the learner's step, which holds neither copy back; and a
-/// staleness of 3, so a bound of 2 periods, 4 s, against `b`'s 2 + 2. At 4 s an item `b` is 1.2 s
-/// past a bound of 4.8, and is taken off.
+/// in 1 s to the coordinator and in 1 s from it to `b`, a lag of 2 s; copies of 1 s under K = 4, a
+/// period of 4 / 2 = 2 s, and a learner's step of 1 s, which holds neither copy back; and a
+/// staleness of 2, so a bound of 2 × 2 - 1 = 3 s, against `b`'s 1 + 2. `a`'s lag is 1.5 s. At 4 s
+/// an item `b` is 0.6 s past a bound of 2 × 3.2 - 1 = 5.4, though within the two periods, and is
+/// taken off.
 #[test]
 fn a_copy_exactly_at_its_bound_is_in_time_and_stays() {
-    for (seconds, rate, stays) in [(2.0, 1.5, true), (4.0, 1.0, false)] {
+    for (seconds, rate, stays) in [(1.0, 2.0, true), (4.0, 1.0, false)] {
         let mut pool = fetching(&[
-            ("a", 2, &[("roll", 1.0)], 1.0),
+            ("a", 2, &[("roll", 1.0)], 0.5),
             ("b", 2, &[("roll", seconds)], 1.0),
-            ("l", 6, &[("learn", 0.5)], 1.0),
+            ("l", 6, &[("learn", 1.0)], 1.0),
         ]);
-        let graph = rollout_and_learn("rl", (3, 3), (2, 6));
+        let graph = rollout_and_learn("rl", (4, 2), (2, 6));
         let both = [copies(&["a", "b"]), on("l")];
         let steps = [
-            ("learn", "l", 0.5),
+            ("learn", "l", 1.0),
             ("rollout", "a", 1.0),
             ("rollout", "b", seconds),
         ];
@@ -363,7 +364,7 @@ fn a_copy_exactly_at_its_bound_is_in_time_and_stays() {
 /// So is one beside the learner at the bound of its own, the staleness in periods less the
 /// learner's step in each. Copies of 1 s on `a` and 2 s beside a step of 1 s, under K = 4: a period
 /// of (4 + 1 / 2) / 1.5 = 3 s, and at a staleness of 2 a bound of 2 × (3 - 1) = 4 s, against that
-/// copy's 2 s and its lag of 2. It is past the 3 s the other copy is bound to, and `a`, at 1 s and
+/// copy's 2 s and its lag of 2. The other copy is bound to 2 × 3 - 1 = 5 s, and `a`, at 1 s and
 /// 1.5 s, is within them. At 4 s an item it is 1.2 s past a bound of 2 × (3.4 - 1), and taken off.
 #[test]
 fn a_copy_beside_the_learner_exactly_at_its_own_bound_is_in_time_and_stays() {

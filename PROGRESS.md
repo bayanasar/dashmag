@@ -2549,8 +2549,8 @@ On `main`, and re-runnable by anyone who checks it out.
   whose versions are at most `stale` behind, writes a result over the bound as `Stale` and runs its
   item again under the same seed; the learner's versions go to the members from the coordinator
   alone, each written every time a member has been given it whole (`WeightsGiven`), kept at the
-  learner's level. The pool takes a copy off when its item and its version's fetch exceed `stale`
-  less the queue's wait in learner periods (`QUEUE_PERIODS`, 1), recording why (`Removal::Late`).
+  learner's level. The pool takes a copy off when its item, its version's fetch and the learner's
+  step together exceed `stale` version periods, recording why (`Removal::Late`).
   Copies are given items only while those out and the results held are fewer than K, and fewer than
   `stale` times K while the learner waits, so that a result waits for `stale` less one batches at
   most, and at a staleness of 2 for the first after it came. An item is out until its result is at

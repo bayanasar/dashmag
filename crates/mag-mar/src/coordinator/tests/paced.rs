@@ -3,7 +3,7 @@
 //! done as they would do it. No thread, socket or wait is in it, so that what the rule gives of a
 //! pool is the same however loaded the machine is.
 //!
-//! What is held to is what the device rule's c stands for (`mag_mortar::QUEUE_PERIODS`): how many
+//! What is held to is the device rule's premise (`mag-mortar`'s doc) and what bounds it: how many
 //! of the learner's batches a result waits for, and how many versions old it is when taken; and
 //! what the pacing costs a loop of its rate.
 //!
@@ -623,7 +623,8 @@ fn alike(first: usize, n: usize, item: f64, lag: f64) -> Vec<CopyOf> {
 /// beside the learner or none; the learner's step a tenth of the period and up, to a loop it
 /// bounds; a version's lag up to half a period; a result heard before its copy's pull, just after
 /// it, or up to a third of a period after. Its staleness is the least at which every copy keeps
-/// the device rule, or, `past` it, 2, whatever the copies take.
+/// the device rule, none being beside a learner that leaves it little of a period, or, `past` it,
+/// 2, whatever the copies take.
 fn drawn(dice: &mut Dice, past: bool) -> Paced {
     let speeds: Vec<f64> = (0..dice.of(&[1, 2, 3]))
         .map(|_| dice.within(0.5, 3.0))
@@ -654,17 +655,23 @@ fn drawn(dice: &mut Dice, past: bool) -> Paced {
         batches: 8,
     };
     paced.step = dice.within(0.1, 1.5) * paced.unheld();
+    if !past && paced.unheld() < 1.25 * paced.step {
+        paced.beside = None;
+    }
     let period = paced.unheld();
     let late = dice.within(0.0, 0.3) * period;
     paced.first = dice.of(&[First::Result, First::Pull(0.001), First::Pull(late)]);
     let lag = dice.within(0.0, 0.5) * period;
-    let mut longest: f64 = 0.0;
+    let mut least: f64 = 2.0;
     for copy in &mut paced.copies {
         copy.lag = lag;
-        longest = longest.max(copy.item + lag);
+        least = least.max(match paced.beside == Some(copy.member) {
+            true => (copy.item + lag) / (period - paced.step),
+            false => (copy.item + lag + paced.step) / period,
+        });
     }
     if !past {
-        paced.stale = 2.max((longest / period).ceil() as u64 + 1);
+        paced.stale = least.ceil() as u64;
     }
     paced
 }
