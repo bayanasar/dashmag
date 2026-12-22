@@ -233,17 +233,24 @@ fn an_ineligible_rollout_copy_is_taken_off_and_an_ineligible_learner_ends_the_jo
 
 fn differs(pool: &mut Pool, member: &str, parts: &[&str], at: f64) -> Record {
     let arranged = pool.arranged("rl").unwrap();
-    differs_from(pool, member, parts, arranged, at)
+    differs_from(pool, member, parts, (0, arranged), at)
 }
 
-/// `member` runs nothing of the parts `parts` it held under the arrangement `arranged`.
-fn differs_from(pool: &mut Pool, member: &str, parts: &[&str], arranged: u64, at: f64) -> Record {
+/// `member` runs nothing of the parts `parts` of `rl` it held under the arrangement `arranged` of
+/// the submission `submission`, the place of its entry in the ledger.
+fn differs_from(
+    pool: &mut Pool,
+    member: &str,
+    parts: &[&str],
+    (submission, arranged): (u64, u64),
+    at: f64,
+) -> Record {
     pool.apply(
         Change::Differs {
             member: member.into(),
             placed: vec![mag_by::Runs {
                 job: "rl".into(),
-                submission: arranged,
+                submission,
                 arrangement: arranged,
                 parts: parts.iter().map(|p| p.to_string()).collect(),
             }],
@@ -292,7 +299,7 @@ fn a_learner_begun_again_with_a_device_more_on_its_member_ends_the_job() {
         pool.join(None, offer(device(name, 1), Backend::Cuda, 2, &COSTS), at)
             .unwrap();
         assert_ne!(pool.arranged("rl").unwrap(), before);
-        let record = differs_from(&mut pool, name, &[part], before, at);
+        let record = differs_from(&mut pool, name, &[part], (0, before), at);
         let began = mag_by::Event::Differs {
             member: name.into(),
             began: vec![],
@@ -302,6 +309,32 @@ fn a_learner_begun_again_with_a_device_more_on_its_member_ends_the_job() {
         let ends: &[(&str, &str)] = if name == "l" { &[("rl", "learn")] } else { &[] };
         assert_eq!(Vec::from_iter(lost), ends);
     }
+    assert!(pool.arrangement("rl").is_none());
+    assert_eq!(Pool::replay(pool.ledger()).unwrap().ledger(), pool.ledger());
+}
+
+/// A word of a job that has ended says nothing of the next of its name: `rl` ends and is submitted
+/// again, its learner on the same member, and the member is said to run nothing of the first. The
+/// second runs on, and ends when the word is of it.
+#[test]
+fn a_learner_s_member_that_runs_nothing_of_a_job_ended_does_not_end_the_next_of_its_name() {
+    let mut pool = pool(&["a"]);
+    pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+    let first = pool.arranged("rl").unwrap();
+    pool.apply(Change::End { job: "rl".into() }, 1.0).unwrap();
+    pool.apply(submit_items(looped("rl"), 400), 2.0).unwrap();
+    let second = pool.arranged("rl").unwrap();
+    assert_eq!((first, second), (0, 2));
+    let record = differs_from(&mut pool, "l", &["learn"], (0, first), 3.0);
+    let nothing = mag_by::Event::Differs {
+        member: "l".into(),
+        began: vec![],
+    };
+    assert_eq!(record.event, nothing);
+    assert!(record.lost.is_empty(), "{record:#?}");
+    assert_eq!(pool.arranged("rl"), Some(second));
+    let record = differs_from(&mut pool, "l", &["learn"], (2, second), 4.0);
+    assert_eq!(record.lost.len(), 1, "{record:#?}");
     assert!(pool.arrangement("rl").is_none());
     assert_eq!(Pool::replay(pool.ledger()).unwrap().ledger(), pool.ledger());
 }

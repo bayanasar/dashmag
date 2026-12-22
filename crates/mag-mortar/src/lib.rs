@@ -915,6 +915,9 @@ struct Live {
     /// The place in the ledger of the entry that last changed `arrangement`'s places, or that
     /// began its runners again: see [`Pool::arranged`].
     arranged: u64,
+    /// The place in the ledger of its submission's entry ([`mag_by::Work::submission`]): it tells
+    /// the job from one of its name before it.
+    submission: u64,
     waited: f64,
     best_alone: f64,
     /// How many items it has: those its submission handed in, and for a service those asked of
@@ -2820,7 +2823,9 @@ impl Pool {
     /// The part the job of `placed` fails at ([`failed_at`]) where `member` runs nothing of it, by
     /// what it said it runs, `said`, and `placed` names a part that holds state there: that state
     /// is gone. Whatever the job's arrangement is now: the member's own join may have changed it,
-    /// as by a copy on a device it brings, but a part that holds state is where it was.
+    /// as by a copy on a device it brings, but a part that holds state is where it was. None where
+    /// `placed` is of another submission: that job ended, and its state with it, and the one of its
+    /// name now lost nothing.
     fn lost_state(
         &self,
         member: &str,
@@ -2830,7 +2835,8 @@ impl Pool {
         if said.iter().any(|s| s.job == placed.job) {
             return None;
         }
-        let j = (self.jobs.iter()).find(|j| j.graph.job.name == placed.job)?;
+        let j = (self.jobs.iter())
+            .find(|j| j.graph.job.name == placed.job && j.submission == placed.submission)?;
         let name = |i: usize| &j.graph.parts[i].name;
         let i = failed_at(j, |i| {
             placed.parts.contains(name(i))
@@ -2944,6 +2950,7 @@ impl Pool {
             },
             waited: 0.0,
             arranged: 0,
+            submission: self.ledger.entries.len() as u64,
             best_alone: 0.0,
             items: if service {
                 Some(items.unwrap_or(0))
