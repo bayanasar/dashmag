@@ -1652,3 +1652,81 @@ fn a_move_that_takes_the_learner_along_is_charged_half_its_step() {
         assert!(moved.in_flight_seconds >= 4.0, "{moved:#?}");
     }
 }
+
+/// A device that joins a running loop with no cost stated is given a copy, to be measured, though
+/// the figure that stands for its cost, the slowest any device states, is past the bound: `z`,
+/// too small for a rollout, states 9 s where a period is 2 s. Measured within the bound it stays,
+/// and past it is taken off at the next run and not tried again, as it joins again too. A device
+/// that states a cost past the bound gets no copy: that is its own word.
+#[test]
+fn a_device_that_joins_a_running_loop_with_no_cost_stated_is_measured() {
+    let running = || {
+        let mut run = Run::new(0.1, &[("a", 2, 1.0), ("b", 2, 1.0), ("z", 1, 9.0)]);
+        run.apply(submit_items(rl(4, 2), 100_000), 0.0);
+        run.steps("learn", "l", MEASURED, 0.1);
+        run.items("a", MEASURED, 1.0);
+        run.items("b", MEASURED, 1.0);
+        run
+    };
+    let unstated = Change::Join {
+        member: Some(member("c", Owner)),
+        offer: offer(device("c", 0), Backend::Cuda, 2, &[]),
+    };
+    for (seconds, stays) in [(1.0, true), (9.0, false)] {
+        let mut run = running();
+        let before = run.rate();
+        let r = run.apply(unstated.clone(), 0.001);
+        let moved = &r.candidates[r.chosen.unwrap()].moved[0];
+        assert!(moved.trial_seconds.is_some(), "tried, being an estimate");
+        assert_eq!(run.places("rl")[0], copies(&["a", "b", "c"]));
+        // Nor does the estimate put out a copy measured, or have its own taken off unmeasured.
+        run.tick();
+        assert_eq!(run.places("rl")[0], copies(&["a", "b", "c"]));
+        // Once it has a figure of its own the loop is rated by that, before any run of it.
+        run.items("c", 2 * TRIAL_STEPS, seconds);
+        assert_eq!(run.rate() > before, stays, "{} {before}", run.rate());
+        run.tick();
+        let after: &[&str] = if stays { &["a", "b", "c"] } else { &["a", "b"] };
+        assert_eq!(run.places("rl")[0], copies(after));
+        run.tick();
+        run.apply(leaves("c"), 0.001);
+        run.apply(unstated.clone(), 0.001);
+        assert_eq!(run.places("rl")[0], copies(after));
+    }
+    let mut run = running();
+    run.apply(joins("c", 2, 9.0), 0.001);
+    assert_eq!(run.places("rl")[0], copies(&["a", "b"]));
+    // The slowest that stands for `c` is `d`'s, within the bound beside `a` alone, and past it with
+    // a third as slow: the guess puts neither itself nor `d` out of what the loop is rated at. Of
+    // two as slow the rule leaves out the last by name, so `d` is named after `c`.
+    let mut run = Run::new(0.1, &[("a", 2, 1.0), ("d", 2, 2.2)]);
+    run.apply(submit_items(rl(4, 2), 100_000), 0.0);
+    let before = run.rate();
+    run.apply(unstated, 0.001);
+    assert_eq!(run.places("rl")[0], copies(&["a", "c", "d"]));
+    assert!(run.rate() > before);
+}
+
+/// Copies raised on a device that states no cost are no guess where one copy there was measured:
+/// at 10 s an item, two take 20 s each until they are measured, past the 14.5 s an item may take
+/// here, and the loop is rated on the raise's trial without them, as where the 10 s were stated.
+#[test]
+fn copies_raised_where_no_cost_is_stated_are_rated_by_the_figure_of_one() {
+    // `z` is too small for a rollout: its 10 s stand for the cost `d` does not state.
+    for costs in [&[][..], &[("roll", 10.0)]] {
+        let mut run = Run::new(0.5, &[("a", 2, 1.0), ("z", 1, 10.0)]);
+        let d = Change::Join {
+            member: Some(member("d", Owner)),
+            offer: offer(device("d", 0), Backend::Cuda, 5, costs),
+        };
+        run.apply(d, 0.0);
+        run.apply(submit_items(rl(16, 2), 4000), 1.0);
+        run.steps("learn", "l", TRIAL_STEPS, 0.5);
+        run.items("a", MEASURED, 1.0);
+        run.items("d", MEASURED, 10.0);
+        assert!(close(run.rate(), 1.0 + 1.0 / 10.0), "{}", run.rate());
+        run.tick();
+        assert_eq!(run.count("d"), 2, "raised, on trial");
+        assert!(close(run.rate(), 1.0), "{}", run.rate());
+    }
+}

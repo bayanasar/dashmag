@@ -389,7 +389,9 @@
 //!
 //! A copy is judged late against settled figures alone, its own, the learner's and those of the
 //! other copies that have one ([`Pool::late_due`]): one without is placed, at the rate model's
-//! figure, to be measured, and puts no other out. A copy whose own figure breaks the rule is taken
+//! figure, to be measured, and puts no other out. Where that figure is an estimate, no offer
+//! stating the device's own, the copy is counted until it has one, whatever the estimate, so that
+//! a device that joins a running loop is tried. A copy whose own figure breaks the rule is taken
 //! off at the loop's next run and not placed again while it would, the figure kept by the pool
 //! until its device joins with another offer. Once the rule would count it, the copies faster than
 //! it having left or a figure having moved, the next run weighs its device as one freed. The same
@@ -1324,6 +1326,9 @@ struct CopyOn {
     /// job's part, or of more copies than one, what was measured there so
     /// ([`Pool::shared_seconds`]), not a sum.
     settled: bool,
+    /// Whether `seconds` is from an estimate, its device's offer stating no cost of the part and
+    /// no figure of it settled there: a guess, which leaves no copy out ([`Taking::counted`]).
+    guessed: bool,
     /// The version's lag to the device's member, in seconds: the blob's bytes the learner gives
     /// on its `version_of` edge over the member's fetch rate, and the same bytes over the
     /// learner's member's from it to the coordinator, which holds and gives each version. 0
@@ -1470,14 +1475,32 @@ impl Taking {
     /// so from the beginning of an item to its result's being taken the learner ends no step but
     /// the one it was in: the result is one version older than its item's, and too old only by a
     /// lag of whole periods, which ends as the learner then waits and gives no version.
+    ///
+    /// A copy whose figure is an estimate is counted, and puts no other out: the rest are judged
+    /// among themselves. What stands for a cost no offer states is the slowest any other states,
+    /// and held to the rule it would keep the device idle for that one's sake. Counted until it has
+    /// a figure of its own, a copy there is weighed as any job's is, and measured.
     fn counted(&self) -> BTreeSet<&DeviceId> {
-        self.judged().0
+        let (mut counted, _) = self.judged(|c| !c.guessed);
+        counted.extend(
+            (self.copies.iter())
+                .filter(|c| c.guessed)
+                .map(|c| &c.device),
+        );
+        counted
     }
 
-    /// The devices counted, as [`Taking::counted`] has them, and each copy left out, in the order
-    /// the rule leaves them out: its item and lag, and its bound, worked with it counted.
-    fn judged(&self) -> (BTreeSet<&DeviceId>, Vec<(&CopyOn, f64)>) {
-        let mut counted: BTreeSet<&DeviceId> = self.copies.iter().map(|c| &c.device).collect();
+    /// The devices the rule counts were the loop's copies those of `among` alone, and each copy
+    /// left out, in the order the rule leaves them out: its item and lag, and its bound, worked
+    /// with it counted.
+    fn judged(
+        &self,
+        among: impl Fn(&CopyOn) -> bool,
+    ) -> (BTreeSet<&DeviceId>, Vec<(&CopyOn, f64)>) {
+        let mut counted: BTreeSet<&DeviceId> = (self.copies.iter())
+            .filter(|c| among(c))
+            .map(|c| &c.device)
+            .collect();
         let mut left = Vec::new();
         let Some(stale) = self.stale else {
             return (counted, left);
@@ -1515,7 +1538,7 @@ impl Taking {
 
     /// The devices whose copies are late: not counted ([`Taking::counted`]) among the copies with
     /// a settled figure, each with why, of the part `part` ([`Removal::Late`]). A copy with none is
-    /// placed to be measured, as any copy is, though not counted where the rate model's figure
+    /// placed to be measured, as any copy is, though not counted where the cost its offer states
     /// breaks the rule; once its own figure breaks it, it is taken off and no longer placed. More
     /// than one copy on a device (J11) go back to the count before ([`Pool::take_off_late`]).
     ///
@@ -1528,14 +1551,7 @@ impl Taking {
         if !self.learner_settled {
             return Vec::new();
         }
-        let settled = Taking {
-            copies: (self.copies.iter())
-                .filter(|c| c.settled)
-                .cloned()
-                .collect(),
-            ..self.clone()
-        };
-        (settled.judged().1.into_iter())
+        (self.judged(|c| c.settled).1.into_iter())
             .map(|(c, bound)| {
                 let removal = Removal::Late {
                     part: part.to_string(),
@@ -6745,9 +6761,11 @@ impl Pool {
                 .and_then(|of| g.parts[source].weights.get(of.blob))
                 .map_or(0, |b| b.bytes) as f64;
             let hop = bytes / self.fetch_rate(&device.member).0;
+            let source_costs = self.part_costs(j, k, source, &places[source], over);
             let copies = (on.iter())
                 .map(|d| {
                     let count = copies_on(j, source, d);
+                    let estimated = |(on, cost): &(&DeviceId, Cost)| *on == d && cost.estimate;
                     // The pool's figure is of one copy; that of more there is the count's own, once
                     // measured, which is then what the rate model has.
                     let settled = match count {
@@ -6760,6 +6778,9 @@ impl Pool {
                         count: f64::from(count),
                         seconds: settled.unwrap_or(seconds(d) - learnt),
                         settled: settled.map_or_else(|measured| measured, |_| true),
+                        guessed: settled == Err(false)
+                            && self.settled(d, &g.parts[source].unit).is_none()
+                            && source_costs.iter().any(estimated),
                         lag: if bytes > 0.0 {
                             bytes / self.fetch_rate(&d.member).0 + hop
                         } else {
