@@ -716,6 +716,11 @@ fn a_member_killed_in_a_rollout(test: &str, returns: bool) {
     // Each item was run once, and once more for each result of it that came too old for the
     // learner; and one given again when none was left ungiven may have been, by a copy with
     // nothing else to do beside the one that had it. The two items held were run after the leave.
+    // What the coordinator gave is all read once its word of the end is.
+    run.until("the coordinator's word of the end", |l| {
+        let said = l.programs[0].all_said();
+        said.iter().any(|line| line.contains("`loop` is done"))
+    });
     let ledger = run.files.ledger();
     let items = (K * steps) as u64;
     let given = run.all_given();
