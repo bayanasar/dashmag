@@ -829,9 +829,14 @@ fn a_loop_loses_nothing_while_its_copies_begin_no_more_than_k_items_in_a_step() 
     assert!((run / 2.0 - 1.0).abs() < 0.01, "{run}");
 }
 
-/// Each of `devices` tells `TRIAL_STEPS` settled steps of `rollout`, each of the seconds given,
-/// then the loop runs on the coordinator's timer.
-fn settle(pool: &mut Pool, devices: &[(&str, f64)], at: &mut f64) -> Record {
+/// The learner on `l` tells `TRIAL_STEPS` settled steps of `learner` seconds, without which no copy
+/// is judged, and each of `devices` as many of `rollout`, each of the seconds given; then the loop
+/// runs on the coordinator's timer.
+fn settle(pool: &mut Pool, learner: f64, devices: &[(&str, f64)], at: &mut f64) -> Record {
+    for i in 0..TRIAL_STEPS {
+        *at += 1.0;
+        step(pool, "learn", device("l", 0), i, learner, *at);
+    }
     for (n, &(m, seconds)) in devices.iter().enumerate() {
         for i in 0..TRIAL_STEPS {
             *at += 1.0;
@@ -896,7 +901,7 @@ fn at_the_least_staleness_the_check_takes_a_fast_copy_is_placed_and_stays() {
     let (rate, _) = pool.rate("rl").unwrap();
     assert!(close(rate, 4.0 / 0.5), "{rate}");
     let mut at = 0.0;
-    settle(&mut pool, &[("a", 0.001)], &mut at);
+    settle(&mut pool, 0.5, &[("a", 0.001)], &mut at);
     assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
     assert!(!pool.late_due());
 }
@@ -925,7 +930,7 @@ fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_p
         assert!(!pool.late_due(), "stale {stale}: no figure has settled");
 
         let mut at = 0.0;
-        let record = settle(&mut pool, &[("a", 1.0), ("b", 9.0)], &mut at);
+        let record = settle(&mut pool, 0.5, &[("a", 1.0), ("b", 9.0)], &mut at);
         let bound = (f64::from(stale) - QUEUE_PERIODS) * period;
         match counted {
             true => assert_eq!(late(&record), []),
@@ -975,7 +980,12 @@ fn a_device_at_the_edge_is_placed_once_and_stays_or_is_not_placed_again() {
         assert_eq!(e + lag() <= without_x, stays);
 
         let mut at = 0.0;
-        let record = settle(&mut pool, &[("e", e), ("f", 1.0), ("x", 20.0)], &mut at);
+        let record = settle(
+            &mut pool,
+            0.5,
+            &[("e", e), ("f", 1.0), ("x", 20.0)],
+            &mut at,
+        );
         let mut said = vec![("x".to_string(), 20.0 + lag(), all)];
         if !stays {
             said.push(("e".to_string(), e + lag(), without_x));
@@ -1037,7 +1047,7 @@ fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
     let (rate, _) = pool.rate("rl").unwrap();
     assert!(close(rate, 4.0 / period), "{rate}");
     let mut at = 0.0;
-    let record = settle(&mut pool, &twelve, &mut at);
+    let record = settle(&mut pool, 2.5, &twelve, &mut at);
     assert_eq!(late(&record), []);
     let on: Vec<&str> = names.iter().map(String::as_str).collect();
     assert_eq!(places(&pool, "rl")[0], copies(&on));
@@ -1053,7 +1063,12 @@ fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
     let bound = (4.0 + idled) / rate;
     assert!((bound - 4.574).abs() < 0.0005 && (4.0 / rate - 4.528).abs() < 0.0005);
     let mut at = 0.0;
-    let record = settle(&mut pool, &[("a", 2.0), ("b", 3.0), ("x", 20.0)], &mut at);
+    let record = settle(
+        &mut pool,
+        1.8,
+        &[("a", 2.0), ("b", 3.0), ("x", 20.0)],
+        &mut at,
+    );
     let [(member, seconds, at_most)] = &late(&record)[..] else {
         panic!("{record:#?}")
     };
@@ -1072,7 +1087,7 @@ fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
     assert!((made - 2.91).abs() < 0.005, "{made}");
     assert!(12.0 + lag() > 4.0 * made && 12.0 + lag() < 4.0 * 3.2);
     let mut at = 0.0;
-    let record = settle(&mut pool, &slow, &mut at);
+    let record = settle(&mut pool, 3.2, &slow, &mut at);
     assert_eq!(late(&record), []);
     assert_eq!(places(&pool, "rl")[0], copies(&["a", "x"]));
 }
@@ -1087,6 +1102,10 @@ fn a_late_copy_is_said_by_every_candidate_once_and_then_by_those_that_place_with
     let mut pool = pool(&["a", "b"]);
     pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
     let mut at = 0.0;
+    for i in 0..TRIAL_STEPS {
+        at += 1.0;
+        step(&mut pool, "learn", device("l", 0), i, 0.5, at);
+    }
     for (n, (m, seconds)) in [("a", 1.0), ("b", 9.0)].into_iter().enumerate() {
         for i in 0..TRIAL_STEPS {
             at += 1.0;

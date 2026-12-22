@@ -364,10 +364,17 @@
 //! result's wait in the queue ([`QUEUE_PERIODS`]) periods, the period worked with d counted:
 //! T_d + F_d ≤ (s − c) × P_d. A copy past it makes results too old to take, and adds nothing to
 //! the rate. The copies breaking it are left out slowest first, the period worked again each
-//! time, so that one device has one answer however the others go. A copy whose figure has not
-//! settled is placed, at the rate model's figure, to be measured; once its own figure breaks the
-//! rule it is taken off at the loop's next run and not placed again, the figure kept by the pool
-//! ([`Pool::late_due`]).
+//! time, so that one device has one answer however the others go; the last is counted whatever its
+//! figure, as a loop with one copy waits for it and passes no version by.
+//!
+//! A copy is judged late against settled figures alone, its own, the learner's and those of the
+//! other copies that have one ([`Pool::late_due`]): one without is placed, at the rate model's
+//! figure, to be measured, and puts no other out. A copy whose own figure breaks the rule is taken
+//! off at the loop's next run and not placed again while it would, the figure kept by the pool.
+//! Once the rule would count it, the copies faster than it having left or a figure having moved,
+//! the next run weighs its device as one freed. The same rule at the same figures places a copy
+//! and takes it off, and one placed is not taken off before its runner has told [`TRIAL_STEPS`]
+//! settled steps, so a copy at the edge does not go on and off with the loop's runs.
 //!
 //! A job every part of which is in a `with` pair, a back part ([`mag_by::Part::with`]) or the
 //! forward part one names (M-6.4), runs one item at a time, forward through every pair and back,
@@ -881,6 +888,9 @@ struct Live {
     /// The steps of each part on each device since the job's parts were last placed where they
     /// are: its runners' live trace, kept when they begin again in place.
     trace: BTreeMap<(usize, DeviceId), Traced>,
+    /// The devices where a copy of a loop's part would have been late as the loop last ran, each
+    /// with the part ([`Pool::ruled_out`]): weighed again once it would not be.
+    ruled_out: BTreeSet<(usize, DeviceId)>,
     /// The trial of the move that placed it, while it lasts.
     trial: Option<OnTrial>,
     /// When the floor of a stop that placed it ends: set each time it is placed from waiting,
@@ -1179,6 +1189,8 @@ struct Taking {
     stale: Option<f64>,
     device: DeviceId,
     learner_seconds: f64,
+    /// Whether `learner_seconds` is a settled figure.
+    learner_settled: bool,
     copies: Vec<CopyOn>,
 }
 
@@ -1329,6 +1341,11 @@ impl Taking {
     /// first, the period worked again without it, until every copy counted keeps the rule: what a
     /// slow copy left out takes from the sum is not held against a faster one. Every copy counts
     /// where the edge states no staleness.
+    ///
+    /// The last device is counted whatever its figure. Its copy's results alone make each batch,
+    /// so from the beginning of an item to its result's being taken the learner ends no step but
+    /// the one it was in: the result is one version older than its item's, and too old only by a
+    /// lag of whole periods, which ends as the learner then waits and gives no version.
     fn counted(&self) -> BTreeSet<&DeviceId> {
         self.judged().0
     }
@@ -1341,7 +1358,7 @@ impl Taking {
         let Some(stale) = self.stale else {
             return (counted, left);
         };
-        loop {
+        while counted.len() > 1 {
             let period = self.period(&|d| counted.contains(d));
             let bound = (stale - QUEUE_PERIODS) * period;
             let worst = (self.copies.iter())
@@ -1352,18 +1369,34 @@ impl Taking {
                     counted.remove(&c.device);
                     left.push((c, bound));
                 }
-                None => return (counted, left),
+                None => break,
             };
         }
+        (counted, left)
     }
 
-    /// The devices whose copies are late: settled there, and not counted ([`Taking::counted`]),
-    /// each with why, of the part `part` ([`Removal::Late`]). A copy with no settled figure is
+    /// The devices whose copies are late: not counted ([`Taking::counted`]) among the copies with
+    /// a settled figure, each with why, of the part `part` ([`Removal::Late`]). A copy with none is
     /// placed to be measured, as any copy is, though not counted where the rate model's figure
     /// breaks the rule; once its own figure breaks it, it is taken off and no longer placed.
+    ///
+    /// A figure no step has settled, which may be a guess of a second an item where the offers
+    /// state no cost, puts no other copy out: a copy without one is not in the period, which is
+    /// the longer for it, and none is late before the learner's step has settled. That holds
+    /// nothing up: the learner steps, and a faster copy ends its items, more often than a copy
+    /// ends one that is longer than the bound.
     fn late(&self, part: &str) -> Vec<(DeviceId, Removal)> {
-        (self.judged().1.into_iter())
-            .filter(|(c, _)| c.settled)
+        if !self.learner_settled {
+            return Vec::new();
+        }
+        let settled = Taking {
+            copies: (self.copies.iter())
+                .filter(|c| c.settled)
+                .cloned()
+                .collect(),
+            ..self.clone()
+        };
+        (settled.judged().1.into_iter())
             .map(|(c, bound)| {
                 let removal = Removal::Late {
                     part: part.to_string(),
@@ -2724,6 +2757,7 @@ impl Pool {
             done: 0,
             steps: BTreeMap::new(),
             trace: BTreeMap::new(),
+            ruled_out: BTreeSet::new(),
             trial: None,
             floor_end: None,
             cuts: BTreeMap::new(),
@@ -3275,6 +3309,8 @@ impl Pool {
                 freed.insert(d.clone());
             }
         }
+        // One where a copy would have been late as the loop last ran, and would not be now.
+        freed.extend(self.counted_again());
         // A device no longer offered is dropped: a copy there would be refused as ineligible
         // anyway, so this only keeps the set to devices in the pool.
         freed.retain(|d| self.offers.iter().any(|o| &o.device == d));
@@ -3748,6 +3784,9 @@ impl Pool {
         }
         self.freed = pending;
         self.placed = after;
+        for k in 0..self.jobs.len() {
+            self.jobs[k].ruled_out = self.ruled_out(k);
+        }
         // What was promised is the chosen candidate's alone. A copy the run took off as late,
         // before it listed them, every candidate leaves out, first.
         for (i, c) in candidates.iter_mut().enumerate() {
@@ -5628,21 +5667,12 @@ impl Pool {
             }
         }
         // A copy of a learner's source whose settled figure breaks the device rule is not placed
-        // ([`Taking::late`]), and the candidate says why; a part it leaves no copy has none, as
-        // above.
+        // ([`Taking::late`]), and the candidate says why; one is left at least.
         for (p, d, removal) in self.late_copies(&built.jobs, i) {
             take_off(&mut built.jobs[i], p, &d);
             built
                 .left_out
                 .push((built.jobs[i].graph.parts[p].name.clone(), removal));
-            if built.jobs[i].arrangement.places[p] == Place::Waiting && built.no_copy.is_none() {
-                built.no_copy = Some(Removal::NoDevice {
-                    device: DeviceId {
-                        member: String::new(),
-                        index: 0,
-                    },
-                });
-            }
         }
     }
 
@@ -6139,19 +6169,72 @@ impl Pool {
 
     /// Whether a copy the device rule no longer counts is placed, settled figures having broken
     /// it: the loop's next run takes it off, recorded as late ([`mag_by::Removal::Late`]), as a
-    /// coordinator's timer may run it for, as for a raise ([`Pool::raise_due`]).
+    /// coordinator's timer may run it for, as for a raise ([`Pool::raise_due`]). Or whether the
+    /// rule would count a copy again on a device where it would have been late as the loop last
+    /// ran: the next run weighs the device as one freed.
     pub fn late_due(&self) -> bool {
-        (0..self.jobs.len()).any(|k| !self.late_copies(&self.jobs, k).is_empty())
+        (0..self.jobs.len()).any(|k| !self.late_now(k).is_empty())
+            || !self.counted_again().is_empty()
+    }
+
+    /// The late copies of job `k` as it is placed ([`Pool::late_copies`]) that have run past their
+    /// runners' settled window there. A copy placed where the rule counts it is so not taken off
+    /// before it has told [`TRIAL_STEPS`] settled steps, however the others' figures and the
+    /// fetches' move meanwhile: one at the edge goes on and off once in as many of its items at
+    /// most, and never by a tick alone, which changes no figure.
+    fn late_now(&self, k: usize) -> Vec<(usize, DeviceId, Removal)> {
+        let j = &self.jobs[k];
+        (self.late_copies(&self.jobs, k).into_iter())
+            .filter(|(p, d, _)| {
+                (j.trace.get(&(*p, d.clone()))).is_some_and(|t| t.past(copies_on(j, *p, d)))
+            })
+            .collect()
+    }
+
+    /// Whether a copy of part `p` of job `k` would be late on `d`, put there beside those placed
+    /// now: the answer the rule would give of it once there.
+    fn late_there(&self, k: usize, p: usize, d: &DeviceId) -> bool {
+        let mut jobs = self.jobs.clone();
+        if let Place::Copies(on) = &mut jobs[k].arrangement.places[p] {
+            on.push(d.clone());
+            on.sort();
+        }
+        (self.late_copies(&jobs, k).iter()).any(|(q, e, _)| *q == p && e == d)
+    }
+
+    /// The devices without a copy of a part of job `k` whose results a learner takes where one
+    /// would be late ([`Pool::late_there`]), each with the part.
+    fn ruled_out(&self, k: usize) -> BTreeSet<(usize, DeviceId)> {
+        let j = &self.jobs[k];
+        let source = |p: usize| {
+            let name = &j.graph.parts[p].name;
+            (j.graph.edges.iter()).any(|e| e.stale.is_some() && &e.from == name)
+        };
+        (0..j.graph.parts.len())
+            .filter(|&p| source(p))
+            .flat_map(|p| self.offers.iter().map(move |o| (p, &o.device)))
+            .filter(|&(p, d)| self.may_copy(j, p, d) && self.late_there(k, p, d))
+            .map(|(p, d)| (p, d.clone()))
+            .collect()
+    }
+
+    /// The devices ruled out as the loop last ran where the rule would count a copy now: the
+    /// copies faster than it have left, or a figure has moved.
+    fn counted_again(&self) -> BTreeSet<DeviceId> {
+        (self.jobs.iter().enumerate())
+            .flat_map(|(k, j)| j.ruled_out.iter().map(move |(p, d)| (k, j, *p, d)))
+            .filter(|&(k, j, p, d)| self.may_copy(j, p, d) && !self.late_there(k, p, d))
+            .map(|(_, _, _, d)| d.clone())
+            .collect()
     }
 
     /// Takes off each running job's copies the device rule no longer counts, their figures
-    /// settled ([`Taking::late`]), each through [`take_off`], before the loop runs: a part left
-    /// with none waits, and is placed again around its learner. Each copy taken off, with why
-    /// ([`Removal::Late`]), for the run's record.
+    /// settled ([`Taking::late`]), each through [`take_off`], before the loop runs. A part is left
+    /// one at least. Each copy taken off, with why ([`Removal::Late`]), for the run's record.
     fn take_off_late(&mut self) -> Vec<(String, Removal)> {
         let mut late = Vec::new();
         for k in 0..self.jobs.len() {
-            for (p, d, removal) in self.late_copies(&self.jobs, k) {
+            for (p, d, removal) in self.late_now(k) {
                 take_off(&mut self.jobs[k], p, &d);
                 late.push((self.jobs[k].graph.parts[p].name.clone(), removal));
             }
@@ -6230,8 +6313,9 @@ impl Pool {
                 true => round * cost.min(whole) / whole,
                 false => round,
             };
-            let learner_seconds =
-                (self.settled(device, &g.parts[learner].unit)).unwrap_or(learner_seconds);
+            let settled = self.settled(device, &g.parts[learner].unit);
+            let (learner_seconds, learner_settled) =
+                (settled.unwrap_or(learner_seconds), settled.is_some());
             // The bytes of a version of the source's blob the learner gives, through the
             // coordinator: the hop from the learner's member to it at that member's rate.
             let bytes = (g.edges.iter())
@@ -6267,6 +6351,7 @@ impl Pool {
                 stale: e.stale.map(f64::from),
                 device: device.clone(),
                 learner_seconds,
+                learner_settled,
                 copies,
             });
         }
