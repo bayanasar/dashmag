@@ -306,8 +306,9 @@
 //!    runs it, once every copy there is past its window, and beside the others' count (`f×2`); from
 //!    the trace, each of k copies' steps costs the device a k-th of its time. A count not measured
 //!    is priced from a count of more than one measured there, at no gain over it; from one copy, at
-//!    the part's cost. A job that leaves its devices leaves its counts, and a squeeze takes a
-//!    device with all its copies there. Copies a learner takes results from (M-2) are raised only
+//!    the part's cost, or, for copies a learner takes results from (M-2), at what one of them was
+//!    measured to take there alone. A job that leaves its devices leaves its counts, and a squeeze
+//!    takes a device with all its copies there. Copies a learner takes results from are raised only
 //!    where their loop could run faster so, an item taking each the seconds it takes now, and are
 //!    judged by the rate their loop runs at with what they ran, not by their own: the more copies,
 //!    the more the pacing below holds back, so they may run more items there and the loop fewer.
@@ -6597,6 +6598,8 @@ impl Pool {
     /// learner's device and step, and each copy's item and its version's lag, from each device's
     /// seconds as the rate model has them ([`Pool::device_seconds`]), or the part's settled
     /// figure where the pool has one and no other job's part is on the device ([`Pool::settled`]).
+    /// Of more copies than one there, or beside another job's part, that figure stands in the
+    /// device's load for the cost stated until what they take there is measured, as on a trial.
     /// A device runs a step of each part on it in turn; the learner steps once a version, not
     /// every turn, so of its device's time it takes its own cost's share, the rest the copies'.
     /// Another job's part there takes its turns beside either: its share is in both's seconds.
@@ -6609,12 +6612,32 @@ impl Pool {
     ) -> Vec<Taking> {
         let j = &jobs[k];
         let g = &j.graph;
+        let places = &j.arrangement.places;
+        let mut out = Vec::new();
+        if !g.edges.iter().any(|e| e.take.is_some()) {
+            return out;
+        }
         let index = |name: &str| g.parts.iter().position(|p| p.name == name);
+        // The seconds a step of each copy of part `p` adds to its device's load, by the pool's
+        // settled figure there, unless the pool has none or `over` gives a cost of its own; and
+        // as `load` has them.
+        let costs = |p: usize| {
+            let unit = &g.parts[p].unit;
+            (self.part_costs(j, k, p, &places[p], over).into_iter()).map(move |(d, c)| {
+                let stated = self.offer(d).is_some_and(|o| self.cost(o, unit) == c);
+                let settled = stated.then(|| self.settled(d, unit)).flatten();
+                (d, settled.unwrap_or(c.seconds_per_step), c.seconds_per_step)
+            })
+        };
+        let mut load = load.clone();
+        for (d, cost, was) in (0..g.parts.len()).flat_map(costs) {
+            load.entry(d.clone()).or_default().0 += cost - was;
+        }
+        let load = &load;
         let seconds = |d: &DeviceId| {
             self.device_seconds(jobs, k, d, (load, over), (fresh, least))
                 .0
         };
-        let mut out = Vec::new();
         for e in &g.edges {
             let (Some(take), Some(source)) = (e.take, index(&e.from)) else {
                 continue;
@@ -6622,12 +6645,10 @@ impl Pool {
             let Some(learner) = e.to.as_deref().and_then(index) else {
                 continue;
             };
-            let places = &j.arrangement.places;
             let (Place::On(device), Place::Copies(on)) = (&places[learner], &places[source]) else {
                 continue;
             };
-            let costs = |p: usize| self.part_costs(j, k, p, &places[p], over);
-            let Some(cost) = costs(learner).first().map(|(_, c)| c.seconds_per_step) else {
+            let Some(cost) = costs(learner).next().map(|(_, cost, _)| cost) else {
                 continue;
             };
             let (whole, round) = (load.get(device).map_or(0.0, |l| l.0), seconds(device));
@@ -6647,12 +6668,9 @@ impl Pool {
                 Ok(settled) => (settled, true),
                 Err(measured) if others_on(jobs, k, device) => {
                     let own: f64 = (0..g.parts.len())
-                        .flat_map(|p| {
-                            let count = f64::from(copies_on(j, p, device));
-                            (costs(p).into_iter())
-                                .filter(|(d, _)| *d == device)
-                                .map(move |(_, c)| c.seconds_per_step * count)
-                        })
+                        .flat_map(costs)
+                        .filter(|(d, ..)| *d == device)
+                        .map(|(_, cost, _)| cost)
                         .sum();
                     (of(cost + whole - own), measured)
                 }

@@ -194,10 +194,11 @@ of a learner's source goes back as well, a count at a time, where an item there
 and its version's lag are past the staleness bound (`Removal::Late`), judged once its raise is or
 each copy has run 32 steps past its window. Every raise listed is tried, the best by score first,
 with no bar against leaving things as they are, even to a count measured there before and not
-judged: one copy is priced at its stated cost and a count that ran before at what it measured, so
-the raise is judged on what its trial measures of both, never on a figure measured beside one
-stated. A raise begins the copies it adds, and those already there run on; a part on a device is
-raised to 2 and then 4, each count tried until it is judged. The copies of a part on a device are
+judged: one copy is priced at its stated cost (one of a learner's source, once measured there alone,
+at that) and a count that ran before at what it measured, so the raise is judged on what its trial
+measures of both, never on a figure measured beside one stated. A raise begins the copies it adds,
+and those already there run on; a part on a device is raised to 2 and then 4, each count tried until
+it is judged. The copies of a part on a device are
 kept beside each other as another job's parts are (`Pool::shared`), and a part beside k copies of
 another's is named with its count (`f×2`), so that a figure beside one copy is not taken for one
 beside two. Each copy has a window of its own, and a step is kept once every copy there is past its

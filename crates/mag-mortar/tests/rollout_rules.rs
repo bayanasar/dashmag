@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use common::*;
 use mag_by::{Backend, Change, Dtype, Graph, Mark, Place, Record, Removal};
-use mag_mortar::{FETCH_BYTES_PER_SECOND, Pool, SHARE_STEPS, TRIAL_STEPS};
+use mag_mortar::{FETCH_BYTES_PER_SECOND, Pool, SHARE_STEPS, TRIAL_SHARE, TRIAL_STEPS};
 
 /// The bytes of a version of the adapter [`rollout_and_learn`] gives `rollout`.
 const VERSION: f64 = (1u32 << 20) as f64;
@@ -1321,4 +1321,76 @@ fn a_raise_s_trial_of_a_job_placed_again_whole_is_over() {
     assert_eq!(steps(&mut run, 2 * MEASURED, 10.0), 0);
     run.tick();
     assert_eq!(count(&run), 2);
+}
+
+/// A raise is tried because the sum predicts no gain of it, and until the count raised is measured
+/// the loop is rated at just that: the count's turns at the figure the pool has of one copy, and
+/// not at the cost stated, a tenth of it here. Copies of 5 s on `a` and `d` make 0.4 items a
+/// second, and as many with `d` raised to two of 10 s.
+#[test]
+fn a_loop_is_rated_on_a_raise_s_trial_at_the_figure_measured_of_one_copy() {
+    let mut run = Run::new(0.5, &[("a", 2, 0.5), ("d", 5, 0.5)]);
+    run.apply(submit_items(rl(4, 4), 4000), 1.0);
+    run.steps("learn", "l", TRIAL_STEPS, 0.5);
+    run.items("a", MEASURED, 5.0);
+    run.items("d", MEASURED, 5.0);
+    assert!(close(run.rate(), 0.4), "{}", run.rate());
+    let record = run.tick();
+    assert_eq!(run.count("d"), 2, "raised, on trial");
+    assert!(close(run.rate(), 0.4), "on trial: {}", run.rate());
+    let raised = &record.candidates[record.chosen.unwrap()].moved[0];
+    assert!(close(raised.rate, 0.4), "as weighed: {}", raised.rate);
+}
+
+/// So is a copy that another job's part is placed beside, until the two are measured together: at
+/// the figure the pool has of it alone and the other's cost. Stated at 0.2 s and measured at 2 s,
+/// a copy beside a part of 1 s takes 3 s an item, longer than alone and not shorter.
+#[test]
+fn a_loop_s_copy_beside_a_job_just_placed_is_rated_at_its_own_figure_and_the_other_s_cost() {
+    let costs = [("roll", 0.2), ("learn", 0.05), ("u", 1.0)];
+    // `x` would hold `learn` too, and does not carry its unit.
+    let x = mag_by::Member {
+        units: Some(vec![unit("roll"), unit("u")]),
+        ..member("x", Owner)
+    };
+    let mut run = Run::of(Pool::new(
+        vec![member("l", Owner), x],
+        vec![
+            offer(device("l", 0), Backend::Cuda, 6, &costs),
+            offer(device("x", 0), Backend::Cuda, 16, &costs),
+        ],
+    ));
+    run.apply(submit_items(rl(4, 2), 1000), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["x"]), on("l")]);
+    run.steps("learn", "l", TRIAL_STEPS, 0.05);
+    run.items("x", MEASURED, 2.0);
+    assert!(close(run.rate(), 0.5), "{}", run.rate());
+    run.apply(other(1), 1.0);
+    assert_eq!(run.places("o"), [on("x")]);
+    assert!(close(run.rate(), 1.0 / 3.0), "{}", run.rate());
+}
+
+/// What the copies raised took themselves goes before that figure, however few their steps: where
+/// they ran faster than turns would, 8 s an item each and not 10, and the trial ended by its
+/// deadline without a judgement, the trial of a move to a device that joins is given its share of
+/// the time left at the rate they ran at, 0.45 items a second and not 0.4.
+#[test]
+fn a_loop_s_next_trial_is_given_its_time_at_what_the_copies_raised_took() {
+    let mut run = Run::new(0.5, &[("a", 2, 0.5), ("d", 5, 0.5)]);
+    run.apply(submit_items(rl(4, 4), 4000), 1.0);
+    run.steps("learn", "l", TRIAL_STEPS, 0.5);
+    run.items("a", MEASURED, 5.0);
+    run.items("d", MEASURED, 5.0);
+    run.tick();
+    run.items("d", 2 * TRIAL_STEPS + 2, 8.0);
+    let record = run.apply(Change::Tick, 100_000.0);
+    assert_eq!(record.trials.len(), 1, "{:#?}", record.trials);
+    assert_eq!(run.count("d"), 2, "not judged");
+    let record = run.apply(joins("b", 2, 20.0), 1.0);
+    let moved = &record.candidates[record.chosen.unwrap()].moved[0];
+    let seconds = moved
+        .trial_seconds
+        .expect("tried on the device that joined");
+    let rate = TRIAL_SHARE * moved.items_left as f64 / seconds;
+    assert!(close(rate, 0.45), "{rate}");
 }
