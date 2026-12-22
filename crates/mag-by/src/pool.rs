@@ -511,7 +511,8 @@ pub enum Removal {
     /// `seconds`, the device's settled figure, are more than `bound`, the staleness less a
     /// result's wait in version periods, the period worked with the copy counted, so that its
     /// results would come too old to be taken (version 5, M-2). Written in the entry that takes
-    /// the copy off, and as each later candidate leaves the device out.
+    /// the copy off, or, of a device with more copies than one, sets their count back to the one
+    /// before, and as each later candidate leaves the device out.
     Late {
         part: String,
         device: DeviceId,

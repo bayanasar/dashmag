@@ -5474,7 +5474,8 @@ pub(crate) fn run(
                     .collect()
             };
             let before = placed(&keeper.pool);
-            // The counts of copies each job holds on its devices: a raise changes them alone.
+            // The counts of copies each job holds on its devices: a raise changes them alone, as
+            // does a count set back once late (`Removal::Late`).
             let counts = |pool: &Pool| -> Vec<Vec<mag_by::CopyCount>> {
                 (pool.describe().jobs.iter())
                     .map(|held| held.arrangement.counts.clone())
@@ -5494,10 +5495,21 @@ pub(crate) fn run(
                 let spread = record
                     .chosen
                     .is_some_and(|c| record.candidates[c].moves.contains(&mag_by::Move::Spread));
+                let counts_now = counts(&keeper.pool);
+                let raised = counts_now.iter().zip(&counts_before).any(|(now, before)| {
+                    now.iter().any(|c| {
+                        let held = (before.iter())
+                            .find(|b| b.part == c.part && b.device == c.device)
+                            .map_or(1, |b| b.copies);
+                        c.copies > held
+                    })
+                });
                 let what = if !now_placed.is_empty() {
                     format!("`{}` placed", now_placed.join("`, `"))
-                } else if counts(&keeper.pool) != counts_before {
+                } else if raised {
                     "a count of a running job's copies on a device raised, on trial".to_string()
+                } else if counts_now != counts_before {
+                    "a count of a running job's copies on a device set back".to_string()
                 } else if spread {
                     "a running job spread onto a device freed and not yet weighed".to_string()
                 } else {

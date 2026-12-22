@@ -2790,7 +2790,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The device's copy of a learner's source is late: its item and its version's lag,\n`seconds`, the device's settled figure, are more than `bound`, the staleness less a\nresult's wait in version periods, the period worked with the copy counted, so that its\nresults would come too old to be taken (version 5, M-2). Written in the entry that takes\nthe copy off, and as each later candidate leaves the device out.",
+          "description": "The device's copy of a learner's source is late: its item and its version's lag,\n`seconds`, the device's settled figure, are more than `bound`, the staleness less a\nresult's wait in version periods, the period worked with the copy counted, so that its\nresults would come too old to be taken (version 5, M-2). Written in the entry that takes\nthe copy off, or, of a device with more copies than one, sets their count back to the one\nbefore, and as each later candidate leaves the device out.",
           "properties": {
             "late": {
               "additionalProperties": false,
