@@ -339,18 +339,35 @@ not.
 A loop (graph version 4, M-2) is a replicable part, the rollouts, whose results an atomic learner
 takes K at a time, at most `stale` versions old, and gives a weight of the rollouts its next version
 each step. The rollouts' copies run their items one at a time, and send their results to the
-coordinator, which holds them: a copy is given an item only while the results held and those being
-made are fewer than the learner's next step takes, so that a result waits at most for the step
-running when it is made. The learner pulls, and is given its K as one blob, the oldest version first,
-the `Control::Given` naming the blob by its hash (`batch`), each result's `Change::Result` written
-as it is taken; one too old is written `Change::Stale`, and
-its item runs again under its own seed. Each step the learner sends the next version, which the
-coordinator keeps and writes (`Change::Weights`), and tells each member that runs a copy of
-(`Control::Weights`). A member fetches the latest, keeps its copies running under the version it
-holds, and changes at an item's boundary; each step says the version it began under and its item's
-seed, and the learner's step the items it took (`Change::Step`). The coordinator writes each version
-given to a member once (`Change::WeightsGiven`). A copy's member that leaves loses the item it runs,
-which runs again on another copy, and the learner runs on where it is. A copy whose items and
+coordinator, which holds them. While the learner steps, a copy is given an item only while the
+results held and those being made are fewer than its next step takes; while it waits for results,
+more copies are given one. Two copies of one member are never both given the same item.
+
+The learner pulls, and is given K results as one blob, the oldest version first, the
+`Control::Given` naming the blob by its hash (`batch`). The blob holds the results' bytes, one after
+another, and then the version each one's step ran under, 8 bytes each, little-endian. That version
+is the coordinator's word: the one the ledger names for the step that made the result, and not for
+another of its item's, which near a job's end may run on two members. By it the coordinator judges
+how old the result is, and the learner's unit is told it before its step (`Unit::versions`), so that
+what it computes again of a rollout it computes under the version that made it, whatever the result
+says of itself. Each result's `Change::Result` is written as it is taken; one more than `stale`
+versions old is written `Change::Stale`, and its item runs again under its own seed. A result whose
+step named a version the ledger does not have is judged by none: it is not held, the log says so,
+and its item runs again.
+
+Each step the learner sends the next version, which the coordinator keeps and writes
+(`Change::Weights`), and tells each member that runs a copy of (`Control::Weights`). The learner's
+next batch waits until that version is written, as its next step runs under it. A member fetches the
+latest, keeps its copies running under the version it holds, and changes at an item's boundary; each
+step says the version it began under and its item's seed, and the learner's step the items it took
+(`Change::Step`), one heard after the job's end too. Each time the coordinator gives a member every
+byte of a version it writes `Change::WeightsGiven`: a version given a member twice, as when a
+channel is cut under the first, is seen to be.
+
+A copy's member that leaves loses the item it runs, which runs again on another copy, and the
+learner runs on where it is. A learner whose member's channel is cut pulls again once it has joined
+again, and is given the same batch if the one before was lost. If its member leaves, or its program
+begins again, its state is gone with it, and the job ends as failed. A copy whose items and
 version's lag, measured, break the device rule is taken off, and the record says so
 (`Removal::Late`). `MAG_MAR_VERSION_LAG`, in seconds, makes a member wait that long once it holds a
 version before its copies run under it, for a test to stand for a fetch over a slower network.
