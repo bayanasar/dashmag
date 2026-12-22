@@ -8950,24 +8950,25 @@ fn an_item_asked_interactively_passes_the_first_member_ahead_of_a_batch() {
     let items: Vec<PathBuf> = (0..BATCH)
         .map(|k| valued_item(&pool, &format!("b{k}"), (k % 7) as f32))
         .collect();
-    let mut args = vec!["ask", "serve", "--key", "batch"];
-    for item in &items {
-        args.extend(["--item", "numbers", path(item)]);
-    }
-    let asked = door(&start, &args);
-    assert!(
-        matches!(
+    // Asked 300 at a time: the coordinator reads each item into its store before it answers, all
+    // in a second of a CPU, and a door command waits a minute for its answer.
+    for (n, some) in (0u64..).zip(items.chunks(300)) {
+        let key = format!("batch-{n}");
+        let mut args = vec!["ask", "serve", "--key", &key];
+        for item in some {
+            args.extend(["--item", "numbers", path(item)]);
+        }
+        let asked = door(&start, &args);
+        assert!(
+            matches!(
+                asked.answer,
+                Some(DoorAnswer::Asked { first, count: 300, .. }) if first == n * 300
+            ),
+            "{:?}: {}",
             asked.answer,
-            Some(DoorAnswer::Asked {
-                first: 0,
-                count: BATCH,
-                ..
-            })
-        ),
-        "{:?}: {}",
-        asked.answer,
-        asked.said
-    );
+            asked.said
+        );
+    }
     // Asked once the batch's results come.
     let limit = Instant::now() + HUNG;
     while !read_ledger(&pool)
