@@ -65,8 +65,10 @@
 //!    so counted pass [`EXHAUSTIVE`] has one way a device, a copy of every part that may take
 //!    one, and the one onto all of them. Its ways count with any join's toward [`EXHAUSTIVE`];
 //!    past it no spread is weighed on that run, and the devices freed stay to be weighed on the
-//!    next run under it. A device freed that a job on trial may take a copy on stays to be
-//!    weighed once the trial is over. Since loop 11 a running job with no end the pool knows
+//!    next run under it, and with them one that joined. A device freed, or one that joined, that
+//!    a job on trial may take a copy on stays to be weighed once the trial is over, however it
+//!    ends ([`Pool::freed_due`]): for a copy, not for a group. Since loop 11 a running job with
+//!    no end the pool knows
 //!    spreads too, but only onto a device no job holds and no waiting job may use (a group of it
 //!    allowed there, as `kept_off` answers, memory alone included, or a copy of one of its parts):
 //!    a device freed goes to a waiting job first, so that a spread does not take it only for a
@@ -1761,9 +1763,13 @@ pub struct Pool {
     /// the part's index: a device that held one it no longer holds has been freed since. Kept
     /// from the changes alone.
     placed: BTreeMap<DeviceId, BTreeSet<(String, usize)>>,
-    /// The devices freed and not yet weighed for a spread: freed by a move the loop made, or by a
-    /// change whose run could list no spread, past [`EXHAUSTIVE`]. Kept from the changes alone.
+    /// The devices freed or joined and not yet weighed for a spread: freed by a move the loop
+    /// made, freed or joined while a job that may spread there was on trial, or in a run that
+    /// could list no spread, past [`EXHAUSTIVE`]. Kept from the changes alone.
     freed: BTreeSet<DeviceId>,
+    /// Whether the loop last ran past that bound, so that it listed no spread: the next run would
+    /// find no more, unless something changes. Kept from the changes alone.
+    unlisted: bool,
     /// Each job's reasons for parts kept off devices before listing, as its last record that
     /// carries it says them ([`Record::kept_off`]): a run writes a job's only where they differ.
     /// Kept from the changes alone.
@@ -1838,6 +1844,7 @@ impl Pool {
             ahead: BTreeMap::new(),
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
+            unlisted: false,
             kept: BTreeMap::new(),
             losing: Vec::new(),
         };
@@ -2104,6 +2111,7 @@ impl Pool {
             ahead: self.ahead.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
+            unlisted: self.unlisted,
             kept: self.kept.clone(),
             losing: Vec::new(),
         };
@@ -3429,6 +3437,7 @@ impl Pool {
             ahead: self.ahead.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
+            unlisted: self.unlisted,
             kept: self.kept.clone(),
             losing: Vec::new(),
         };
@@ -3983,20 +3992,14 @@ impl Pool {
         // A device the chosen moves took a part off is weighed at the next run; one freed before
         // and not weighed in this run stays to be.
         let after = self.holdings();
-        // A job on trial has no spread; a device freed that it may take a copy on stays to be
-        // weighed once its trial is over.
-        let mut pending: BTreeSet<DeviceId> = if weighed {
-            freed
-                .into_iter()
-                .filter(|d| {
-                    self.jobs
-                        .iter()
-                        .any(|j| j.trial.is_some() && self.may_spread(j, d))
-                })
-                .collect()
-        } else {
-            freed.into_iter().collect()
-        };
+        // A job on trial moves nowhere, neither onto a device freed nor onto the one that joined: a
+        // device that it may take a copy on stays to be weighed once its trial is over, and every
+        // one where the run could list no way onto any.
+        let mut pending: BTreeSet<DeviceId> = (freed.into_iter().chain(joined))
+            .filter(|d| {
+                !weighed || (self.jobs.iter()).any(|j| j.trial.is_some() && self.may_spread(j, d))
+            })
+            .collect();
         for (d, parts) in &held_now {
             if parts
                 .iter()
@@ -4006,6 +4009,7 @@ impl Pool {
             }
         }
         self.freed = pending;
+        self.unlisted = !weighed;
         self.placed = after;
         for k in 0..self.jobs.len() {
             self.jobs[k].ruled_out = self.ruled_out(k);
@@ -4128,6 +4132,22 @@ impl Pool {
     /// weighed on a tick alone; with no job waiting, none comes but for it.
     pub fn raise_due(&self) -> bool {
         !self.members.is_empty() && (0..self.jobs.len()).any(|i| !self.raisable(i).is_empty())
+    }
+
+    /// Whether a device freed or joined waits to be weighed for a spread, the trials that kept it
+    /// waiting over: what a coordinator's timer runs the loop for while no job waits, as for a
+    /// raise ([`Pool::raise_due`]). A step or a result ends a trial and runs no loop, and with no
+    /// job waiting no run need come after it. Not while a job that may spread there is on trial,
+    /// nor where the last run could list no spread, past [`EXHAUSTIVE`]: the next would list none
+    /// either, until something changes.
+    pub fn freed_due(&self) -> bool {
+        !self.unlisted
+            && self.freed.iter().any(|d| {
+                let may: Vec<&Live> = (self.jobs.iter())
+                    .filter(|j| self.may_spread(j, d))
+                    .collect();
+                !may.is_empty() && may.iter().all(|j| j.trial.is_none())
+            })
     }
 
     /// Of the raises listed from `first` on ([`Pool::raises`]), each set a trial, the one to try:
@@ -6095,6 +6115,7 @@ impl Pool {
             ahead: self.ahead.clone(),
             placed: self.placed.clone(),
             freed: self.freed.clone(),
+            unlisted: self.unlisted,
             kept: self.kept.clone(),
             losing: Vec::new(),
         }
@@ -6990,6 +7011,7 @@ impl Pool {
             ahead: BTreeMap::new(),
             placed: BTreeMap::new(),
             freed: BTreeSet::new(),
+            unlisted: false,
             kept: BTreeMap::new(),
             losing: Vec::new(),
         };

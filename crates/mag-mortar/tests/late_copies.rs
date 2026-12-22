@@ -249,7 +249,8 @@ fn run(of: Loop, rollers: &[Roller], steps: u64) -> Run {
                 }
             }
         }
-        let due = pool.waits_with_members() || pool.raise_due() || pool.late_due();
+        let due =
+            pool.waits_with_members() || pool.raise_due() || pool.late_due() || pool.freed_due();
         let tick = if due {
             (ran + TICK).max(now)
         } else {

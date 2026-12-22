@@ -853,7 +853,8 @@ fn write_away(
 /// seconds: past it, it writes a tick ([`Change::Tick`]), so that a job's aging, or a tie with
 /// waiting, is weighed with nothing else happening (proposed). Counted from the last change that
 /// ran the loop, a tick among them; a step or a result runs none. A pool that holds no member,
-/// or with no job waiting and no count of copies to raise ([`Pool::raise_due`]), gets no tick.
+/// or with no job waiting and nothing else due, as a count of copies to raise
+/// ([`Pool::raise_due`]), gets no tick.
 pub const TICK_SECONDS: f64 = 10.0;
 
 /// When the loop last ran, from the ledger's entries: what [`TICK_SECONDS`] counts from. Kept as
@@ -899,9 +900,10 @@ impl Timer {
     /// When the next tick is due: [`TICK_SECONDS`] after the loop last ran, while a job waits
     /// and the pool holds a member, or a count of a part's copies may be raised, which only a
     /// tick weighs ([`Pool::raise_due`]), or a loop's copy is placed that the device rule no
-    /// longer counts, which a tick takes off ([`Pool::late_due`]). None otherwise.
+    /// longer counts, which a tick takes off ([`Pool::late_due`]), or a device waits to be weighed
+    /// that a trial, now over, kept waiting ([`Pool::freed_due`]). None otherwise.
     fn due(&self, pool: &Pool) -> Option<Instant> {
-        (pool.waits_with_members() || pool.raise_due() || pool.late_due())
+        (pool.waits_with_members() || pool.raise_due() || pool.late_due() || pool.freed_due())
             .then(|| self.ran + Duration::from_secs_f64(TICK_SECONDS))
     }
 }
@@ -7413,6 +7415,77 @@ mod tests {
         let due = |at: f64| Timer::new(&again, at, base + Duration::from_secs(20)).due(&again);
         assert_eq!(due(104.0), Some(base + Duration::from_secs(26)));
         assert_eq!(due(130.0), Some(base + Duration::from_secs(20)));
+    }
+
+    /// A device that joined while a job it could take a copy of was on trial waits for the trial's
+    /// end, and a step ends it, which runs no loop: with no job waiting, a tick is due for it.
+    #[test]
+    fn a_tick_is_due_for_a_device_a_trial_kept_waiting() {
+        let members = ["a", "b", "c"].map(|m| member(m, Trust::Site, 5.0));
+        let mut pool = Pool::new(members.to_vec(), vec![runs_tally("a")]);
+        let mut timer = Timer::new(&pool, 0.0, Instant::now());
+        let base = timer.ran;
+        // `split` alone, in copies that share the items.
+        let mut g = graph(Trust::Site, None, None);
+        g.parts.truncate(1);
+        g.parts[0].mark = mag_by::Mark::Replicable;
+        g.edges.remove(1);
+        g.edges[1].from = "split".into();
+        let submit = Change::Submit {
+            service: false,
+            graph: g,
+            stamp: Default::default(),
+            items: vec![InputItems {
+                input: "numbers".into(),
+                dtype: Dtype::F32,
+                shape: vec![2],
+                items: (0..100_000).map(|k| format!("sha256:{k:064x}")).collect(),
+            }],
+        };
+        pool.apply(submit, 0.0).unwrap();
+        // `b` states no cost, so its copy is an estimate, tried; `c` joins meanwhile.
+        let mut unstated = runs_tally("b");
+        unstated.costs.clear();
+        for (offer, at) in [(unstated, 1.0), (runs_tally("c"), 2.0)] {
+            let join = Change::Join {
+                member: None,
+                offer,
+            };
+            pool.apply(join, at).unwrap();
+        }
+        let copies = |pool: &Pool| match &pool.arrangement("tally").unwrap().places[0] {
+            mag_by::Place::Copies(on) => on.len(),
+            place => panic!("{place:?}"),
+        };
+        assert_eq!(copies(&pool), 2);
+        let mut look = |pool: &Pool, at: f64| {
+            let now = base + Duration::from_secs_f64(at);
+            timer.look(pool, at, now);
+            timer.due(pool)
+        };
+        assert_eq!(look(&pool, 2.0), None);
+        for item in 0..16 {
+            let step = Change::Step {
+                job: "tally".into(),
+                part: "split".into(),
+                item,
+                device: offer("b", 0).device,
+                arrangement: pool.arranged("tally").unwrap(),
+                seconds: 0.01,
+                settled: true,
+                copy: 0,
+                sent: 0,
+                version: 0,
+                seed: None,
+                took: vec![],
+            };
+            pool.apply(step, 3.0).unwrap();
+        }
+        let then = base + Duration::from_secs_f64(2.0 + TICK_SECONDS);
+        assert_eq!(look(&pool, 3.0), Some(then));
+        pool.apply(Change::Tick, 12.0).unwrap();
+        assert_eq!(copies(&pool), 3);
+        assert_eq!(look(&pool, 12.0), None);
     }
 
     #[test]

@@ -918,14 +918,16 @@ fn a_job_of_seventy_parts_with_a_copy_on_the_freed_device_already_has_no_spread(
 }
 
 #[test]
-fn a_device_freed_while_a_job_is_on_trial_is_weighed_once_the_trial_is_over() {
+fn a_device_freed_or_joined_while_a_job_is_on_trial_is_weighed_once_the_trial_is_over() {
     // `atomic`, kept to `c`, runs there; `infer`, 1000 items, takes `a` alone, leaving `c` out.
     // `b` joins with an estimate, and `infer` spreads onto it on trial. `atomic` ends during the
-    // trial: a job on trial has no spread, so `c` stays to be weighed. Sixteen steps on `b` end
-    // the trial, `infer` staying; a step runs no loop, so the next change weighs `c`, and `infer`
-    // spreads onto it.
+    // trial, and `d` joins: a job on trial has no spread, so both stay to be weighed. Sixteen
+    // steps on `b` end the trial, `infer` staying; a step runs no loop, so a tick is due, which
+    // weighs `c` and `d`, and `infer` spreads onto both.
     let mut pool = Pool::new(
-        ["a", "b", "c"].iter().map(|m| member(m, Owner)).collect(),
+        (["a", "b", "c", "d"].iter())
+            .map(|m| member(m, Owner))
+            .collect(),
         vec![
             offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.1)]),
             offer(device("c", 0), Backend::Cuda, 16, &[("u", 0.1)]),
@@ -995,7 +997,16 @@ fn a_device_freed_while_a_job_is_on_trial_is_weighed_once_the_trial_is_over() {
     );
     assert!(r.trials.is_empty(), "{r:#?}");
     assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
+    let r = next(
+        &mut pool,
+        Change::Join {
+            member: None,
+            offer: offer(device("d", 0), Backend::Cuda, 16, &[("u", 0.1)]),
+        },
+    );
+    assert!(!r.candidates.iter().any(|c| c.moves.contains(&Move::Spread)));
     assert_eq!(places(&pool, "infer"), [copies(&["a", "b"])]);
+    assert!(!pool.freed_due());
     // Sixteen steps on `b`, the runner's settled window and as many past it, each item's result
     // in after its step.
     let mut ended = Vec::new();
@@ -1016,8 +1027,61 @@ fn a_device_freed_while_a_job_is_on_trial_is_weighed_once_the_trial_is_over() {
     }
     assert_eq!(ended.len(), 1, "{ended:#?}");
     assert!(!ended[0].went_back, "{ended:#?}");
-    replays(&pool, tick("t"), 1.0);
-    let r = pool.apply(tick("t"), 1.0).unwrap().clone();
+    assert!(pool.freed_due());
+    replays(&pool, Change::Tick, 1.0);
+    let r = pool.apply(Change::Tick, 1.0).unwrap().clone();
     assert!(chosen(&r).moves.contains(&Move::Spread), "{r:#?}");
-    assert_eq!(places(&pool, "infer"), [copies(&["a", "b", "c"])]);
+    assert_eq!(places(&pool, "infer"), [copies(&["a", "b", "c", "d"])]);
+    assert!(!pool.freed_due());
+}
+
+/// As a device freed past the bound: one that joins there is weighed for no spread then, and is
+/// on the next run under the bound. No tick is due for it: the next run would list no more.
+#[test]
+fn a_device_that_joins_past_the_bound_stays_to_be_weighed_under_it() {
+    let mut pool = Pool::new(
+        ["a", "b"].iter().map(|m| member(m, Owner)).collect(),
+        vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.1)])],
+    );
+    pool.apply(submit_items(replicable("infer", 1), 1000), 0.0)
+        .unwrap();
+    // Six jobs that wait on a need no device meets: 2 + 1 choices each once `b` is there.
+    for name in ["t0", "t1", "t2", "t3", "t4", "t5"] {
+        pool.apply(unmet(name, 1), 0.0).unwrap();
+    }
+    let join = Change::Join {
+        member: None,
+        offer: offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.1)]),
+    };
+    let r = pool.apply(join, 1.0).unwrap().clone();
+    assert!(r.greedy);
+    assert_eq!(places(&pool, "infer"), [copies(&["a"])]);
+    assert!(!pool.freed_due());
+    replays(&pool, Change::End { job: "t0".into() }, 2.0);
+    let r = pool
+        .apply(Change::End { job: "t0".into() }, 2.0)
+        .unwrap()
+        .clone();
+    assert!(!r.greedy);
+    assert!(chosen(&r).moves.contains(&Move::Spread), "{r:#?}");
+    assert_eq!(places(&pool, "infer"), [copies(&["a", "b"])]);
+    assert!(!pool.freed_due());
+}
+
+/// A device freed by a move waits to be weighed too, and no tick is due for it where no job that
+/// runs may take a copy there.
+#[test]
+fn no_tick_is_due_for_a_freed_device_no_job_may_take_a_copy_on() {
+    let mut pool = Pool::new(
+        ["a", "b"].iter().map(|m| member(m, Owner)).collect(),
+        vec![offer(device("a", 0), Backend::Cuda, 16, &[("u", 0.1)])],
+    );
+    pool.apply(submit_items(atomic("one"), 1000), 0.0).unwrap();
+    let join = Change::Join {
+        member: None,
+        offer: offer(device("b", 0), Backend::Cuda, 16, &[("u", 0.01)]),
+    };
+    pool.apply(join, 1.0).unwrap();
+    assert_eq!(places(&pool, "one"), [on("b")]);
+    assert!(!pool.freed_due());
 }

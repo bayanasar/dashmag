@@ -1138,3 +1138,90 @@ fn two_copies_exactly_at_the_bound_on_the_last_device_stay() {
         assert_eq!(run.places("rl"), [copies(&["d"]), on("l")]);
     }
 }
+
+/// A loop of 16 results a step and six versions, its learner's steps and its copies' on `a` (1 s)
+/// and `d` (10 s) measured, whose count on `d` a tick has raised to two, on trial.
+fn on_a_raise_s_trial() -> Run {
+    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("d", 5, 10.0)]);
+    run.apply(submit_items(rl(16, 6), 100_000), 0.0);
+    run.steps("learn", "l", MEASURED, 0.5);
+    run.items("a", MEASURED, 1.0);
+    run.items("d", MEASURED, 10.0);
+    run.tick();
+    assert_eq!((run.count("a"), run.count("d")), (1, 2));
+    run
+}
+
+/// Items of `rl` on `d`, two copies there, until the trial there ends: whether it went back.
+fn judged(run: &mut Run, seconds: f64) -> bool {
+    for _ in 0..4 * MEASURED {
+        if let [ended] = run.step("rl", "rollout", "d", seconds).trials.as_slice() {
+            return ended.went_back;
+        }
+    }
+    panic!("no trial ended")
+}
+
+/// A device that joins while a count of the loop's copies is on trial gets no copy then, a job on
+/// trial being moved by no join. It is weighed as one freed once the trial is over, whichever way
+/// it was judged: the step that ends the trial runs no loop, so the pool says that a tick is due,
+/// and the tick places a copy there. A trial that a run of the loop ends, past its deadline, has
+/// the device weighed in that run.
+#[test]
+fn a_device_that_joins_while_a_count_is_on_trial_gets_a_copy_once_the_trial_is_over() {
+    // Two copies on `d` in 30 s each run fewer items than one in 10 s; in 12 s each, more.
+    for (seconds, back) in [(30.0, true), (12.0, false)] {
+        let mut run = on_a_raise_s_trial();
+        let r = run.apply(joins("b", 2, 1.0), 0.001);
+        assert_eq!(r.chosen, None, "{r:#?}");
+        assert!(!run.pool.freed_due());
+        // Nor does a run of the loop during the trial weigh it, or lose it.
+        run.tick();
+        assert!(!run.pool.freed_due());
+        assert_eq!(run.places("rl")[0], copies(&["a", "d"]));
+        assert_eq!(judged(&mut run, seconds), back);
+        assert_eq!(run.count("d"), if back { 1 } else { 2 });
+        assert_eq!(run.places("rl")[0], copies(&["a", "d"]));
+        assert!(run.pool.freed_due());
+        let r = run.tick();
+        assert!(r.chosen.is_some(), "{r:#?}");
+        assert_eq!(run.places("rl")[0], copies(&["a", "b", "d"]));
+        assert!(!run.pool.freed_due());
+        // Its ledger replays: the device kept is kept from the changes alone.
+        let again = Pool::replay(run.pool.ledger()).unwrap();
+        assert_eq!(again.ledger(), run.pool.ledger());
+    }
+    let mut run = on_a_raise_s_trial();
+    run.apply(joins("b", 2, 1.0), 0.001);
+    let r = run.apply(Change::Tick, 1e6);
+    assert_eq!(r.trials.len(), 1);
+    assert_eq!(run.places("rl")[0], copies(&["a", "b", "d"]));
+}
+
+/// The same of a spread's trial (J6), which another device's leaving ends as it changes where the
+/// loop is, judged by nothing: the device that joined meanwhile is weighed on the next run.
+#[test]
+fn a_device_that_joins_during_a_spread_s_trial_gets_a_copy_once_a_leave_has_ended_it() {
+    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("c", 2, 1.0)]);
+    run.apply(submit_items(rl(16, 6), 100_000), 0.0);
+    run.steps("learn", "l", MEASURED, 0.5);
+    run.items("a", MEASURED, 1.0);
+    run.items("c", MEASURED, 1.0);
+    // `b` states no cost: the copy there is an estimate, tried.
+    let unstated = Change::Join {
+        member: Some(member("b", Owner)),
+        offer: offer(device("b", 0), Backend::Cuda, 2, &[]),
+    };
+    let r = run.apply(unstated, 0.001);
+    let moved = &r.candidates[r.chosen.unwrap()].moved;
+    assert!(moved[0].trial_seconds.is_some(), "{r:#?}");
+    run.apply(joins("e", 2, 1.0), 0.001);
+    assert_eq!(run.places("rl")[0], copies(&["a", "b", "c"]));
+    assert!(!run.pool.freed_due());
+    run.apply(leaves("c"), 0.001);
+    assert_eq!(run.places("rl")[0], copies(&["a", "b"]));
+    assert!(run.pool.freed_due());
+    run.tick();
+    assert_eq!(run.places("rl")[0], copies(&["a", "b", "e"]));
+    assert!(!run.pool.freed_due());
+}
