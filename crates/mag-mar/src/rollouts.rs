@@ -15,8 +15,8 @@
 //!   edge's `stale` allows: it is not given, `mag_by::Change::Stale` is written, and its item is
 //!   free again under its own number, so that its seed is the same.
 //! - The coordinator gives a copy an item only while the results made and not yet taken and
-//!   those out to copies are fewer than the learner's next step takes, and, while the learner's
-//!   pull waits, one to each idle copy: a copy that ran on would make results only older by the
+//!   those out to copies are together fewer than K while the learner steps, and than `stale`
+//!   times K while its pull waits for results: more would only make results older by the
 //!   time they are taken (the coordinator's `cap`).
 //! - Each step of the learner sends the next version of the weight to the coordinator, which
 //!   keeps it, writes `mag_by::Change::Weights`, names each member running a copy a reader of it,

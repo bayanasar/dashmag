@@ -84,8 +84,9 @@ pub(crate) struct Queue {
     /// How many gifts it has made: the order items were given out in.
     gifts: u64,
     /// The most items it has out at once, if set: for a part whose results another takes K at
-    /// a time ([`mag_by::Edge::take`]), what the next step of that part takes less the results
-    /// held for it; a copy that ran more would make results older by the time they are taken.
+    /// a time ([`mag_by::Edge::take`]), as many as the coordinator's `cap` says, by the results
+    /// held for that part; a copy that ran more would make results older by the time they are
+    /// taken.
     cap: Option<usize>,
     /// It gives one item at a time: a part whose results are taken, each held by the copy that
     /// runs it until it is made, so that the copy is not given one more while the results

@@ -1818,25 +1818,34 @@ struct Kept {
 }
 
 /// The most items a loop's source may have out to its copies, of the loop `shape` of `graph`
-/// as `rollouts` holds it ([`Queue::cap`]): none while the results held for its learner are as
-/// many as it takes a step, K; while the learner steps, K less those held, so that the results
-/// made and those being made are what its next step takes; and no bound while it waits for
-/// them, its pull held, as the copies then bound the loop: each copy holds one item at a time
-/// ([`Queue::one_at_a_time`]), so that a wait gives each idle copy one.
+/// as `rollouts` holds it ([`Queue::cap`]). With K what its learner takes a step and s the
+/// staleness its edge states, a copy is given an item only while the items out and the results
+/// held for the learner are together fewer than
 ///
-/// Holding a copy's pull only once K results are made and not taken, the rule first written,
-/// let the rollouts in flight come in beyond K each step, and the one left over waited for a
-/// second step: at the device rule's bound with a staleness of 2, results waited up to 1.6
-/// periods in the queue and came stale, the fast copy's as well as the slow one's (M-2.3's
-/// first pool test, `tests/rollouts.rs`). Counting those in flight, they waited 0.92 at most.
+/// - K while the learner steps: what is made and being made is what its next step takes, and a
+///   copy that ran on would make results only older by then;
+/// - s × K while it waits for results, its pull held and fewer than K of them: the copies then
+///   bound the loop, and those idle are given K for the step it waits to take and K for each of
+///   the s − 1 after it, within which an item ends on a copy that keeps the device rule. No bound
+///   where the edge states no staleness.
+///
+/// So a batch leaves at most (s − 1) × K held or out, however many copies there are and in
+/// whatever order their words come, and a result waits for s − 1 batches at most. At a staleness
+/// of 2 every result is in the first batch given after it came, which is what the device rule's
+/// c stands for (`mag_mortar::QUEUE_PERIODS`). Counted by items out and not by copies: a copy's
+/// pull is heard before the result it has just made, whose item is out until that comes.
+///
+/// With no bound while the learner waits, the rule before, every pull was then given an item: with
+/// more copies than K, as once the pool raises a device's, more than K were left by a batch, and
+/// the last of them to come waited for the step after the next and came stale.
 fn cap(shape: &Shape, graph: &Graph, rollouts: &crate::rollouts::Loop) -> Option<usize> {
-    let take = shape.take(graph).0;
+    let (take, stale) = shape.take(graph);
     let untaken = rollouts.untaken();
-    match (untaken >= take, rollouts.pull.is_some()) {
-        (true, _) => Some(0),
-        (false, true) => None,
-        (false, false) => Some((take - untaken) as usize),
-    }
+    let most = match rollouts.pull.is_some() && untaken < take {
+        true => take.saturating_mul(stale?),
+        false => take,
+    };
+    Some(most.saturating_sub(untaken) as usize)
 }
 
 /// The parts of `graph` with an edge to a result: one each, as `work::order` allows. The source
@@ -6058,6 +6067,8 @@ pub(crate) fn run(
 mod tests {
     use super::*;
     use mag_by::Backend;
+
+    mod paced;
 
     /// A directory of its own under the system's temporary directory, removed after.
     struct Temp(std::path::PathBuf);
