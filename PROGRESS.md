@@ -2432,6 +2432,20 @@ On `main`, and re-runnable by anyone who checks it out.
   learns at 208 to 216 tokens a second, with or without replay. Not measured: the R9700 and the
   Mac, which ran other work; their figures come before M-2's run, for its throughput item and the
   staleness bound. Sealed with M-2.
+- M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined
+  by a `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
+  version 4, ledger version 5, wire version 4, open until M-2 is accepted). Each item's seed is
+  the job's and its index's; the coordinator holds the rollouts' results for the learner, gives it
+  K whose versions are at most `stale` behind, writes a result over the bound as `Stale` and runs
+  its item again under the same seed; the learner's versions go to the members from the
+  coordinator alone, each once a member (`WeightsGiven`), kept at the learner's level. The pool
+  takes a copy off when its item and its version's fetch exceed `stale` less the queue's wait in
+  learner periods (`QUEUE_PERIODS`, 1), recording why (`Removal::Late`, proposed). In
+  `mag-mar`'s first pool test of the loop, on CPU over loopback, a result waited at most 0.92 of a
+  period, 0.52 on average; at the bound no result was stale, one period past it the slow copy
+  was taken off, and a member leaving lost only its item in flight, run again elsewhere and
+  counted once. Not measured: anything on a GPU, or across machines; M-2's run does both. Sealed
+  with M-2.
 - After a member is cut off, a job's results may come from it and from the member its parts were
   placed on again, the first counted: the coordinator counts each part's result for an item once
   and refuses a later one (`take_result`), and ignores a failure said by a member a part no longer
