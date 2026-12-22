@@ -1225,3 +1225,100 @@ fn a_device_that_joins_during_a_spread_s_trial_gets_a_copy_once_a_leave_has_ende
     assert_eq!(run.places("rl")[0], copies(&["a", "b", "e"]));
     assert!(!run.pool.freed_due());
 }
+
+/// A count raised on `d` is judged though another device of the loop's leaves during its trial, or
+/// loses its copy as late: what the trial measures is the copies on `d` alone, and they run on.
+/// Two copies there that run fewer items than one go back to one, and two that run more stay;
+/// either way the count is tried, and not raised to again.
+#[test]
+fn a_raise_is_judged_through_another_device_s_leaving_or_losing_its_copy() {
+    for leaving in [true, false] {
+        for (seconds, back) in [(30.0, true), (12.0, false)] {
+            // `z` states 1 s, and is told to take 100 s an item on the trial: past the bound, five
+            // periods of 16 s at most.
+            let mut run = Run::new(0.5, &[("a", 2, 1.0), ("d", 5, 10.0), ("z", 2, 1.0)]);
+            run.apply(submit_items(rl(16, 6), 100_000), 0.0);
+            run.steps("learn", "l", MEASURED, 0.5);
+            run.items("a", MEASURED, 1.0);
+            run.items("d", MEASURED, 10.0);
+            run.tick();
+            assert_eq!(run.count("d"), 2);
+            for _ in 0..4 {
+                assert!(run.step("rl", "rollout", "d", seconds).trials.is_empty());
+            }
+            if leaving {
+                run.apply(leaves("z"), 0.001);
+            } else {
+                run.items("z", TRIAL_STEPS, 100.0);
+                assert_eq!(late(&run.tick())[0].0, "z");
+            }
+            assert_eq!(run.places("rl")[0], copies(&["a", "d"]));
+            assert_eq!(
+                run.count("d"),
+                2,
+                "the count is not lost with the other device"
+            );
+            assert_eq!(judged(&mut run, seconds), back);
+            assert_eq!(run.count("d"), if back { 1 } else { 2 });
+            assert!(!run.pool.raise_due());
+            let again = Pool::replay(run.pool.ledger()).unwrap();
+            assert_eq!(again.ledger(), run.pool.ledger());
+        }
+    }
+}
+
+/// A raise that goes back sets back the count it raised, and no other: a device that held two
+/// copies as the trial began, and has left since, is named by no count after.
+#[test]
+fn a_raise_that_goes_back_leaves_no_count_of_a_device_that_left_meanwhile() {
+    let mut run = Run::new(0.5, &[("d", 5, 10.0), ("e", 5, 10.0), ("a", 2, 1.0)]);
+    run.apply(submit_items(rl(16, 6), 100_000), 0.0);
+    run.steps("learn", "l", MEASURED, 0.5);
+    run.items("a", MEASURED, 1.0);
+    run.items("e", MEASURED, 10.0);
+    run.tick();
+    assert_eq!(run.count("e"), 2);
+    // Two copies on `e` run more than one: judged, they stay.
+    run.items("e", 2 * MEASURED, 12.0);
+    run.items("d", MEASURED, 10.0);
+    run.tick();
+    assert_eq!((run.count("d"), run.count("e")), (2, 2));
+    run.apply(leaves("e"), 0.001);
+    assert!(judged(&mut run, 30.0));
+    let counts = &run.pool.arrangement("rl").unwrap().counts;
+    assert!(counts.is_empty(), "{counts:?}");
+}
+
+/// A job in copies with no part that holds state is placed again whole as a device it holds
+/// leaves, one copy on each: its trial is over, judged by nothing, and the count is raised again.
+#[test]
+fn a_raise_s_trial_of_a_job_placed_again_whole_is_over() {
+    let g = job(
+        "map",
+        1,
+        vec![input("x", Owner)],
+        vec![part("rollout", "roll", Mark::Replicable, 2)],
+        vec![edge("x", Some("rollout")), edge("rollout", None)],
+    );
+    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("b", 2, 1.0), ("d", 5, 10.0)]);
+    run.apply(submit_items(g, 100_000), 0.0);
+    let steps = |run: &mut Run, n: u64, seconds: f64| {
+        (0..n)
+            .map(|_| run.step("map", "rollout", "d", seconds).trials.len())
+            .sum::<usize>()
+    };
+    let count = |run: &Run| {
+        run.pool
+            .arrangement("map")
+            .unwrap()
+            .copies(0, &device("d", 0))
+    };
+    steps(&mut run, MEASURED, 10.0);
+    run.tick();
+    assert_eq!(count(&run), 2);
+    run.apply(leaves("b"), 0.001);
+    assert_eq!(count(&run), 1);
+    assert_eq!(steps(&mut run, 2 * MEASURED, 10.0), 0);
+    run.tick();
+    assert_eq!(count(&run), 2);
+}

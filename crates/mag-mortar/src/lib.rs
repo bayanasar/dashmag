@@ -239,7 +239,8 @@
 //!    part left, ends nothing before then); and past [`TRIAL_DEADLINE`] times its seconds, with any
 //!    change. Another job's change or a member's report before the deadline ends nothing, so a
 //!    trial is not judged on no step because a change happened to come. A change that moves the job
-//!    ends its trial too. The change that ends it holds in its record what it measured and the
+//!    ends its trial too, judged by nothing. The change that ends it otherwise holds in its record
+//!    what it measured and the
 //!    choice ([`mag_by::Trial`]). Going back is weighed as any J6 move: its rate the one measured
 //!    before the move, against the rate measured on trial (each part's settled steps since the
 //!    move, however few, scaled as before a move; unscaled where a part on its device has told no
@@ -296,8 +297,9 @@
 //!    back to the count before where that is less, or the job's need breaks, and its steps at the
 //!    count raised go with it. Where another job's part comes beside
 //!    them, or they tell fewer than two steps each by its deadline, it is not judged and the count
-//!    stays. A count judged is not raised to again, until its device joins with another offer, as
-//!    another card. A count's figure, as its trial, takes
+//!    stays. Its trial goes on where another device of the job's leaves it and the copies raised
+//!    run on, and is judged with the copies then left. A count judged is not raised to again, until
+//!    its device joins with another offer, as another card. A count's figure, as its trial, takes
 //!    [`SHARE_STEPS`] of each copy: on one CUDA card, four copies judged on 32 steps of all four
 //!    went back in three runs of five from a count that ran 22% faster; on 32 of each, in one; with
 //!    the rules after, in none of five. A copy's step is measured only under the arrangement that
@@ -985,6 +987,19 @@ fn copy_stays(
         let shares = (a.places.get(p)).is_some_and(|place| graph.shares(p, place));
         shares && copy < a.copies(p, d)
     })
+}
+
+/// Whether the copies trial `t` raised run on as their job's arrangement `was` becomes `now`, as
+/// they do where another device of the job's leaves, or a copy on one is taken off: their count
+/// stands, and the trial goes on. What it measures is the items those copies run on their own
+/// device, and it is judged with the job's other copies as they are at its end
+/// ([`Pool::loop_rate`]), so nothing it was told is lost. Ended there it would leave a count that
+/// nothing judges and nothing sets back; gone back, the count would be raised again, its trial
+/// begun afresh each time a device leaves. A device that left, and a job placed again whole, hold
+/// no count, and the trial is over. A move's trial (J6) compares where the whole job was with where
+/// it is, and a share's what it runs beside: any other change ends either.
+fn raised_stay(was: &Arrangement, now: &Arrangement, t: &OnTrial) -> bool {
+    t.raise && (t.moved.iter()).all(|(p, d)| was.copies(*p, d) == now.copies(*p, d))
 }
 
 /// The steps told of a part or a unit on a device: how many, and their seconds summed and
@@ -2776,7 +2791,8 @@ impl Pool {
             if was != Some(&job.arrangement) {
                 job.arranged = entry;
                 // Its runners begin again: the steps they ran are what was lost, and their trace
-                // begins again. A trial ends with any move but its own. A part that holds state
+                // begins again. A trial ends with any move but its own, a raise's with one that its
+                // copies do not run on through ([`raised_stay`]). A part that holds state
                 // and stays where it was runs on, as a learner does through what moves only its
                 // job's copies: its trace is kept. So does each copy that stays, of a part whose
                 // copies share the items ([`copy_stays`]): its steps are kept, and its trace, the
@@ -2799,7 +2815,9 @@ impl Pool {
                     copy_stays(graph, (was, &now), (*p, d, 0))
                         && was.copies(*p, d) == now.copies(*p, d)
                 });
-                if job.trial.as_ref().is_some_and(|t| t.entry != entry) {
+                let ends =
+                    |t: &OnTrial| t.entry != entry && !was.is_some_and(|w| raised_stay(w, &now, t));
+                if job.trial.as_ref().is_some_and(ends) {
                     job.trial = None;
                 }
             } else if let Event::Differs { member, began } = &record.event
@@ -5301,7 +5319,11 @@ impl Pool {
         }
         if went_back {
             let j = &mut self.jobs[i];
-            j.arrangement.counts = t.counts;
+            // The counts it raised alone: another device may have left, and its count, since.
+            for (p, d) in &t.moved {
+                let count = copies_counted(&t.counts, *p, d);
+                set_count(&mut j.arrangement, *p, d, count);
+            }
             j.trace
                 .retain(|(p, d), _| !t.moved.contains(&(*p, d.clone())));
         }

@@ -188,7 +188,9 @@ four copies of ResNet-18 judged on 32 steps of all four, the trial sent back a c
 22% faster in three runs of five; on 32 of each, in one of five; with the rules below too, in none
 of five, four copies running 204 to 220 items a second against 172 to 177 at two. A raise that runs
 no faster goes back to the count before and is not tried again; one not judged by its deadline keeps
-its count. A count of a learner's source goes back as well, a count at a time, where an item there
+its count. Its trial goes on where another device of the job's leaves, or loses its copy, and the
+copies raised run on, as a learner's rollouts do: it is judged with the copies then left. A count
+of a learner's source goes back as well, a count at a time, where an item there
 and its version's lag are past the staleness bound (`Removal::Late`), judged once its raise is or
 each copy has run 32 steps past its window. Every raise listed is tried, the best by score first,
 with no bar against leaving things as they are, even to a count measured there before and not
