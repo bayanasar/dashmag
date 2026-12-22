@@ -116,14 +116,16 @@ fn result(part: &str, item: u64) -> Change {
 
 /// The learner on `l`, which a copy fits beside where one of `rollers` is there, and a copy of the
 /// rollout on each other's device, run until the learner has stepped `steps` times. As the runtime
-/// has it: a copy runs one item at a time, and is given one while the items out and the results
-/// not taken are fewer than K, or than the staleness times K while the learner waits (`cap` in
-/// mag-mar's coordinator); its step is told at its end, settled but for its runner's first, which
-/// takes twice as long; a move of the copies begins every copy's runner again and leaves the
-/// learner's; and a tick comes 10 s after the loop last ran, while the pool has one due. The copy
-/// beside the learner stands still while that steps, its step told from beginning to end. A
-/// result more than the staleness of versions older than the learner's is dropped, its item run
-/// again.
+/// has it: a copy runs one item at a time, under the version it holds as it is given it, and is
+/// given one while the items out and the results not taken are fewer than K, or than the staleness
+/// times K while the learner waits (`cap` in mag-mar's coordinator); its pull is heard before the
+/// result it has just made, whose item is out until that comes, and the pulls held are answered
+/// the one held longest first; a batch takes the oldest versions first; a copy's step is told at
+/// its end, settled but for its runner's first, which takes twice as long; a move of the copies
+/// begins every copy's runner again and leaves the learner's; and a tick comes 10 s after the loop
+/// last ran, while the pool has one due. The copy beside the learner stands still while that
+/// steps, its step told from beginning to end. A result more than the staleness of versions older
+/// than the learner's is dropped, its item run again.
 fn run(of: Loop, rollers: &[Roller], steps: u64) -> Run {
     let beside = rollers.iter().find(|r| r.on == "l");
     let says = |r: &Roller| r.stated.map(|s| ("roll", s));
@@ -161,8 +163,12 @@ fn run(of: Loop, rollers: &[Roller], steps: u64) -> Run {
     let (take, l) = (of.take as usize, device("l", 0));
     let (mut now, mut ran, mut arranged) = (0.0f64, 0.0f64, u64::MAX);
     let mut copies: Vec<Copy> = Vec::new();
+    // The copies whose pull is held, the one held longest first.
+    let mut held: Vec<usize> = Vec::new();
     let (mut free, mut next): (BTreeSet<u64>, u64) = (BTreeSet::new(), 0);
+    // The results held, each with its version, and the one that has just been made.
     let mut made: Vec<(u64, u64)> = Vec::new();
+    let mut came: Option<(u64, u64)> = None;
     // When each version was given, and its way to a copy at the rate a member states none of.
     let (mut given, lag) = (Vec::new(), 2.0 * of.version as f64 / FETCH_BYTES_PER_SECOND);
     let mut stale = 0;
@@ -186,47 +192,61 @@ fn run(of: Loop, rollers: &[Roller], steps: u64) -> Run {
                     told: 0,
                 })
                 .collect();
+            held = (0..copies.len()).collect();
             moves.push((now, on));
         }
-        if learning.is_none() {
-            for (item, _) in made.extract_if(.., |m| stepped - m.1 > u64::from(of.stale)) {
-                free.insert(item);
-                stale += 1;
-            }
-        }
-        if learning.is_none() && made.len() >= take {
-            let batch: Vec<u64> = made.drain(..take).map(|m| m.0).collect();
-            for &item in &batch {
-                pool.apply(result("rollout", item), now).unwrap();
-            }
-            let seconds = drawn(of.learner, stepped);
-            learning = Some((batch, now, now + seconds));
-            for c in copies.iter_mut().filter(|c| c.device == l) {
-                if let Some((_, _, ends)) = &mut c.item {
-                    *ends += seconds;
+        // The pull of the copy that has just made a result, then the result; after each, the pulls
+        // held.
+        for heard in [false, true] {
+            if heard {
+                made.extend(came.take());
+                if learning.is_none() {
+                    for (item, _) in made.extract_if(.., |m| stepped - m.1 > u64::from(of.stale)) {
+                        free.insert(item);
+                        stale += 1;
+                    }
                 }
+                if learning.is_none() && made.len() >= take {
+                    made.sort_by_key(|m| m.1);
+                    let batch: Vec<u64> = made.drain(..take).map(|m| m.0).collect();
+                    for &item in &batch {
+                        pool.apply(result("rollout", item), now).unwrap();
+                    }
+                    let seconds = drawn(of.learner, stepped);
+                    learning = Some((batch, now, now + seconds));
+                    for c in copies.iter_mut().filter(|c| c.device == l) {
+                        if let Some((_, _, ends)) = &mut c.item {
+                            *ends += seconds;
+                        }
+                    }
+                }
+            } else if came.is_none() {
+                continue;
             }
-        }
-        for c in 0..copies.len() {
-            let out = copies.iter().filter(|c| c.item.is_some()).count();
-            let most = take
-                * if learning.is_some() {
-                    1
+            for c in std::mem::take(&mut held) {
+                let running = copies.iter().filter(|c| c.item.is_some()).count();
+                let out = running + usize::from(came.is_some());
+                let most = take
+                    * if learning.is_some() {
+                        1
+                    } else {
+                        of.stale as usize
+                    };
+                if out + made.len() >= most {
+                    held.push(c);
                 } else {
-                    of.stale as usize
-                };
-            if copies[c].item.is_none() && out + made.len() < most {
-                let item = free.pop_first().unwrap_or_else(|| {
-                    next += 1;
-                    next - 1
-                });
-                let from = match &learning {
-                    Some((_, _, ends)) if copies[c].device == l => *ends,
-                    _ => now,
-                };
-                let seconds = drawn(speed(&copies[c].device, now), copies[c].told);
-                copies[c].item = Some((item, now, from + seconds));
-                copies[c].version = given.iter().filter(|&g| g + lag <= from).count() as u64;
+                    let item = free.pop_first().unwrap_or_else(|| {
+                        next += 1;
+                        next - 1
+                    });
+                    let from = match &learning {
+                        Some((_, _, ends)) if copies[c].device == l => *ends,
+                        _ => now,
+                    };
+                    let seconds = drawn(speed(&copies[c].device, now), copies[c].told);
+                    copies[c].item = Some((item, now, from + seconds));
+                    copies[c].version = given.iter().filter(|&g| g + lag <= now).count() as u64;
+                }
             }
         }
         let due = pool.waits_with_members() || pool.raise_due() || pool.late_due();
@@ -263,7 +283,8 @@ fn run(of: Loop, rollers: &[Roller], steps: u64) -> Run {
             );
             pool.apply(step, now).unwrap();
             copies[c].told += 1;
-            made.push((item, copies[c].version));
+            came = Some((item, copies[c].version));
+            held.push(c);
         } else {
             pool.apply(Change::Tick, now).unwrap();
             ran = now;
@@ -348,8 +369,9 @@ fn a_loop_with_a_copy_beside_its_learner_runs_at_what_it_is_rated_at() {
 
 /// The copy beside the learner has what the learner's steps leave of the staleness: of 3 s beside
 /// a step of 4 s, with four copies of 2 s elsewhere and K = 4, a period is 4.3 s, and leaves it
-/// 0.3 s. Within the others' bound, one period, it is past its own and is taken off: its results
-/// come too old, and the loop is the slower for it, which waits for items it holds.
+/// 0.3 s. Within the others' bound, one period, it is past its own and is taken off: kept, it
+/// holds one of the K places through steps of the learner's, half its results come too old, and
+/// the loop runs at 0.8 items a second for 1.
 #[test]
 fn a_copy_the_learner_leaves_no_time_is_late_within_the_others_bound() {
     let of = Loop {
@@ -366,7 +388,7 @@ fn a_copy_the_learner_leaves_no_time_is_late_within_the_others_bound() {
     assert_eq!(rollouts(&r.pool), ["m", "n", "o", "p"], "{:?}", r.moves);
     assert_eq!(r.moves.len(), 2, "{:?}", r.moves);
     // Four of 2 s make K in a step, which is then the period, 1 item a second, but for the steps
-    // before the copy is taken off; with it kept the loop makes 0.8.
+    // before the copy is taken off.
     assert!(r.rate(of) > 0.9, "{} items a second", r.rate(of));
 }
 
@@ -565,6 +587,45 @@ fn a_late_copy_comes_back_once_the_rule_would_count_it() {
     settle(&mut pool, 0.1, &[("a", 2.5), ("d", 1.0)], &mut at);
     assert_eq!(ticks(&mut pool, 20, &mut at), (0, 0));
     assert_eq!(rollouts(&pool), ["a", "d"]);
+}
+
+/// A figure that moves by steps told alone, no device coming or going, brings a late copy back on
+/// the timer, and does not take it off again before it has run: of 2.5 s beside one of 0.5 s it is
+/// late, and with that one's mean past 0.84 s it is not. That mean back at 0.5 s, the rule would
+/// have the copy off at once; it runs its [`TRIAL_STEPS`] steps first, so that figures that go to
+/// and fro move it no faster than that.
+#[test]
+fn a_figure_that_moves_brings_a_late_copy_back_for_its_settled_steps_at_least() {
+    let two = [("a", 2.5), ("b", 0.5)];
+    let mut pool = rated(0.1, &two);
+    pool.apply(submit_items(looped(4, 2), 1_000_000), 0.0)
+        .unwrap();
+    let mut at = 0.0;
+    settle(&mut pool, 0.1, &two, &mut at);
+    assert_eq!(ticks(&mut pool, 5, &mut at), (1, 1));
+    assert_eq!(rollouts(&pool), ["b"]);
+    let mut item = 10_000;
+    let mut told = |pool: &mut Pool, m: &str, n: u64, seconds: f64, at: &mut f64| {
+        for _ in 0..n {
+            *at += seconds;
+            item += 1;
+            step(pool, ROLL, m, item, seconds, *at);
+        }
+    };
+    // Eight steps of 0.5 s and eight of 2 s: 1.25 s.
+    told(&mut pool, "b", TRIAL_STEPS, 2.0, &mut at);
+    assert_eq!(rollouts(&pool), ["b"], "no step runs the loop");
+    assert_eq!(ticks(&mut pool, 5, &mut at), (1, 1));
+    assert_eq!(rollouts(&pool), ["a", "b"]);
+
+    // Forty of 0.2 s beside them: 0.5 s.
+    told(&mut pool, "b", 5 * TRIAL_STEPS, 0.2, &mut at);
+    assert_eq!(ticks(&mut pool, 5, &mut at), (0, 0), "`a` has told no step");
+    told(&mut pool, "a", TRIAL_STEPS - 1, 2.5, &mut at);
+    assert_eq!(ticks(&mut pool, 5, &mut at), (0, 0), "nor its eighth");
+    told(&mut pool, "a", 1, 2.5, &mut at);
+    assert_eq!(ticks(&mut pool, 5, &mut at), (1, 1));
+    assert_eq!(rollouts(&pool), ["b"]);
 }
 
 /// A plain job of one part, unit `o`, held to one member.
