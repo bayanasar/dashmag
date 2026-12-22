@@ -155,10 +155,31 @@ fn configurations_read_as_transformers_writes_them() {
             r#""rope_theta": 1000000.0"#,
             r#""rope_scaling": {"type": "linear", "factor": 2}"#,
         ),
+        (
+            r#""rope_theta": 1000000.0"#,
+            r#""rope_parameters": {"rope_type": "yarn", "rope_theta": 1000000.0, "factor": 4.0}"#,
+        ),
+        (
+            r#""use_sliding_window": false"#,
+            r#""use_sliding_window": false, "mlp_bias": true"#,
+        ),
+        // A head of odd width, its count stated: the configuration's own check refuses it.
+        (
+            r#""num_key_value_heads": 2"#,
+            r#""num_key_value_heads": 2, "head_dim": 63"#,
+        ),
     ] {
         let changed = published.replace(from, to);
+        assert_ne!(changed, published, "{from} is in the text");
         assert!(DecoderConfig::from_transformers(&changed).is_err(), "{to}");
     }
+    // transformers 5's form of the same rotation reads, as does `mlp_bias` false.
+    let five = published.replace(
+        r#""rope_theta": 1000000.0"#,
+        r#""rope_parameters": {"rope_type": "default", "rope_theta": 1000000.0}, "mlp_bias": false"#,
+    );
+    let p = DecoderConfig::from_transformers(&five).unwrap();
+    assert_eq!(p.rope_theta, 1e6);
 }
 
 #[test]
@@ -329,6 +350,30 @@ fn a_fixed_capacity_step_decodes_as_the_cache_does() {
             .step_state(&cache, &tokens, t.config.max_positions + 1)
             .is_err()
     );
+}
+
+#[test]
+fn a_sequence_longer_than_the_rotation_is_refused() {
+    let _device = device();
+    let t = tiny("qwen2");
+    let len = t.ids[0].len();
+    let mut config = t.config.clone();
+    config.max_positions = len;
+    let model = Decoder::from_safetensors(&config, &t.weights, DType::F32).unwrap();
+    let mut longer = t.ids.clone();
+    longer.iter_mut().for_each(|row| row.push(1));
+    let why = model.forward(&ids(&longer)).unwrap_err();
+    assert!(why.0.contains(&format!("T from 1 to {len}")), "{why:?}");
+    // A sequence of the rotation's length runs, and a step past it is refused.
+    let (_, mut cache) = model.prefill(&ids(&t.ids)).unwrap();
+    let tokens = Tensor::from_i32(&[1, 2], &[2]).unwrap();
+    let why = model.step(&tokens, &mut cache).unwrap_err();
+    assert!(why.0.contains("past the"), "{why:?}");
+    assert_eq!(cache.len(), len);
+    config.max_positions = len + 1;
+    let model = Decoder::from_safetensors(&config, &t.weights, DType::F32).unwrap();
+    model.step(&tokens, &mut cache).unwrap();
+    assert_eq!(cache.len(), len + 1);
 }
 
 #[test]
