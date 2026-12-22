@@ -51,7 +51,9 @@ mod test {
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
     use mag_mortar::TRIAL_DEADLINE;
 
-    use super::programs::{Files, Program, door, free_address, path, pool, results, without_probe};
+    use super::programs::{
+        Files, HUNG, Program, door, free_address, path, patient, pool, results, without_probe,
+    };
 
     /// The file each step of `weighed` is written down in, a line each: its item's first element.
     const STEPS: &str = "MAG_MAR_TEST_STEPS";
@@ -301,7 +303,7 @@ mod test {
     /// Waits until the ledger file holds `j6`'s end, reading it alone: nothing is asked at the
     /// door meanwhile. A line being written when it is read is read again at the next turn.
     fn done(files: &Files, workstation: &mut Program) {
-        let limit = Instant::now() + Duration::from_secs(120);
+        let limit = Instant::now() + HUNG;
         let ledger = files.dir.join("ledger.jsonl");
         loop {
             let text = std::fs::read_to_string(&ledger).unwrap();
@@ -314,7 +316,7 @@ mod test {
             }
             assert!(
                 Instant::now() < limit,
-                "not done after two minutes: {:#?}",
+                "not done after {HUNG:?}: {:#?}",
                 workstation.all_said()
             );
             thread::sleep(Duration::from_millis(50));
@@ -339,7 +341,7 @@ mod test {
     /// at the join do not depend on how long the laptop takes to start and join.
     fn run(test: &str, case: &Case) -> Ran {
         let files = Files::new("moves", test);
-        let pool = stated(case.laptop_estimated);
+        let pool = patient(stated(case.laptop_estimated));
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
         // The laptop dials the coordinator through an address that drops its probe: the cases
@@ -364,7 +366,7 @@ mod test {
         workstation.says("serves the door");
         submit(&files, &start, case);
 
-        let limit = Instant::now() + Duration::from_secs(120);
+        let limit = Instant::now() + HUNG;
         while counted(&files).len() < case.results_first {
             assert!(Instant::now() < limit, "{:#?}", workstation.all_said());
             thread::sleep(Duration::from_millis(10));
@@ -374,6 +376,7 @@ mod test {
         let mut laptop = Program::start(&laptop_start, true, &lt_env);
         laptop.says("did not time a probe");
         laptop.says("joined the pool");
+        let limit = Instant::now() + HUNG;
         while case.hold_until_fetched
             && !files
                 .ledger()
@@ -476,13 +479,15 @@ mod test {
     }
 
     pub fn a_job_near_its_end_is_not_moved_to_a_member_that_joins() {
-        // The last three items take 3 s a step, so the laptop joins with at most three left and
-        // a step of 3 s in flight: 0.15 s saved at most, against 0.2 s to fetch the weight. Not
-        // moved at the join; the weight is fetched ahead, and the move weighed again then.
+        // The steps of the last three items wait for the laptop's join, so that it joins with
+        // three left, one of them in flight: 0.15 s saved at most, against 0.2 s to fetch the
+        // weight. Not moved at the join; the weight is fetched ahead, and the move weighed again
+        // then, the three taking 3 s a step so that the job is not done before.
         let ran = run(
             "near-end",
             &Case {
                 long_from: Some(ITEMS - 3),
+                hold: true,
                 ..Case::new(ITEMS - 3)
             },
         );
@@ -534,18 +539,19 @@ mod test {
     }
 
     pub fn a_move_tried_on_a_member_slower_than_it_estimated_goes_back() {
-        // 70 items left once the laptop joins: at the workstation's stated 0.05 s a step 3.5 s,
-        // at the laptop's estimate of 0.03 s 2.1 s, its band all of that: the bands overlap. Its
-        // trial may take 5% of the 7 s left at the 0.1 s a step measured on the workstation,
-        // 0.35 s, and two stops, of a 1 MB weight, half a step in flight and at most a step to
-        // run again, are less. The laptop takes 3 s a step: the trial ends with its first step,
-        // past the deadline of 0.7 s, and the job goes back.
+        // 70 items left as the laptop joins, the workstation's steps held until it has: at the
+        // workstation's stated 0.05 s a step 3.5 s, at the laptop's estimate of 0.03 s 2.1 s, its
+        // band all of that: the bands overlap. Its trial may take 5% of the 7 s left at the 0.1 s
+        // a step measured on the workstation, 0.35 s, and two stops, of a 1 MB weight and half a
+        // step in flight, are less. The laptop takes 3 s a step: the trial ends with its first
+        // step, past the deadline of 0.7 s, and the job goes back.
         let case = Case {
-            items: 80,
+            items: 82,
             weight_bytes: 1_000_000,
             laptop_estimated: true,
             laptop_long_from: Some(0),
-            ..Case::new(10)
+            hold: true,
+            ..Case::new(12)
         };
         let ran = run("tried", &case);
         let moves = moving(&ran.join);
@@ -553,37 +559,71 @@ mod test {
             .iter()
             .find(|(chosen, _, _)| *chosen)
             .unwrap_or_else(|| panic!("the job did not move: {:#}", ran.join));
-        // Its steps not held, the items left at the join are what the laptop's start leaves:
-        // the trial is 5% of them at the workstation's 0.1 s a step measured, 0.35 s at 70.
+        // The seconds the ledger says the steps of `part` took on `member`, before its entry `at`,
+        // all of them or only those settled.
+        let took = |member: &str, part: &str, settled: bool, at: usize| -> Vec<f64> {
+            (ran.ledger[..at].iter())
+                .filter_map(|e| e.pointer("/change/step"))
+                .filter(|s| s["device"]["member"] == member && s["part"] == part)
+                .filter(|s| !settled || s["settled"] != false)
+                .map(|s| s["seconds"].as_f64().unwrap())
+                .collect()
+        };
+        // The trial is 5% of the time left at the seconds an item measured on the workstation,
+        // 0.35 s at 0.1 s a step: between the least and the most its steps of the three parts
+        // took, as long as the machine made them, and never the 0.05 s stated.
         let trial = m["trial_seconds"].as_f64().expect("the move on trial");
-        let left = m["items_left"].as_u64().unwrap() as f64;
-        assert!(left >= 30.0, "{m:#}");
-        assert!((0.0043..0.0057).contains(&(trial / left)), "{m:#}");
-        let trials: Vec<&serde_json::Value> = ran
-            .ledger
-            .iter()
-            .filter_map(|e| e.pointer("/record/trials"))
-            .flat_map(|t| t.as_array().unwrap())
+        assert_eq!(m["items_left"], 70, "{m:#}");
+        let joined = (ran.ledger.iter())
+            .position(|e| e.pointer("/change/join/offer/device/member") == Some(&"laptop".into()))
+            .unwrap();
+        let (mut least, mut most) = (0.0, 0.0);
+        for part in ["split", "weighed", "sum"] {
+            let took = took("workstation", part, false, joined);
+            least += took.iter().copied().fold(f64::MAX, f64::min);
+            most += took.iter().copied().fold(0.0, f64::max);
+        }
+        let an_item = trial / (0.05 * 70.0);
+        assert!(
+            least >= 0.1 && (least..=most).contains(&an_item),
+            "{an_item} s an item, its steps from {least} to {most} s: {m:#}"
+        );
+        let trials: Vec<(usize, &serde_json::Value)> = (ran.ledger.iter().enumerate())
+            .filter_map(|(at, e)| Some((at, e.pointer("/record/trials")?)))
+            .flat_map(|(at, t)| t.as_array().unwrap().iter().map(move |t| (at, t)))
             .collect();
         assert_eq!(trials.len(), 1, "{trials:#?}");
-        let t = trials[0];
+        let (ended, t) = trials[0];
         assert_eq!(t["job"], "j6");
         assert_eq!(t["went_back"], true, "{t:#}");
         // The laptop's report of its fetch rate, once its first round is kept, is not the job's,
         // so it ends nothing before the deadline, 0.7 s. Idle, the trial ends with the laptop's
-        // first step of `weighed`, 3 s: `sum`, moved too and with no step told, is taken at the
+        // first step of `weighed`, 3 s: `sum`, moved too and with no step settled, is taken at the
         // trial's seconds so far, about 3 s more, and the rate measured is about 1/6. Whatever
-        // change ends it, it ends past the deadline, with `weighed` and `sum` each taken at the
-        // deadline at least: at most one over twice the deadline, below the rate before.
+        // change ends it, a part with no step settled on the laptop is taken at the deadline at
+        // least, which only a trial past it leaves so, and one with some at what they took: at
+        // most one over the two together, below the rate before.
         let measured = t["rate_measured"].as_f64().unwrap();
+        let taken: f64 = ["weighed", "sum"]
+            .iter()
+            .map(|part| match &took("laptop", part, true, ended + 1)[..] {
+                [] => TRIAL_DEADLINE * trial,
+                took => took.iter().sum::<f64>() / took.len() as f64,
+            })
+            .sum();
         assert!(
             measured > 0.0
-                && measured * 2.0 * TRIAL_DEADLINE * trial <= 1.0 + 1e-9
+                && measured * taken <= 1.0 + 1e-9
                 && measured < t["rate_before"].as_f64().unwrap(),
-            "a step of 3 s on the laptop: {t:#}"
+            "a step of 3 s on the laptop, {taken} s an item at the least: {t:#}"
         );
-        // The workstation ran the rest: the laptop at most the steps it began.
-        assert!(ran.laptop.len() <= 2, "{:?}", ran.laptop);
+        // It ended with the laptop's first step, or its second where a loaded machine made the
+        // workstation's steps, and so the trial, many times as long; and the laptop ran no more
+        // than what it had begun by the time it was told: fewer than the eight steps a trial is
+        // measured over. The workstation ran the rest.
+        let told = took("laptop", "weighed", false, ended + 1).len();
+        assert!(told <= 2, "{told} steps: {t:#}");
+        assert!(ran.laptop.len() < 8, "{:?}", ran.laptop);
         let mut all: Vec<u64> = ran.workstation.iter().chain(&ran.laptop).copied().collect();
         all.sort_unstable();
         all.dedup();
