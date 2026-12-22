@@ -1021,6 +1021,15 @@ fn a_step_says_its_weights_version_a_member_is_told_the_next_and_a_learner_its_b
             "items": [[4, 6]], "batch": batch,
         } }),
     );
+    // A batch is named or left out, never `null`.
+    assert!(
+        serde_json::from_value::<Control>(json!({ "given": {
+            "job": "loop", "submission": 1, "arrangement": 2, "part": "learn",
+            "device": { "member": "workstation", "index": 0 },
+            "items": [[4, 6]], "batch": null,
+        } }))
+        .is_err()
+    );
     // Every field is said: a version told without its blob is refused.
     assert!(
         serde_json::from_value::<Control>(json!({ "weights": {

@@ -339,7 +339,11 @@ pub enum Control {
         items: Vec<[u64; 2]>,
         #[cfg_attr(
             feature = "graph",
-            serde(default, skip_serializing_if = "Option::is_none")
+            serde(
+                default,
+                deserialize_with = "present",
+                skip_serializing_if = "Option::is_none"
+            )
         )]
         batch: Option<String>,
     },
