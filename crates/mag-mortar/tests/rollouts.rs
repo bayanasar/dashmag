@@ -44,12 +44,17 @@ fn places(pool: &Pool, job: &str) -> Vec<Place> {
 
 /// A job of one atomic part `p` of the unit `u`, of `gib` GiB, with 100 items.
 fn other(name: &str, gib: u64) -> Change {
+    one_part(name, Mark::Atomic, gib)
+}
+
+/// [`other`], its part marked `mark`.
+fn one_part(name: &str, mark: Mark, gib: u64) -> Change {
     submit_items(
         job(
             name,
             1,
             vec![input("y", Owner)],
-            vec![part("p", "u", Mark::Atomic, gib)],
+            vec![part("p", "u", mark, gib)],
             vec![edge("y", Some("p")), edge("p", None)],
         ),
         100,
@@ -1069,6 +1074,102 @@ fn the_device_rule_s_bound_counts_what_the_pacing_holds_back() {
     let record = settle(&mut pool, &slow, &mut at);
     assert_eq!(late(&record), []);
     assert_eq!(places(&pool, "rl")[0], copies(&["a", "x"]));
+}
+
+/// Where a copy the device rule takes off is said ([`Removal::Late`]): first in what every
+/// candidate leaves out in the record of the run that takes it off, one that leaves a job waiting
+/// among them; from then on in what a candidate leaves out that places the part without it, and
+/// in no other: not in one that leaves the job waiting, nor on a run that lists no candidate for
+/// the part, since no way to spread onto the device is listed at all.
+#[test]
+fn a_late_copy_is_said_by_every_candidate_once_and_then_by_those_that_place_without_it() {
+    let mut pool = pool(&["a", "b"]);
+    pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+    let mut at = 0.0;
+    for (n, (m, seconds)) in [("a", 1.0), ("b", 9.0)].into_iter().enumerate() {
+        for i in 0..TRIAL_STEPS {
+            at += 1.0;
+            let item = 100 * n as u64 + i;
+            step(&mut pool, "rollout", device(m, 0), item, seconds, at);
+        }
+    }
+    // The run that takes it off is another job's, whose copies fit only on the device it frees:
+    // the job waits, or goes there and leaves out the devices with no room, said after it.
+    assert!(pool.late_due());
+    let record = pool
+        .apply(one_part("o", Mark::Replicable, 2), at)
+        .unwrap()
+        .clone();
+    let waits = |c: &mag_by::Candidate, k: usize| c.arrangements[k].places[0] == Place::Waiting;
+    let (waiting, placing): (Vec<_>, Vec<_>) =
+        (record.candidates.iter()).partition(|c| waits(c, 0));
+    assert!(
+        !waiting.is_empty() && !placing.is_empty(),
+        "{:#?}",
+        record.candidates
+    );
+    let said = late(&record);
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].0, "b");
+    for c in &record.candidates {
+        assert!(
+            matches!(&c.left_out[0].1, Removal::Late { .. }),
+            "{:#?}",
+            c.left_out
+        );
+    }
+    let full = |c: &&mag_by::Candidate| {
+        (c.left_out[1..].iter()).any(|(_, why)| matches!(why, Removal::Memory { .. }))
+    };
+    assert!(placing.iter().all(full), "{placing:#?}");
+    assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
+    assert_eq!(places(&pool, "o"), [copies(&["b"])]);
+
+    // The device freed again, no candidate has `rl` spread onto it, and no record says so.
+    let silent = |r: &Record| {
+        (r.candidates.iter()).all(|c| {
+            let said = (c.left_out.iter()).any(|(_, why)| matches!(why, Removal::Late { .. }));
+            let spread = (c.arrangements.iter()).any(|a| a.places[0] == copies(&["a", "b"]));
+            !said && !spread
+        })
+    };
+    at += 1.0;
+    let record = pool.end("o", at).unwrap().clone();
+    assert!(silent(&record), "{record:#?}");
+    at += 1.0;
+    let record = pool.apply(Change::Tick, at).unwrap().clone();
+    assert!(silent(&record), "{record:#?}");
+    assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
+
+    // A job of the same parts, placed anew: each candidate that places it says the copy it leaves
+    // out, and the one that leaves it waiting says nothing of it.
+    at += 1.0;
+    pool.end("rl", at).unwrap();
+    let record = pool
+        .apply(submit_items(looped("again"), 400), at)
+        .unwrap()
+        .clone();
+    let (waiting, placing): (Vec<_>, Vec<_>) =
+        (record.candidates.iter()).partition(|c| waits(c, 0));
+    assert!(
+        !waiting.is_empty() && !placing.is_empty(),
+        "{:#?}",
+        record.candidates
+    );
+    let of = |c: &mag_by::Candidate| -> Vec<String> {
+        (c.left_out.iter())
+            .filter_map(|(_, why)| match why {
+                Removal::Late { device, .. } => Some(device.member.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(waiting.iter().all(|c| of(c).is_empty()), "{waiting:#?}");
+    let without: Vec<_> = (placing.iter())
+        .filter(|c| c.arrangements[0].places[0] == copies(&["a"]))
+        .collect();
+    assert!(!without.is_empty(), "{placing:#?}");
+    assert!(without.iter().all(|c| of(c) == ["b"]), "{without:#?}");
 }
 
 /// [`step_of`] for `rollout`, and the item's results of both parts with it, so that a raise has no
