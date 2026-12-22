@@ -108,9 +108,10 @@ the build chose:
   run's settings (`run.json`) and a version of the adapter, the last of the six. An item is one
   problem, its index in the split as one `f32`. It samples the problem's group of `G` from the
   item's seed, which the pool gives it, the same each time the item runs, under the version it
-  holds, and gives one row: the problem, the version, the seed, the prompt, each sample's tokens,
-  their log-probabilities on its device, and its reward. The device that made it is the ledger's:
-  the step's line names it.
+  holds, and gives one row: the problem, the version its adapter's file says it is, the seed, the
+  prompt, each sample's tokens, their log-probabilities on its device, and its reward, with the
+  seconds the step waited for the device and those it worked. The device that made it is the
+  ledger's: the step's line names it.
 - **`rollout-learn.learn`**, the part `learn`, atomic and holding state. Its weights are the same
   three files, the settings and the adapter's first version. A step takes K rows, makes the next
   version of the adapter on its `version_of` edge, and gives one row an item. Its state, written
@@ -143,13 +144,21 @@ factors of the version it holds and of the `stale` before it, its own outputs, i
 drops one older than that, as a member drops the versions it runs no more. The scores under older
 versions are in the learner's seconds; each row says the step's seconds and groups so scored.
 
+**A run that diverges stops.** A token sampled at a log-probability that is not finite is the
+rollout's error, and one scored so, a group's loss or the gradient that is not finite the
+learner's, before its step is taken. The job ends as failed, with the learner's step or the
+adapter's version in the reason, which the door and the ledger give. A step whose groups all
+score alike has nothing to learn: that is no failure, and its rows say it (`learned`), with a
+loss of 0.
+
 **One device, its units in turn.** A member that runs the learner and a copy, or two copies, runs
 each in a runner of its own, on one device. A decoding step recorded for replay is recorded from
 the whole process on CUDA, so another unit's work meanwhile spoils the recording: on the CUDA card
 a copy beside the learner failed so (`CUDA_ERROR_STREAM_CAPTURE_INVALIDATED`). The units of one
-member take the device in turn, each holding it while it is made, steps, takes a version or gives
-its state: a copy beside the learner waits for the learner's step, and the learner for the copy's
-group, as the pool prices a copy on the learner's device.
+member take the device in turn, each holding it while it is made, steps, takes a version, gives its
+state or lets a recording go: a copy beside the learner waits for the learner's step, and the
+learner for the copy's group, as the pool prices a copy on the learner's device. A step's seconds
+in the ledger hold that wait; its row says it apart from the unit's own work.
 
 **Running it on three machines.** The CUDA machine coordinates and runs the learner; the ROCm
 machine and the Mac run copies, as the CUDA machine may beside its learner. Each builds the
@@ -169,11 +178,26 @@ B=target/release/rollout-learn
 CUBECL_CUDA_TF32=0 $B bench $SNAP train.jsonl --prompts 16 --group 8 --max-new 384
 ```
 
+Its line's `rollout_tokens_per_second` is the figure. A copy in the pool also records its
+decoding step again after each version it takes, which `bench` does once.
+
 The start files are the list-of-machines recipe's ([`three-machines.py write`](../machine-list)):
-the CUDA machine as `workstation`, the ROCm machine as `server`, the Mac as `laptop`. Each
-offer there is 1 GiB at `f32`; for this run give each the memory the card has free for it, and
-`bf16` among its tolerances for a run in bf16 (the parts' tolerance is the run's dtype). On the
-CUDA machine, the run's files, the staleness bound from the dated entry that sets it from
+the CUDA machine as `workstation`, the ROCm machine as `server`, the Mac as `laptop`. Three things
+in each offer there are changed for this run:
+
+- `memory_bytes`, 1 GiB there: what one copy takes, the graph's figure for `rollout`, and on the
+  CUDA machine the learner's and one copy's. Not all the memory the card has free: with that
+  offered `mag plan` puts the learner on the Mac, where its step takes about 15 s, or on the
+  ROCm machine, and with these limits on the CUDA machine, a copy on each, with no pin.
+- `costs`, none there: the seconds of an item of `rollout-learn.rollout` (`bench`'s
+  `rollout_seconds` over its prompts) and of a step of `rollout-learn.learn` (the scoring's and
+  the learning's seconds of `standalone --prompts 4`), as measured on that machine. Left out,
+  the devices tie until their steps are heard, and where more than one has the room the learner
+  goes to the first by name.
+- `tolerances`, `f32` there: `bf16` too for a run in bf16, since the parts' tolerance is the
+  run's dtype.
+
+On the CUDA machine, the run's files, the staleness bound from the dated entry that sets it from
 measured figures (`--stale` has no default; the device rule, T + F within (s - 1) × P, gives a
 copy's bound from its rollout's seconds T, a version's lag F and the version period P):
 
@@ -184,17 +208,47 @@ $B prepare RUN $SNAP train.jsonl --k 4 --group 8 --steps 100 --max-new 384 --rat
 
 It writes in RUN the settings, the adapter's first version, an item for each of the 400
 problems, the graph `rollout-learn.json`, and `submit.args`, the door's arguments that submit
-them with the six weights, the snapshot's files by their paths on this machine; and it prints each
-part's memory as read on this card, which the graph states. Start each member in its directory,
-the CUDA machine's first, `MAG_START=start.json rollout-learn`, with `CUBECL_CUDA_TF32=0` on the
-CUDA machine and `MLX_ENABLE_TF32=0` on the Mac. Then at the CUDA machine's door:
+them with the six weights, the snapshot's files by their paths on this machine. And it prints
+each part's memory, which the graph states: what the part's own unit took of this card, by every
+byte its side has reserved, those kept for reuse too, once `rollout` has sampled a group of the
+run's longest prompt and one of its shortest, and once `learn` has taken two steps on K groups
+at their full length.
+
+A graph states one figure a part for all devices, so it is that of the kind `prepare` ran on.
+What was seen of the checkpoint at K = 4 and groups of 8 to 384 tokens:
+
+| | a copy | the learner |
+|---|---|---|
+| R9700, the card's memory over the desktop's | 2.6 GB | 9.5 GB with a copy beside it, by the difference of two readings |
+| Apple M5, the process's footprint | live arrays 2.3 GB at the most, the cache beside them | 9.1 GB at the most, 7.6 GB of it live arrays |
+| RTX 5070 Ti | not measured | not measured |
+
+The process's own context on a card, some hundreds of MB, is in the card's figure and not in
+`prepare`'s. On the Mac the program bounds MLX's cache of freed buffers at 2 GiB, whatever
+command it runs: without a bound it grew by half a GB an item, to 9 GB of footprint after 16
+items and 17 GB as the learner.
+
+Start each member in its directory, the CUDA machine's first, `MAG_START=start.json
+rollout-learn`, with `CUBECL_CUDA_TF32=0` on the CUDA machine and `MLX_ENABLE_TF32=0` on the
+Mac. On macOS not through `nohup`, `nice` or `caffeinate`: the system takes `DYLD_LIBRARY_PATH`
+from what those start, and `libmlx` is not found. Then at the CUDA machine's door:
 
 ```sh
 mapfile -t args < RUN/submit.args
 MAG_START=start.json rollout-learn door submit "${args[@]}"
 ```
 
-For M-2's fifth item, a member leaving: SIGTERM to the ROCm machine's member while the job runs.
+`door submit` waits 60 s for its answer. An exit status of 5 is no refusal: the coordinator may
+still be writing the model to a slow disk, and `door status` says whether it took the job.
+
+For M-2's fifth item, a member leaving with a rollout in hand: SIGKILL to the ROCm machine's
+member while the job runs. SIGTERM does not show it: a member told to leave ends the step it
+runs and gives its result first where the step is shorter than its `give_back_seconds`, and
+loses nothing. To have it back, wait for its `leave` in the ledger, `give_back_seconds` after
+the kill, and start it again over the same state directory, which holds the model and the
+versions it was given. It is given items again only where the pool finds that a copy more pays
+for its trial in what is left of the job: near the end it may stay idle.
+
 Once `door status` says the job is done:
 
 ```sh
@@ -225,11 +279,20 @@ one JSON line a finding, then a short table on standard error. It fails if a che
 Its steps with the learner's loss, reward and its seconds scoring under older versions follow.
 
 **What is held, and where.** On Flex, in the workflow, over the small Qwen2-shaped decoder
-dash-models' tests hold to transformers' (f32) and a tokenizer of its ids word by word, so that a
-sample's reward is 1 or 0 about as often: the units in the program's own tests, two groups
-learned under the version they were sampled under, two under an older one, scored under its
-factors kept, a rollout taking version 1, and a result of a version older than `stale` refused;
-every gap within 1e-4 (measured 4.8e-7). And `tests/pool.rs`, a pool of two members running the
-program: `prepare`, the door's submission of `submit.args`, 4 learner steps of K = 2 at a
-`stale` of 2, and `report` on its ledger and results, every check holding and each pair's gaps
-within 1e-4.
+dash-models' tests hold to transformers' (f32) and a tokenizer of its ids word by word, so that
+a sample's reward is 1 or 0 about as often.
+
+- The learning, in the program's own tests: the loss and the share clipped are the formula's as
+  read in f64, and the gradient the loss's, by its central differences along six directions,
+  with some tokens clipped and with none; a step is one of AdamW on the mean of the gradients of
+  the groups with an advantage, bit for bit, on rollouts 0, 1 and 2 versions old.
+- The units, there too: two groups learned under the version they were sampled under, two under
+  an older one, scored under its factors kept, and a rollout taking version 1, every gap within
+  1e-4 (measured 4.8e-7); a gap put into the rollout's log-probabilities is the gap the row
+  gives; refused, by name and with nothing learned, a result of a version older than `stale`,
+  and a log-probability, a loss or a gradient that is not finite; and each step's seconds,
+  waited and worked.
+- `tests/pool.rs`, a pool of two members running the program. A run nothing disturbs: `prepare`,
+  the door's submission of `submit.args`, 4 learner steps of K = 2 at a `stale` of 2, and
+  `report` on its ledger and results, every check holding and each pair's gaps within 1e-4. And
+  a run at a rate of 1e25, which ends as failed and says so.
