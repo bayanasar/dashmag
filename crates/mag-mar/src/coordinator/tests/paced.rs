@@ -688,19 +688,20 @@ fn pool_test(fast: u32, first: First) -> Paced {
     }
 }
 
-/// The wait that passed a period in the pool test's loop, 1.49 of one with nothing standing still:
-/// the pool had raised the laptop to a second copy, so that three ran where the learner takes two;
-/// and a copy's pull is heard before the result it has just made, so that the copy whose result
-/// filled a batch had been given its next item by then. All three were out, one more than the next
-/// batch takes, and the last of them to come waited for the step after it. Where the result is
-/// heard first, or two copies run, two are out and none waits so long; held to s × K, none does in
-/// either order, whatever a device is raised to.
+/// The wait that passed a period in the pool test's loop, 1.49 of one with nothing standing still.
+/// A copy's pull is heard before the result it has just made, and every pull heard while the
+/// learner waited was given an item, so that more were out than there are copies: as many more as
+/// had their results on the way. Once the pool had raised the laptop to a second copy, one such was
+/// enough: three were out as a batch was given, one more than the next takes, and the last of them
+/// to come waited for the step after it. With two copies it took both their results on the way at
+/// once, as a tenth of a second has them here. Held to s × K, none waits so long in either order,
+/// whatever a device is raised to and however long a result is on its way.
 #[test]
 fn a_device_raised_to_more_copies_makes_no_result_wait_for_the_step_after_the_next() {
     let temp = Temp::new("paced-raised");
     let mut keeper = keeper(&temp);
     for fast in [1, 2, 4] {
-        for first in [First::Pull(0.001), First::Result] {
+        for first in [First::Pull(0.001), First::Pull(0.1), First::Result] {
             let paced = pool_test(fast, first);
             let shown = Clock::new(&mut keeper, &paced).run();
             println!("{fast} fast copies, {first:?}: {}", shown.said());
