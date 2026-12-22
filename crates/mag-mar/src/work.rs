@@ -2936,10 +2936,20 @@ mod tests {
         // The same with no versions given.
         g.edges.truncate(3);
         g.check().unwrap();
+        assert_eq!(order(&g, Some(&[3])), Ok(vec![0, 1]));
+        // And with another edge out of the learner, to a part.
+        let mut beside = g.parts[0].clone();
+        (beside.name, beside.weights) = ("c".into(), vec![]);
+        g.parts.push(beside);
+        let mut sends = g.edges[1].clone();
+        (sends.from, sends.to, sends.take) = ("b".into(), Some("c".into()), None);
+        let mut result = sends.clone();
+        (result.from, result.to) = ("c".into(), None);
+        g.edges.extend([sends, result]);
+        g.check().unwrap();
         assert_eq!(
             order(&g, Some(&[3])).unwrap_err(),
-            "has a loop that is not run: the learner `b` gives versions of 0 weights, and of one \
-             is what is built"
+            "has a loop that is not run: the learner `b` sends to a part, which is not built"
         );
     }
 

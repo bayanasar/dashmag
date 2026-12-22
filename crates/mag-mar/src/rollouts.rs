@@ -89,21 +89,23 @@ pub(crate) fn taken(graph: &Graph, from: &str, to: Option<&str>) -> bool {
 
 /// The index of the edge a tensor from `from` to `to` of `dtype` is on: the one edge between the
 /// two, or, from a learner to no part, its result unless the tensor is opaque bytes, and else
-/// its state edge if `state`, and its edge of a weight's versions if not. A learner's result is
-/// not of opaque bytes ([`refused`]).
+/// its state edge if `state` or if it gives no versions, and its edge of a weight's versions if
+/// not. A learner's result is not of opaque bytes ([`refused`]).
 pub(crate) fn edge_of(
     graph: &Graph,
     (from, to): (&str, Option<&str>),
     dtype: Dtype,
     state: bool,
 ) -> Option<usize> {
-    let mut on = (0..graph.edges.len())
-        .filter(|&k| graph.edges[k].from == from && graph.edges[k].to.as_deref() == to);
-    let first = on.next()?;
+    let on: Vec<usize> = (0..graph.edges.len())
+        .filter(|&k| graph.edges[k].from == from && graph.edges[k].to.as_deref() == to)
+        .collect();
+    let &first = on.first()?;
     if to.is_some() || !learner_edge(graph, first) {
         return Some(first);
     }
-    std::iter::once(first).chain(on).find(|&k| {
+    let state = state || on.iter().all(|&k| graph.edges[k].version_of.is_none());
+    on.into_iter().find(|&k| {
         let e = &graph.edges[k];
         match (
             dtype == Dtype::Bytes,
@@ -172,10 +174,10 @@ impl Shape {
 /// loops the check takes ([`Graph::check`]). The door refuses a job for it
 /// ([`crate::work::order`]). A job has one loop. Its source sends on its `take` edge alone; its
 /// learner takes from that edge alone, sends nothing to another part, and gives the versions of
-/// one weight, the source's; the learner's result, if it has one, is not of opaque bytes, which
-/// its versions and its state are. Beside the loop a job has only parts whose copies share the
-/// items, each run by its copies' own runners: the learner's member runs the learner in place of
-/// the parts it would run through every item, which would never run.
+/// one weight at most, the source's; the learner's result, if it has one, is not of opaque bytes,
+/// which its versions and its state are. Beside the loop a job has only parts whose copies share
+/// the items, each run by its copies' own runners: the learner's member runs the learner in place
+/// of the parts it would run through every item, which would never run.
 ///
 /// Of a graph with a learner, `None` says too that [`Shape::of`] gives its loop, which the
 /// learner's runner counts on.
@@ -213,7 +215,7 @@ pub(crate) fn refused(graph: &Graph) -> Option<String> {
         ));
     }
     let versions = others.iter().filter(|e| e.version_of.is_some()).count();
-    if versions != 1 {
+    if versions > 1 {
         return Some(format!(
             "the learner `{learner}` gives versions of {versions} weights, and of one is what is \
              built"
@@ -1023,6 +1025,15 @@ pub(crate) mod tests {
         );
         assert!(taken(&graph, "r", Some("l")) && !taken(&graph, "x", Some("r")));
         crate::work::order(&graph, None).unwrap();
+        // One that gives no versions sends nothing but its state as opaque bytes.
+        let mut graph = graph;
+        graph.edges.remove(3);
+        graph.edges[1].stale = None;
+        graph.check().unwrap();
+        for state in [false, true] {
+            assert_eq!(edge_of(&graph, ("l", None), Dtype::Bytes, state), Some(2));
+            assert_eq!(edge_of(&graph, ("l", None), Dtype::F32, state), Some(3));
+        }
     }
 
     /// The part of index `of` of [`looped`], named `name`.
@@ -1069,7 +1080,7 @@ pub(crate) mod tests {
     #[test]
     fn a_loop_taken_by_the_check_and_not_built_is_refused_with_its_reason() {
         type Change = fn(&mut Graph);
-        let cases: [(Change, &str); 12] = [
+        let cases: [(Change, &str); 11] = [
             // Two loops, and one source of two learners.
             (
                 |g| {
@@ -1099,14 +1110,7 @@ pub(crate) mod tests {
                 },
                 "the learner `l` sends to a part, which is not built",
             ),
-            // No versions, as nothing it takes then grows old, and those of both of `r`'s weights.
-            (
-                |g| {
-                    g.edges[1].stale = None;
-                    g.edges.remove(3);
-                },
-                "the learner `l` gives versions of 0 weights, and of one is what is built",
-            ),
+            // The versions of both of `r`'s weights.
             (
                 |g| g.edges.push(version_of("r", 1)),
                 "the learner `l` gives versions of 2 weights, and of one is what is built",
@@ -1260,11 +1264,13 @@ pub(crate) mod tests {
             }
             run += 1;
             let shape = Shape::of(&g).unwrap();
-            // The source's copies have a queue of its items, and the versions are of its weight.
+            // The source's copies have a queue of its items, and the versions, if the learner gives
+            // any, are of its weight.
             assert!(g.shares_items(shape.source), "{g:?}");
+            let versions = g.edges.iter().any(|e| e.version_of.is_some());
             assert_eq!(
                 shape.versioned(&g).map(|w| w.0),
-                Some(shape.source),
+                versions.then_some(shape.source),
                 "{g:?}"
             );
             // Each tensor the learner sends is told from its others, and its state is let in, as a

@@ -1071,7 +1071,7 @@ That pacing is tested on the coordinator's own code on a virtual clock
   copy's batch.
 - Of a loop, what the door refuses: two loops in a job, or two learners of one part's results; an
   edge out of the rollouts but their `take`, or into the learner but that one; a learner that sends
-  to a part, that gives versions of no weight or of two, or whose result is of `bytes`; and beside
+  to a part, that gives versions of two weights, or whose result is of `bytes`; and beside
   the loop, a part whose copies do not share the items, a `with` pair among them.
 - Batches sized on the three machines: 2 s and 8 steps are constants, which M-1's throughput
   run is to check.

@@ -18,6 +18,9 @@
 //! The loop is run twice under one name, as the second job of a name begins with the weight it was
 //! submitted with and its own versions, whatever the first came to.
 //!
+//! A learner may also give no versions: such a loop is run to its end, its learner on a member that
+//! does not coordinate, and told 0 for each result.
+//!
 //! The test runs without libtest's harness, so that its binary is also the members' program,
 //! carrying `roll` and `learn` (`programs::main`).
 
@@ -28,10 +31,16 @@ fn main() -> std::process::ExitCode {
     #[cfg(unix)]
     return programs::main(
         test::units,
-        &[(
-            "a_learner_is_told_the_versions_the_ledger_has_whatever_a_result_says",
-            test::a_learner_is_told_the_versions_the_ledger_has_whatever_a_result_says,
-        )],
+        &[
+            (
+                "a_learner_is_told_the_versions_the_ledger_has_whatever_a_result_says",
+                test::a_learner_is_told_the_versions_the_ledger_has_whatever_a_result_says,
+            ),
+            (
+                "a_loop_whose_learner_gives_no_versions_runs_to_its_end_on_another_member",
+                test::a_loop_whose_learner_gives_no_versions_runs_to_its_end_on_another_member,
+            ),
+        ],
     );
     #[cfg(not(unix))]
     std::process::ExitCode::SUCCESS
@@ -112,8 +121,9 @@ mod test {
 
     /// `learn`, version 1: once [`STEPS`] lets it run its step, the weight's next version, its
     /// number and the learner's, 4 bytes each, and for each item `[x, the version told, the
-    /// version the result says]`.
+    /// version the result says]`. `tell`, version 1, is `learn` without the weight's versions.
     struct Learn {
+        gives: bool,
         /// Which of its program's learners it is, from 1.
         learner: u32,
         steps: u32,
@@ -121,10 +131,23 @@ mod test {
     }
 
     impl Learn {
-        fn make(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+        fn learn(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+            Learn::make("learn", weights, true)
+        }
+
+        fn tell(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
+            Learn::make("tell", weights, false)
+        }
+
+        fn make(
+            unit: &'static str,
+            weights: &[Weight<'_>],
+            gives: bool,
+        ) -> Result<Box<dyn Unit>, UnitError> {
             static MADE: AtomicU32 = AtomicU32::new(0);
-            unit::no_weights("learn", weights)?;
+            unit::no_weights(unit, weights)?;
             Ok(Box::new(Learn {
+                gives,
                 learner: MADE.fetch_add(1, Ordering::Relaxed) + 1,
                 steps: 0,
                 told: vec![],
@@ -161,18 +184,17 @@ mod test {
                 bytes.extend((*version as f32).to_le_bytes());
                 bytes.extend(&row[4..]);
             }
-            Ok(vec![
-                Value::Host(HostTensor {
-                    dtype: Dtype::Bytes,
-                    shape: vec![8],
-                    bytes: [self.steps, self.learner].map(u32::to_le_bytes).concat(),
-                }),
-                Value::Host(HostTensor {
-                    dtype: Dtype::F32,
-                    shape: vec![rows.len() as u64, 3],
-                    bytes,
-                }),
-            ])
+            let version = self.gives.then(|| HostTensor {
+                dtype: Dtype::Bytes,
+                shape: vec![8],
+                bytes: [self.steps, self.learner].map(u32::to_le_bytes).concat(),
+            });
+            let told = HostTensor {
+                dtype: Dtype::F32,
+                shape: vec![rows.len() as u64, 3],
+                bytes,
+            };
+            Ok(version.into_iter().chain([told]).map(Value::Host).collect())
         }
 
         fn versions(&mut self, versions: &[u64]) {
@@ -184,17 +206,21 @@ mod test {
         }
     }
 
-    /// The units of the program this binary is: `mag-mar`'s own, `roll` and `learn`.
+    /// The units of the program this binary is: `mag-mar`'s own, `roll`, `learn` and `tell`.
     pub fn units() -> Registry {
         let mut units = Registry::builtin();
         units.register("roll", 1, Roll::make);
-        units.register("learn", 1, Learn::make);
+        units.register("learn", 1, Learn::learn);
+        units.register("tell", 1, Learn::tell);
         units
     }
 
-    /// The pool: the workstation, whose device holds `learn` and no copy beside it, and the
-    /// laptop and the phone, each of whose holds a copy and not `learn`.
-    fn pool() -> Description {
+    /// The pool's members, the one that coordinates first.
+    const MEMBERS: [&str; 3] = ["workstation", "laptop", "phone"];
+
+    /// The pool: `learner`, whose device holds the part `learn` and no copy beside it, and two
+    /// more, each of whose holds a copy and not `learn`.
+    fn pool(learner: &str) -> Description {
         let member = |name: &str| Member {
             name: name.into(),
             trust: Trust::Owner,
@@ -202,56 +228,159 @@ mod test {
             units: None,
             fetch_bytes_per_second: None,
         };
-        let offer = |member: &str, memory_bytes: u64, unit: &str, seconds: f64| Offer {
-            device: DeviceId {
-                member: member.into(),
-                index: 0,
-            },
-            backend: BACKEND,
-            memory_bytes,
-            tolerances: vec![Tolerance::F32],
-            dtypes: vec![Dtype::F32],
-            costs: vec![Cost {
+        let offer = |member: &str| {
+            let (memory, units, seconds): (u64, &[&str], f64) = if member == learner {
+                (512 + 32, &["learn", "tell"], 0.2)
+            } else {
+                (256, &["roll"], 0.01)
+            };
+            let cost = |unit: &&str| Cost {
                 unit: Named {
-                    name: unit.into(),
+                    name: unit.to_string(),
                     version: 1,
                 },
                 seconds_per_step: seconds,
                 band: 0.05,
                 estimate: false,
-            }],
+            };
+            Offer {
+                device: DeviceId {
+                    member: member.into(),
+                    index: 0,
+                },
+                backend: BACKEND,
+                memory_bytes: memory << 20,
+                tolerances: vec![Tolerance::F32],
+                dtypes: vec![Dtype::F32],
+                costs: units.iter().map(cost).collect(),
+            }
         };
         Description {
             at: 0.0,
-            members: ["workstation", "laptop", "phone"].map(member).to_vec(),
-            offers: vec![
-                offer("workstation", (512 + 32) << 20, "learn", 0.2),
-                offer("laptop", 256 << 20, "roll", 0.01),
-                offer("phone", 256 << 20, "roll", 0.01),
-            ],
+            members: MEMBERS.map(member).to_vec(),
+            offers: MEMBERS.map(offer).to_vec(),
             jobs: vec![],
             formats: vec![],
         }
     }
 
-    /// The loop's graph, of the job `loop`, the weight's version 0 the blob `weight`. Its path.
-    fn graph(files: &Files, weight: &str) -> PathBuf {
-        let part = |name: &str, mark: &str, memory: u64, weights: serde_json::Value| {
+    /// Starts the pool's programs, the workstation's first. The phone's copies change no version
+    /// of their weight in this test's time, and a learner runs the steps the file `steps` says.
+    /// The file the workstation started from, and the programs.
+    fn begin(files: &Files, learner: &str, steps: &Path) -> (PathBuf, Vec<Program>) {
+        let (pool, steps) = (pool(learner), path(steps));
+        let at = free_address();
+        let mut programs = Vec::new();
+        for member in MEMBERS {
+            let first = member == MEMBERS[0];
+            let others: Vec<&str> = MEMBERS.into_iter().filter(|m| *m != member).collect();
+            let dials = if first {
+                (at.as_str(), None)
+            } else {
+                ("127.0.0.1:0", Some(at.as_str()))
+            };
+            let start = files.start_among(&pool, member, dials, &others);
+            let lag = if member == "phone" { "3600" } else { "0" };
+            let env = [
+                (STEPS, steps.as_str()),
+                (mag_mar::rollouts::VERSION_LAG, lag),
+            ];
+            let mut program = Program::start(&start, true, &env);
+            program.says(if first {
+                "serves the door"
+            } else {
+                "joined the pool"
+            });
+            programs.push(program);
+        }
+        (files.dir.join("workstation.json"), programs)
+    }
+
+    /// Submits the loop with its items, the item `i` the number `i`, and version 0 of its weight.
+    /// Its learner gives the weight's versions if `gives`.
+    fn submit(files: &Files, start: &Path, gives: bool) {
+        let weight = files.dir.join("weight");
+        std::fs::write(&weight, [0; 8]).unwrap();
+        let graph = graph(files, &mag_mar::store::hash_of(&[0; 8]), gives);
+        let mut args = vec!["submit".to_string(), path(&graph)];
+        for i in 0..N {
+            let item = files.f32_file(&format!("x{i}"), "x", &[i as f32]);
+            args.extend(["--item".into(), "x".into(), path(&item)]);
+        }
+        args.extend(["--weight".into(), path(&weight)]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, said, _) = door(start, &args);
+        assert_eq!(code, Some(0), "{said}");
+    }
+
+    /// Waits until the ledger has of the loop submitted last what `until` asks: at most 60 s.
+    fn wait(
+        files: &Files,
+        programs: &mut [Program],
+        what: &str,
+        until: &dyn Fn(&Lines) -> bool,
+    ) -> Lines {
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let l = lines(files);
+            if until(&l) {
+                return l;
+            }
+            if Instant::now() > limit {
+                let said: Vec<Vec<String>> =
+                    programs.iter_mut().map(|p| p.all_said().to_vec()).collect();
+                panic!("not {what} in 60 s: {said:#?}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// What the learner made of each item of the loop, which is done, its files written to the
+    /// directory `to`.
+    fn rows(files: &Files, start: &Path, to: &str) -> Vec<Vec<f32>> {
+        let dir = files.dir.join(to);
+        // The job's end is in the ledger's file a moment before the door answers by it.
+        let limit = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (code, said, _) = door(start, &["result", "loop", &path(&dir)]);
+            if code == Some(0) {
+                break;
+            }
+            let yet = said.contains("is not done") && Instant::now() < limit;
+            assert!(yet, "{said}");
+            thread::sleep(Duration::from_millis(20));
+        }
+        let row = |item: u64| {
+            let file = std::fs::read(dir.join(format!("learn-{item}.safetensors"))).unwrap();
+            let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
+            let row = tensors.tensor("learn").unwrap();
+            (row.data().as_chunks().0.iter())
+                .map(|e| f32::from_le_bytes(*e))
+                .collect()
+        };
+        (0..N).map(row).collect()
+    }
+
+    /// The loop's graph, of the job `loop`, the weight's version 0 the blob `weight`, and its next
+    /// ones the learner's if it `gives` them. Its path.
+    fn graph(files: &Files, weight: &str, gives: bool) -> PathBuf {
+        let part = |name: &str, unit: &str, mark: &str, memory: u64, weights: serde_json::Value| {
             serde_json::json!({
-                "name": name, "unit": { "name": name, "version": 1 }, "mark": mark,
+                "name": name, "unit": { "name": unit, "version": 1 }, "mark": mark,
                 "step": "item", "memory_bytes": memory << 20, "weights": weights,
                 "tolerance": "f32"
             })
         };
         let weight = serde_json::json!([{ "hash": weight, "bytes": 8, "keep": "site" }]);
-        let graph = serde_json::json!({
+        let learner = if gives { "learn" } else { "tell" };
+        let mut graph = serde_json::json!({
             "format": "mag-graph",
             "version": 4,
             "job": { "name": "loop", "priority": 1, "seed": 7 },
             "inputs": [{ "name": "x", "bytes": 4, "keep": "site" }],
             "parts": [
-                part("roll", "replicable", 64, weight),
-                part("learn", "atomic", 512, serde_json::json!([]))
+                part("roll", "roll", "replicable", 64, weight),
+                part("learn", learner, "atomic", 512, serde_json::json!([]))
             ],
             "chains": [],
             "edges": [
@@ -268,6 +397,12 @@ mod test {
                 { "from": "learn", "dtype": "f32", "bytes": 12 }
             ]
         });
+        if !gives {
+            // Without versions nothing is stale, and the graph's check asks that none be said.
+            let edges = graph["edges"].as_array_mut().unwrap();
+            edges.remove(3);
+            edges[1].as_object_mut().unwrap().remove("stale");
+        }
         let text = serde_json::to_string_pretty(&graph).unwrap();
         mag_by::Graph::from_json(&text).unwrap();
         let file = files.dir.join("loop.json");
@@ -330,84 +465,32 @@ mod test {
 
     pub fn a_learner_is_told_the_versions_the_ledger_has_whatever_a_result_says() {
         let files = Files::new("versions", "told");
-        let pool = pool();
-        let at = free_address();
-        let start = files.start_among(&pool, "workstation", (&at, None), &["laptop", "phone"]);
         let steps = files.dir.join("steps");
         std::fs::write(&steps, "0").unwrap();
-        let mut programs = vec![Program::start(&start, true, &[(STEPS, &path(&steps))])];
-        programs[0].says("serves the door");
-        for (member, other, lag) in [("laptop", "phone", "0"), ("phone", "laptop", "3600")] {
-            let dials = ("127.0.0.1:0", Some(at.as_str()));
-            let start = files.start_among(&pool, member, dials, &["workstation", other]);
-            let lag = (mag_mar::rollouts::VERSION_LAG, lag);
-            let mut program = Program::start(&start, true, &[lag]);
-            program.says("joined the pool");
-            programs.push(program);
-        }
-        let weight = files.dir.join("weight");
-        std::fs::write(&weight, [0; 8]).unwrap();
-        let graph = graph(&files, &mag_mar::store::hash_of(&[0; 8]));
+        let (start, mut programs) = begin(&files, "workstation", &steps);
         for run in ["first", "second"] {
             std::fs::write(&steps, "0").unwrap();
-            let mut args = vec!["submit".to_string(), path(&graph)];
-            for i in 0..N {
-                let item = files.f32_file(&format!("x{i}"), "x", &[i as f32]);
-                args.extend(["--item".into(), "x".into(), path(&item)]);
-            }
-            args.extend(["--weight".into(), path(&weight)]);
-            let args: Vec<&str> = args.iter().map(String::as_str).collect();
-            let (code, said, _) = door(&start, &args);
-            assert_eq!(code, Some(0), "{said}");
+            submit(&files, &start, true);
             // Its step is let run once the items of the step after are made, one by each copy,
             // and the laptop holds the version it runs under.
-            let mut wait = |what: &str, until: &dyn Fn(&Lines) -> bool| {
-                let limit = Instant::now() + Duration::from_secs(60);
-                loop {
-                    let l = lines(&files);
-                    if until(&l) {
-                        return l;
-                    }
-                    if Instant::now() > limit {
-                        let said: Vec<Vec<String>> =
-                            programs.iter_mut().map(|p| p.all_said().to_vec()).collect();
-                        panic!("the {run} loop: not {what} in 60 s: {said:#?}");
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-            };
             for step in 0..N / K {
                 let made = ((step + 2) * K).min(N) as usize;
-                wait(&format!("ready for its step {step}"), &|l: &Lines| {
+                let what = format!("ready for step {step} of the {run} loop");
+                wait(&files, &mut programs, &what, &|l| {
                     let items: BTreeSet<u64> = l.rolls.iter().map(|r| r.0).collect();
                     items.len() >= made && (step == 0 || l.given.contains(&step))
                 });
                 std::fs::write(&steps, (step + 1).to_string()).unwrap();
             }
-            let l = wait("done", &|l: &Lines| l.done && l.took.len() as u64 == N / K);
+            let what = format!("done with the {run} loop");
+            let l = wait(&files, &mut programs, &what, &|l| {
+                l.done && l.took.len() as u64 == N / K
+            });
             assert_eq!(l.stale, 0, "the {run} loop");
             let ran = &l.taken;
             assert_eq!(ran.len() as u64, N, "the {run} loop");
-            // The job's end is in the ledger's file a moment before the door answers by it.
-            let dir = files.dir.join(run);
-            let limit = Instant::now() + Duration::from_secs(60);
-            loop {
-                let (code, said, _) = door(&start, &["result", "loop", &path(&dir)]);
-                if code == Some(0) {
-                    break;
-                }
-                let yet = said.contains("is not done") && Instant::now() < limit;
-                assert!(yet, "{said}");
-                thread::sleep(Duration::from_millis(20));
-            }
-            for (&item, &version) in ran {
-                let file = std::fs::read(dir.join(format!("learn-{item}.safetensors"))).unwrap();
-                let tensors = safetensors::SafeTensors::deserialize(&file).unwrap();
-                let row = tensors.tensor("learn").unwrap();
-                let row: Vec<f32> = (row.data().as_chunks().0.iter())
-                    .map(|e| f32::from_le_bytes(*e))
-                    .collect();
-                let is = [item, version, version + FALSELY].map(|v| v as f32);
+            for (item, row) in (0u64..).zip(rows(&files, &start, run)) {
+                let is = [item, ran[&item], ran[&item] + FALSELY].map(|v| v as f32);
                 assert_eq!(row, is, "the {run} loop, item {item}");
             }
             // The first job's versions are not the second's: both began under 0, and came to
@@ -427,6 +510,27 @@ mod test {
                     "the {run} loop: {ran:?}"
                 );
             }
+        }
+    }
+
+    /// Each step of the learner is in the ledger, none waits for a version, and the job ends with
+    /// the learner's state, the one thing it sends of opaque bytes. The coordinator takes what the
+    /// learner sends from a channel, by the edge it is on.
+    pub fn a_loop_whose_learner_gives_no_versions_runs_to_its_end_on_another_member() {
+        let files = Files::new("versions", "none");
+        let steps = files.dir.join("steps");
+        std::fs::write(&steps, (N / K).to_string()).unwrap();
+        let (start, mut programs) = begin(&files, "laptop", &steps);
+        submit(&files, &start, false);
+        let l = wait(&files, &mut programs, "done", &|l| {
+            l.done && l.took.len() as u64 == N / K
+        });
+        let mut took = l.took.concat();
+        took.sort_unstable();
+        assert_eq!(took, Vec::from_iter(0..N));
+        assert!(l.taken.values().all(|version| *version == 0));
+        for (item, row) in (0..).zip(rows(&files, &start, "results")) {
+            assert_eq!(row, [item, 0, FALSELY].map(|v| v as f32), "item {item}");
         }
     }
 }
