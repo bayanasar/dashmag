@@ -1625,6 +1625,10 @@ mod tests {
         drop(writing.join().unwrap());
     }
 
+    /// How much sooner than its limit a wait on a socket may end: the system counts the limit in
+    /// ticks of its own clock, 10 ms at the longest, and the first may be nearly over.
+    const TICK: Duration = Duration::from_millis(10);
+
     #[test]
     fn a_send_bounded_by_write_by_fails_once_its_time_passes_though_the_peer_reads_now_and_then() {
         // The other end reads a little now and then: each write gets on, and without one bound
@@ -1650,7 +1654,7 @@ mod tests {
         let took = started.elapsed();
         assert!(sent.is_err());
         assert!(
-            took >= Duration::from_millis(300) && took < Duration::from_secs(10),
+            took >= Duration::from_millis(300) - TICK && took < Duration::from_secs(10),
             "{took:?} {sent:?}"
         );
         drop(sending);
@@ -1690,7 +1694,7 @@ mod tests {
         let took = started.elapsed();
         assert!(sent.is_err());
         assert!(
-            took >= Duration::from_millis(300) && took < Duration::from_millis(550),
+            took >= Duration::from_millis(300) - TICK && took < Duration::from_millis(550),
             "{took:?} {sent:?}"
         );
         let started = Instant::now();
@@ -1718,7 +1722,7 @@ mod tests {
         assert!(receiving.recv().is_err());
         let took = started.elapsed();
         assert!(
-            took >= Duration::from_millis(100) && took < Duration::from_secs(5),
+            took >= Duration::from_millis(100) - TICK && took < Duration::from_secs(5),
             "{took:?}"
         );
     }
