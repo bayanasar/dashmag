@@ -72,6 +72,10 @@ fn main() -> std::process::ExitCode {
                 test::a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it,
             ),
             (
+                "a_part_whose_member_cannot_keep_a_blob_it_reads_fails_and_says_why",
+                test::a_part_whose_member_cannot_keep_a_blob_it_reads_fails_and_says_why,
+            ),
+            (
                 "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
                 test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
             ),
@@ -340,7 +344,7 @@ mod test {
         at: String,
         /// The file that holds each step while it is there.
         hold: PathBuf,
-        _files: Files,
+        files: Files,
     }
 
     impl Stand {
@@ -421,7 +425,7 @@ mod test {
                 items,
                 at,
                 hold,
-                _files: files,
+                files,
             }
         }
 
@@ -536,6 +540,13 @@ mod test {
         /// Gives the blob `hash`, asked for from now on, only once it is let go.
         fn keeps_back(&self, hash: &str) {
             (self.blobs.lock().unwrap().kept_back).insert(hash.into());
+        }
+
+        /// Leaves the laptop no way to write the blob `hash` to its store, whoever it runs as: a
+        /// directory is where the blob's file would be.
+        fn cannot_keep(&self, hash: &str) {
+            let store = self.files.dir.join("state-laptop").join("blobs");
+            std::fs::create_dir(store.join(hash.strip_prefix("sha256:").unwrap())).unwrap();
         }
 
         fn lets_go(&self, hash: &str) {
@@ -1064,6 +1075,45 @@ mod test {
         stand.pulls();
         stand.release();
         assert_eq!(stand.runs_under(), (0, 1));
+    }
+
+    /// A blob comes whole and its member cannot write it to its store, as on a full disk: a copy's
+    /// item, the version a copy waits for as its own is too old, or the learner's batch. The part
+    /// that needs it fails and says why. Left to wait, its job would keep its devices for good.
+    pub fn a_part_whose_member_cannot_keep_a_blob_it_reads_fails_and_says_why() {
+        for what in ["item", "version", "batch"] {
+            let mut stand = Stand::new(&format!("unkept-{what}"), graph(true), &[1.0, 2.0]);
+            let [zero, four] = [0, 4].map(|v| stand.holds(version_bytes(v)));
+            let batch = stand.batch([1.0, 4.0]);
+            let (hash, copy, learner) = match what {
+                "item" => (stand.items[0].clone(), "laptop", "phone"),
+                "version" => (four.clone(), "laptop", "phone"),
+                _ => (batch.clone(), "phone", "laptop"),
+            };
+            stand.cannot_keep(&hash);
+            let on = [copies(&[copy]), Place::On(device(learner))];
+            let named = match what {
+                "item" => vec![zero],
+                _ => vec![zero, hash.clone()],
+            };
+            stand.placed(1, &on, [0, 2], (2, &named));
+            if what == "version" {
+                stand.version(4, &four);
+            }
+            assert_eq!(stand.pulls(), (1, vec![]));
+            match what {
+                "batch" => stand.gives("learn", 1, [0, 2], Some(batch)),
+                _ => stand.gives("pick", 1, [0, 1], None),
+            }
+            let (arrangement, places, _, reason) = stand.fails();
+            assert_eq!(
+                (arrangement, &*places),
+                (Some(1), &on[..]),
+                "{what}: {reason}"
+            );
+            let why = format!("{hash} was not kept (the store: ");
+            assert!(reason.contains(&why), "{what}: {reason}");
+        }
     }
 
     /// `member`'s program in the pool of [`pool`], coordinated by `workstation` at `at`, each step

@@ -124,7 +124,11 @@ asks for each by hash (`mag_by::Fetch`), 8 asks unanswered at once, so that the 
 stand idle a round trip between two blobs, and keeps what it is given only once the count is the
 one the coordinator said and the bytes hash to the blob's. A blob not given, or failing its
 check, is said, and asked for again after a wait that doubles from 250 ms to 2 s, for as long as
-what is placed on it names the blob. With nothing to fetch, it waits until it is told more: what
+what is placed on it names the blob. One that came and could not be written to the store, as on a
+full disk, fails the part that needs it, and the job with it, saying why: left waiting, the job
+would keep its devices for as long as the disk is full. A copy goes on under the version it has
+while the next cannot be kept, and fails once a result made under its own would not be taken. With
+nothing to fetch, the member waits until it is told more: what
 is placed on it, or a batch given to a copy. The member times each round of asks from its first
 ask to the last blob it kept, and says the bytes kept over those seconds, across every round, as
 its fetch rate each time it joins (`mag_by::Member::fetch_bytes_per_second`). A program that has

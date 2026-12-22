@@ -13,8 +13,9 @@
 //! are checked against the hash. A blob it is not given, or that fails its check, is said, and
 //! the round is made again after a wait that doubles from [`REDIAL_FIRST`] to [`REDIAL`], as the
 //! redial's does, for as long as what is placed here names it, whether or not the coordinator
-//! says so again. With nothing to fetch it waits until it is told more: a new `Placed`, or items
-//! given to a copy here ([`Wants::given`]).
+//! says so again. One it was given and could not write to its store, as on a full disk, it
+//! remembers ([`Wants::unkept`]), and the part that needs it fails. With nothing to fetch it waits
+//! until it is told more: a new `Placed`, or items given to a copy here ([`Wants::given`]).
 //!
 //! The order: first the weights of every part placed here, then the job's items, as its runners
 //! will take them: the pending items in order for a part that runs through every item, and for a
@@ -38,7 +39,7 @@ use mag_by::{Blob, Fetch, Holding, PROBE, Peer, Refused, Work};
 
 use crate::member::{PROBE_WITHIN, REDIAL, REDIAL_FIRST, say};
 use crate::placed::Placed;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 use crate::{Channel, Link, Receiver, Sender, TlsChannel, TlsLink};
 
 /// The asks a fetch keeps unanswered at once on its channel. One a round trip leaves the link
@@ -202,8 +203,9 @@ pub(crate) fn probe(
 }
 
 /// What the runners here want fetched besides what is placed here: the items given to the copies
-/// here, and the batches given to a learner here, by job and submission, in the order given; and a
-/// count of every change to it or to what is placed, which a fetch with nothing to fetch waits on.
+/// here, and the batches given to a learner here, by job and submission, in the order given; what
+/// was fetched for them and could not be kept; and a count of every change to what they want or to
+/// what is placed, which a fetch with nothing to fetch waits on.
 #[derive(Default)]
 pub(crate) struct Wants {
     state: Mutex<WantsState>,
@@ -215,6 +217,8 @@ struct WantsState {
     told: u64,
     /// By job and submission.
     given: BTreeMap<(String, u64), Given>,
+    /// By job and submission, each blob the store could not be written with last, and why.
+    unkept: BTreeMap<(String, u64), BTreeMap<String, String>>,
 }
 
 /// What the runners of one submission were given.
@@ -245,12 +249,36 @@ impl Wants {
         self.changed.notify_all();
     }
 
+    /// Whether the blob `hash` of `job`'s submission `submission`, fetched, was kept; if its bytes
+    /// could not be written to the store, why.
+    fn kept(&self, (job, submission): (&str, u64), hash: &str, kept: Result<(), String>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let unkept = (state.unkept)
+            .entry((job.to_string(), submission))
+            .or_default();
+        match kept {
+            Ok(()) => unkept.remove(hash),
+            Err(why) => unkept.insert(hash.into(), why),
+        };
+    }
+
+    /// Why the store could not be written with the blob `hash` of `job`'s submission `submission`
+    /// when it was fetched last, if it could not.
+    pub(crate) fn unkept(&self, (job, submission): (&str, u64), hash: &str) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.unkept.get(&(job.to_string(), submission)))?
+            .get(hash)
+            .cloned()
+    }
+
     /// What is placed here changed: what was given of a submission that is not the job's work here
     /// now is dropped. Of another arrangement it is not: a copy that stays runs what it was given
     /// before ([`crate::work`]).
     fn placed(&self, placed: &Placed) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        (state.given).retain(|(job, submission), _| placed.submission(job) == Some(*submission));
+        let here = |(job, submission): &(String, u64)| placed.submission(job) == Some(*submission);
+        state.given.retain(|of, _| here(of));
+        state.unkept.retain(|of, _| here(of));
         state.told += 1;
         self.changed.notify_all();
     }
@@ -584,7 +612,24 @@ fn ask(
             break true;
         };
         let hash = &holding.hash;
-        match receive(&mut channel, holding, store) {
+        let received = receive(&mut channel, holding).and_then(|body| {
+            let blob = Blob {
+                hash: hash.clone(),
+                bytes: holding.bytes,
+                keep: holding.keep,
+            };
+            let kept = store.keep(&blob, &mut &body[..]).map(|_| ());
+            let placed = fetcher.placed.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(submission) = placed.submission(&holding.job) {
+                let written = match &kept {
+                    Err(e @ StoreError::Io(_)) => Err(e.to_string()),
+                    _ => Ok(()),
+                };
+                (fetcher.wants).kept((&holding.job, submission), hash, written);
+            }
+            kept.map_err(|e| e.to_string())
+        });
+        match received {
             Ok(()) => {
                 kept = kept.saturating_add(holding.bytes);
                 until = began.elapsed().as_secs_f64();
@@ -613,8 +658,8 @@ fn ask(
     got
 }
 
-/// Receives the holder's answer to one ask, and keeps the blob if given and checked.
-fn receive(channel: &mut TlsChannel, holding: &Holding, store: &Store) -> Result<(), String> {
+/// Receives the holder's answer to one ask: the blob's bytes, if given.
+fn receive(channel: &mut TlsChannel, holding: &Holding) -> Result<Vec<u8>, String> {
     let incoming = channel.recv().map_err(|e| e.to_string())?;
     let word: Fetch = match serde_json::from_slice(&incoming.header) {
         Ok(word) => word,
@@ -636,15 +681,7 @@ fn receive(channel: &mut TlsChannel, holding: &Holding, store: &Store) -> Result
             }
             let mut body = vec![0; usize::try_from(bytes).map_err(|e| e.to_string())?];
             channel.read_body(&mut body).map_err(|e| e.to_string())?;
-            let blob = Blob {
-                hash,
-                bytes,
-                keep: holding.keep,
-            };
-            store
-                .keep(&blob, &mut &body[..])
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            Ok(body)
         }
         Fetch::NotGiven { hash, reason } if hash == holding.hash => {
             Err(format!("not given: {reason}"))

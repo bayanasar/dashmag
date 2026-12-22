@@ -348,6 +348,12 @@ impl Versions {
             .map(|(&v, told)| (v, told.hash.clone()))
     }
 
+    /// The blob of the newest version of `weight` this member was told, held or not.
+    pub(crate) fn newest(&self, weight: &Weighed) -> Option<Arc<str>> {
+        let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        (all.get(weight)?.values().next_back()).map(|told| told.hash.clone())
+    }
+
     /// Whether a result made from now on under the version `version` of `weight` may be taken by a
     /// learner that takes none more than `stale` versions old: the newest this member was told,
     /// held or not, is no later than that.

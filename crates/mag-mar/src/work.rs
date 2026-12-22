@@ -11,8 +11,8 @@
 //! sends another member is held until that member says it took it ([`crate::outbox`]). Each
 //! step it says how long it took ([`Control::Stepped`]). A part that fails, its unit not made,
 //! refusing a step or panicking ([`caught`]), its outputs not what its edges carry, or an item it
-//! reads unreadable, stops the runner, and the member says why ([`Control::Failed`]): the
-//! coordinator ends the job as failed.
+//! reads unreadable or not kept, its member's disk full ([`held`]), stops the runner, and the
+//! member says why ([`Control::Failed`]): the coordinator ends the job as failed.
 //!
 //! What other members send this member's parts waits in a mailbox ([`Mailbox`]) until a part
 //! takes it: one for each arrangement of a job's work ([`Work::arrangement`]), which only that
@@ -1441,7 +1441,7 @@ fn run(
         if pairs.contains_key(&p) {
             continue;
         }
-        match make_unit(context, part, stop) {
+        match make_unit(context, (job, work.submission), part, stop) {
             Some(Ok(unit)) => {
                 units.insert(p, unit);
             }
@@ -1735,7 +1735,7 @@ fn run_learner(
             );
         }
     };
-    let mut unit = match make_unit(context, part, stop) {
+    let mut unit = match make_unit(context, (job, work.submission), part, stop) {
         Some(Ok(unit)) => unit,
         Some(Err(why)) => return failed(None, why),
         None => return,
@@ -1808,8 +1808,11 @@ fn run_learner(
         };
         asked = false;
         let n = items.len() as u64;
-        let Some(path) = wait_for(stop, || context.store.path(&hash)) else {
-            return;
+        let of = (job, work.submission);
+        let path = match wait_for(stop, || held(context, of, &hash)) {
+            Some(Ok(path)) => path,
+            Some(Err(why)) => return failed(Some(step), why),
+            None => return,
         };
         let blob = match std::fs::read(&path) {
             Ok(blob) => blob,
@@ -2038,7 +2041,7 @@ fn run_copy(
         .map(|(_, blob)| (job.to_string(), part.name.clone(), blob));
     let stale = crate::rollouts::Shape::of(graph).and_then(|shape| shape.take(graph).1);
     let mut version: u64 = 0;
-    let mut unit = match make_unit(context, &part, stop) {
+    let mut unit = match make_unit(context, (job, work.submission), &part, stop) {
         Some(Ok(unit)) => unit,
         Some(Err(why)) => return under.fail(context, job, &part.name, None, why),
         None => return,
@@ -2226,13 +2229,19 @@ fn run_copy(
                 let versions = &context.versions;
                 let mut said = false;
                 let found = wait_for(stop, || {
-                    let held = versions.latest(weight, version, |h| {
+                    let later = versions.latest(weight, version, |h| {
                         let path = context.store.path(h)?;
                         std::fs::metadata(path).and_then(|m| m.modified()).ok()
                     });
-                    let under = held.as_ref().map_or(version, |(v, _)| *v);
-                    let may = versions.may_take(weight, under, stale);
-                    if !may && !std::mem::replace(&mut said, true) {
+                    let under = later.as_ref().map_or(version, |(v, _)| *v);
+                    if versions.may_take(weight, under, stale) {
+                        return Some(Ok(later));
+                    }
+                    let newest = versions.newest(weight)?;
+                    if let Some(Err(why)) = held(context, (job, work.submission), &newest) {
+                        return Some(Err(why));
+                    }
+                    if !std::mem::replace(&mut said, true) {
                         say(
                             me,
                             format_args!(
@@ -2243,13 +2252,19 @@ fn run_copy(
                             ),
                         );
                     }
-                    may.then_some(held)
+                    None
                 });
-                let Some(held) = found else { return };
-                latest = held.map(|(v, hash)| (weight, v, hash));
+                match found {
+                    Some(Ok(later)) => latest = later.map(|(v, hash)| (weight, v, hash)),
+                    Some(Err(why)) => {
+                        return under.fail(context, job, &part.name, Some(item), why);
+                    }
+                    None => return,
+                }
             }
             if let Some((weight, v, hash)) = latest {
-                match take_version(context, (&part, unit.as_mut()), weight.2, &hash, stop) {
+                let of = (job, work.submission);
+                match take_version(context, of, (&part, unit.as_mut()), (weight.2, &hash), stop) {
                     Some(Ok(remade)) => {
                         say(
                             me,
@@ -2422,9 +2437,9 @@ fn read_inputs(
 #[allow(clippy::type_complexity)]
 fn take_version(
     context: &Context,
+    of: (&str, u64),
     (part, unit): (&mag_by::Part, &mut dyn Unit),
-    blob: usize,
-    hash: &str,
+    (blob, hash): (usize, &str),
     stop: &AtomicBool,
 ) -> Option<Result<Option<Box<dyn Unit>>, String>> {
     let Some(path) = context.store.path(hash) else {
@@ -2442,7 +2457,7 @@ fn take_version(
     };
     match caught(|| unit.weight(blob, weight)) {
         Ok(true) => Some(Ok(None)),
-        Ok(false) => match make_unit(context, &changed, stop)? {
+        Ok(false) => match make_unit(context, of, &changed, stop)? {
             Ok(unit) => Some(Ok(Some(unit))),
             Err(why) => Some(Err(why)),
         },
@@ -2487,19 +2502,39 @@ fn seeded(unit: &mut dyn Unit, seed: u64) -> Result<(), String> {
     told.map_err(|e| format!("its unit did not take its step's seed: {e}"))
 }
 
-/// The unit of `part`, made with its weights once they are fetched; why not, if it could not be
-/// made; `None` if stopped first.
+/// Where the blob `hash` of a job's submission `of` is kept here, once it is fetched; `None` while
+/// it is on its way. Why not, if it came and could not be written to the store, as on a full disk:
+/// what needs it fails, as the coordinator's own store ends a job. The fetch is made again all the
+/// same ([`crate::fetch`]), but nothing says that the disk will ever have room, and the job would
+/// keep its devices and wait for good.
+fn held(
+    context: &Context,
+    of: (&str, u64),
+    hash: &str,
+) -> Option<Result<std::path::PathBuf, String>> {
+    if let Some(path) = context.store.path(hash) {
+        return Some(Ok(path));
+    }
+    let why = context.wants.as_ref()?.unkept(of, hash)?;
+    Some(Err(format!("{hash} was not kept ({why})")))
+}
+
+/// The unit of `part` of a job's submission `of`, made with its weights once they are fetched; why
+/// not, if it could not be made; `None` if stopped first.
 fn make_unit(
     context: &Context,
+    of: (&str, u64),
     part: &mag_by::Part,
     stop: &AtomicBool,
 ) -> Option<Result<Box<dyn Unit>, String>> {
-    let paths = wait_for(stop, || {
-        part.weights
-            .iter()
-            .map(|w| context.store.path(&w.hash))
-            .collect::<Option<Vec<_>>>()
-    })?;
+    let paths = match wait_for(stop, || {
+        (part.weights.iter())
+            .map(|w| held(context, of, &w.hash))
+            .collect::<Option<Result<Vec<_>, _>>>()
+    })? {
+        Ok(paths) => paths,
+        Err(why) => return Some(Err(format!("its weight {why}"))),
+    };
     let weights: Vec<Weight<'_>> = part
         .weights
         .iter()
@@ -2870,7 +2905,11 @@ fn read_item(
         Ok(found) => found,
         Err(why) => return Some(Err(why)),
     };
-    let path = wait_for(stop, || context.store.path(&hash))?;
+    let of = (work.graph.job.name.as_str(), work.submission);
+    let path = match wait_for(stop, || held(context, of, &hash))? {
+        Ok(path) => path,
+        Err(why) => return Some(Err(why)),
+    };
     Some(
         std::fs::read(&path)
             .map_err(|e| format!("{}: {e}", path.display()))
