@@ -612,6 +612,102 @@ impl Decoder {
         Ok(hidden)
     }
 
+    /// The state of a decoding step at a fixed capacity, for [`dash_mag::step::Stepper`], which
+    /// can record a step and replay it only while its tensors keep their shapes: `tokens` `[B]`
+    /// (integer, the next token of each sequence), the positions they are at `[B]` (i32, the
+    /// cache's length), each block's keys then values `[B, capacity, Hkv, D]` (the cache's, the
+    /// rest zeros), and the logits `[B, V]` (zeros, until a step writes them). A sequence holds at
+    /// most `capacity` positions, at most the rotation's.
+    pub fn step_state(
+        &self,
+        cache: &Cache,
+        tokens: &Tensor,
+        capacity: usize,
+    ) -> Result<Vec<Tensor>> {
+        let batch = cache.layers.first().map(|(k, _)| k.shape()[0]);
+        if tokens.shape() != [batch.unwrap_or(0)] || cache.layers.len() != self.blocks.len() {
+            return Err(Error(format!(
+                "step_state: tokens {:?} against a cache of {batch:?} sequences",
+                tokens.shape()
+            )));
+        }
+        if capacity <= cache.len || capacity > self.config.max_positions {
+            return Err(Error(format!(
+                "step_state: a capacity of {capacity} for {} positions held, at most {}",
+                cache.len, self.config.max_positions
+            )));
+        }
+        let rows = tokens.shape()[0];
+        let mut state = vec![
+            tokens.as_dtype(DType::I32)?,
+            Tensor::from_i32(&vec![cache.len as i32; rows], &[rows])?,
+        ];
+        for (k, v) in &cache.layers {
+            state.push(k.pad(1, 0, capacity - cache.len, 0.0)?);
+            state.push(v.pad(1, 0, capacity - cache.len, 0.0)?);
+        }
+        state.push(Tensor::zeros(&[rows, self.config.vocab], self.dtype)?);
+        Ok(state)
+    }
+
+    /// One decoding step from a [`Decoder::step_state`] to the next: each sequence's token run at
+    /// its position, its keys and values written there, the positions one further and the
+    /// logits of the tokens' successors in the last place; the tokens are given back as they
+    /// were, for the caller to replace with those it draws. A function of its tensors alone, so
+    /// that a [`dash_mag::step::Stepper`] may record it once and replay it: no value is read to
+    /// the host, and the weights are read where they are (after changing an adapter, reset the
+    /// stepper). A sequence past its capacity is the caller's to stop: nothing here reads the
+    /// positions to check them.
+    pub fn step_tensors(&self, state: Vec<Tensor>) -> Result<Vec<Tensor>> {
+        if state.len() != 3 + 2 * self.blocks.len() {
+            return Err(Error(format!(
+                "step_tensors: {} tensors, for {} blocks",
+                state.len(),
+                self.blocks.len()
+            )));
+        }
+        let mut state = state.into_iter();
+        let tokens = state.next().expect("counted");
+        let positions = state.next().expect("counted");
+        let rows = tokens.shape()[0];
+        let b = rows as isize;
+        let c = &self.config;
+        let (hq, hkv, hd) = (c.heads as isize, c.kv_heads as isize, c.head_dim as isize);
+        let lengths = positions
+            .as_dtype(DType::F32)?
+            .add_scalar(1.0)?
+            .as_dtype(DType::I32)?;
+        let at = positions
+            .reshape(&[b, 1, 1, 1])?
+            .broadcast_to(&[rows, 1, c.kv_heads, c.head_dim])?;
+        let mut x = self.embed(&tokens)?;
+        let mut next = vec![tokens, lengths.clone()];
+        for block in &self.blocks {
+            let keys = state.next().expect("counted");
+            let values = state.next().expect("counted");
+            let h = self.rms_norm(&x, &block.input_norm)?;
+            let q = block.q.forward(&h)?.reshape(&[b, hq, hd])?;
+            let k = block.k.forward(&h)?.reshape(&[b, hkv, hd])?;
+            let v = block.v.forward(&h)?.reshape(&[b, 1, hkv, hd])?;
+            let q = self.rope.apply_at(&q, &positions)?;
+            let k = self
+                .rope
+                .apply_at(&k, &positions)?
+                .reshape(&[b, 1, hkv, hd])?;
+            let keys = keys.put_along_axis_owned(&at, &k, 1)?;
+            let values = values.put_along_axis_owned(&at, &v, 1)?;
+            let options = AttentionOptions::default();
+            let a = attention_decode(&q, &keys, &values, Some(&lengths), options)?;
+            x = x.add(&block.o.forward(&a.reshape(&[b, hq * hd])?)?)?;
+            x = self.feed_forward(block, &x)?;
+            next.push(keys);
+            next.push(values);
+        }
+        let hidden = self.rms_norm(&x, &self.norm)?;
+        next.push(self.logits(&hidden)?);
+        Ok(next)
+    }
+
     /// The scores over the vocabulary of hidden states `[.., D]`: `[.., V]`, at the model's
     /// dtype, as transformers' `lm_head` gives them.
     pub fn logits(&self, hidden: &Tensor) -> Result<Tensor> {

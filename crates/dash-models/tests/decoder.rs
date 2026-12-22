@@ -28,8 +28,16 @@ use std::path::{Path, PathBuf};
 use dash_mag::lora::{DEFAULT_ADAPTER, PeftAdapter, set_adapter};
 use dash_mag::ops::{LogprobOptions, chosen_logprob};
 use dash_mag::random::Rng;
+use dash_mag::step::{State, StepOptions, Stepper};
 use dash_mag::{DType, Tensor, vjp};
 use dash_models::decoder::{Decoder, DecoderConfig};
+
+/// The device, one test at a time: a step being recorded for replay (CUDA's global capture
+/// mode) fails if another thread uses the device meanwhile.
+fn device() -> std::sync::MutexGuard<'static, ()> {
+    static DEVICE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    DEVICE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decoder")
@@ -112,6 +120,7 @@ fn gap(got: &[f32], want: &[f32]) -> (f32, f32) {
 
 #[test]
 fn configurations_read_as_transformers_writes_them() {
+    let _device = device();
     let q = tiny("qwen2").config;
     assert!(q.qkv_bias && !q.o_bias && q.tie_embeddings, "{q:?}");
     assert_eq!(
@@ -149,6 +158,7 @@ fn configurations_read_as_transformers_writes_them() {
 
 #[test]
 fn logits_are_transformers_in_f32_and_bf16() {
+    let _device = device();
     for kind in ["qwen2", "llama"] {
         let t = tiny(kind);
         let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
@@ -196,6 +206,7 @@ fn greedy(model: &Decoder, prompt: &[Vec<i32>], n: usize) -> Vec<Vec<i32>> {
 
 #[test]
 fn greedy_through_the_cache_is_transformers() {
+    let _device = device();
     for kind in ["qwen2", "llama"] {
         let t = tiny(kind);
         let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
@@ -232,6 +243,7 @@ fn cache_against_forward(model: &Decoder, rows: &[Vec<i32>], split: usize) -> (f
 
 #[test]
 fn the_cache_gives_the_whole_forward() {
+    let _device = device();
     let t = tiny("qwen2");
     let drawn = Decoder::init(&t.config, &mut Rng::new(7), DType::F32).unwrap();
     for (name, model) in [("drawn", drawn), ("with the adapter", with_adapter(&t))] {
@@ -240,8 +252,66 @@ fn the_cache_gives_the_whole_forward() {
     }
 }
 
+/// Greedy from the prompt through [`Decoder::step_tensors`] at `capacity`, with `stepper`.
+fn greedy_fixed(
+    model: &Decoder,
+    prompt: &[Vec<i32>],
+    n: usize,
+    capacity: usize,
+    stepper: &mut Stepper,
+) -> Vec<Vec<i32>> {
+    let (hidden, cache) = model.prefill(&ids(prompt)).unwrap();
+    let t = prompt[0].len();
+    let last = hidden.slice(1, t - 1..t).unwrap().squeeze(1).unwrap();
+    let argmax = |logits: &Tensor| {
+        logits
+            .argmax(-1, false)
+            .unwrap()
+            .as_dtype(DType::I32)
+            .unwrap()
+    };
+    let mut next = argmax(&model.logits(&last).unwrap());
+    let mut out = vec![Vec::new(); prompt.len()];
+    let mut state = State::new(model.step_state(&cache, &next, capacity).unwrap());
+    for _ in 0..n {
+        for (row, id) in out.iter_mut().zip(next.to_i32().unwrap()) {
+            row.push(id);
+        }
+        state = stepper.step(state, |s| model.step_tensors(s)).unwrap();
+        next = argmax(&state[state.len() - 1]);
+        state.set(0, next.clone());
+    }
+    out
+}
+
+#[test]
+fn a_fixed_capacity_step_decodes_as_the_cache_does() {
+    let _device = device();
+    for kind in ["qwen2", "llama"] {
+        let t = tiny(kind);
+        let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+        let n = t.greedy[0].len();
+        for replay in [false, true] {
+            let mut stepper = Stepper::new(StepOptions::default().with_replay(replay));
+            let got = greedy_fixed(&model, &t.ids, n, 32, &mut stepper);
+            assert_eq!(got, t.greedy, "{kind}, replay {replay}");
+        }
+    }
+    let t = tiny("qwen2");
+    let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    let (_, cache) = model.prefill(&ids(&t.ids)).unwrap();
+    let tokens = Tensor::from_i32(&[1, 2], &[2]).unwrap();
+    assert!(model.step_state(&cache, &tokens, t.ids[0].len()).is_err());
+    assert!(
+        model
+            .step_state(&cache, &tokens, t.config.max_positions + 1)
+            .is_err()
+    );
+}
+
 #[test]
 fn a_step_that_errs_leaves_the_cache() {
+    let _device = device();
     let t = tiny("qwen2");
     let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
     let bf16 = Decoder::from_safetensors(&t.config, &t.weights, DType::BF16).unwrap();
@@ -267,6 +337,7 @@ fn a_step_that_errs_leaves_the_cache() {
 
 #[test]
 fn loading_is_strict() {
+    let _device = device();
     let t = tiny("qwen2");
     // The Qwen2 file read as a Llama with its own output layer: lm_head.weight is missing.
     let mut untied = t.config.clone();
@@ -282,6 +353,7 @@ fn loading_is_strict() {
 
 #[test]
 fn every_projection_is_named_as_peft_names_it() {
+    let _device = device();
     let t = tiny("llama");
     let mut model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
     let names: Vec<String> = model.linears_mut().into_iter().map(|(n, _)| n).collect();
@@ -319,6 +391,7 @@ fn next_token_loss(model: &Decoder, rows: &[Vec<i32>]) -> dash_mag::Result<Tenso
 
 #[test]
 fn an_adapter_gives_peft_logits_and_gradients() {
+    let _device = device();
     let t = tiny("qwen2");
     let model = with_adapter(&t);
     assert_eq!(model.factors().len(), 2 * 7 * t.config.layers);
@@ -405,6 +478,7 @@ fn checkpoint_fixtures() -> PathBuf {
 #[test]
 #[ignore = "needs Qwen2.5-0.5B-Instruct's snapshot and its record"]
 fn the_published_checkpoint_is_transformers() {
+    let _device = device();
     let snapshot = checkpoint_dir().expect("DASH_DECODER_SNAPSHOT");
     let record = checkpoint_fixtures();
     let mut config = DecoderConfig::from_transformers(
