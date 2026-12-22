@@ -43,6 +43,13 @@ use serde_json::json;
 use crate::policy::{AdapterShape, Policy, Sampled, Snapshot, advantages, by_sample, norm};
 use crate::task::{self, Problem};
 
+/// The most bytes MLX may keep cached for reuse in this program ([`dash_mag::set_cache_limit`]):
+/// without a bound it keeps each buffer freed until the machine's memory is nearly full, 9 GB after
+/// 16 items of the checkpoint's rollouts and 17 GB as the learner on an Apple M5 of 24 GB, where
+/// 2 GiB cost no rate (452 tokens a second, against 451 and 438 without). The other sides have no
+/// such bound.
+pub const CACHE_LIMIT: usize = 2 << 30;
+
 /// The units, each at version 1.
 pub const ROLLOUT: &str = "rollout-learn.rollout";
 pub const LEARN: &str = "rollout-learn.learn";
@@ -718,7 +725,7 @@ impl Unit for Rollout {
 /// `rollout-learn.learn`.
 pub struct Learn {
     policy: Policy,
-    run: Run,
+    pub run: Run,
     layout: Layout,
     /// The version held, which its next step begins under.
     version: u64,
@@ -995,6 +1002,14 @@ pub fn units() -> Registry {
     units
 }
 
+/// `learn`'s weights of `rollout`'s: those of the same names, in [`LEARN_WEIGHTS`]'s order.
+pub fn learner_s<T: Clone>(rollout_s: &[T; 6]) -> [T; 5] {
+    LEARN_WEIGHTS.map(|name| {
+        let at = ROLLOUT_WEIGHTS.iter().position(|w| *w == name);
+        rollout_s[at.expect("a weight of both")].clone()
+    })
+}
+
 /// A blob of the graph: a file's hash and size, kept at `site`.
 fn blob(path: &Path) -> Result<serde_json::Value, String> {
     let (hash, bytes) = mag_mar::store::hash_file(path).map_err(|e| format!("{path:?}: {e}"))?;
@@ -1019,20 +1034,11 @@ pub struct Parts<'a> {
 /// rows `learn` takes `take` at a time, at most `stale` versions old; `learn`'s state, the
 /// adapter's next version on its `version_of` edge, and each item's row its result.
 pub fn graph(p: &Parts<'_>) -> Result<String, String> {
-    let all: Vec<serde_json::Value> = p
-        .weights
-        .iter()
-        .map(|w| blob(w))
-        .collect::<Result<_, _>>()?;
-    let learner: Vec<serde_json::Value> = (LEARN_WEIGHTS.iter())
-        .map(|name| {
-            all[ROLLOUT_WEIGHTS
-                .iter()
-                .position(|w| w == name)
-                .expect("a weight of both")]
-            .clone()
-        })
-        .collect();
+    let mut all: [serde_json::Value; 6] = Default::default();
+    for (blob_of, path) in all.iter_mut().zip(p.weights) {
+        *blob_of = blob(path)?;
+    }
+    let learner = learner_s(&all);
     let tolerance = match p.dtype {
         DType::F32 => "f32",
         _ => "bf16",

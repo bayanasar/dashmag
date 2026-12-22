@@ -4,13 +4,19 @@
 //!
 //! The staleness bound is the graph's `stale`, a flag with no default: it is set from measured
 //! figures, by a dated entry, not by this program.
+//!
+//! Each part's memory, which the graph states and the pool places by, is read on the device this
+//! runs on: what the part's own unit takes of it, made of the run's files and put through the
+//! widest work of the run ([`rollout_memory`], [`learn_memory`]). A graph states one figure a part
+//! for every device, so it is that of the kind of device `prepare` ran on.
 
 use std::path::{Path, PathBuf};
 
-use dash_mag::DType;
+use dash_mag::{DType, Memory};
+use mag_mar::unit::{Unit, UnitError, Weight};
 
-use crate::policy::{AdapterShape, Policy};
-use crate::pool::{self, Layout, Run};
+use crate::policy::{AdapterShape, Policy, Sampled};
+use crate::pool::{self, ADAPTER, Layout, Learn, Rolled, Rollout, Run};
 use crate::task;
 
 /// The run's settings from the command line, after `DIR SNAPSHOT TRAIN.jsonl`.
@@ -93,9 +99,122 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(path).map_err(|e| format!("{path:?}: {e}"))
 }
 
-/// The live bytes of the device, where its side counts them.
-fn live() -> Option<u64> {
-    dash_mag::memory().map(|m| m.active as u64)
+/// The most the device has held for this process, by its side's count `m`: on CUDA and ROCm every
+/// byte CubeCL has reserved, in use or kept for reuse, since it keeps no peak and gives little
+/// back; on MLX the peak of the live arrays, and what the cache may keep beside them.
+fn most(m: Memory) -> u64 {
+    match m.peak {
+        Some(peak) => (peak + pool::CACHE_LIMIT) as u64,
+        None => (m.active + m.cache) as u64,
+    }
+}
+
+/// The most the device held for this process at the readings since it was made, less what it held
+/// then. The process's context on the device, some hundreds of MB on CUDA and ROCm, is in no
+/// side's count, and so not in this.
+struct Meter {
+    before: u64,
+    most: Option<u64>,
+}
+
+impl Meter {
+    /// Of what is made from here on: what was freed before goes back to the device first.
+    fn new() -> Result<Meter, String> {
+        dash_mag::synchronize().map_err(|e| e.0)?;
+        dash_mag::clear_cache();
+        dash_mag::synchronize().map_err(|e| e.0)?;
+        dash_mag::reset_peak_memory();
+        Ok(Meter {
+            before: dash_mag::memory().map_or(0, |m| match m.peak {
+                Some(_) => m.active as u64,
+                None => most(m),
+            }),
+            most: None,
+        })
+    }
+
+    fn read(&mut self) -> Result<(), String> {
+        dash_mag::synchronize().map_err(|e| e.0)?;
+        self.most = self.most.max(dash_mag::memory().map(most));
+        Ok(())
+    }
+
+    /// `None` where the side counts nothing, as Flex.
+    fn taken(&self) -> Option<u64> {
+        self.most.map(|m| m.saturating_sub(self.before))
+    }
+}
+
+/// The unit `make` makes of the files `paths`, as a member makes it of its blobs.
+fn unit<T>(paths: &[&Path], make: fn(&[Weight<'_>]) -> Result<T, UnitError>) -> Result<T, String> {
+    let blob = blob();
+    let weights: Vec<Weight<'_>> = (paths.iter())
+        .map(|path| Weight { blob: &blob, path })
+        .collect();
+    make(&weights).map_err(|e| e.to_string())
+}
+
+/// A blob no unit here reads: it reads the file beside it.
+fn blob() -> mag_by::Blob {
+    mag_by::Blob {
+        hash: String::new(),
+        bytes: 0,
+        keep: mag_by::Trust::Site,
+    }
+}
+
+/// What `rollout`'s unit, of the files `paths`, takes of this device: made, and a group sampled of
+/// each of `problems`, the adapter given again after each, as a version is.
+fn rollout_memory(paths: &[&Path], problems: &[usize], seed: u64) -> Result<Option<u64>, String> {
+    let mut meter = Meter::new()?;
+    let mut rollout = unit(paths, Rollout::new)?;
+    meter.read()?;
+    for &problem in problems {
+        rollout.roll(problem as u64, seed)?;
+        meter.read()?;
+        let (blob, path) = (blob(), paths[ADAPTER]);
+        let version = Weight { blob: &blob, path };
+        rollout
+            .weight(ADAPTER, version)
+            .map_err(|e| e.to_string())?;
+        meter.read()?;
+    }
+    Ok(meter.taken())
+}
+
+/// What `learn`'s unit, of the files `paths`, takes of this device: made, and two steps on `take`
+/// groups of the widest rows of the run, `prompt` and every sample at its full length, each group
+/// with an advantage, so with a gradient; at the second step each is of the version before, and so
+/// scored under it too. The steps move nothing: the rate is 0.
+fn learn_memory(paths: &[&Path], take: u32, prompt: &[i32]) -> Result<Option<u64>, String> {
+    let mut meter = Meter::new()?;
+    let mut learn = unit(paths, Learn::new)?;
+    learn.run.rate = 0.0;
+    meter.read()?;
+    let (group, max_new) = (learn.run.group, learn.run.max_new);
+    let widest = Rolled {
+        problem: 0,
+        version: 0,
+        seed: 0,
+        prompt: prompt.to_vec(),
+        samples: vec![
+            Sampled {
+                tokens: vec![prompt[0]; max_new],
+                logprobs: vec![-1.0; max_new],
+                finished: false,
+            };
+            group
+        ],
+        rewards: (0..group).map(|i| (i % 2) as f32).collect(),
+        waited: 0.0,
+        worked: 0.0,
+    };
+    let batch = vec![widest; take as usize];
+    for _ in 0..=learn.run.stale.min(1) {
+        learn.learn(&batch)?;
+        meter.read()?;
+    }
+    Ok(meter.taken())
 }
 
 /// `prepare DIR SNAPSHOT TRAIN.jsonl [flags]`: the run's files in DIR, and what each part's
@@ -112,18 +231,12 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
     if problems.is_empty() {
         return Err(format!("{train:?}: no problems"));
     }
-    // Each part's memory, read on this device as train-resnet reads its pairs': the live bytes
-    // after the policy is made, after a group of the first problem is sampled, and after the
-    // learner's gradient and step on it, less those before. CubeCL keeps no peak of its own, so
-    // this is the floor of the peak between them.
-    dash_mag::synchronize().map_err(e)?;
-    let before = live();
     let shape = AdapterShape {
         rank: f.run.rank,
         alpha: f.run.alpha,
     };
     let run = &f.run;
-    let mut policy = (Policy::load(
+    let policy = (Policy::load(
         snapshot,
         run.dtype,
         run.positions,
@@ -138,7 +251,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
     // Every problem the run takes, its prompt within the rows' room.
     let items = f.steps * f.take as usize;
     let indices: Vec<usize> = (0..items).map(|i| (f.first + i) % problems.len()).collect();
-    let mut longest = 0;
+    let mut prompts: Vec<(usize, Vec<i32>)> = Vec::new();
     for &i in &indices {
         let prompt = (policy.encode(&task::prompt(&problems[i].question))).map_err(e)?;
         if prompt.len() > layout.prompt {
@@ -150,39 +263,15 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
                 layout.prompt
             ));
         }
-        longest = longest.max(prompt.len());
+        prompts.push((i, prompt));
     }
-    let mut high = live();
-    let first = &problems[indices[0]];
-    let prompt = (policy.encode(&task::prompt(&first.question))).map_err(e)?;
-    let samples = (policy.rollouts(&prompt, run.group, f.seed, run.max_new)).map_err(e)?;
-    dash_mag::synchronize().map_err(e)?;
-    let rolled = live();
-    high = high.max(rolled);
-    let rollout_memory = rolled.zip(before).map(|(h, b)| h.saturating_sub(b));
-    let tokens: Vec<&[i32]> = samples.iter().map(|s| s.tokens.as_slice()).collect();
-    let old: Vec<Vec<f32>> = samples.iter().map(|s| s.logprobs.clone()).collect();
-    let ones = vec![1.0; samples.len()];
-    if tokens.iter().any(|t| !t.is_empty()) {
-        let g = (policy.gradient(&prompt, &tokens, &old, &ones, run.clip)).map_err(e)?;
-        let kept = policy.factors();
-        policy.score_under(&kept, &prompt, &tokens).map_err(e)?;
-        policy.apply(&g.grads, run.rate, &[&g.loss]).map_err(e)?;
-        dash_mag::synchronize().map_err(e)?;
-        high = high.max(live());
-    }
-    let learn_memory = high.zip(before).map(|(h, b)| h.saturating_sub(b));
+    drop(policy);
+    prompts.sort_by_key(|(_, prompt)| prompt.len());
+    let (shortest, (longest, prompt)) = (prompts[0].0, &prompts[prompts.len() - 1]);
     let model = snapshot.join("model.safetensors");
     let model_bytes = std::fs::metadata(&model)
         .map_err(|e| format!("{model:?}: {e}"))?
         .len();
-    // Where the side counts no bytes, twice the checkpoint's file: it is read whole before the
-    // decoder is made of it.
-    let floor = 2 * model_bytes;
-    let memory = (
-        rollout_memory.unwrap_or(floor).max(model_bytes),
-        learn_memory.unwrap_or(floor).max(model_bytes),
-    );
     std::fs::write(dir.join("run.json"), run.to_json()).map_err(|e| e.to_string())?;
     let mut args: Vec<PathBuf> = Vec::new();
     for (i, &index) in indices.iter().enumerate() {
@@ -201,6 +290,16 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         absolute(&dir.join("run.json"))?,
         absolute(&adapter)?,
     ];
+    let paths: [&Path; 6] = std::array::from_fn(|i| weights[i].as_path());
+    let rollout_memory = rollout_memory(&paths, &[*longest, shortest], f.seed)?;
+    let learn_memory = learn_memory(&pool::learner_s(&paths), f.take, prompt)?;
+    // Where the side counts no bytes, twice the checkpoint's file: it is read whole before the
+    // decoder is made of it.
+    let floor = 2 * model_bytes;
+    let memory = (
+        rollout_memory.unwrap_or(floor).max(model_bytes),
+        learn_memory.unwrap_or(floor).max(model_bytes),
+    );
     let parts = pool::Parts {
         job: &f.job,
         seed: f.seed,
@@ -208,7 +307,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         stale: run.stale,
         layout,
         dtype: run.dtype,
-        weights: std::array::from_fn(|i| weights[i].as_path()),
+        weights: paths,
         memory,
     };
     let graph = dir.join(format!("{}.json", f.job));
@@ -225,7 +324,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
     };
     println!(
         "{}: {items} items of {} problems from {}, K {}, stale {}, a group of {} up to {} new \
-         tokens, prompts up to {longest} of {} tokens; rows of {} and {} bytes; rollout's \
+         tokens, prompts up to {} of {} tokens; rows of {} and {} bytes; rollout's \
          memory {} bytes ({}), learn's {} bytes ({})",
         f.job,
         problems.len(),
@@ -234,6 +333,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         run.stale,
         run.group,
         run.max_new,
+        prompt.len(),
         layout.prompt,
         layout.rolled() * 4,
         layout.learned() * 4,
@@ -243,4 +343,27 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         read(learn_memory),
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::most;
+    use dash_mag::Memory;
+
+    #[test]
+    fn what_is_kept_for_reuse_is_counted() {
+        // CubeCL's count has no peak: all it has reserved.
+        let cube = Memory {
+            active: 3,
+            peak: None,
+            cache: 2,
+        };
+        assert_eq!(most(cube), 5);
+        // MLX's has one, above what is live now, and a cache of its own bound.
+        let mlx = Memory {
+            peak: Some(7),
+            ..cube
+        };
+        assert_eq!(most(mlx), 7 + (2 << 30));
+    }
 }

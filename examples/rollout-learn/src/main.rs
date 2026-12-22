@@ -330,6 +330,11 @@ const ADAPTER_WEIGHTS: &str = "adapter_model.safetensors";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let command = args.first().map(String::as_str);
+    // What runs the policy: a member, and the commands of one device.
+    if !matches!(command, Some("door" | "report")) {
+        dash_mag::set_cache_limit(pool::CACHE_LIMIT);
+    }
     let Some((command, rest)) = args.split_first() else {
         return mag_mar::program(pool::units());
     };
