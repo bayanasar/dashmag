@@ -8,10 +8,15 @@
 //!   given (`mag_by::Control::Given`) K results at a time, its step's items, the oldest version
 //!   first and of one version in the order they came; each taken result's line is written as it
 //!   is given (`mag_by::Change::Result`), once.
-//!   The K results' bytes, one after another in the order given, are one blob in the
-//!   coordinator's store, which the learner's member is named a reader of, and which the `Given`
-//!   names by its hash (`batch`): the member fetches it as it fetches an item (`Batch`), and a
-//!   batch given before the last is fetched is told from it by its word alone.
+//!   The K results' bytes, one after another in the order given, and after them the version each
+//!   one's step ran under (`batch_blob`), are one blob in the coordinator's store, which the
+//!   learner's member is named a reader of, and which the `Given` names by its hash (`batch`):
+//!   the member fetches it as it fetches an item (`Batch`), and a batch given before the last is
+//!   fetched is told from it by its word alone.
+//! - The versions in a batch are the coordinator's word: those the ledger's steps name, by which
+//!   the results were judged. The learner's unit is told them before its step
+//!   (`crate::unit::Unit::versions`), so that what it computes again of a result it computes
+//!   under the version that made it, whatever the result says of itself.
 //! - A result is too old to be taken when more versions were given since its step began than the
 //!   edge's `stale` allows: it is not given, `mag_by::Change::Stale` is written, and its item is
 //!   free again under its own number, so that its seed is the same. Its step is the one that made
@@ -255,6 +260,39 @@ fn version_lag() -> Duration {
     })
 }
 
+/// The bytes a version takes in a batch's blob.
+const VERSION_BYTES: u64 = 8;
+
+/// The blob of a batch: `results`, its results' bytes one after another in the order given, then
+/// the version the step that made each ran under, `versions`, in the same order, as 8 bytes each,
+/// little-endian. 0 each where the learner makes no versions.
+pub(crate) fn batch_blob(mut results: Vec<u8>, versions: &[u64]) -> Vec<u8> {
+    results.extend(versions.iter().flat_map(|v| v.to_le_bytes()));
+    results
+}
+
+/// The results and the versions in `blob`, a batch of `n` results of `each` bytes
+/// ([`batch_blob`]); or why it is not one, of another length than theirs.
+pub(crate) fn read_batch(
+    mut blob: Vec<u8>,
+    n: u64,
+    each: u64,
+) -> Result<(Vec<u8>, Vec<u64>), String> {
+    let results = n * each;
+    if blob.len() as u64 != results + n * VERSION_BYTES {
+        return Err(format!(
+            "is {} bytes, and {n} results of {each} bytes each and their versions are {}",
+            blob.len(),
+            results + n * VERSION_BYTES
+        ));
+    }
+    let versions = blob.split_off(results as usize);
+    let versions = (versions.as_chunks().0.iter())
+        .map(|&v| u64::from_le_bytes(v))
+        .collect();
+    Ok((blob, versions))
+}
+
 /// A weight of a part, by its job, the part and the blob's index among its weights.
 pub(crate) type Weighed = (String, String, usize);
 
@@ -388,7 +426,8 @@ pub(crate) enum Outcome {
     Again,
 }
 
-/// A batch given to the learner: its step's items, in order, and the blob their results are.
+/// A batch given to the learner: its step's items, in order, and the blob that holds their
+/// results and the version each was made under ([`batch_blob`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Batch {
     pub items: Vec<u64>,
@@ -1282,6 +1321,22 @@ pub(crate) mod tests {
                 refused(&g).unwrap(),
                 "the learner `l` has no state edge of its own, and is not run"
             );
+        }
+    }
+
+    #[test]
+    fn a_batch_s_blob_is_its_results_and_then_their_versions_and_no_other_length() {
+        let blob = batch_blob(vec![1, 2, 3, 4], &[7, 256]);
+        assert_eq!(blob.len(), 4 + 16);
+        assert_eq!(blob[..6], [1, 2, 3, 4, 7, 0]);
+        assert_eq!(blob[12..14], [0, 1]);
+        let read = read_batch(blob.clone(), 2, 2).unwrap();
+        assert_eq!(read, (vec![1, 2, 3, 4], vec![7, 256]));
+        // Of the results alone, or of more or fewer than were given.
+        for (blob, n) in [(&blob[..4], 2), (&blob[..], 1), (&blob[..], 3)] {
+            let why = read_batch(blob.to_vec(), n, 2).unwrap_err();
+            let is = format!("is {} bytes, and {n} results of 2 bytes", blob.len());
+            assert!(why.starts_with(&is), "{why}");
         }
     }
 

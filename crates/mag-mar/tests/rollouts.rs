@@ -1155,12 +1155,14 @@ mod test {
             })
             .unwrap();
         laptop.says("joined the pool");
-        // Two batches of two results each, `[item, 10 + item, 20 + item]`, of the same bytes.
+        // Two batches of two results each, `[item, 10 + item, 20 + item]`, of as many bytes, and
+        // after them the version each was made under, 0, in 8 bytes.
         let row = |i: u64| [i as f32, 10.0 + i as f32, 20.0 + i as f32];
         let batch = |items: [u64; 2]| -> Vec<u8> {
             (items.iter())
                 .flat_map(|&i| row(i))
                 .flat_map(f32::to_le_bytes)
+                .chain([0; 2 * 8])
                 .collect()
         };
         let blobs = [batch([0, 1]), batch([2, 3])];
@@ -1198,7 +1200,7 @@ mod test {
                     .map(|hash| Holding {
                         job: "loop".into(),
                         hash: hash.clone(),
-                        bytes: 2 * 12,
+                        bytes: 2 * (12 + 8),
                         keep: Trust::Site,
                         holder: "workstation".into(),
                         reader: "laptop".into(),

@@ -195,6 +195,17 @@ pub trait Unit {
         let _ = seed;
     }
 
+    /// The version of the weight each result of its next step's batch was made under, in the
+    /// batch's order: said by the runner before each step of a learner, a part that takes another's
+    /// results K at a time (`mag_by::Edge::take`), and all 0 where it gives no versions
+    /// (`mag_by::Edge::version_of`). They are the coordinator's word, those the ledger names for
+    /// the steps that made the results: a learner that computes again what a rollout did, its
+    /// log-probabilities say, does so under these, and not under one a result names itself. A
+    /// unit that has no use for them, as by default, takes no notice.
+    fn versions(&mut self, versions: &[u64]) {
+        let _ = versions;
+    }
+
     /// Takes `weight` as its weight of index `blob` from its next step on: the next version of
     /// that weight, which a learner gave (`mag_by::Edge::version_of`), handed to it at an item's
     /// boundary once the member holds every byte of it. True if it took it so; a unit that does

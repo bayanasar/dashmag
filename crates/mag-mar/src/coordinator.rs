@@ -4467,7 +4467,8 @@ impl Keeper {
 
     /// Gives a loop's learner its next batch if it can ([`crate::rollouts::Loop::next`]): the
     /// results too old written stale ([`Change::Stale`]) and their items free again, and those
-    /// given written ([`Change::Result`]), their bytes one blob its member is named a reader of.
+    /// given written ([`Change::Result`]), their bytes and the versions they were judged by one
+    /// blob its member is named a reader of ([`crate::rollouts::batch_blob`]).
     /// Then its source's copies are held or let go ([`Keeper::pace`]).
     fn next_batch(&mut self, job: &str) -> Result<(), MemberError> {
         let Some(data) = self.data.get(job) else {
@@ -4512,9 +4513,11 @@ impl Keeper {
         }
         if !next.given.is_empty() {
             let mut bytes = Vec::new();
+            let mut versions = Vec::new();
             for item in &next.given {
-                let made = &run.rollouts.held[item].made;
-                match store.path(&made.hash).map(std::fs::read) {
+                let held = &run.rollouts.held[item];
+                versions.push(held.version);
+                match store.path(&held.made.hash).map(std::fs::read) {
                     Some(Ok(read)) => bytes.extend(read),
                     _ => {
                         self.note(changes);
@@ -4531,6 +4534,7 @@ impl Keeper {
                     }
                 }
             }
+            let bytes = crate::rollouts::batch_blob(bytes, &versions);
             let hash = match store.put_unsynced(&mut &bytes[..]) {
                 Ok((_, hash, _)) => hash,
                 Err(e) => {
@@ -9103,6 +9107,18 @@ mod tests {
             given.into_iter().map(items).collect()
         }
 
+        /// The last batch's blob: its results, each a number, and their versions.
+        fn blob(&self) -> (Vec<f32>, Vec<u64>) {
+            let batch = self.keeper.runs["loop"].rollouts.batches.last();
+            let batch = batch.expect("a batch given");
+            let path = self.temp.store().path(&batch.hash).expect("kept");
+            let blob = std::fs::read(path).unwrap();
+            let n = batch.items.len() as u64;
+            let (results, versions) = crate::rollouts::read_batch(blob, n, 4).unwrap();
+            let numbers = results.as_chunks().0.iter().map(|&b| f32::from_le_bytes(b));
+            (numbers.collect(), versions)
+        }
+
         /// Hears that `copy` ran `rollout` on `item`, begun under `version`.
         fn ran(&mut self, copy: (&str, u32), item: u64, version: u64) {
             let word = Control::Stepped {
@@ -9358,6 +9374,37 @@ mod tests {
             _ => None,
         });
         assert_eq!(Vec::from_iter(took), [[1, 0], [2, 3]]);
+    }
+
+    /// A batch holds the version each of its results was made under, in its order: the step's
+    /// that made it, as the ledger has it, of a batch that mixes them, of an item that ran on two
+    /// members, and of one run again. Nothing in the result says it.
+    #[test]
+    fn a_batch_holds_the_version_the_ledger_has_for_the_step_that_made_each_result() {
+        let mut l = Looped::new("batch-versions", 4, 2, true);
+        // Item 0 runs on both: the laptop's result is held, under 1, and not the phone's.
+        l.at_version(1);
+        l.ran(PHONE, 0, 0);
+        l.runs(LAPTOP, 0, 1);
+        l.made("phone", 0, 100.0);
+        l.runs(PHONE, 1, 0);
+        l.runs(LAPTOP, 2, 1);
+        l.at_version(3);
+        // Item 1, 3 versions old, runs again.
+        assert_eq!(l.learner_pulls(), [[0, 2]]);
+        assert_eq!(l.blob(), (vec![1.0, 1.0], vec![1, 1]));
+        l.learned(0);
+        l.runs(LAPTOP, 1, 3);
+        l.runs(PHONE, 3, 2);
+        assert_eq!(l.learner_pulls(), [[3, 1]]);
+        assert_eq!(l.blob(), (vec![2.0, 3.0], vec![2, 3]));
+        assert_eq!(l.judged().0, [(1, 0, 3)]);
+        // A loop with no versions says 0 of each.
+        let mut l = Looped::new("batch-no-versions", 2, 2, false);
+        l.runs(PHONE, 0, 0);
+        l.runs(LAPTOP, 1, 0);
+        assert_eq!(l.learner_pulls(), [[0, 1]]);
+        assert_eq!(l.blob().1, [0, 0]);
     }
 
     /// The learner's pull comes before the version its last step made: no batch is given until

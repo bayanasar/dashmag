@@ -671,7 +671,7 @@ impl Drop for Running {
 
 /// What the runner of a copy is told, apart from what is placed: a batch of items the
 /// coordinator gave it, or that its member joined again, on a new control channel. A learner's
-/// runner is given its step's items and the blob their results are
+/// runner is given its step's items and the blob of their results and versions
 /// ([`crate::rollouts::Batch`]).
 enum Told {
     Given(Vec<u64>),
@@ -1459,10 +1459,11 @@ fn run(
 
 /// Runs the learner of `work`'s job, the part of index `p`, placed here at `places`
 /// ([`crate::rollouts`]), until it has taken the job's pending items or `stop`. It pulls a batch
-/// ([`Control::Pull`]); given one through `inbox`, its step's items and the blob their results
-/// are, one after another in the order given, it waits until the blob is in this member's store,
-/// and steps its unit on it as one tensor of shape `[n, elements]` of the `take` edge's dtype,
-/// `n` the batch's items; then it pulls again. It pulls again too when its member has joined
+/// ([`Control::Pull`]); given one through `inbox`, its step's items and the blob that holds their
+/// results and the version each was made under ([`crate::rollouts::read_batch`]), it waits until
+/// the blob is in this member's store, tells its unit the versions ([`Unit::versions`]), and steps
+/// it on the results as one tensor of shape `[n, elements]` of the `take` edge's dtype, `n` the
+/// batch's items; then it pulls again. It pulls again too when its member has joined
 /// again, as the batch given for the pull before may have been lost with the channel it was said
 /// on; one of the items it took last is that batch come after all, and is not taken again.
 /// Its step is counted from 0 and is the step's item
@@ -1613,20 +1614,19 @@ fn run_learner(
         let Some(path) = wait_for(stop, || context.store.path(&hash)) else {
             return;
         };
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) if bytes.len() as u64 == n * take.bytes => bytes,
-            Ok(bytes) => {
+        let blob = match std::fs::read(&path) {
+            Ok(blob) => blob,
+            Err(e) => return failed(Some(step), format!("{}: {e}", path.display())),
+        };
+        let (bytes, versions) = match crate::rollouts::read_batch(blob, n, take.bytes) {
+            Ok(read) => read,
+            Err(why) => {
+                let from = &take.from;
                 return failed(
                     Some(step),
-                    format!(
-                        "its batch {hash} is {} bytes, and {n} results of `{}` are {}",
-                        bytes.len(),
-                        take.from,
-                        n * take.bytes
-                    ),
+                    format!("its batch {hash}, results of `{from}`, {why}"),
                 );
             }
-            Err(e) => return failed(Some(step), format!("{}: {e}", path.display())),
         };
         let input = Value::Host(HostTensor {
             dtype: take.dtype,
@@ -1636,6 +1636,7 @@ fn run_learner(
         if let Some(seed) = graph.job.seed {
             unit.seed(mag_by::item_seed(seed, step));
         }
+        unit.versions(&versions);
         hold_step();
         let began = Instant::now();
         let outputs = match unit.step(&[input]) {
@@ -3327,19 +3328,26 @@ mod learner_tests {
     /// How long the runner is given for each thing it is to do.
     const WITHIN: Duration = Duration::from_secs(20);
 
-    /// A learner's unit: it gives each result back as it came, and one byte as its weight's next
-    /// version, if it makes any.
+    /// A learner's unit: it gives each result back with the version it was told it was made under
+    /// added a thousand times, and one byte as its weight's next version, if it makes any.
     struct Learn {
         versioned: bool,
+        told: Vec<u64>,
     }
 
     impl Learn {
         fn versioned(_: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
-            Ok(Box::new(Learn { versioned: true }))
+            Ok(Box::new(Learn {
+                versioned: true,
+                told: vec![],
+            }))
         }
 
         fn unversioned(_: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
-            Ok(Box::new(Learn { versioned: false }))
+            Ok(Box::new(Learn {
+                versioned: false,
+                told: vec![],
+            }))
         }
     }
 
@@ -3353,13 +3361,23 @@ mod learner_tests {
                 shape: vec![1],
                 bytes: vec![7],
             });
+            let results = results.bytes.as_chunks().0;
+            let told = std::mem::take(&mut self.told);
+            assert_eq!(told.len(), results.len(), "told before the step");
+            let back = (results.iter().zip(told))
+                .map(|(&result, version)| f32::from_le_bytes(result) + 1000.0 * version as f32);
             let back = HostTensor {
-                shape: vec![results.shape[0]],
-                ..results.clone()
+                dtype: Dtype::F32,
+                shape: vec![results.len() as u64],
+                bytes: back.flat_map(f32::to_le_bytes).collect(),
             };
             Ok((version.into_iter().chain([back]))
                 .map(Value::Host)
                 .collect())
+        }
+
+        fn versions(&mut self, versions: &[u64]) {
+            self.told = versions.to_vec();
         }
 
         fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
@@ -3478,9 +3496,9 @@ mod learner_tests {
             }
         }
 
-        /// It is given the batch of `items`, a blob of `bytes`.
-        fn given(&self, items: &[u64], bytes: &[u8]) {
-            let (_, hash, _) = self.store.put(&mut &bytes[..]).unwrap();
+        /// It is given the batch of `items`, a blob of `blob`.
+        fn given(&self, items: &[u64], blob: &[u8]) {
+            let (_, hash, _) = self.store.put(&mut &blob[..]).unwrap();
             self.told.send(Told::Batch(items.to_vec(), hash)).unwrap();
         }
 
@@ -3509,9 +3527,38 @@ mod learner_tests {
         }
     }
 
-    /// The blob of a batch whose results are `results`.
-    fn batch(results: &[f32]) -> Vec<u8> {
-        results.iter().flat_map(|r| r.to_le_bytes()).collect()
+    /// The blob of a batch whose results are `results`, made under `versions`.
+    fn batch(results: &[f32], versions: &[u64]) -> Vec<u8> {
+        let results = results.iter().flat_map(|r| r.to_le_bytes()).collect();
+        crate::rollouts::batch_blob(results, versions)
+    }
+
+    /// The versions its batch says its results were made under are told its unit before the step,
+    /// in the batch's order, each batch its own.
+    #[test]
+    fn a_learner_s_unit_is_told_the_version_each_result_was_made_under() {
+        let l = Learner::run("learner-told", crate::rollouts::tests::graph(2, true), 3);
+        l.given(&[1, 0], &batch(&[0.25, 0.5], &[1, 4]));
+        l.given(&[2], &batch(&[0.75], &[3]));
+        assert_eq!(l.back(3), [(1, 1000.25), (0, 4000.5), (2, 3000.75)]);
+    }
+
+    /// A batch's blob of another length than its results and their versions, as one of the
+    /// results alone is, ends the job and says what it is and what it should be.
+    #[test]
+    fn a_batch_of_another_length_fails_the_learner_s_job_and_says_the_lengths() {
+        let l = Learner::run("learner-length", crate::rollouts::tests::graph(2, true), 2);
+        l.pulls();
+        l.given(&[0, 1], &[0; 8]);
+        match l.says() {
+            Control::Failed { item, reason, .. } => {
+                assert_eq!(item, Some(0));
+                let why = "results of `rollout`, is 8 bytes, and 2 results of 4 bytes each and \
+                           their versions are 24";
+                assert!(reason.ends_with(why), "{reason}");
+            }
+            word => panic!("{word:?}"),
+        }
     }
 
     /// A graph that is no loop this runtime runs, however it came here, ends the job and says
@@ -3543,7 +3590,7 @@ mod learner_tests {
         l.told.send(Told::Joined).unwrap();
         l.pulls();
         for _ in 0..2 {
-            l.given(&[1, 0], &batch(&[1.0, 0.0]));
+            l.given(&[1, 0], &batch(&[1.0, 0.0], &[0, 0]));
         }
         l.told.send(Told::Joined).unwrap();
         assert_eq!(l.steps(), (0, 0));
@@ -3551,7 +3598,7 @@ mod learner_tests {
         l.pulls();
         l.pulls();
         for _ in 0..2 {
-            l.given(&[2, 3], &batch(&[2.0, 3.0]));
+            l.given(&[2, 3], &batch(&[2.0, 3.0], &[0, 0]));
         }
         assert_eq!(l.steps(), (1, 1));
         assert_eq!(l.back(4), [(1, 1.0), (0, 0.0), (2, 2.0), (3, 3.0)]);
@@ -3570,7 +3617,7 @@ mod learner_tests {
             let l = Learner::run("learner-version", graph, 3);
             for step in 0..3 {
                 l.pulls();
-                l.given(&[step], &batch(&[step as f32]));
+                l.given(&[step], &batch(&[step as f32], &[0]));
                 let version = if versioned { step } else { 0 };
                 assert_eq!(l.steps(), (step, version));
             }
