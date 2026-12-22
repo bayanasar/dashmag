@@ -812,7 +812,8 @@ struct Live {
     /// The items every part with an edge out of the job has a result for.
     done: u64,
     /// For each item without a result, the seconds the steps run on it took since the job's
-    /// runners last began: what a move would run again.
+    /// runners last began: what a move would run again. A learner's steps are not among them
+    /// ([`Live::step`]).
     steps: BTreeMap<u64, f64>,
     /// The steps of each part on each device since the job's parts were last placed where they
     /// are: its runners' live trace, kept when they begin again in place.
@@ -1325,9 +1326,14 @@ impl Live {
             .collect()
     }
 
-    /// Takes a step a part ran on `item` in `seconds`: counted for an item without a result.
-    fn step(&mut self, item: u64, seconds: f64) {
-        if self.items.is_some_and(|n| item < n) && !self.has_results(item) {
+    /// Takes a step `part` ran on `item` in `seconds`: counted for an item without a result. A
+    /// learner's step (M-2, [`mag_by::Edge::take`]) is numbered by its step, not by an item, and
+    /// takes K items' results at once: its step k is no item k's, and is not counted. No move
+    /// runs it again, as its place, which holds its state, is kept.
+    fn step(&mut self, part: &str, item: u64, seconds: f64) {
+        let learner =
+            (self.graph.edges.iter()).any(|e| e.take.is_some() && e.to.as_deref() == Some(part));
+        if !learner && self.items.is_some_and(|n| item < n) && !self.has_results(item) {
             *self.steps.entry(item).or_insert(0.0) += seconds;
         }
     }
@@ -2207,7 +2213,7 @@ impl Pool {
                     // counted in flight, its output dropped with its runner.
                     let current = *arrangement == self.jobs[i].arranged;
                     if current {
-                        self.jobs[i].step(*item, *seconds);
+                        self.jobs[i].step(part, *item, *seconds);
                     }
                     let sharing: Sharing = match current {
                         true => (self.turns.entry(device.clone()).or_default())
