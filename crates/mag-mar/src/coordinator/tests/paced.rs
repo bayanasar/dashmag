@@ -251,8 +251,19 @@ fn pull((device, copy): CopyAt, holds: Vec<[u64; 2]>) -> Control {
     }
 }
 
-/// What `peer` sent of `item` from the part `from` to `to`, heard whole.
-fn sent(peer: &str, from: &str, to: Option<&str>, item: u64, dtype: Dtype) -> Arrived {
+/// What `peer` sent of `item` from the part `from` to `to`, heard whole. Its bytes are the version
+/// `version`'s: that which made the result, or the one that it is. An item runs again only when its
+/// result was let go as too old, so under a later version, and its bytes are not then those of the
+/// first run, as a sampled rollout's are not. A result with the bytes of one let go may be that one
+/// sent again, and need not be taken; what is counted here is what the ages let go.
+fn sent(
+    peer: &str,
+    from: &str,
+    to: Option<&str>,
+    item: u64,
+    dtype: Dtype,
+    version: u64,
+) -> Arrived {
     Arrived {
         job: JOB.into(),
         submission: 0,
@@ -268,7 +279,7 @@ fn sent(peer: &str, from: &str, to: Option<&str>, item: u64, dtype: Dtype) -> Ar
             shape: vec![1],
             bytes: 4,
         },
-        bytes: vec![0; 4],
+        bytes: (version as u32).to_le_bytes().to_vec(),
     }
 }
 
@@ -397,7 +408,7 @@ impl<'a> Clock<'a> {
         let given = self.shown.batches.len() as u64;
         self.held.insert(ran.item, (ran, self.now, given));
         let member = device(self.paced.copies[ran.copy].member).member;
-        let result = sent(&member, "r", Some("l"), ran.item, Dtype::F32);
+        let result = sent(&member, "r", Some("l"), ran.item, Dtype::F32, ran.version);
         self.keeper.result(result, Arc::default()).unwrap();
     }
 
@@ -426,7 +437,7 @@ impl<'a> Clock<'a> {
     fn learned(&mut self, step: u64) {
         let word = stepped("l", (learner(), 0), step, step, self.paced.step);
         self.keeper.stepped("workstation", word).unwrap();
-        let version = sent("workstation", "l", None, step, Dtype::Bytes);
+        let version = sent("workstation", "l", None, step, Dtype::Bytes, step + 1);
         self.keeper.result(version, Arc::default()).unwrap();
         self.made.push(self.now);
         learner_pulls(self.keeper);
@@ -803,7 +814,7 @@ fn the_items_out_are_held_to_k_while_the_learner_steps_and_to_s_times_k_while_it
             // One more is made: its item out to a copy, its step heard, and its result.
             let word = stepped("r", at(held), held, 0, 1.0);
             keeper.stepped(&at(held).0.member, word).unwrap();
-            let result = sent(&at(held).0.member, "r", Some("l"), held, Dtype::F32);
+            let result = sent(&at(held).0.member, "r", Some("l"), held, Dtype::F32, 0);
             keeper.result(result, Arc::default()).unwrap();
         }
     }
