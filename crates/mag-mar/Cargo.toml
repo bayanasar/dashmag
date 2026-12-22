@@ -112,3 +112,7 @@ harness = false
 [[test]]
 name = "versions"
 harness = false
+
+[[test]]
+name = "loops"
+harness = false
