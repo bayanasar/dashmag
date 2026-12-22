@@ -2222,6 +2222,15 @@ fn a_loop_s_versions_seeds_takes_and_stale_results_are_written_and_are_version_5
             Some(0),
         ),
     };
+    // The same reason in the two other places a record may hold one: why a candidate is removed,
+    // and why a part of a waiting job is kept off a device.
+    let why = late.record.candidates[0].left_out[0].1.clone();
+    let mut removed = late.clone();
+    removed.record.candidates[0].left_out.clear();
+    removed.record.candidates[0].removed = Some(why.clone());
+    let mut kept_off = late.clone();
+    kept_off.record.candidates[0].left_out.clear();
+    kept_off.record.kept_off = [("loop".into(), vec![why])].into();
     // Each record alone, under a change of version 4, so that its own guard is what refuses it.
     let alone = |e: &Entry| Entry {
         change: Change::Leave {
@@ -2286,6 +2295,16 @@ fn a_loop_s_versions_seeds_takes_and_stale_results_are_written_and_are_version_5
             Some("a copy left out as late (`late`)"),
             r#"{"late":{"part":"rollout","device":{"member":"c","index":0},"seconds":3.5,"bound":2.25}}"#
                 .to_string(),
+        ),
+        (
+            &removed,
+            Some("a copy left out as late (`late`)"),
+            r#""removed":{"late":{"part":"rollout","#.to_string(),
+        ),
+        (
+            &kept_off,
+            Some("a copy left out as late (`late`)"),
+            r#""kept_off":{"loop":[{"late":{"part":"rollout","#.to_string(),
         ),
     ];
     for (entry, what, text) in cases {
