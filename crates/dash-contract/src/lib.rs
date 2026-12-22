@@ -3,10 +3,12 @@
 //! For each operation, its module here says what it computes and what it matches (PyTorch,
 //! transformers, fla, flash-attn), the shapes, layouts and dtypes it takes and returns, what its
 //! masks and states mean and what each of its options does; and it holds the options themselves,
-//! as plain data with their defaults. `dash-ops` implements the operations on Burn, and
-//! re-exports these types where it has always had them; an implementation on another framework
-//! implements the same contract with the same types, and `dash-conformance` runs the same tests
-//! on both. The crate depends on nothing, so that any implementation can take it.
+//! as plain data with their defaults, and, as functions, what every implementation has to
+//! compute to the same bits on the host (the random numbers of [`sample`]). `dash-ops` implements
+//! the operations on Burn, and re-exports these types where it has always had them; an
+//! implementation on another framework implements the same contract with the same types, and
+//! `dash-conformance` runs the same tests on both. The crate depends on nothing, so that any
+//! implementation can take it.
 //!
 //! - [`gated_delta`]: the gated delta rule of Gated DeltaNet, chunked for training and
 //!   recurrent for decoding, over a batch or packed variable-length sequences.

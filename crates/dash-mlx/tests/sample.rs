@@ -11,15 +11,16 @@
 //! variates against their values in f64; the seeds whose words lie at the very top.
 //!
 //! Then what makes the draws dash-ops' own: Philox's words on the device against the generator on
-//! the host (checked against Random123's known answers) word by word, and at the decoding shape
-//! the token drawn against the definition's, `argmax (s + g)` over the kept set from the host's
-//! words in f64, wherever the two best scores are not within rounding of each other.
+//! the host (dash-contract's, which dash-ops draws from too) word by word, and at the decoding
+//! shape the token drawn against the definition's, `argmax (s + g)` over the kept set from the
+//! host's words in f64, wherever the two best scores are not within rounding of each other.
 //!
 //! Errors are `max |got - want|`; each bound is dash-ops'.
 //!
 //!   cargo test -p dash-mlx --test sample -- --nocapture
 #![cfg(target_os = "macos")]
 
+use dash_contract::sample::{gumbel_input, row_words};
 use dash_mlx::mlx::{Array, Dtype};
 use dash_mlx::sample::{SampleOptions, Sampled, gumbel_variates, philox_words, sample};
 use std::sync::{Mutex, MutexGuard};
@@ -37,43 +38,14 @@ const LOGPROB_LARGE: f64 = 2e-6;
 /// dash-ops' bound on the Gumbel variates against f64.
 const GUMBEL: f64 = 6e-6;
 
-/// Philox4x32-10 on the host: dash-ops' generator, the oracle for the device's words.
-fn philox4x32_10(counter: [u32; 4], key: [u32; 2]) -> [u32; 4] {
-    let (mut c, mut k) = (counter, key);
-    for round in 0..10 {
-        if round > 0 {
-            k = [
-                k[0].wrapping_add(0x9E37_79B9),
-                k[1].wrapping_add(0xBB67_AE85),
-            ];
-        }
-        let p0 = u64::from(0xD251_1F53u32) * u64::from(c[0]);
-        let p1 = u64::from(0xCD9E_8D57u32) * u64::from(c[2]);
-        c = [
-            (p1 >> 32) as u32 ^ c[1] ^ k[0],
-            p1 as u32,
-            (p0 >> 32) as u32 ^ c[3] ^ k[1],
-            p0 as u32,
-        ];
-    }
-    c
-}
-
-/// The word of token `i` of row `row`: counter `(i / 4, row, offset)`, key `seed`, word `i % 4`.
-fn word(seed: u64, offset: u64, row: u32, i: usize) -> u32 {
-    let key = [seed as u32, (seed >> 32) as u32];
-    philox4x32_10(
-        [(i / 4) as u32, row, offset as u32, (offset >> 32) as u32],
-        key,
-    )[i % 4]
-}
-
-/// The definition's `g` in f64 for the word `x`, `a` rounded to f32 as the definition rounds it.
+/// The definition's `g` in f64 for the word `x`, from `a` as the definition rounds it to f32, its
+/// sign the branch.
 fn gumbel_f64(x: u32) -> f64 {
-    let upper = x >> 31 == 1;
-    let y = if upper { !x } else { x };
-    let a = f64::from(((y << 1) | 1) as f32 * 2f32.powi(-33));
-    let e = if upper { -(-a).ln_1p() } else { -a.ln() };
+    let input = f64::from(gumbel_input(x));
+    let e = match input < 0.0 {
+        true => -input.ln_1p(),
+        false => -input.ln(),
+    };
     -e.ln()
 }
 
@@ -926,31 +898,12 @@ fn tied_groups() {
     }
 }
 
-/// Random123's known answers for the host generator, then the device's words against it, token
-/// by token, with seeds and offsets past 2^32, rows past the first and a partial last group.
+/// The device's words against the contract's generator (which its own tests hold to Random123's
+/// known answers), token by token, with seeds and offsets past 2^32, rows past the first and a
+/// partial last group.
 #[test]
 fn the_devices_words_are_philoxs() {
     let _serial = serial();
-    let cases: [([u32; 4], [u32; 2], [u32; 4]); 3] = [
-        (
-            [0; 4],
-            [0; 2],
-            [0x6627_e8d5, 0xe169_c58d, 0xbc57_ac4c, 0x9b00_dbd8],
-        ),
-        (
-            [u32::MAX; 4],
-            [u32::MAX; 2],
-            [0x408f_276d, 0x41c8_3b0e, 0xa20b_c7c6, 0x6d54_51fd],
-        ),
-        (
-            [0x243f_6a88, 0x85a3_08d3, 0x1319_8a2e, 0x0370_7344],
-            [0xa409_3822, 0x299f_31d0],
-            [0xd16c_fe09, 0x94fd_cceb, 0x5001_e420, 0x2412_6ea1],
-        ),
-    ];
-    for (counter, key, want) in cases {
-        assert_eq!(philox4x32_10(counter, key), want);
-    }
     for (seed, offset) in [
         (0, 0),
         (1234, 77),
@@ -960,10 +913,10 @@ fn the_devices_words_are_philoxs() {
         let (b, v) = (3usize, 1003usize);
         let got = philox_words(seed, offset, [b as i32, v as i32]).unwrap();
         for row in 0..b {
-            for i in 0..v {
+            for (i, want) in row_words(seed, offset, row as u32, v).enumerate() {
                 assert_eq!(
                     got[row * v + i],
-                    word(seed, offset, row as u32, i),
+                    want,
                     "seed {seed:#x} offset {offset:#x} row {row} token {i}"
                 );
             }
@@ -1111,15 +1064,13 @@ fn draws_are_the_definitions_at_scale() {
             for (w, e) in worst.iter_mut().zip(exact.errors(&out, row)) {
                 *w = w.max(e);
             }
+            let words: Vec<u32> = row_words(options.seed, options.offset, row as u32, v).collect();
             let mut scores: Vec<(f64, usize)> = exact
                 .kept
                 .iter()
                 .map(|&i| {
                     let s = (z[i] as f64 - exact.m) * exact.tau;
-                    (
-                        s + gumbel_f64(word(options.seed, options.offset, row as u32, i)),
-                        i,
-                    )
+                    (s + gumbel_f64(words[i]), i)
                 })
                 .collect();
             scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap().then(a.1.cmp(&b.1)));

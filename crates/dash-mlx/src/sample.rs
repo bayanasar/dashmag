@@ -6,13 +6,13 @@
 //!
 //! The definition (the cuts and their ties, the Gumbel-max draw, the log-probabilities, the rows
 //! with no finite logit) and the random numbers (Philox4x32-10 keyed by the seed and counted by
-//! the token, the row and the offset, and the Gumbel variate formed from each word without
-//! `log1p`) are dash-ops' (its `sample` module documents both), so that the same seed, offset and
-//! logits draw the same tokens on MLX as on dash-ops' devices. Beside dash-ops' `logprob` and
-//! `sampling_logprob` the sampler returns `tempered_logprob`, the log-softmax of the tempered
-//! logits over the unmasked ids at the token, without top-k or top-p: the value TRL's GRPO trainer
-//! and verl take for the importance ratio. At temperature 1 with nothing cut the three are equal,
-//! to the bit.
+//! the token, the row and the offset, and what each Gumbel variate is computed from) are
+//! [`dash_contract::sample`]'s, and the variate is formed without `log1p` as dash-ops' `sample`
+//! module documents, so that the same seed, offset and logits draw the same tokens on MLX as on
+//! dash-ops' devices. Of the three log-probabilities, `tempered_logprob`, the log-softmax of the
+//! tempered logits over the unmasked ids at the token, without top-k or top-p, is the value TRL's
+//! GRPO trainer and verl take for the importance ratio. At temperature 1 with nothing cut the
+//! three are equal, to the bit.
 //!
 //! On MLX:
 //!
@@ -48,6 +48,7 @@ use crate::mlx::error::{Exception, Result};
 use crate::mlx::ops::indexing::{TryIndexOp, argmax_axis};
 use crate::mlx::ops::{concatenate, cumsum, full, select, sort_axis, sum_axis, zeros};
 use crate::mlx::{Array, Dtype};
+use dash_contract::sample::key_and_offset;
 
 pub use dash_contract::sample::SampleOptions;
 
@@ -147,16 +148,8 @@ fn noise(seed: u64, offset: u64, [b, v]: [i32; 2], words: bool) -> Result<Array>
         template: vec![("WORDS".into(), crate::mlx::fast::TemplateArg::Bool(words))],
         init_value: None,
     };
-    let params = Array::from_slice(
-        &[
-            seed as u32,
-            (seed >> 32) as u32,
-            offset as u32,
-            (offset >> 32) as u32,
-            v as u32,
-        ],
-        &[5],
-    );
+    let (key, offset) = key_and_offset(seed, offset);
+    let params = Array::from_slice(&[key[0], key[1], offset[0], offset[1], v as u32], &[5]);
     // SAFETY: thread (group, row) of a grid covering every row of [b, v] and every group of four
     // tokens (those at `4 group >= V` returning at once) reads `params[0..5]` and writes the
     // elements `row * V + 4 group + j`, `j < 4` and below V, of `g` [b, V] once each; every
@@ -308,7 +301,7 @@ pub fn top_p_cut(logits: &Array, options: &SampleOptions, sum: CutSum) -> Result
     let b = logits.shape()[0];
     let z = logits.as_dtype(Dtype::Float32)?;
     let m = z.max_axis(1, true)?;
-    let tau = (1.0 / options.temperature).min(f32::MAX);
+    let tau = options.inverse_temperature();
     let top_k =
         (options.top_k > 0 && options.top_k < z.shape()[1] as usize).then_some(options.top_k);
     let top_p = (options.top_p < 1.0).then_some(options.top_p);
@@ -374,9 +367,7 @@ pub fn sample(logits: &Array, options: &SampleOptions) -> Result<Sampled> {
     }
     options.check(v as usize).map_err(contract)?;
     let temperature = options.temperature;
-    let mut masked = options.masked.clone();
-    masked.sort_unstable();
-    masked.dedup();
+    let masked = options.normalised().masked;
     let empty = || zeros::<f32>(&[0]);
     if b == 0 {
         return Ok(Sampled {
@@ -440,7 +431,7 @@ pub fn sample(logits: &Array, options: &SampleOptions) -> Result<Sampled> {
     let d = zm.subtract(&m)?;
     let s1 = sum_axis(&d.exp()?, 1, true)?;
     let (tokens, tempered, sampling) = {
-        let tau = (1.0 / temperature).min(f32::MAX);
+        let tau = options.inverse_temperature();
         let s = d.multiply(Array::from_f32(tau))?;
         let unmasked = v as usize - masked.len();
         let top_k = (options.top_k > 0 && options.top_k < unmasked).then_some(options.top_k);

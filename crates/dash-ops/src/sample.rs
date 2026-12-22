@@ -59,7 +59,6 @@
 
 #[cfg(feature = "cubecl")]
 pub(crate) mod cube;
-pub(crate) mod philox;
 pub(crate) mod reference;
 
 use burn::backend::autodiff::checkpoint::strategy::CheckpointStrategy;
@@ -69,15 +68,13 @@ use burn::backend::{
     get_or_init_device_settings,
 };
 use burn::tensor::{Device, Int, Tensor, TensorData};
+use dash_contract::sample::gumbel_input;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use dash_contract::sample::SampleOptions;
 
-/// What the references and the kernel read off [`SampleOptions`].
+/// What cuts anything of [`SampleOptions`], as the reference and the kernel read it.
 pub(crate) trait Cuts {
-    /// `1 / T` in f32, at most `f32::MAX`: what the tempered logits are multiplied by.
-    fn inverse_temperature(&self) -> f32;
-
     /// The `k` of top-k that cuts anything for a vocabulary of `unmasked` tokens, if any.
     fn top_k_cut(&self, unmasked: usize) -> Option<usize>;
 
@@ -86,27 +83,12 @@ pub(crate) trait Cuts {
 }
 
 impl Cuts for SampleOptions {
-    fn inverse_temperature(&self) -> f32 {
-        (1.0 / self.temperature).min(f32::MAX)
-    }
-
     fn top_k_cut(&self, unmasked: usize) -> Option<usize> {
         (self.top_k > 0 && self.top_k < unmasked).then_some(self.top_k)
     }
 
     fn top_p_cut(&self) -> Option<f32> {
         (self.top_p < 1.0).then_some(self.top_p)
-    }
-}
-
-/// `options` with the masked ids sorted and free of repeats, as the backends take them.
-fn normalised(options: &SampleOptions) -> SampleOptions {
-    let mut masked = options.masked.clone();
-    masked.sort_unstable();
-    masked.dedup();
-    SampleOptions {
-        masked,
-        ..options.clone()
     }
 }
 
@@ -307,11 +289,12 @@ pub struct Sampled {
 /// not within `0..=1`, if a masked id is `>= V`, or if every token is masked.
 pub fn sample(logits: Tensor<2>, options: &SampleOptions) -> Sampled {
     let [_, v] = logits.dims();
-    check(v, options);
+    let options = options.normalised();
+    check(v, &options);
     let device = logits.device();
     let out_dtype = get_or_init_device_settings::<Dispatch>(device.as_dispatch()).int_dtype;
     let (tokens, logprob, tempered, sampling) =
-        <Dispatch as SampleBackend>::sample(logits.into_dispatch(), normalised(options), out_dtype);
+        <Dispatch as SampleBackend>::sample(logits.into_dispatch(), options, out_dtype);
     Sampled {
         tokens: Tensor::from_dispatch(tokens),
         logprob: Tensor::from_dispatch(logprob),
@@ -340,7 +323,7 @@ pub fn sample_each(logits: Tensor<2>, options: &[SampleOptions]) -> Sampled {
     options.iter().for_each(|options| check(v, options));
     let device = logits.device();
     let out_dtype = get_or_init_device_settings::<Dispatch>(device.as_dispatch()).int_dtype;
-    let options = options.iter().map(normalised).collect();
+    let options = options.iter().map(SampleOptions::normalised).collect();
     let (tokens, logprob, tempered, sampling) =
         <Dispatch as SampleBackend>::sample_each(logits.into_dispatch(), options, out_dtype);
     Sampled {
@@ -356,11 +339,12 @@ pub fn sample_each(logits: Tensor<2>, options: &[SampleOptions]) -> Sampled {
 #[doc(hidden)]
 pub fn sample_reference(logits: Tensor<2>, options: &SampleOptions) -> Sampled {
     let [_, v] = logits.dims();
-    check(v, options);
+    let options = options.normalised();
+    check(v, &options);
     let device = logits.device();
     let out_dtype = get_or_init_device_settings::<Dispatch>(device.as_dispatch()).int_dtype;
     let (tokens, logprob, tempered, sampling) =
-        reference::sample::<Dispatch>(logits.into_dispatch(), &normalised(options), out_dtype);
+        reference::sample::<Dispatch>(logits.into_dispatch(), &options, out_dtype);
     Sampled {
         tokens: Tensor::from_dispatch(tokens),
         logprob: Tensor::from_dispatch(logprob),
@@ -375,7 +359,7 @@ pub fn sample_reference(logits: Tensor<2>, options: &SampleOptions) -> Sampled {
 /// every CubeCL device runs, whether or not it takes the sampling kernel). For tests.
 #[doc(hidden)]
 pub fn gumbel_variates(device: &Device, words: &[u32]) -> (Vec<f32>, Option<Vec<f32>>) {
-    let inputs: Vec<f32> = words.iter().map(|&x| philox::gumbel_input(x)).collect();
+    let inputs: Vec<f32> = words.iter().map(|&x| gumbel_input(x)).collect();
     let inputs = Tensor::<1>::from_data(TensorData::new(inputs, [words.len()]), device);
     let bool_dtype = get_or_init_device_settings::<Dispatch>(device.as_dispatch()).bool_dtype;
     let g = reference::gumbel_of_inputs::<Dispatch>(inputs.into_dispatch(), bool_dtype);
@@ -390,7 +374,7 @@ pub fn gumbel_variates(device: &Device, words: &[u32]) -> (Vec<f32>, Option<Vec<
     (reference, None)
 }
 
-/// The options' checks against a vocabulary of `v`.
+/// The options' checks against a vocabulary of `v`, their masked ids in the normal form.
 fn check(v: usize, options: &SampleOptions) {
     if let Err(why) = options.check(v) {
         panic!("sample: {why}");

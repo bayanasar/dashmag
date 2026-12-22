@@ -130,13 +130,12 @@ mod cuts {
                 let logits = Array::from_slice(&flat, &[BATCH as i32, V as i32])
                     .as_dtype(Dtype::Bfloat16)?;
                 for (tally, &(p, t)) in tallies.iter_mut().zip(&settings) {
-                    // The definition's tau: 1 / T rounded to f32.
-                    let tau = (1.0 / t).min(f32::MAX) as f64;
                     let options = SampleOptions {
                         top_p: p,
                         temperature: t,
                         ..SampleOptions::default()
                     };
+                    let tau = options.inverse_temperature() as f64;
                     let scan = top_p_cut(&logits, &options, CutSum::Scan)?;
                     let tree = top_p_cut(&logits, &options, CutSum::Tree)?;
                     let pairs = top_p_cut(&logits, &options, CutSum::Pairs)?;

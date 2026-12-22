@@ -2,8 +2,8 @@
 //! backend runs it; the tests hold the kernel to it. The cuts come from the row sorted in
 //! descending order: the `k`-th largest logit is the sorted row's entry `k - 1`, and top-p's logit
 //! the sorted entry at which the cumulative sum of the sorted weights first reaches `p` of their
-//! total. The Gumbel words are drawn on the host ([`super::philox`]) and the variates computed
-//! from them here, as the kernel computes them.
+//! total. The Gumbel words are drawn on the host ([`row_words`]) and the variates computed from
+//! them here, as the kernel computes them.
 //!
 //! Every sum over a row is a balanced tree of pairs ([`tree_sum`], [`tree_cumsum`]), so that its
 //! rounding grows with `log V` whatever order the backend's own reductions take. Burn's sum on
@@ -11,12 +11,13 @@
 //! (a relative error near `1e-4` in the log-sum-exp; the top-p cut moved by a whole tie group of
 //! bf16 logits), where the trees stay within a few `1e-7` of the sums in f64.
 
-use super::{Cuts, SampleOptions, philox};
+use super::{Cuts, SampleOptions};
 use burn::backend::tensor::{BoolTensor, FloatTensor, IntTensor};
 use burn::backend::{
     Backend, DType, FloatDType, IntDType, Scalar, Shape, Slice, TensorData, TensorMetadata,
     get_or_init_device_settings,
 };
+use dash_contract::sample::{gumbel_input, row_words};
 
 /// `(tokens, logprob, tempered_logprob, sampling_logprob)`: the tokens `[B]` in `out_dtype`, the
 /// three log-probabilities `[B]` f32. `options.masked` is sorted, free of repeats, each id `< V`
@@ -245,7 +246,7 @@ fn tree_cumsum<B: Backend>(x: FloatTensor<B>) -> FloatTensor<B> {
 }
 
 /// The Gumbel variates `g` of every token of a `[B, V]` sample, f32: the words drawn on the host,
-/// the variates computed here from the signed inputs [`philox::gumbel_input`] gives.
+/// the variates computed here from the signed inputs [`gumbel_input`] gives.
 fn gumbel<B: Backend>(
     options: &SampleOptions,
     [b, v]: [usize; 2],
@@ -254,19 +255,15 @@ fn gumbel<B: Backend>(
 ) -> FloatTensor<B> {
     let mut inputs = Vec::with_capacity(b * v);
     for row in 0..b {
-        inputs.extend(philox::row_inputs(
-            options.seed,
-            options.offset,
-            row as u32,
-            v,
-        ));
+        let words = row_words(options.seed, options.offset, row as u32, v);
+        inputs.extend(words.map(gumbel_input));
     }
     let c = B::float_from_data(TensorData::new(inputs, [b, v]), device);
     gumbel_of_inputs::<B>(c, bool_dtype)
 }
 
-/// The Gumbel variates of the signed inputs [`philox::gumbel_input`] gives, any shape, f32, in the
-/// kernel's operations and order.
+/// The Gumbel variates of the signed inputs [`gumbel_input`] gives, any shape, f32, in the kernel's
+/// operations and order.
 pub(crate) fn gumbel_of_inputs<B: Backend>(
     c: FloatTensor<B>,
     bool_dtype: burn::backend::BoolDType,

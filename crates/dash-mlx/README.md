@@ -336,7 +336,7 @@ significance level, and tied
 groups of 5000 tokens; greedy decoding MLX's argmax in f32, bf16 and f16; the edges (one token,
 every token but one masked, huge and `-inf` logits, a row with no finite logit); the same bits from
 run to run. The draws are dash-ops' own: the device's Philox words are the host generator's token
-for token (the generator checked against Random123's known answers), the Gumbel variates within
+for token (dash-contract's, checked against Random123's known answers), the Gumbel variates within
 2.19e-6 of f64 (6e-6), and at 248,320 tokens the token is the definition's, `argmax (s + g)` over
 the kept set from the host's words in f64, and top-p's cut the definition's, on every row whose
 f64 crossing does not lie within 2e-6 of the row's mass of a tie group's end; those rows are

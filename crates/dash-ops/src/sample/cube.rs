@@ -58,6 +58,7 @@ use burn_cubecl::ops::numeric::empty_device_contiguous_dtype;
 use cubecl::client::Client;
 use cubecl::prelude::*;
 use cubecl::tensor_vector_size_parallel;
+use dash_contract::sample::key_and_offset;
 use std::sync::atomic::Ordering;
 
 /// Partial results per reduction: one per plane, at most 32 planes to a cube.
@@ -113,8 +114,8 @@ fn mask_word(bits: &Tensor<u32>, base: u32, first_id: u32, #[comptime] has_mask:
     word
 }
 
-/// Philox4x32-10 (the module `philox` holds the host's, with the known answers): the four words of
-/// `counter` under `key`, the key bumped after every round.
+/// Philox4x32-10 (`dash_contract::sample` has the host's, with the known answers): the four words
+/// of `counter` under `key`, the key bumped after every round.
 #[cube]
 fn philox(
     c0_in: u32,
@@ -1695,7 +1696,7 @@ fn sample_rows(
             }
         };
         let kind = Kind::of(options, v);
-        let (key, offset) = super::philox::key_and_offset(options.seed, options.offset);
+        let (key, offset) = key_and_offset(options.seed, options.offset);
         let row: [u32; ROW_WORDS] = [
             index as u32,
             counter,
