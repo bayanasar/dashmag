@@ -23,9 +23,10 @@
 //! 0.096). Greedy decoding through the cache gives transformers' tokens to the end of the turn in
 //! both dtypes.
 //!
-//! Held to the same bounds, set before it ran, ROCm on a Radeon 890M (gfx1150): the small models'
-//! f32 logits within 7.5e-8 of 0.55, the checkpoint's within 8.6e-5 of 23.8 in f32 and at an rms
-//! of 0.099 from transformers' f32 in bf16 (its own 0.096), and every test passes.
+//! Held to the same bounds, set before they ran, every test passes on ROCm on a Radeon 890M
+//! (gfx1150) and on MLX on an Apple M5. The small models' f32 logits are within 7.5e-8 and 1.0e-7
+//! of 0.55. The checkpoint's last logits are within 8.6e-5 and 3.7e-5 of transformers' in f32,
+//! and in bf16 at an rms of 0.099 and 0.084 from transformers' f32 (its own bf16: 0.096).
 
 use std::path::{Path, PathBuf};
 
