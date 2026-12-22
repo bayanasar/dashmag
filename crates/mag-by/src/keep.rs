@@ -11,8 +11,8 @@
 //! makes data stricter than it is. A part reached both through a release and directly keeps the
 //! direct level. A back part and its forward part ([`crate::Part::with`]) share their state, the
 //! weights the back part updates from what it reads included, so each is kept at the higher of
-//! the two. Loops make the graph cyclic, so levels are raised to a fixed point rather than set in
-//! one pass.
+//! the two. What a part makes can come back to it, by edges that make a cycle or by a weight's
+//! versions (below), so levels are raised to a fixed point rather than set in one pass.
 //!
 //! A weight's versions ([`crate::Edge::version_of`]) are kept at the level of the part that makes
 //! them, the highest among what it read, local-only included: a release on their edge does not

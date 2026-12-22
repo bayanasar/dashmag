@@ -93,9 +93,9 @@ fn a_valid_graph_passes() {
 }
 
 #[test]
-fn a_loop_and_pins_pass() {
+fn a_cycle_and_pins_pass() {
     let mut g = valid();
-    // The last block feeds the first again: a loop is a cycle.
+    // The last block feeds the first again: the check looks for no cycle.
     g.edges.push(edge("b2", Some("b0")));
     g.parts[0].pin = Some(Pin::Backend(Backend::Rocm));
     g.parts[1].pin = Some(Pin::Member("member-a".into()));

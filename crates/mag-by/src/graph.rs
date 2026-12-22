@@ -897,7 +897,9 @@ impl Graph {
     /// [`Edge::take`], [`Edge::stale`] and [`Edge::version_of`] say. The first problem found is
     /// returned.
     ///
-    /// Cycles are allowed: a loop is one.
+    /// Edges that make a cycle are taken: the check looks for none, and what runs a job may refuse
+    /// them, as `mag-mar` does a job whose items it is handed. A loop of rollouts and a learner is
+    /// no cycle: the learner's next version goes to no part ([`Edge::version_of`]).
     pub fn check(&self) -> Result<(), Refusal> {
         let names = self.names()?;
         if self.parts.is_empty() {
