@@ -6,8 +6,9 @@
 //!
 //! What is dash-ops' own stays here: packed against per-sequence calls and the packed step
 //! against token-by-token steps with each sequence's or token's inputs narrowed out of the packed
-//! tensors on the device; the kernels against the reference on the same device, packed and in
-//! bf16, with heads 256 wide, and the step's kernel at decoding sizes.
+//! tensors on the device; the kernels and the reference on the same device against the rule by its
+//! definition, computed in f64 on the host, packed and in bf16, with heads 256 wide; and the
+//! step's kernel against the reference at decoding sizes.
 //!
 //!   cargo test --release -p dash-ops --test gated_delta_packed -- --nocapture
 //!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test gated_delta_packed
@@ -361,6 +362,7 @@ fn normal(seed: u64, len: usize) -> Vec<f32> {
 #[cfg(feature = "cubecl")]
 mod cube {
     use super::*;
+    use burn::tensor::bf16;
     use dash_conformance::gated_delta_packed::{
         BF16_TC_VS_F64, CHUNK_F32, F32_VS_F64, F32_VS_FLA, run_chunk, run_step,
     };
@@ -516,11 +518,116 @@ mod cube {
         Tensor::from_data(TensorData::new(x.to_vec(), dims), device)
     }
 
+    /// The rule over packed sequences of `lens` tokens, `h` heads of `d`, by its definition
+    /// ([`dash_ops::gated_delta`]), token by token in f64 on the host, and its gradients written
+    /// out: `[out, state, dq, dk, dv, dg, dbeta, dh0]` from `[q, k, v, g, beta, h0, d_out,
+    /// d_state]`.
+    ///
+    /// The log-decays alone are taken as f32 leaves them. The kernels and the reference both add
+    /// them up over each chunk in f32, from its first token on, so both have the same sums, off by
+    /// up to half a unit in the last place of a number that reaches 18 here; every decay is an
+    /// exponential of their differences and carries that as a relative error. Against the sums in
+    /// f64 this one operation would make up to 1.1e-6 of the largest `dg` and `dbeta`, more than
+    /// all the others together, and hide them.
+    fn by_definition(lens: &[usize], [h, d]: [usize; 2], x: &[Vec<f32>; 8]) -> [Vec<f32>; 8] {
+        let wide = |x: &Vec<f32>| x.iter().map(|&x| x as f64).collect::<Vec<f64>>();
+        let [q, k, v, _, beta, h0, d_out, d_state] = x.each_ref().map(wide);
+        let scale = (1.0 / (d as f32).sqrt()) as f64;
+        let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f64>();
+        // `x = c y`; and `m y`, `m^T y` and `m += c y z^T`, for `m` of `d` rows.
+        let put = |x: &mut [f64], c: f64, y: &[f64]| {
+            x.iter_mut().zip(y).for_each(|(x, y)| *x = c * y);
+        };
+        let mul = |m: &[f64], y: &[f64]| m.chunks(d).map(|row| dot(row, y)).collect::<Vec<_>>();
+        let mul_t = |m: &[f64], y: &[f64]| {
+            let mut z = vec![0f64; d];
+            for (row, y) in m.chunks(d).zip(y) {
+                z.iter_mut().zip(row).for_each(|(z, m)| *z += m * y);
+            }
+            z
+        };
+        let add_outer = |m: &mut [f64], c: f64, y: &[f64], z: &[f64]| {
+            for (row, y) in m.chunks_mut(d).zip(y) {
+                row.iter_mut().zip(z).for_each(|(m, z)| *m += c * y * z);
+            }
+        };
+        let mut result = [6, 7, 0, 1, 2, 3, 4, 5].map(|i| vec![0f64; x[i].len()]);
+        let [out, state, dq, dk, dv, dg, dbeta, dh0] = &mut result;
+        let mut first = 0;
+        for (s, &len) in lens.iter().enumerate() {
+            for head in 0..h {
+                let token = |i: usize| (first + i) * h + head;
+                let row = |i: usize| token(i) * d..(token(i) + 1) * d;
+                let square = (s * h + head) * d * d..(s * h + head + 1) * d * d;
+                // After each token the state `S`, from `M = exp(g) S` before it and what the state
+                // misses of the token's value, `e = v - M^T k`: `S = M + beta k e^T`.
+                let mut states = vec![h0[square.clone()].to_vec()];
+                let (mut decays, mut misses) = (vec![], vec![]);
+                let mut sum = 0f32;
+                for i in 0..len {
+                    let before = if i % chunk::CHUNK_SIZE == 0 { 0.0 } else { sum };
+                    sum = before + x[3][token(i)];
+                    decays.push((sum as f64 - before as f64).exp());
+                    let mut m: Vec<f64> = states[i].iter().map(|s| decays[i] * s).collect();
+                    let kept = mul_t(&m, &k[row(i)]);
+                    let e: Vec<f64> = v[row(i)].iter().zip(kept).map(|(v, y)| v - y).collect();
+                    add_outer(&mut m, beta[token(i)], &k[row(i)], &e);
+                    put(&mut out[row(i)], scale, &mul_t(&m, &q[row(i)]));
+                    states.push(m);
+                    misses.push(e);
+                }
+                state[square.clone()].copy_from_slice(&states[len]);
+                // Back over the tokens, `ds` the gradient of `S`, then of `M`, then of the `S`
+                // before the token.
+                let mut ds = d_state[square.clone()].to_vec();
+                for i in (0..len).rev() {
+                    let (beta, e) = (beta[token(i)], &misses[i]);
+                    add_outer(&mut ds, scale, &q[row(i)], &d_out[row(i)]);
+                    put(&mut dq[row(i)], scale, &mul(&states[i + 1], &d_out[row(i)]));
+                    let m: Vec<f64> = states[i].iter().map(|s| decays[i] * s).collect();
+                    let de = mul_t(&ds, &k[row(i)]);
+                    dbeta[token(i)] = dot(&de, e);
+                    put(&mut dv[row(i)], beta, &de);
+                    let mut x = mul(&ds, e);
+                    x.iter_mut().zip(mul(&m, &de)).for_each(|(x, y)| *x -= y);
+                    put(&mut dk[row(i)], beta, &x);
+                    add_outer(&mut ds, -beta, &k[row(i)], &de);
+                    dg[token(i)] = dot(&ds, &m);
+                    ds.iter_mut().for_each(|x| *x *= decays[i]);
+                }
+                dh0[square].copy_from_slice(&ds);
+            }
+            first += len;
+        }
+        result.map(|x| x.into_iter().map(|x| x as f32).collect())
+    }
+
+    /// What a path that computes in f32 may be off by against [`by_definition`], relative to the
+    /// largest value of each output and gradient.
+    ///
+    /// It is measured, because a bound from the roundings alone is of no use here: with all of them
+    /// at their largest and of one sign, a path may be off by 5e-2 of the largest `dg` and 6e-3 of
+    /// `dbeta`. The additions in the products of matrices make the error: with each product's
+    /// entries rounded once, f32 stays within 1.6e-7 on these inputs, and with every addition
+    /// rounded, one after another from either end, within 5.5e-7 (emulated on the host).
+    ///
+    /// On CUDA, over eleven processes with `fusion` and `autotune`, six that tuned anew and five
+    /// with one kernel set for every product, the kernels gave the same errors in each, 6.8e-7 at
+    /// most with heads of 256; the reference reached 5.3e-7, and the two were 5.3e-7 to 7.7e-7
+    /// apart.
+    const F32_VS_DEFINITION: f32 = 8e-7;
+
     /// Packed sequences of `lens` tokens, `h` heads of `d`: the kernels (forward, and backward
-    /// through Autodiff) against the reference (packed, its sequences one at a time) on the same
-    /// device, from the same inputs rounded to `dtype`. Returns the largest relative error over the
-    /// outputs and gradients, printing each.
-    fn kernels_against_reference(lens: &[usize], h: usize, d: usize, dtype: DType) -> (f32, bool) {
+    /// through Autodiff) and the reference (packed, its sequences one at a time) on the same
+    /// device, from the same inputs rounded to `dtype`, each against [`by_definition`]. Asserts
+    /// that the reference, in f32 whatever `dtype` is, is within [`F32_VS_DEFINITION`] of it.
+    /// Returns the kernels' largest relative error over the outputs and gradients, printing each,
+    /// and whether they ran on tensor cores.
+    ///
+    /// The two are not held to each other: under `autotune` the reference's products run whichever
+    /// kernels a process timed as the fastest, each adding in an order of its own, so its error
+    /// changes from process to process, and the kernels' does not.
+    fn against_the_definition(lens: &[usize], h: usize, d: usize, dtype: DType) -> (f32, bool) {
         let device = common::cube_device();
         let ad = device.clone().autodiff();
         // Where no kernel takes the shape the reference runs (lavapipe, OpenGL, CubeCL's CPU
@@ -639,47 +746,63 @@ mod cube {
             to_vec(dbeta),
             to_vec(dh0),
         ];
+        // The inputs as both take them; the initial states and the two gradients that come in stay
+        // f32.
+        let near = |x: Vec<f32>| -> Vec<f32> {
+            match dtype {
+                DType::BF16 => x.iter().map(|&x| bf16::from_f32(x).to_f32()).collect(),
+                _ => x,
+            }
+        };
+        let [q, k, v, g, beta] = [q, k, v, g, beta].map(near);
+        let exact = by_definition(lens, [h, d], &[q, k, v, g, beta, h0, d_out, d_state]);
         let names = ["out", "state", "dq", "dk", "dv", "dg", "dbeta", "dh0"];
         let label = format!("{lens:?} H{h} D{d} {dtype:?}");
         let mut worst = 0f32;
-        for ((name, a), e) in names.iter().zip(&ours).zip(&theirs) {
-            let (abs, rel) = errors(a, e);
-            println!("{label:32} {name:6} vs reference  max abs {abs:.3e} rel {rel:.3e}");
+        for (((name, ours), theirs), exact) in names.iter().zip(&ours).zip(&theirs).zip(&exact) {
+            let ((abs, rel), (_, reference)) = (errors(ours, exact), errors(theirs, exact));
+            println!(
+                "{label:32} {name:6} max abs {abs:.3e} rel {rel:.3e}; the reference {reference:.3e}"
+            );
+            assert!(
+                reference <= F32_VS_DEFINITION,
+                "{label} {name}: the reference's relative error {reference:.3e}"
+            );
             worst = worst.max(rel);
         }
         (worst, tc > 0)
     }
 
-    /// Qwen3.5-0.8B's head width, sequences ending inside chunks and one shorter than a chunk:
-    /// the kernels within 8e-7 of the reference in f32 [measured: 6.3e-7].
+    /// Qwen3.5-0.8B's head width, sequences ending inside chunks and one shorter than a chunk
+    /// [measured: 5.2e-7, the final states; the reference 4.5e-7].
     #[test]
-    fn packed_kernels_match_the_reference() {
+    fn packed_kernels_match_the_definition() {
         let _serial = serial();
-        let (worst, _) = kernels_against_reference(&[100, 37, 163], 3, 128, DType::F32);
-        assert!(worst <= 8e-7, "relative error {worst:.3e}");
+        let (worst, _) = against_the_definition(&[100, 37, 163], 3, 128, DType::F32);
+        assert!(worst <= F32_VS_DEFINITION, "relative error {worst:.3e}");
     }
 
-    /// The same in bf16: the f32 kernels within a bf16 rounding of the f32 reference [measured:
-    /// 3.07e-3], those on tensor cores, with bf16 operands, within 5e-3 [measured: 4.70e-3, the
-    /// final states].
+    /// The same in bf16: the f32 kernels within a bf16 rounding of the rule [measured: 3.07e-3],
+    /// those on tensor cores, with bf16 operands, within 5e-3 [measured: 4.70e-3, the final
+    /// states; the reference 3.7e-7].
     #[test]
-    fn packed_kernels_match_the_reference_in_bf16() {
+    fn packed_kernels_match_the_definition_in_bf16() {
         let _serial = serial();
         if !has(&common::cube_device(), DType::BF16) {
             return;
         }
-        let (worst, tc) = kernels_against_reference(&[90, 110], 2, 128, DType::BF16);
+        let (worst, tc) = against_the_definition(&[90, 110], 2, 128, DType::BF16);
         let tol = if tc { 5e-3 } else { 3.5e-3 };
         assert!(worst <= tol, "relative error {worst:.3e}");
     }
 
-    /// Heads 256 wide, packed: the kernels where they take them, else the reference, against the
-    /// reference [measured: 6.8e-7].
+    /// Heads 256 wide, packed: the kernels where they take them, else the reference [measured:
+    /// 6.8e-7, `dg`; the reference 5.3e-7].
     #[test]
-    fn wide_heads_match_the_reference() {
+    fn wide_heads_match_the_definition() {
         let _serial = serial();
-        let (worst, _) = kernels_against_reference(&[70, 30, 64], 2, 256, DType::F32);
-        assert!(worst <= 8e-7, "relative error {worst:.3e}");
+        let (worst, _) = against_the_definition(&[70, 30, 64], 2, 256, DType::F32);
+        assert!(worst <= F32_VS_DEFINITION, "relative error {worst:.3e}");
     }
 
     /// Whether the step's kernel takes the fixture's packed tokens on `device`. Under CUDA it
