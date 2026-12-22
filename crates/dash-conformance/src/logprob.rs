@@ -16,8 +16,8 @@
 //!   crosses several ([`SMALL_CHUNKS`]): calls of [`Adapter::chosen_logprob`] with the gradient;
 //! - [`masked_tokens_leave_the_softmax`]: every case without the mask, against PyTorch without
 //!   it, and the mask moving each row's answer by what it moves PyTorch's;
-//! - [`chunking_does_not_change_the_answer`]: `peaked` in one chunk, in tiny chunks, in uneven
-//!   row blocks and in the implementation's own chunks;
+//! - [`chunking_does_not_change_the_answer`]: every case in the implementation's own chunks, and
+//!   `peaked` in one chunk, in tiny chunks and in uneven row blocks;
 //! - [`without_gradients`]: a call that asks for no gradient gives the same values;
 //! - [`empty_batch`]: no rows at all give empty outputs and an empty gradient.
 
@@ -124,7 +124,7 @@ impl Case {
 /// The bounds `[logprob, entropy, grad_hidden]` on the relative errors against PyTorch of a call
 /// in `dtype`, the same on Flex and on every CubeCL runtime. In f32 the largest measured are
 /// 8.8e-8, 1.1e-6 and 7.0e-7; the entropy of `peaked` (logits up to 49) is at f32's noise floor,
-/// where PyTorch's own f32 lands 9e-7 from float64. From bf16 inputs, 1.8e-7, 6.0e-7 and 3.3e-3:
+/// where PyTorch's own f32 lands 9e-7 from float64. From bf16 inputs, 1.8e-7, 9.9e-7 and 3.3e-3:
 /// the gradient is rounded to bf16 on the way out (half an ulp is 2^-9 of the value, at most 2^-8
 /// relative to a power of two).
 ///
@@ -324,40 +324,45 @@ fn assert_masking_matters(case: &Case, masked: &[Vec<f32>; 3], unmasked: &[Vec<f
     );
 }
 
-/// The chunking sets what is held at once and the order of the sums, not the answer: `peaked`
-/// in one chunk of the whole vocabulary and one block of rows, in chunks of 7 tokens and blocks of
-/// 5 rows, in chunks larger than the vocabulary and blocks of one row, and in the
-/// implementation's own chunks, against PyTorch.
+/// The chunking sets what is held at once and the order of the sums, not the answer, against
+/// PyTorch: every case in the implementation's own chunks, the ones a caller gets who sets
+/// nothing; and `peaked` in one chunk of the whole vocabulary and one block of rows, in chunks of
+/// 7 tokens and blocks of 5 rows, and in chunks larger than the vocabulary and blocks of one row.
 pub fn chunking_does_not_change_the_answer(adapter: &dyn Adapter, label: &str) -> Outcome {
     let tally = Tally::default();
     let adapter = &tally.count(adapter);
-    let case = Case::load("peaked");
     for dtype in dtypes(adapter) {
-        for options in [
-            LogprobOptions {
-                vocab_chunk: case.v,
-                row_chunk: case.n,
-            },
-            LogprobOptions {
-                vocab_chunk: 7,
-                row_chunk: 5,
-            },
-            LogprobOptions {
-                vocab_chunk: 1000,
-                row_chunk: 1,
-            },
-            LogprobOptions::default(),
-        ] {
-            let label = format!("{label} {} {options:?}", dtype_name(dtype));
-            let Some(got) = run(adapter, &label, &case, dtype, &case.masked, options) else {
-                continue;
-            };
-            check(
-                &label,
-                parts(&got),
-                parts(&case.masked_reference),
-                bounds(dtype),
-            );
+        for name in CASES {
+            let case = Case::load(name);
+            let mut chunkings = vec![LogprobOptions::default()];
+            if name == "peaked" {
+                chunkings.extend([
+                    LogprobOptions {
+                        vocab_chunk: case.v,
+                        row_chunk: case.n,
+                    },
+                    LogprobOptions {
+                        vocab_chunk: 7,
+                        row_chunk: 5,
+                    },
+                    LogprobOptions {
+                        vocab_chunk: 1000,
+                        row_chunk: 1,
+                    },
+                ]);
+            }
+            for options in chunkings {
+                let label = format!("{label} {} {name} {options:?}", dtype_name(dtype));
+                let Some(got) = run(adapter, &label, &case, dtype, &case.masked, options) else {
+                    continue;
+                };
+                check(
+                    &label,
+                    parts(&got),
+                    parts(&case.masked_reference),
+                    bounds(dtype),
+                );
+            }
         }
     }
     tally.outcome(())

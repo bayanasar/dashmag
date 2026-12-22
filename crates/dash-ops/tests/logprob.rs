@@ -131,7 +131,8 @@ fn masked_tokens_leave_the_softmax_on_flex() {
     logprob::masked_tokens_leave_the_softmax(&Burn::new(Device::flex()), "flex").all_ran();
 }
 
-/// The chunking is an implementation detail: one chunk, tiny chunks and uneven row blocks agree.
+/// The chunking is an implementation detail: the defaults, one chunk, tiny chunks and uneven row
+/// blocks agree.
 #[cfg(feature = "flex")]
 #[test]
 fn chunking_does_not_change_the_answer_on_flex() {

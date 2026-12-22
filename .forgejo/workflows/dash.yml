@@ -8,9 +8,10 @@ name: dash
 # - dash-cli with `burn` and `import`: `tests/burn.rs` runs the CLI on Flex on a model drawn from a
 #   seed, and `import` builds `dash-import`, which nothing else builds;
 # - dash-models with `pytorch`: the `.pth` reader and its tests.
-# Flex is the backend wherever a crate needs one. dash-conformance, dash-edgetpu and dash-iree run
-# no test here today: the first two have none (dash-conformance's one example is not run), and
-# dash-iree's one needs IREE's runtime. Their steps check that they build.
+# Flex is the backend wherever a crate needs one. dash-conformance's own tests check what it lets a
+# test body leave out; the bodies themselves run in dash-ops' step. dash-edgetpu and dash-iree run
+# no test here today: the first has none, and the second's one needs IREE's runtime. Their steps
+# check that they build.
 #
 # Left out of the tests, each for its reason:
 # - dash-mlx: it builds on macOS alone, against MLX; its tests are run there by hand.

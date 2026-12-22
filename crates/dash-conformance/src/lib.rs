@@ -87,7 +87,8 @@
 //! devices lack dtypes, as some of dash-ops' do, names those it expects a device to lack with
 //! [`Outcome::all_ran_without`]; one that does not run every call yet checks that what it skipped
 //! is what it means to skip. A body whose calls were all skipped has compared nothing, and its
-//! outcome says so.
+//! outcome says so. A body that ran no call at all passes only where each of its cases was in a
+//! dtype the device lacks: a dtype it lacks excuses nothing in the dtypes it has.
 //!
 //! # Running them
 //!
@@ -569,6 +570,9 @@ pub struct Outcome<T = ()> {
     /// The dtypes the device does not have ([`Adapter::has`]) that the body asked about, each
     /// once, in the order it asked: its cases in them were not compared.
     pub lacking: Vec<DType>,
+    /// The dtypes the device has that the body asked about, each once, in the order it asked: its
+    /// cases in them were to run.
+    pub present: Vec<DType>,
 }
 
 impl<T> Outcome<T> {
@@ -588,7 +592,8 @@ impl<T> Outcome<T> {
     ///
     /// # Panics
     ///
-    /// If a call was skipped, a dtype not in `dtypes` was lacking, or none ran though none was.
+    /// If a call was skipped, a dtype not in `dtypes` was lacking, or no call ran, unless the
+    /// device lacks every dtype the body asked about.
     #[track_caller]
     pub fn all_ran_without(self, dtypes: &[DType]) -> T {
         assert!(
@@ -598,7 +603,14 @@ impl<T> Outcome<T> {
             self.ran,
             self.skipped
         );
-        assert!(self.ran > 0 || !self.lacking.is_empty(), "no call ran");
+        // A body that loops over dtypes has cases in those the device has, whatever it lacks.
+        let every_case_left_out = self.present.is_empty() && !self.lacking.is_empty();
+        assert!(
+            self.ran > 0 || every_case_left_out,
+            "no call ran: of the dtypes asked about, the device has {:?} and lacks {:?}",
+            self.present,
+            self.lacking
+        );
         let unexpected: Vec<_> = self
             .lacking
             .iter()
@@ -612,12 +624,14 @@ impl<T> Outcome<T> {
     }
 }
 
-/// What a body's adapters have run so far: each body counts its calls through one.
+/// What a body's adapters have run so far: each body counts its calls through one, and asks
+/// through it whether the device has a case's dtype before it leaves the case out.
 #[derive(Default)]
 struct Tally {
     ran: Cell<usize>,
     skipped: RefCell<Vec<String>>,
     lacking: RefCell<Vec<DType>>,
+    present: RefCell<Vec<DType>>,
 }
 
 impl Tally {
@@ -636,6 +650,7 @@ impl Tally {
             ran: self.ran.get(),
             skipped: self.skipped.take(),
             lacking: self.lacking.take(),
+            present: self.present.take(),
         }
     }
 
@@ -665,9 +680,12 @@ impl Adapter for Counted<'_> {
 
     fn has(&self, dtype: DType) -> bool {
         let has = self.adapter.has(dtype);
-        let mut lacking = self.tally.lacking.borrow_mut();
-        if !has && !lacking.contains(&dtype) {
-            lacking.push(dtype);
+        let mut asked = match has {
+            true => self.tally.present.borrow_mut(),
+            false => self.tally.lacking.borrow_mut(),
+        };
+        if !asked.contains(&dtype) {
+            asked.push(dtype);
         }
         has
     }
@@ -766,4 +784,119 @@ pub fn errors_f32(actual: &[f32], expected: &[f32]) -> (f32, f32) {
         scale = scale.max(e.abs());
     }
     (max_err, max_err / scale.max(f32::MIN_POSITIVE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DType::{BF16, F32};
+    use super::*;
+
+    /// A device that has these dtypes and runs attention's decoding step, giving the queries back.
+    struct Device(&'static [DType]);
+
+    impl Adapter for Device {
+        fn describe(&self) -> String {
+            format!("a device with {:?}", self.0)
+        }
+
+        fn has(&self, dtype: DType) -> bool {
+            self.0.contains(&dtype)
+        }
+
+        fn causal_conv1d(&self, _: &Conv1d) -> Result<Conv1dOut, Unsupported> {
+            unimplemented!()
+        }
+
+        fn causal_conv1d_update(&self, _: &Conv1dStep) -> Result<Conv1dStepOut, Unsupported> {
+            unimplemented!()
+        }
+
+        fn conv2d(&self, _: &Conv2d) -> Result<Conv2dOut, Unsupported> {
+            unimplemented!()
+        }
+
+        fn chunk_gated_delta_rule(
+            &self,
+            _: &ChunkGatedDelta,
+        ) -> Result<ChunkGatedDeltaOut, Unsupported> {
+            unimplemented!()
+        }
+
+        fn gated_delta_step(&self, _: &GatedDeltaStep) -> Result<GatedDeltaStepOut, Unsupported> {
+            unimplemented!()
+        }
+
+        fn chosen_logprob(&self, _: &ChosenLogprob) -> Result<ChosenLogprobOut, Unsupported> {
+            unimplemented!()
+        }
+
+        fn attention(&self, _: &Attention) -> Result<AttentionOut, Unsupported> {
+            unimplemented!()
+        }
+
+        fn attention_decode(&self, call: &AttentionDecode) -> Result<HostTensor, Unsupported> {
+            Ok(call.q.clone())
+        }
+    }
+
+    /// A body with one case in each of `dtypes`, which it asks about as the bodies here do, and
+    /// which loses its cases in `lost` without saying so.
+    fn body(device: &Device, dtypes: &[DType], lost: &[DType]) -> Outcome {
+        let tally = Tally::default();
+        let adapter = &tally.count(device);
+        for &dtype in dtypes {
+            if !adapter.has(dtype) || lost.contains(&dtype) {
+                continue;
+            }
+            let one = |rank: usize| HostTensor::new(dtype, vec![1; rank], vec![1.0]);
+            let call = AttentionDecode {
+                q: one(3),
+                k: one(4),
+                v: one(4),
+                lengths: None,
+                options: AttentionOptions::default(),
+            };
+            let out = ran(adapter, "a step", adapter.attention_decode(&call));
+            assert_eq!(out, Some(one(3)));
+        }
+        tally.outcome(())
+    }
+
+    /// Each dtype asked about is told once, as one the device has or one it lacks.
+    #[test]
+    fn the_outcome_tells_the_dtypes_apart() {
+        let outcome = body(&Device(&[F32]), &[BF16, F32, F32, BF16], &[]);
+        assert_eq!(
+            outcome,
+            Outcome {
+                value: (),
+                ran: 2,
+                skipped: vec![],
+                lacking: vec![BF16],
+                present: vec![F32],
+            }
+        );
+        outcome.all_ran_without(&[BF16]);
+    }
+
+    /// Where the device lacks the dtype of every case, there was nothing to run.
+    #[test]
+    fn a_body_whose_every_case_is_in_a_dtype_lacking_passes() {
+        body(&Device(&[F32]), &[BF16], &[]).all_ran_without(&[BF16]);
+    }
+
+    /// A device that lacks bf16 has f32: a body whose f32 cases never ran compared nothing it
+    /// should have.
+    #[test]
+    #[should_panic(expected = "no call ran")]
+    fn a_dtype_lacking_does_not_excuse_the_cases_in_another() {
+        body(&Device(&[F32]), &[F32, BF16], &[F32]).all_ran_without(&[BF16]);
+    }
+
+    /// A body that asked about no dtype left nothing out for one.
+    #[test]
+    #[should_panic(expected = "no call ran")]
+    fn a_body_that_asked_nothing_has_to_run() {
+        body(&Device(&[F32]), &[], &[]).all_ran_without(&[BF16]);
+    }
 }
