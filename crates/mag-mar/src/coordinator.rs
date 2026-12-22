@@ -2422,15 +2422,24 @@ fn levels_given<'a>(
 }
 
 /// The level the result of `part` in `graph` is kept at: its edge's, as the graph's keeps work it
-/// out, after a release the released level.
+/// out, after a release the released level. An edge with a `take` carries its source's.
 fn result_level(graph: &Graph, part: &str) -> Option<Trust> {
     let keeps = graph.keeps().ok()?;
-    graph
-        .edges
-        .iter()
-        .zip(&keeps.edges)
-        .find(|(e, _)| e.from == part && (e.to.is_none() || e.take.is_some()))
-        .map(|(_, &keep)| keep)
+    (graph.edges.iter().enumerate())
+        .find(|&(k, e)| {
+            let result = e.to.is_none() && e.version_of.is_none() && !graph.is_state(k);
+            e.from == part && (result || e.take.is_some())
+        })
+        .map(|(k, _)| keeps.edges[k])
+}
+
+/// The level the state of `part` in `graph` is kept at: its state edge's ([`Graph::is_state`]),
+/// which no release of a learner's result beside it lowers.
+fn state_level(graph: &Graph, part: &str) -> Option<Trust> {
+    let keeps = graph.keeps().ok()?;
+    (0..graph.edges.len())
+        .find(|&k| graph.edges[k].from == part && graph.is_state(k))
+        .map(|k| keeps.edges[k])
 }
 
 /// The level the versions of the blob `blob` of the part `part`'s weights are kept at
@@ -2501,9 +2510,13 @@ fn levels_of(ledger: &Ledger) -> BTreeMap<String, Trust> {
             }
             Change::Result {
                 job, part, hash, ..
-            }
-            | Change::State { job, part, hash } => {
+            } => {
                 if let Some(keep) = graphs.get(job.as_str()).and_then(|g| result_level(g, part)) {
+                    raise(&mut levels, hash, keep);
+                }
+            }
+            Change::State { job, part, hash } => {
+                if let Some(keep) = graphs.get(job.as_str()).and_then(|g| state_level(g, part)) {
                     raise(&mut levels, hash, keep);
                 }
             }
@@ -4258,7 +4271,7 @@ impl Keeper {
                 hash: hash.clone(),
             }]);
             if let Some(keep) = (self.data.get(&job).and_then(|d| d.graph.as_ref()))
-                .and_then(|g| result_level(g, &from))
+                .and_then(|g| state_level(g, &from))
             {
                 raise(&mut self.levels, &hash, keep);
             }
@@ -8175,6 +8188,53 @@ mod tests {
                 asked: Trust::Outside,
             })
         );
+    }
+
+    /// A learner's state is kept at its state edge's level, what it read, though its result is
+    /// released and its edge comes first: a later submission naming the state lower is refused.
+    #[test]
+    fn a_learner_s_state_is_kept_at_its_own_edge_s_level_whatever_its_result_s() {
+        let graph = Graph::from_json(
+            r#"{"format":"mag-graph","version":4,"job":{"name":"loop","priority":1,"seed":7},
+              "inputs":[{"name":"x","bytes":4,"keep":"owner"}],
+              "parts":[
+                {"name":"r","unit":{"name":"r","version":1},"mark":"replicable","step":"item",
+                 "memory_bytes":1,"tolerance":"f32",
+                 "weights":[{"hash":"a0","bytes":8,"keep":"owner"}]},
+                {"name":"l","unit":{"name":"l","version":1},"mark":"atomic","step":"item",
+                 "memory_bytes":1,"tolerance":"f32","weights":[]}],
+              "chains":[],
+              "edges":[
+                {"from":"x","to":"r","dtype":"f32","bytes":4},
+                {"from":"r","to":"l","dtype":"f32","bytes":4,"take":2,"stale":2},
+                {"from":"l","dtype":"f32","bytes":4,"release":"outside"},
+                {"from":"l","dtype":"bytes","bytes":0,"version_of":{"part":"r","blob":0}},
+                {"from":"l","dtype":"bytes","bytes":0}]}"#,
+        )
+        .unwrap();
+        // Whichever of the learner's edges comes first.
+        let mut last = graph.clone();
+        last.edges[2..].reverse();
+        for g in [&graph, &last] {
+            assert_eq!(result_level(g, "l"), Some(Trust::Outside));
+            assert_eq!(state_level(g, "l"), Some(Trust::Owner));
+            assert_eq!(result_level(g, "r"), Some(Trust::Owner));
+        }
+        let state = crate::store::hash_of(b"state");
+        let levels = levels_of(&ledger_of(vec![
+            Change::Submit {
+                service: false,
+                graph,
+                stamp: Default::default(),
+                items: vec![],
+            },
+            Change::State {
+                job: "loop".into(),
+                part: "l".into(),
+                hash: state.clone(),
+            },
+        ]));
+        assert_eq!(levels[&state], Trust::Owner);
     }
 
     #[test]
