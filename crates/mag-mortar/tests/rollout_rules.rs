@@ -863,3 +863,68 @@ fn a_squeeze_for_a_part_lost_leaves_the_devices_of_the_copies_alone() {
     assert_eq!(run.places("rl"), [copies(&["a"]), on("l"), on("x")]);
     assert_eq!(run.places("serve"), [copies(&["a", "y"])]);
 }
+
+/// `learn` and the copies on `a` and `b` told as many steps as settle their figures, `b`'s `b`
+/// seconds each, and the loop run.
+fn all_settle(run: &mut Run, b: f64) {
+    run.steps("learn", "l", TRIAL_STEPS, 0.5);
+    run.steps("rollout", "a", TRIAL_STEPS, 1.0);
+    run.steps("rollout", "b", TRIAL_STEPS, b);
+    run.tick();
+}
+
+/// The device rule holds for a copy a running loop would add as for one it has: `b`, taken off at
+/// its settled 9 s against a bound of 3.6 s, leaves and joins again as it was, and the figure the
+/// pool kept of it keeps the loop from spreading back onto it. One it has no figure of is spread
+/// onto, and that one's joining with another offer says nothing of `b`.
+#[test]
+fn a_device_known_late_that_joins_again_gets_no_copy_of_a_running_loop() {
+    let mut run = Run::new(0.5, &[("a", 2, 1.0)]);
+    run.apply(joins("b", 2, 1.0), 1.0);
+    run.apply(submit_items(rl(4, 2), 400), 1.0);
+    all_settle(&mut run, 9.0);
+    let without = [copies(&["a"]), on("l")];
+    assert_eq!(run.places("rl"), without);
+    run.apply(leaves("b"), 1.0);
+    let record = run.apply(joins("b", 2, 1.0), 1.0);
+    assert_eq!(run.places("rl"), without);
+    // Nor is a move onto it weighed.
+    let on_b = |p: &Place| matches!(p, Place::Copies(on) if on.contains(&device("b", 0)));
+    assert!(
+        (record.candidates.iter())
+            .flat_map(|c| &c.arrangements)
+            .all(|a| !a.places.iter().any(on_b)),
+        "{record:#?}"
+    );
+    run.apply(joins("c", 2, 1.0), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["a", "c"]), on("l")]);
+    run.apply(joins("c", 2, 1.1), 1.0);
+    run.apply(leaves("b"), 1.0);
+    run.apply(joins("b", 2, 1.0), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["a", "c"]), on("l")]);
+}
+
+/// A device that joins again with another offer is another device to the rule: `b`, late at 9 s,
+/// leaves and joins with its costs measured again. A copy is placed there to be measured, and is
+/// judged by the steps it runs now: kept at 1 s, taken off at 9 s.
+#[test]
+fn a_device_known_late_that_joins_with_another_offer_is_measured_anew() {
+    for (now, stays) in [(1.0, true), (9.0, false)] {
+        let mut run = Run::new(0.5, &[("a", 2, 1.0), ("b", 2, 1.0)]);
+        run.apply(submit_items(rl(4, 2), 400), 1.0);
+        all_settle(&mut run, 9.0);
+        let (without, with) = ([copies(&["a"]), on("l")], [copies(&["a", "b"]), on("l")]);
+        assert_eq!(run.places("rl"), without);
+        run.apply(leaves("b"), 1.0);
+        run.apply(joins("b", 2, 1.1), 1.0);
+        assert_eq!(run.places("rl"), with);
+        let on_b = |m: &mag_by::Measured| m.device == device("b", 0);
+        assert!(!run.pool.measured().iter().any(on_b));
+        run.steps("rollout", "b", TRIAL_STEPS - 1, now);
+        run.tick();
+        assert_eq!(run.places("rl"), with, "not judged before it has settled");
+        run.steps("rollout", "b", 1, now);
+        run.tick();
+        assert_eq!(run.places("rl"), if stays { with } else { without });
+    }
+}

@@ -372,11 +372,12 @@
 //! A copy is judged late against settled figures alone, its own, the learner's and those of the
 //! other copies that have one ([`Pool::late_due`]): one without is placed, at the rate model's
 //! figure, to be measured, and puts no other out. A copy whose own figure breaks the rule is taken
-//! off at the loop's next run and not placed again while it would, the figure kept by the pool.
-//! Once the rule would count it, the copies faster than it having left or a figure having moved,
-//! the next run weighs its device as one freed. The same rule at the same figures places a copy
-//! and takes it off, and one placed is not taken off before its runner has told [`TRIAL_STEPS`]
-//! settled steps, so a copy at the edge does not go on and off with the loop's runs.
+//! off at the loop's next run and not placed again while it would, the figure kept by the pool
+//! until its device joins with another offer. Once the rule would count it, the copies faster than
+//! it having left or a figure having moved, the next run weighs its device as one freed. The same
+//! rule at the same figures places a copy and takes it off, and one placed is not taken off before
+//! its runner has told [`TRIAL_STEPS`] settled steps, so a copy at the edge does not go on and off
+//! with the loop's runs.
 //!
 //! Where a device holds more than one copy (J11), each takes its turn of it, so an item may be
 //! within the rule at one copy and past it at two, though the device runs no fewer items. The
@@ -1685,6 +1686,9 @@ pub struct Pool {
     /// seconds, the learner's a copy beside one stands still for not among them
     /// ([`Live::own_seconds`]): what the device takes for the unit alone ([`Pool::settled`]).
     alone: BTreeMap<(DeviceId, String, u32), Tally>,
+    /// What each device last joined with, though it has left since: one that joins with another
+    /// offer is measured anew, `measured` and `alone` emptied of it. Kept from the changes alone.
+    offered: BTreeMap<DeviceId, Offer>,
     /// The order of the steps told on each device, of the jobs the pool holds, whether placed
     /// there or not: a step said from a device its part has left still ran on it. Kept from the
     /// changes alone.
@@ -1771,6 +1775,7 @@ impl Pool {
             holds: BTreeMap::new(),
             measured: BTreeMap::new(),
             alone: BTreeMap::new(),
+            offered: BTreeMap::new(),
             turns: BTreeMap::new(),
             beside: BTreeMap::new(),
             tried: BTreeMap::new(),
@@ -1783,6 +1788,9 @@ impl Pool {
         for m in members {
             pool.add_member(m);
         }
+        pool.offered = (pool.offers.iter())
+            .map(|o| (o.device.clone(), o.clone()))
+            .collect();
         for m in pool.present() {
             pool.held.insert(m, at);
         }
@@ -2032,6 +2040,7 @@ impl Pool {
             holds: self.holds.clone(),
             measured: self.measured.clone(),
             alone: self.alone.clone(),
+            offered: self.offered.clone(),
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
@@ -3053,6 +3062,13 @@ impl Pool {
         self.advance(at);
         let lowered = member.map(|m| self.add_member(m)).unwrap_or_default();
         let device = offer.device.clone();
+        // Another card, or its units' costs measured again: the steps told of the units there are
+        // of the device it was, and by them a copy could be kept off it for good.
+        let was = self.offered.insert(device.clone(), offer.clone());
+        if was.is_some_and(|was| was != offer) {
+            self.measured.retain(|(on, ..), _| on != &device);
+            self.alone.retain(|(on, ..), _| on != &device);
+        }
         self.offers.retain(|o| o.device != device);
         self.offers.push(offer);
         self.offers.sort_by(|a, b| a.device.cmp(&b.device));
@@ -3303,6 +3319,7 @@ impl Pool {
             holds: self.holds.clone(),
             measured: self.measured.clone(),
             alone: self.alone.clone(),
+            offered: self.offered.clone(),
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
@@ -5956,6 +5973,7 @@ impl Pool {
             holds: self.holds.clone(),
             measured: self.measured.clone(),
             alone: self.alone.clone(),
+            offered: self.offered.clone(),
             turns: self.turns.clone(),
             beside: self.beside.clone(),
             tried: self.tried.clone(),
@@ -6850,6 +6868,7 @@ impl Pool {
             holds: BTreeMap::new(),
             measured: BTreeMap::new(),
             alone: BTreeMap::new(),
+            offered: BTreeMap::new(),
             turns: BTreeMap::new(),
             beside: BTreeMap::new(),
             tried: BTreeMap::new(),
