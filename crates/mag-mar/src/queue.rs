@@ -16,6 +16,8 @@
 //!   copy that is idle, every item given to it having a result, is given items out that it does
 //!   not hold, those given out first first, one at a time ([`batch`] of none free): at the end of
 //!   the job's items an idle copy takes over what a slower one holds, and the first result wins.
+//!   A loop's source takes over no item another copy of its own member holds: a result says its
+//!   member and not its copy, and must be told whose step made it ([`crate::rollouts`]).
 //! - A pull with nothing to give it is held, not answered empty: answered once its copy is idle
 //!   and items are out that it does not hold, or once items come free; dropped with the queue.
 //! - A pull says what its copy holds: the items given it that it has not finished. An item out
@@ -204,10 +206,11 @@ impl Queue {
             if self.out.values().any(|out| out.holders.contains(device)) {
                 return None;
             }
+            let beside = |out: &Out| out.holders.iter().any(|(d, _)| d.member == device.0.member);
             let mut others: Vec<(u64, u64)> = self
                 .out
                 .iter()
-                .filter(|(_, out)| !out.holders.contains(device))
+                .filter(|(_, out)| !out.holders.contains(device) && !(self.one && beside(out)))
                 .map(|(&item, out)| (out.first, item))
                 .collect();
             others.sort_unstable();
@@ -450,6 +453,30 @@ mod tests {
         queue.result(1);
         assert_eq!(queue.counts(), (0, 0));
         assert!(queue.answer_held(|_| None).is_empty());
+    }
+
+    #[test]
+    fn a_loops_item_goes_to_no_second_copy_of_the_member_that_holds_it() {
+        let (first, phone) = (device("laptop"), device("phone"));
+        let second = (first.0.clone(), 1);
+        let mut other = device("laptop");
+        other.0.index = 1;
+        let copies = vec![first.clone(), second.clone(), other.clone(), phone.clone()];
+        let mut queue = Queue::new(copies.clone(), [0, 1]).one_at_a_time();
+        assert_eq!(pull(&mut queue, &first, &[], None), Some(vec![0]));
+        assert_eq!(pull(&mut queue, &phone, &[], None), Some(vec![1]));
+        // None free: the laptop's second copy takes over the phone's item, though its own
+        // member's was given out first; and its copy on another device then takes over none.
+        assert_eq!(pull(&mut queue, &second, &[], None), Some(vec![1]));
+        assert_eq!(pull(&mut queue, &other, &[], None), None);
+        queue.result(1);
+        assert!(queue.answer_held(|_| None).is_empty());
+        // The phone's takes over the laptop's.
+        assert_eq!(pull(&mut queue, &phone, &[], None), Some(vec![0]));
+        // Of a part whose results nothing takes, any idle copy does.
+        let mut queue = Queue::new(copies, [0]);
+        assert_eq!(pull(&mut queue, &first, &[], None), Some(vec![0]));
+        assert_eq!(pull(&mut queue, &second, &[], None), Some(vec![0]));
     }
 
     #[test]
