@@ -17,9 +17,9 @@
 //!    learner's batch was made after the version its step began under was written, so that it was
 //!    judged by that one; and the rows of an item say the seed and version its step does.
 //! 2. **Each version once**: no member was given a version twice in one membership, and none ran
-//!    under one it was not given before. A member that left and joined again may be given one again,
-//!    which its line says. Version 0 is the submitted blob: it goes with the job's weights, and the
-//!    ledger has no line of its giving.
+//!    under one it was not given before. A member that left and joined again may be given one
+//!    again, which its line says. Version 0 is the submitted blob: it goes with the job's weights,
+//!    and the ledger has no line of its giving.
 //! 3. **The gaps**: the learner's row of every rollout taken is the result the ledger counts, has a
 //!    gap for each token the rollout sampled, each a number, worked under the rollout's version.
 //! 4. **Throughput**: the rollouts taken made at least 90% of the tokens the pool's devices make
@@ -27,9 +27,9 @@
 //!    every device. Below it, M-2 takes a gap whose mechanism is named: the report says where the
 //!    rest went, and whether that names it is the reader's to judge.
 //! 5. **A member's leaving**: it lost at most the rollout each of its copies was running and the
-//!    result on its way, no other member's rollout ran again for it, and each item was counted
-//!    once ([`leaves`], which also says what the ledger cannot show). Not judged where none left
-//!    with a rollout in flight.
+//!    result on its way, no other member's rollout ran again for it or for its coming back, and
+//!    each item was counted once ([`leaves`], which also says what the ledger cannot show). Not
+//!    judged where none left with a rollout that was surely in flight.
 //!
 //! One JSON line a finding, on standard output, each an object of one key, its kind; a `line` in
 //! it is a line of the ledger's file:
@@ -53,7 +53,8 @@
 //! - `went`, each member that left, was taken back or came back while the job ran: see [`leaves`].
 //! - `learner`, each step of the learner: its device, the items it took, its seconds, those it
 //!   waited for its device and worked, its loss, or none where no group had an advantage, its
-//!   share of tokens clipped and its reward, and its seconds and groups scored under older versions.
+//!   share of tokens clipped and its reward, and its seconds and groups scored under older
+//!   versions.
 //! - `broken`, each thing that breaks a condition: the condition, the ledger's line, and why. A
 //!   thing that is missing is broken at the line that ended the job.
 //! - `summary`: the counts, and `run` and each of the `conditions` with `holds`, `true`, `false`
@@ -77,7 +78,7 @@ use serde_json::{Value, json};
 use crate::pool::{Learned, Under};
 use files::Rolled;
 use rate::{Kind, Work};
-use run::{Fate, How, Roll, Run, Step, line, name};
+use run::{Fate, Roll, Run, Step, line, name};
 
 /// What a report is asked of: a job, or the last of a loop, and the standalone throughput of
 /// devices, in tokens a second by the device's name.
@@ -290,8 +291,8 @@ pub fn report(ledger: &Path, results: &Path, asked: &Asked) -> Result<(Vec<Value
         "rollouts_of_version_0": run.rolls.iter().filter(|r| r.version == 0).count(),
         "run_again": ran_again,
         "written_stale": run.thrown.len(),
-        "went": run.went.iter().filter(|w| w.how != How::CameBack).count(),
-        "came_back": run.went.iter().filter(|w| w.how == How::CameBack).count(),
+        "went": run.went.iter().filter(|w| w.how.is_going()).count(),
+        "came_back": run.went.iter().filter(|w| !w.how.is_going()).count(),
         "run": judged.verdict(Check::Whole),
         "conditions": conditions,
         "holds": holds,
@@ -877,18 +878,20 @@ fn leaving(run: &Run<'_>, fates: &[Fate], judged: &mut Judged, out: &mut Vec<Val
             judged.breaks(check, c.index, why);
         }
     }
-    let tried =
-        |c: &leaves::Cost<'_>| c.is_going() && !(c.in_flight.is_empty() && c.on_the_way.is_empty());
+    let tried = |c: &leaves::Cost<'_>| {
+        let its = c.in_flight.len() > c.or_another_s.len() || !c.on_the_way.is_empty();
+        c.how.is_going() && its
+    };
     if !costs.iter().any(tried) {
         let left: Vec<String> = (costs.iter())
             .map(|c| format!("{} at line {}", c.words(), line(c.index)))
             .collect();
         judged.not_judged(
             check,
-            match (left.is_empty(), costs.iter().any(|c| c.is_going())) {
+            match (left.is_empty(), costs.iter().any(|c| c.how.is_going())) {
                 (true, _) => "not tried: no member left while the job ran".into(),
                 (_, true) => format!(
-                    "not tried, as far as the ledger shows: nothing was in flight at {}",
+                    "not tried, as far as the ledger shows: nothing was surely in flight at {}",
                     left.join(", ")
                 ),
                 _ => format!("not tried: no member left for good, {}", left.join(", ")),

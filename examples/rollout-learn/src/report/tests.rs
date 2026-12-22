@@ -36,6 +36,8 @@ struct Plan {
     killed: Option<f64>,
     /// It is started again at this one: within that second its return is all the ledger has.
     back: Option<f64>,
+    /// And killed again at this one, for good.
+    again: Option<f64>,
 }
 
 /// A rollout under way.
@@ -122,6 +124,32 @@ fn counted(at: f64, part: &str, item: u64, member: &str) -> Value {
     )
 }
 
+/// The entry `e`, its record placing the job: a rollout's copies on the members, as many as said,
+/// and the learner on the workstation.
+fn placing(mut e: Value, copies: [(&str, u32); 3]) -> Value {
+    let device = |m: &str| json!({ "member": m, "index": 0 });
+    let on: Vec<Value> = (copies.iter().filter(|c| c.1 > 0))
+        .map(|c| device(c.0))
+        .collect();
+    let counts: Vec<Value> = (copies.iter().filter(|c| c.1 > 1))
+        .map(|c| json!({ "part": 0, "device": device(c.0), "copies": c.1 }))
+        .collect();
+    let mut arrangement = json!({
+        "job": "loop", "places": [{ "copies": on }, { "on": device("workstation") }]
+    });
+    if !counts.is_empty() {
+        arrangement["counts"] = json!(counts);
+    }
+    e["record"]["candidates"] = json!([{
+        "arrangements": [arrangement], "moves": ["fit"], "left_out": [], "score": 1.0, "band": 0.1
+    }]);
+    e["record"]["chosen"] = json!(0);
+    e
+}
+
+/// A copy on each member.
+const ONE_EACH: [(&str, u32); 3] = [("workstation", 1), ("server", 1), ("laptop", 1)];
+
 /// The change's kind and body.
 fn body(e: &Value) -> (&str, &Value) {
     match &e["change"] {
@@ -148,7 +176,7 @@ impl Made {
             let change = json!({ "join": { "member": member(name), "offer": offer(name) } });
             m.entries.push(entry(0.0, change));
         }
-        m.entries.push(submit(0.0));
+        m.entries.push(placing(submit(0.0), ONE_EACH));
         let mut arrangement = m.entries.len() - 1;
         let mut free: BTreeSet<u64> = (0..ITEMS).collect();
         let mut copies: [Option<Roll>; 3] = [None; 3];
@@ -164,6 +192,7 @@ impl Made {
         let Plan {
             mut killed,
             mut back,
+            mut again,
         } = plan;
         let mut goes = (killed.map(|t| t + 1.0)).filter(|&t| back.is_none_or(|b| b > t));
         let mut now = 0f64;
@@ -240,7 +269,9 @@ impl Made {
                         }
                         _ => json!({ "differs": { "member": "server", "placed": [], "said": [] } }),
                     };
-                    m.entries.push(entry(now, change));
+                    let e = entry(now, change);
+                    let places = what != 1 && joins;
+                    (m.entries).push(if places { placing(e, ONE_EACH) } else { e });
                     arrangement = m.entries.len() - 1;
                     free.extend(copies[1].take().map(|r| r.item));
                     if what == 1 {
@@ -248,6 +279,8 @@ impl Made {
                         continue;
                     }
                     (alive[1], back) = (true, None);
+                    killed = again.take();
+                    goes = killed.map(|t| t + 1.0);
                     if joins || holds[1] < current {
                         m.gives(now, "server", current);
                         holds[1] = current;
@@ -541,6 +574,7 @@ fn made_with_a_leave() -> Made {
     Made::run(Plan {
         killed: Some(20.3),
         back: Some(26.0),
+        again: None,
     })
 }
 
@@ -613,10 +647,19 @@ fn a_run_with_a_member_that_left_and_joined_again_holds() {
     assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
     let (at, _) = made.of("leave", |_| true)[0];
     let went = of(&lines, "went");
-    assert_eq!(went.len(), 1);
+    let (join, _) = *made.of("join", |_| true).last().unwrap();
+    let said: Vec<(&Value, &Value)> = went.iter().map(|w| (&w["line"], &w["how"])).collect();
     assert_eq!(
-        (&went[0]["line"], &went[0]["how"]),
-        (&json!(at + 2), &json!("left"))
+        said,
+        [
+            (&json!(at + 2), &json!("left")),
+            (&json!(join + 2), &json!("joined again"))
+        ]
+    );
+    let summary = of(&lines, "summary")[0];
+    assert_eq!(
+        (&summary["went"], &summary["came_back"]),
+        (&json!(1), &json!(1))
     );
     // Its one item in flight ran again on another member and was counted.
     let lost = went[0]["in_flight"].as_array().unwrap();
@@ -869,6 +912,31 @@ fn of_two_runs_under_two_arrangements_the_result_says_which_was_counted() {
         which(&m),
         [counted, "another run of the item was counted".to_string()]
     );
+}
+
+#[test]
+fn a_step_told_after_its_item_s_result_is_not_the_one_counted() {
+    let mut m = made_with_a_leave();
+    let leave = m.of("leave", |_| true)[0].0;
+    // One of the laptop's, counted before the leave, ran on it again after, under that version.
+    let its = |b: &Value| b["part"] == "rollout" && b["member"] == "laptop";
+    let (counted, body) = (m.of("result", its).into_iter())
+        .rfind(|r| r.0 < leave)
+        .unwrap();
+    let item = body["item"].as_u64().unwrap();
+    let step = m.step_of(item);
+    let mut again = m.entries[step].clone();
+    again["at"] = m.entries[leave]["at"].clone();
+    again["change"]["step"]["arrangement"] = json!(leave);
+    m.insert(leave + 1, vec![again]);
+    let lines = m.breaks(&[]);
+    let again = of(&lines, "again")
+        .into_iter()
+        .find(|a| a["item"] == item)
+        .unwrap();
+    let became = |i: usize| again["steps"][i]["became"].as_str().unwrap().to_string();
+    assert_eq!(became(0), format!("counted at line {}", counted + 2));
+    assert_eq!(became(1), "another run of the item was counted");
 }
 
 #[test]
@@ -1307,9 +1375,11 @@ fn items_lost_for_good_are_told() {
     let steps = m.of("step", of_them);
     let results = m.of("result", |b| lost.iter().any(|&i| b["item"] == i));
     let gone: Vec<usize> = steps.iter().chain(&results).map(|e| e.0).collect();
-    let left = m.at(first)["took"].as_array().unwrap().len();
-    let short = format!("names {left} items it took, of 4");
+    let named = m.at(first)["took"].as_array().unwrap().len();
+    let short = format!("names {named} items it took, of 4");
     first -= gone.iter().filter(|&&g| g < first).count();
+    let (last, _) = left(&m);
+    assert!(gone.iter().all(|&g| g > last));
     m.remove(&gone);
     let missing = format!("item {in_flight} of the 144 has 0 results");
     let lines = m.breaks(&[
@@ -1317,6 +1387,23 @@ fn items_lost_for_good_are_told() {
         (Check::Leaving, m.done(), &missing),
     ]);
     also(&lines, Check::Whole, m.done(), &missing);
+    // The server had ended the first of them: the result was lost on its way, and it never ran
+    // again.
+    let mut told = m.entries[last].clone();
+    told["change"]["step"]["item"] = json!(in_flight);
+    told["change"]["step"]["seed"] = json!(mag_by::item_seed(SEED, in_flight));
+    m.insert(last + 1, vec![told]);
+    let lines = m.breaks(&[
+        (Check::Whole, first + 1, &short),
+        (Check::Leaving, m.done(), &missing),
+    ]);
+    let went = of(&lines, "went")[0];
+    let lost = json!([{
+        "item": in_flight, "member": "server", "line": last + 3, "counted_of_line": null
+    }]);
+    assert_eq!(went["result_on_its_way"], lost);
+    // Lost by the leave, and not again by the coming back.
+    assert_eq!(of(&lines, "went")[1]["result_on_its_way"], json!([]));
 }
 
 #[test]
@@ -1350,6 +1437,21 @@ fn results_a_leaving_member_had_made_and_lost_are_told() {
     let mut m = made_with_a_leave();
     m.insert(last + 1, made[..1].to_vec());
     m.breaks(&[]);
+    // It is the leave that lost it, also where the pool had placed the job again between.
+    let (tick, leave) = (last + 2, leave + 1);
+    let at = m.entries[last]["at"].as_f64().unwrap();
+    m.insert(tick, vec![entry(at, json!("tick"))]);
+    let between = m
+        .steps("rollout")
+        .iter()
+        .map(|s| s.0)
+        .find(|&i| i > tick)
+        .unwrap();
+    assert!(between < leave + 1);
+    m.at(between)["arrangement"] = json!(tick);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["result_on_its_way"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -1375,30 +1477,34 @@ fn an_item_counted_twice_is_told() {
 
 #[test]
 fn a_rollout_of_a_member_that_stayed_lost_by_a_leave_is_told() {
-    let mut m = made_with_a_leave();
+    let m = made_with_a_leave();
+    let submitted = m.of("submit", |_| true)[0].0;
     let (_, leave) = left(&m);
-    let before = m.of("submit", |_| true)[0].0;
-    let after = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "laptop";
-    let step = m
-        .of("step", after)
-        .iter()
-        .find(|s| s.0 > leave + 6)
-        .unwrap()
-        .0;
-    // Under way when the server left, told after, and run again under the leave's arrangement.
-    let mut dropped = m.entries[step].clone();
-    dropped["at"] = json!(m.entries[leave]["at"].as_f64().unwrap() + 0.1);
-    dropped["change"]["step"]["arrangement"] = json!(before);
-    let version = m.of("weights_given", |b| b["member"] == "laptop");
-    let version = version.iter().rfind(|g| g.0 < leave).unwrap().1["version"].clone();
-    dropped["change"]["step"]["version"] = version;
-    m.insert(leave + 1, vec![dropped]);
-    let lines = m.breaks(&[(Check::Leaving, leave, "of a member that stayed")]);
-    let others = &of(&lines, "went")[0]["of_the_others"];
-    assert_eq!(
-        (&others[0]["member"], &others[0]["line"]),
-        (&json!("laptop"), &json!(leave + 3))
-    );
+    let join = m.of("join", |_| true).last().unwrap().0;
+    assert!(join > leave);
+    // By the leave, and by the coming back: each is told of its own alone.
+    for (n, (before, change)) in [(submitted, leave), (leave, join)].into_iter().enumerate() {
+        let mut m = made_with_a_leave();
+        let after = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "laptop";
+        let steps = m.of("step", after);
+        let step = steps.iter().find(|s| s.0 > change + 6).unwrap().0;
+        // Under way at the change, told after, and run again under the change's arrangement.
+        let mut dropped = m.entries[step].clone();
+        dropped["at"] = json!(m.entries[change]["at"].as_f64().unwrap() + 0.1);
+        dropped["change"]["step"]["arrangement"] = json!(before);
+        let version = m.of("weights_given", |b| b["member"] == "laptop");
+        let version = version.iter().rfind(|g| g.0 < change).unwrap().1["version"].clone();
+        dropped["change"]["step"]["version"] = version;
+        m.insert(change + 1, vec![dropped]);
+        let lines = m.breaks(&[(Check::Leaving, change, "of a member that stayed")]);
+        let went = of(&lines, "went");
+        let others = &went[n]["of_the_others"];
+        assert_eq!(
+            (&others[0]["member"], &others[0]["line"]),
+            (&json!("laptop"), &json!(change + 3))
+        );
+        assert_eq!(went[1 - n]["of_the_others"], json!([]));
+    }
 }
 
 /// The rollouts under way at the leave `leave`, by item: each one's step, and its member's next.
@@ -1448,6 +1554,229 @@ fn an_item_a_staying_member_had_not_begun_is_not_held_against_the_one_that_left(
 }
 
 #[test]
+fn an_item_begun_late_by_a_copy_s_first_step_was_not_in_flight() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    let under = under_way(&m, leave);
+    let late = *under.first_key_value().unwrap().0;
+    let (step, later) = (under.first_key_value(), under.last_key_value());
+    let (step, later) = (step.unwrap().1.0, later.unwrap().1.0);
+    let at = |i: usize| m.entries[i]["at"].as_f64().unwrap();
+    let began = at(later)
+        - m.entries[later]["change"]["step"]["seconds"]
+            .as_f64()
+            .unwrap();
+    let seconds = at(step) - (began + at(leave)) / 2.0;
+    // Its copy, a second one there since the submission, ran on through the leave: the step says
+    // the arrangement of its end, which is later than the item was out.
+    let by = m.entries[step]["change"]["step"]["device"]["member"].clone();
+    m.at(step)["seconds"] = json!(seconds);
+    m.at(step)["copy"] = json!(1);
+    assert!(m.at(step)["arrangement"].as_u64().unwrap() >= leave as u64);
+    let copies = ONE_EACH.map(|(member, n)| (member, n + u32::from(by == member)));
+    let submitted = m.of("submit", |_| true)[0].0;
+    m.entries[submitted] = placing(m.entries[submitted].clone(), copies);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    let in_flight = went["in_flight"].as_array().unwrap();
+    assert_eq!(in_flight.len(), 1);
+    assert_ne!(in_flight[0]["item"], late);
+}
+
+#[test]
+fn a_copy_that_never_told_a_step_may_have_held_one() {
+    // As where more were out than it ran at a time, but it had two copies.
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    let (item, (_, next)) = under_way(&m, leave).pop_last().unwrap();
+    let later = m.entries[next]["change"]["step"]["item"].as_u64().unwrap();
+    m.exchange(item, later);
+    let submitted = m.of("submit", |_| true)[0].0;
+    let two = ONE_EACH.map(|(member, n)| (member, n + u32::from(member == "server")));
+    m.entries[submitted] = placing(m.entries[submitted].clone(), two);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["ran_at_a_time"], 2);
+    assert_eq!(went["in_flight"].as_array().unwrap().len(), 2);
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
+}
+
+#[test]
+fn an_item_another_may_have_lost_does_not_try_the_condition() {
+    // Just before the leave a second copy of the laptop's was taken off, or its program began again
+    // within its grace: the item may have been that one's.
+    let back = json!({ "differs": { "member": "laptop", "placed": [], "said": [] } });
+    for (change, copies) in [(json!("tick"), 2), (back, 1)] {
+        let mut m = made_with_a_leave();
+        let (_, leave) = left(&m);
+        let submitted = m.of("submit", |_| true)[0].0;
+        let before = [("workstation", 1), ("server", 1), ("laptop", copies)];
+        m.entries[submitted] = placing(m.entries[submitted].clone(), before);
+        let at = m.entries[leave]["at"].as_f64().unwrap() - 1e-3;
+        m.insert(leave, vec![placing(entry(at, change), ONE_EACH)]);
+        let lines = m.breaks(&[]);
+        let went = of(&lines, "went");
+        let went = went.iter().find(|w| w["member"] == "server").unwrap();
+        let in_flight = went["in_flight"].as_array().unwrap();
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight[0]["or_another_s"], true);
+        let verdict = verdict(&lines, Check::Leaving);
+        assert_eq!(verdict["holds"], "not judged");
+        let why = verdict["why"].as_str().unwrap();
+        assert!(why.contains("nothing was surely in flight"), "{why}");
+    }
+}
+
+#[test]
+fn an_item_out_by_what_began_only_after_the_leave_was_in_flight() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let lost = of(&lines, "went")[0]["in_flight"].clone();
+    // What the members that stayed had been given before the leave they began after it, the later
+    // item first. The one it held is lower, and was run only then: so it was out when they were
+    // given theirs, and neither had it.
+    let under = under_way(&m, leave);
+    assert!(under.keys().all(|&i| json!(i) != lost[0]["item"]) && under.len() == 2);
+    for ((_, (step, _)), seconds) in under.into_iter().zip([1e-3, 1e-2]) {
+        m.at(step)["seconds"] = json!(seconds);
+    }
+    let lines = m.breaks(&[]);
+    assert_eq!(of(&lines, "went")[0]["in_flight"], lost);
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
+}
+
+#[test]
+fn each_leave_is_told_of_the_item_it_lost() {
+    let mut m = Made::run(Plan {
+        killed: Some(20.3),
+        back: Some(26.0),
+        again: Some(30.3),
+    });
+    let mut both: Vec<[Vec<(u64, bool)>; 2]> = Vec::new();
+    // The second time, a later item that shows the second loss is the first of a new copy's, on
+    // the member that did not run the lost one again.
+    for new in [false, true] {
+        if new {
+            let leave = m.of("leave", |_| true)[1].0;
+            let lost = both[0][1][0].0;
+            let by =
+                |m: &Made, i: usize| m.entries[i]["change"]["step"]["device"]["member"].clone();
+            let again = by(&m, m.step_of(lost));
+            let mut under = under_way(&m, leave).into_iter();
+            let (_, (step, _)) = under
+                .find(|&(item, (step, _))| item > lost && by(&m, step) != again)
+                .unwrap();
+            m.at(step)["copy"] = json!(1);
+            let by = by(&m, step);
+            let copies = ONE_EACH.map(|(member, n)| (member, n + u32::from(by == member)));
+            let join = m.of("join", |_| true).last().unwrap().0;
+            let at = m.entries[join]["at"].as_f64().unwrap();
+            m.insert(join + 1, vec![placing(entry(at, json!("tick")), copies)]);
+        }
+        let lines = m.breaks(&[]);
+        let went = of(&lines, "went");
+        let how: Vec<&Value> = went.iter().map(|w| &w["how"]).collect();
+        assert_eq!(how, ["left", "joined again", "left"]);
+        let items = |w: &Value| -> Vec<(u64, bool)> {
+            let in_flight = w["in_flight"].as_array().unwrap().iter();
+            in_flight
+                .map(|i| (i["item"].as_u64().unwrap(), i["or_another_s"] == true))
+                .collect()
+        };
+        assert!(items(went[1]).is_empty());
+        let lost = [items(went[0]), items(went[2])];
+        assert!(lost.iter().all(|l| l.len() == 1 && !l[0].1), "{lost:?}");
+        assert!(lost[0][0].0 < lost[1][0].0, "{lost:?}");
+        both.push(lost);
+    }
+    assert_eq!(both[0], both[1]);
+}
+
+#[test]
+fn what_was_out_before_a_member_s_coming_back_is_not_its() {
+    let mut m = made_with_a_leave();
+    let (join, _) = *m.of("join", |_| true).last().unwrap();
+    // Given to a member that stayed before the other joined; begun after that one, back for a
+    // moment, had left again.
+    let (_, (step, _)) = under_way(&m, join).pop_first().unwrap();
+    m.at(step)["seconds"] = json!(1e-3);
+    let at = |i: usize| m.entries[i]["at"].as_f64().unwrap();
+    let (now, next) = (at(join), (join..).find(|&i| at(i) > at(join)).unwrap());
+    let leave = json!({ "leave": { "device": { "member": "server", "index": 0 } } });
+    let back = m.entries[join]["change"].clone();
+    let back = placing(entry(now + 2e-4, back), ONE_EACH);
+    m.insert(next, vec![entry(now + 1e-4, leave), back]);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went");
+    assert_eq!(went.len(), 4);
+    assert_eq!(
+        (&went[2]["how"], &went[2]["in_flight"]),
+        (&json!("left"), &json!([]))
+    );
+}
+
+#[test]
+fn a_member_that_joins_again_held_nothing_until_then() {
+    let mut m = made_with_a_leave();
+    let (join, _) = *m.of("join", |_| true).last().unwrap();
+    // Given to a member that stayed before the other joined, and begun after it.
+    let (_, (step, _)) = under_way(&m, join).pop_first().unwrap();
+    m.at(step)["seconds"] = json!(1e-3);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[1];
+    assert_eq!(
+        (&went["how"], &went["in_flight"]),
+        (&json!("joined again"), &json!([]))
+    );
+}
+
+#[test]
+fn an_item_begun_late_by_the_copy_that_held_it_was_not_in_flight() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    let under = under_way(&m, leave);
+    let (step, later) = (under.first_key_value(), under.last_key_value());
+    let (step, later) = (step.unwrap().1.0, later.unwrap().1.0);
+    let at = |i: usize| m.entries[i]["at"].as_f64().unwrap();
+    let began = at(later)
+        - m.entries[later]["change"]["step"]["seconds"]
+            .as_f64()
+            .unwrap();
+    // Its member stayed, and began it after the one given out next, but before the leave.
+    let seconds = at(step) - (began + at(leave)) / 2.0;
+    m.at(step)["seconds"] = json!(seconds);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["in_flight"].as_array().unwrap().len(), 1);
+    assert_eq!(went["in_flight"][0]["or_another_s"], false);
+}
+
+#[test]
+fn an_item_that_ran_again_on_the_member_that_came_back_was_in_flight() {
+    // Back as soon as it is seen gone: the item it held is given to it again.
+    let m = Made::run(Plan {
+        killed: Some(20.3),
+        back: Some(21.31),
+        again: None,
+    });
+    let (_, leave) = left(&m);
+    let its = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "server";
+    let steps = m.of("step", its);
+    let (again, step) = *steps.iter().find(|s| s.0 > leave).unwrap();
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went");
+    let lost = json!([{
+        "item": step["item"], "counted_of_line": again + 2, "or_another_s": false
+    }]);
+    assert_eq!(went[0]["in_flight"], lost);
+    assert_eq!(
+        (&went[1]["how"], &went[1]["in_flight"]),
+        (&json!("joined again"), &json!([]))
+    );
+}
+
+#[test]
 fn an_item_placed_again_before_the_leave_is_written_was_in_flight() {
     let mut m = made_with_a_leave();
     let (_, leave) = left(&m);
@@ -1460,8 +1789,11 @@ fn an_item_placed_again_before_the_leave_is_written_was_in_flight() {
     let line = m.entries[leave]["change"].clone();
     m.entries[leave]["change"] = json!("tick");
     m.insert(again, vec![entry(end, line)]);
+    let by = m.entries[again + 1]["change"]["step"]["device"]["member"].clone();
     for copy in [0, 1] {
         m.at(again + 1)["copy"] = json!(copy);
+        let copies = ONE_EACH.map(|(member, n)| (member, n + copy * u32::from(by == member)));
+        m.entries[leave] = placing(m.entries[leave].clone(), copies);
         let lines = m.breaks(&[]);
         assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
         let went = of(&lines, "went")[0];
@@ -1535,10 +1867,34 @@ fn a_leave_that_loses_nothing_does_not_try_the_condition() {
     assert_eq!(verdict["holds"], "not judged");
     let why = verdict["why"].as_str().unwrap();
     let said = format!(
-        "as far as the ledger shows: nothing was in flight at server's leaving at line {}",
+        "as far as the ledger shows: nothing was surely in flight at server's leaving at line {}",
         done + 2
     );
     assert!(why.contains(&said), "{why}");
+}
+
+#[test]
+fn a_leave_with_a_result_on_its_way_alone_tries_the_condition() {
+    let mut m = made();
+    let its = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "server";
+    let last = m.of("step", its).last().unwrap().0;
+    let item = m.entries[last]["change"]["step"]["item"].as_u64().unwrap();
+    let at = m.entries[last]["at"].as_f64().unwrap();
+    // The server left just after its last step, whose item the laptop ran again.
+    let leave = json!({ "leave": { "device": { "member": "server", "index": 0 } } });
+    let mut again = m.entries[last].clone();
+    again["at"] = json!(at + 2e-3);
+    again["change"]["step"]["seconds"] = json!(5e-4);
+    again["change"]["step"]["device"]["member"] = json!("laptop");
+    m.insert(last + 1, vec![entry(at + 1e-3, leave), again]);
+    m.at(last + 2)["arrangement"] = json!(last + 1);
+    let counted = m.count_of("rollout", item);
+    m.at(counted)["member"] = json!("laptop");
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["in_flight"], json!([]));
+    assert_eq!(went["result_on_its_way"][0]["item"], item);
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
 }
 
 #[test]
@@ -1546,6 +1902,7 @@ fn a_member_back_within_its_grace_has_not_left() {
     let mut m = Made::run(Plan {
         killed: Some(20.3),
         back: Some(20.8),
+        again: None,
     });
     let lines = m.breaks(&[]);
     let verdict = verdict(&lines, Check::Leaving);
@@ -1558,7 +1915,10 @@ fn a_member_back_within_its_grace_has_not_left() {
     );
     let went = of(&lines, "went")[0];
     assert_eq!(went["how"], "came back");
-    assert_eq!(went["in_flight"].as_array().unwrap().len(), 1);
+    // Its program was the one that had it, though the same copy ran it again.
+    let in_flight = went["in_flight"].as_array().unwrap();
+    assert_eq!(in_flight.len(), 1);
+    assert_eq!(in_flight[0]["or_another_s"], false);
     // Given what it had again, it is given it twice in the one membership.
     let back = m.of("differs", |_| true)[0].0;
     let its = m.of("weights_given", |b| b["member"] == "server");
@@ -1726,6 +2086,10 @@ fn a_job_that_did_not_end_well_is_told() {
     let done = m.done();
     m.entries[done]["change"] = json!("tick");
     m.entries[done]["record"]["lost"] = json!([{ "job": "loop", "failure": failure }]);
+    m.breaks(&[(Check::Whole, done, "it failed")]);
+    // Or in that of a member's joining.
+    let join = json!({ "join": { "member": member("laptop"), "offer": offer("laptop") } });
+    m.entries[done]["change"] = join;
     m.breaks(&[(Check::Whole, done, "it failed")]);
 }
 

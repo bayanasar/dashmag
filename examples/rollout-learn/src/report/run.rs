@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mag_by::{Change, DeviceId, Entry, Graph, Ledger};
+use mag_by::{Arrangement, Change, DeviceId, Entry, Graph, Ledger, Place};
 
 /// The line in the ledger's file of the entry of index `index`: from 1, the header's.
 pub fn line(index: usize) -> usize {
@@ -72,13 +72,27 @@ pub struct Given {
     pub version: u64,
 }
 
-/// How a member went from the pool while the job ran, or that it came back: a member back within
-/// its grace has no line of its going.
+/// The copies of the rollouts' part a device, from the entry that changed them on.
+pub struct Placed {
+    pub index: usize,
+    pub at: f64,
+    pub copies: BTreeMap<DeviceId, u32>,
+}
+
+/// How a member went from the pool while the job ran, or came back to it: a member back within its
+/// grace has no line of its going, and one that joined again has.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum How {
     Left,
     TakenBack,
     CameBack,
+    JoinedAgain,
+}
+
+impl How {
+    pub fn is_going(self) -> bool {
+        matches!(self, How::Left | How::TakenBack)
+    }
 }
 
 pub struct Went {
@@ -128,6 +142,8 @@ pub struct Run<'a> {
     pub versions: BTreeMap<u64, Vec<usize>>,
     pub given: Vec<Given>,
     pub went: Vec<Went>,
+    /// Where the copies were, change by change.
+    pub placed: Vec<Placed>,
     /// The seconds each device was in the pool, as the pool's clock has them.
     pub present: BTreeMap<DeviceId, Vec<(f64, f64)>>,
 }
@@ -166,6 +182,7 @@ impl<'a> Run<'a> {
             versions: BTreeMap::new(),
             given: Vec::new(),
             went: Vec::new(),
+            placed: Vec::new(),
             present: BTreeMap::new(),
         };
         let mut memberships: BTreeMap<String, usize> = BTreeMap::new();
@@ -173,10 +190,10 @@ impl<'a> Run<'a> {
             run.joins(&mut memberships, &offer.device, ledger.at);
         }
         for (index, e) in entries.iter().enumerate() {
-            let left = match &e.change {
+            let went = match &e.change {
                 Change::Join { offer, .. } => {
-                    run.joins(&mut memberships, &offer.device, e.at);
-                    continue;
+                    let again = run.joins(&mut memberships, &offer.device, e.at);
+                    again.then_some((&offer.device.member, How::JoinedAgain, None))
                 }
                 Change::Leave { device } => Some((&device.member, How::Left, Some(device))),
                 Change::GiveUp { device, .. } => {
@@ -185,7 +202,7 @@ impl<'a> Run<'a> {
                 Change::Differs { member, .. } => Some((member, How::CameBack, None)),
                 _ => None,
             };
-            if let Some((member, how, device)) = left {
+            if let Some((member, how, device)) = went {
                 let spans = device.and_then(|d| run.present.get_mut(d));
                 if let Some(open) = spans.and_then(|s| s.last_mut()) {
                     open.1 = open.1.min(e.at);
@@ -199,6 +216,9 @@ impl<'a> Run<'a> {
                     });
                 }
             }
+            if index >= submitted {
+                run.places(index, e);
+            }
             if index > submitted {
                 run.take_in(index, e, &memberships);
             }
@@ -207,17 +227,83 @@ impl<'a> Run<'a> {
     }
 
     /// `device` joins at `at`: a membership of its member's begins if no device of it was here.
-    fn joins(&mut self, memberships: &mut BTreeMap<String, usize>, device: &DeviceId, at: f64) {
+    /// Says whether that is one after another.
+    fn joins(
+        &mut self,
+        memberships: &mut BTreeMap<String, usize>,
+        device: &DeviceId,
+        at: f64,
+    ) -> bool {
         let here = (self.present.iter())
             .filter(|(d, _)| d.member == device.member)
             .any(|(_, s)| s.last().is_some_and(|s| s.1 == f64::INFINITY));
-        if !here {
-            *memberships.entry(device.member.clone()).or_default() += 1;
-        }
+        let count = memberships.entry(device.member.clone()).or_default();
+        *count += usize::from(!here);
+        let again = !here && *count > 1;
         let spans = self.present.entry(device.clone()).or_default();
         if spans.last().is_none_or(|s| s.1 < f64::INFINITY) {
             spans.push((at, f64::INFINITY));
         }
+        again
+    }
+
+    /// The copies of the rollouts' part as the entry `e` leaves them: where its record places them,
+    /// if it chose to place the job, and not on a device it takes from the pool.
+    fn places(&mut self, index: usize, e: &Entry) {
+        let before = self.placed.last().map(|p| &p.copies);
+        let mut copies = before.cloned().unwrap_or_default();
+        let chosen = (e.record.chosen).and_then(|c| e.record.candidates.get(c));
+        let job = |a: &&Arrangement| a.job == self.graph.job.name;
+        if let Some(a) = chosen.and_then(|c| c.arrangements.iter().find(job)) {
+            let part = (self.graph.parts.iter()).position(|p| p.name == self.source);
+            let part = part.unwrap_or(usize::MAX);
+            let on = match a.places.get(part) {
+                Some(Place::Copies(on)) => on.as_slice(),
+                Some(Place::On(on)) => std::slice::from_ref(on),
+                _ => &[],
+            };
+            copies = (on.iter().map(|d| (d.clone(), a.copies(part, d)))).collect();
+        }
+        if let Change::Leave { device } | Change::GiveUp { device, .. } = &e.change {
+            copies.remove(device);
+        }
+        if before != Some(&copies) {
+            let at = e.at;
+            self.placed.push(Placed { index, at, copies });
+        }
+    }
+
+    /// The copies `member` had when the entry of index `before` was written.
+    pub fn copies_of(&self, member: &str, before: usize) -> Vec<(&DeviceId, u32)> {
+        let placed = self.placed.iter().rfind(|p| p.index < before);
+        (placed.iter().flat_map(|p| &p.copies))
+            .filter(|(d, _)| d.member == member)
+            .flat_map(|(d, &n)| (0..n).map(move |copy| (d, copy)))
+            .collect()
+    }
+
+    /// Since when the copy `copy` on `device` had been there under the entry of index `index`; none
+    /// if it was not placed there.
+    pub fn there_since(&self, device: &DeviceId, copy: u32, index: usize) -> Option<f64> {
+        (self.placed.iter().rev())
+            .skip_while(|p| p.index > index)
+            .take_while(|p| p.copies.get(device).is_some_and(|&n| n > copy))
+            .last()
+            .map(|p| p.at)
+    }
+
+    /// Whether something of another member than `member` may have been lost between the times
+    /// `from` and `to`: a copy of it was taken off, or it went, or came back within its grace.
+    pub fn lost_by_another(&self, member: &str, from: f64, to: f64) -> bool {
+        let between = |at: f64| from < at && at < to;
+        let took_off = self.placed.windows(2).any(|p| {
+            let fewer = |(d, n): (&DeviceId, &u32)| {
+                d.member != member && p[1].copies.get(d).unwrap_or(&0) < n
+            };
+            between(p[1].at) && p[0].copies.iter().any(fewer)
+        });
+        let back = |w: &Went| w.how == How::CameBack && w.member != member && between(w.at);
+        took_off || self.went.iter().any(back)
     }
 
     /// The entry `e` of index `index`, written since the submission, if it is of this job.

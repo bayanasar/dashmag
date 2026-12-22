@@ -1,24 +1,28 @@
 //! What each member that went, or came back, cost the run: whose rollouts, and which.
 //!
-//! The ledger has a line of a rollout's step, written at its end, and none of its item being
-//! given. So a rollout in flight on a member that died has no line, and is told from the rest: the
-//! lowest item free is given first, a copy holds one item at a time, and a member that stays says
-//! its step whatever becomes of it. An item free since some time (the submission, a result of it
-//! thrown away, a going that lost it) was out once a later one was begun. Its holder is the copy
-//! that ran it next, unless that one ran another item meanwhile, or was placed only after: then it
-//! is one that never told, the member that went, if its own last step had ended by then. The item may have run again before
-//! the member's line: the pool can place the job again, or an idle copy take over what another
-//! holds, while the member's grace runs.
+//! The ledger has a line of a rollout's step, written at its end, and none of its item being given.
+//! So a rollout in flight on a member that died has no line, and is told from the rest: the lowest
+//! item free is given first, a copy holds one item at a time, and a member that stays says its step
+//! whatever becomes of it. An item free since some time (the submission, a result of it thrown
+//! away, a going that lost it) was out once a later one was begun. Its holder is the copy that ran
+//! it next, unless that one ran another item meanwhile, or was placed only after, by the ledger's
+//! arrangements: then it is one that never told, the member that went, if its own last step had
+//! ended by then. The item may have run again before the member's line: the pool can place the job
+//! again, or an idle copy take over what another holds, while the member's grace runs. And the
+//! later one may have been begun only after that line: it was given before if it is the first its
+//! copy told since.
 //!
 //! Two things that cannot show. An item after which nothing was given before the going looks like
 //! one never given. And an item that a copy ran next which had stood idle since may have been that
-//! copy's from the start.
+//! copy's from the start, or, where another member went or the pool took a copy off meanwhile,
+//! theirs.
 
 use std::collections::BTreeMap;
 
+use mag_by::DeviceId;
 use serde_json::{Value, json};
 
-use super::run::{Fate, How, Roll, Run, line};
+use super::run::{Fate, How, Roll, Run, Went, line};
 
 /// Seconds within which two of the ledger's times are one: a step's beginning is its line's time
 /// less its seconds, which another clock counted.
@@ -29,11 +33,12 @@ pub struct Cost<'a> {
     pub index: usize,
     pub member: &'a str,
     pub how: How,
-    /// The rollouts the member ran at a time.
+    /// The rollouts the member ran at a time: its copies.
     pub copies: usize,
     /// The items it had begun, or been given, with no step of its own in the ledger.
     pub in_flight: Vec<u64>,
-    /// Those of them that the copy that ran them next may have held already.
+    /// Those of them that another may have held: the copy that ran them next, one taken off, or a
+    /// member that went meanwhile.
     pub or_another_s: Vec<u64>,
     /// Its own steps whose results went with it: the last of a copy, its result on its way then.
     pub on_the_way: Vec<usize>,
@@ -44,15 +49,12 @@ pub struct Cost<'a> {
 }
 
 impl Cost<'_> {
-    pub fn is_going(&self) -> bool {
-        self.how != How::CameBack
-    }
-
     pub fn words(&self) -> String {
         let how = match self.how {
             How::Left => "leaving",
             How::TakenBack => "being taken back",
             How::CameBack => "coming back",
+            How::JoinedAgain => "joining again",
         };
         format!("{}'s {how}", self.member)
     }
@@ -71,56 +73,72 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
     }
     let mut costs = Vec::new();
     for w in &run.went {
-        // The end of the last step each copy of the member told before it went: what it held at
-        // its going it was given after that.
-        let mut ended: BTreeMap<(u32, u32), f64> = BTreeMap::new();
-        for r in run.rolls.iter().filter(|r| r.device.member == w.member) {
-            if r.index < w.index {
-                ended.insert((r.device.index, r.copy), r.at);
-            }
-        }
-        let ended = ended.into_values().min_by(f64::total_cmp);
-        let ended = ended.unwrap_or(f64::NEG_INFINITY);
+        // Its copies, and since when the first of them to be free was: its placing, or the end of
+        // the last step it told since. What it held it was given after that.
+        let copies = run.copies_of(w.member.as_str(), w.index);
+        let free = |&(device, copy): &(&DeviceId, u32)| {
+            let its = |r: &&Roll| r.index < w.index && (&r.device, r.copy) == (device, copy);
+            let told = run.rolls.iter().rfind(its).map(|r| r.at);
+            let there = run.there_since(device, copy, w.index - 1)?;
+            Some(there.max(told.unwrap_or(there)))
+        };
+        let ended = (copies.iter().filter_map(free)).min_by(f64::total_cmp);
+        // With no copy, as one that joins again until then, it held nothing.
+        let ended = ended.unwrap_or(f64::INFINITY);
+        // The rollouts given out before it, as far as can be told: begun before it, or the first
+        // told since by a copy that was there. An item it freed would have gone before a later
+        // one to any copy that asked after it.
+        let given: Vec<&Roll> = (run.rolls.iter())
+            .filter(|r| {
+                let there = run.there_since(&r.device, r.copy, r.arrangement);
+                let its = |q: &&Roll| q.device == r.device && q.copy == r.copy;
+                let told_since = |q: &Roll| q.index < r.index && q.at >= w.at;
+                r.began() < w.at
+                    || there.is_some_and(|t| t < w.at)
+                        && !run.rolls.iter().filter(its).any(told_since)
+            })
+            .collect();
         let (mut in_flight, mut or_another_s) = (Vec::new(), Vec::new());
         for item in 0..run.items {
             let since = (freed.iter())
                 .filter(|&&(index, _, i)| i == item && index < w.index)
                 .map(|f| f.1)
                 .fold(f64::NEG_INFINITY, f64::max);
-            let first = |is: &dyn Fn(&Roll) -> bool| {
-                (run.rolls.iter())
-                    .filter(|r| r.began() >= since && is(r))
-                    .min_by(|a, b| a.began().total_cmp(&b.began()))
-            };
+            let begun = |r: &Roll| (r.began() >= since).then(|| r.began());
             // Out since a later item was begun, if it was not begun itself before.
-            let Some(out) = first(&|r| r.item > item).map(Roll::began) else {
+            let later = given.iter().filter(|r| r.item > item);
+            let Some(out) = later.filter_map(|r| begun(r)).min_by(f64::total_cmp) else {
                 continue;
             };
-            let next = first(&|r| r.item == item);
+            let next = (run.rolls.iter())
+                .filter(|r| r.item == item && begun(r).is_some())
+                .min_by(|a, b| a.began().total_cmp(&b.began()));
             let began = next.map_or(f64::INFINITY, Roll::began);
-            if out >= w.at || began <= out || ended > out + NEAR {
+            if began <= out || ended > out + NEAR {
                 continue;
             }
-            // Whether the copy of `by` can have held the item all the while: it ran no other
-            // then, and was there before.
+            // Whether the copy of `by` can have held the item all the while: it was there before,
+            // and ran no other then.
             let held = |by: &Roll| {
-                let its = || {
-                    (run.rolls.iter())
+                let since = run.there_since(&by.device, by.copy, by.arrangement);
+                since.is_none_or(|t| t <= out + NEAR)
+                    && !(run.rolls.iter())
                         .filter(|r| r.device == by.device && r.copy == by.copy)
-                        .filter(|r| r.began() < began)
-                };
-                let is_new = its().next().is_none() && run.entries[by.arrangement].at > out + NEAR;
-                !is_new && !its().any(|r| r.at > out + NEAR)
+                        .any(|r| r.began() < began && r.at > out + NEAR)
             };
+            // It may have been another's that went meanwhile, or that of a copy taken off.
+            let mut anothers = run.lost_by_another(&w.member, ended, began);
             if let Some(by) = next {
                 let its_own = by.device.member == w.member;
-                if began < w.at && (its_own || held(by)) {
-                    // Begun late by the copy that held it.
+                let held = !its_own && held(by);
+                // Begun late by the copy that held it, or nothing says it was out before.
+                if began < w.at && (its_own || held) || out >= w.at && held {
                     continue;
                 }
-                if !its_own && held(by) {
-                    or_another_s.push(item);
-                }
+                anothers |= held;
+            }
+            if anothers {
+                or_another_s.push(item);
             }
             in_flight.push(item);
             freed.push((w.index, w.at.min(began), item));
@@ -129,8 +147,11 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
         let lost: Vec<usize> = (0..run.rolls.len())
             .filter(|&i| match fates[i] {
                 Fate::Dropped(by) => by == w.index,
-                // Never run again: lost by the member's going all the same.
-                Fate::Unheard => own(i) && run.rolls[i].index < w.index,
+                // Never run again: lost by its member's next going all the same.
+                Fate::Unheard => {
+                    let next = |x: &&Went| x.member == w.member && x.index > run.rolls[i].index;
+                    own(i) && (run.went.iter().find(next)).is_some_and(|x| x.index == w.index)
+                }
                 _ => false,
             })
             .collect();
@@ -147,7 +168,7 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
             index: w.index,
             member: &w.member,
             how: w.how,
-            copies: last.len().max(1),
+            copies: copies.len(),
             in_flight,
             or_another_s,
             on_the_way,
@@ -194,6 +215,7 @@ pub fn finding(cost: &Cost<'_>, run: &Run<'_>, fates: &[Fate]) -> Value {
             How::Left => "left",
             How::TakenBack => "taken back",
             How::CameBack => "came back",
+            How::JoinedAgain => "joined again",
         },
         "ran_at_a_time": cost.copies,
         "in_flight": in_flight,
