@@ -500,10 +500,11 @@ pub enum Removal {
     /// stops, there and back, are more than its trial may take (`Moved::trial_seconds`): where the
     /// prediction cannot say that the move pays and a trial is too dear, the job stays (version 3).
     Trial { job: String },
-    /// The candidate moves, stops or sends back to waiting a running job with state, one with a
-    /// back part ([`crate::Part::with`]), or places one from waiting beside another job's part:
-    /// its state is on its devices and is not moved, and a share's trial could send it back
-    /// (version 4, M-6.4).
+    /// The candidate moves a placed part of a running job that holds state
+    /// ([`crate::Graph::holds_state`]: a part of a `with` pair, or a learner), or stops such a
+    /// job, or places such a part from waiting beside another job's part: its state is on its
+    /// device and is not moved (version 4, M-6.4). Since graph version 4 the part's, not the
+    /// job's: the job's parts that hold no state are moved as any are (M-2).
     Stateful { job: String },
 }
 

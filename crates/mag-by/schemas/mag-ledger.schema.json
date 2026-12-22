@@ -2768,7 +2768,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The candidate moves, stops or sends back to waiting a running job with state, one with a\nback part ([`crate::Part::with`]), or places one from waiting beside another job's part:\nits state is on its devices and is not moved, and a share's trial could send it back\n(version 4, M-6.4).",
+          "description": "The candidate moves a placed part of a running job that holds state\n([`crate::Graph::holds_state`]: a part of a `with` pair, or a learner), or stops such a\njob, or places such a part from waiting beside another job's part: its state is on its\ndevice and is not moved (version 4, M-6.4). Since graph version 4 the part's, not the\njob's: the job's parts that hold no state are moved as any are (M-2).",
           "properties": {
             "stateful": {
               "additionalProperties": false,

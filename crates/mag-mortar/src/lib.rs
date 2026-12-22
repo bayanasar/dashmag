@@ -322,24 +322,34 @@
 //! the others holding its memory. A job runs at its slowest part's rate. Edges are not timed,
 //! so a part others wait on is placed for its own time, not for theirs.
 //!
-//! A job with state, one with a back part ([`mag_by::Part::with`], M-6.4), runs one item at a
-//! time, forward through every pair and back, so that its stages overlap nothing: its seconds an
-//! item are the sum of each device's time an item of it, and every edge of its chain that
-//! crosses between members crosses twice, its tensor forward and its gradient back, of the same
-//! bytes. Such a job holds each of its devices for only part of each item, so a job beside it is
-//! priced by the devices' summed time as if it took turns with a part that is mostly idle; what
-//! a share measures corrects that, and nothing else does.
+//! A job every part of which is in a `with` pair, a back part ([`mag_by::Part::with`]) or the
+//! forward part one names (M-6.4), runs one item at a time, forward through every pair and back,
+//! so that its stages overlap nothing: its seconds an item are the sum of each device's time an
+//! item of it, and every edge of its chain that crosses between members crosses twice, its
+//! tensor forward and its gradient back, of the same bytes. Such a job holds each of its devices
+//! for only part of each item, so a job beside it is priced by the devices' summed time as if it
+//! took turns with a part that is mostly idle; what a share measures corrects that, and nothing
+//! else does.
 //!
-//! A job with state holds its state on its devices, and the pool does not move a state: it is
-//! never moved, spread or stopped (each such candidate removed, [`mag_by::Removal::Stateful`]),
-//! never placed from waiting where another job's part runs (so that a share's trial, which may
-//! send the placed job back, is never its), and it has items, an end. A change that takes a place
-//! of it anyway (its device leaves or is given back, a part of it is no longer eligible where it
-//! is, its device holds more than it offers, or its member begins its runners again) ends it as
-//! failed in that change ([`mag_by::Record::lost`]), and the coordinator ends it as it ends one
-//! a part of which failed. A device it holds is given up for a need after every other but the
-//! coordinator's. Below its need, its costs risen since it was placed, it is not taken off: it
-//! was weighed against its need when it was placed, and candidates still keep it at its need.
+//! State is a part's, not a job's ([`mag_by::Graph::holds_state`]): both parts of a `with` pair
+//! hold it, and so does a learner, an atomic part that takes the results of a replicable part's
+//! copies ([`mag_by::Edge::take`], M-2) with a state edge of its own. A part that holds state
+//! holds it on its device, and the pool does not move a state: such a part is never moved, nor
+//! its job stopped while it runs (each such candidate removed, [`mag_by::Removal::Stateful`]), and
+//! it is never placed from waiting where another job's part runs. A job with state has items, an
+//! end, where its state is written, and is never on a share's trial, which could send it back to
+//! waiting. A change that takes a place of a part that holds state anyway (its device leaves or
+//! is given back, it is no longer eligible where it is, its device holds more than it offers, or
+//! its member begins its runners again) ends the job as failed in that change
+//! ([`mag_by::Record::lost`]), and the coordinator ends it as it ends one a part of which failed.
+//! A device such a part is on is given up for a need after every other but the coordinator's.
+//! Below its need, its costs risen since it was placed, a job with such a part placed is not
+//! taken off: it was weighed against its need when it was placed, and candidates still keep it at
+//! its need. The job's parts that hold no state, such as a learner's rollout copies, are placed,
+//! spread, raised and squeezed as any job's are, and a place of one that a change takes is taken
+//! off alone, the part placed again by the run that follows around the parts that hold state,
+//! where they are. In a job every part of which is in a pair, as M-6.4's
+//! are, the rules for its parts are those M-6.4 gave the job.
 //!
 //! An author asks the pool two things before submitting: [`Pool::describe`], the pool as one
 //! virtual device, and [`Pool::plan`], the record a graph's arrival would make, with the pool
@@ -466,8 +476,10 @@ use mag_by::{
 /// (`f×2`), and tries every raise, so that both its counts are measured (J11, M-6); loop 20
 /// places a job with state, each back part with its forward part, prices it as serial, never
 /// moves it and ends it where a change takes a place of it (`Record::lost`), and records on the
-/// chosen candidate the rates it promised (`Candidate::rates`; M-6.4).
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.20");
+/// chosen candidate the rates it promised (`Candidate::rates`; M-6.4); loop 21 holds those rules
+/// for the parts that hold state, a learner's among them, and places, spreads, raises and places
+/// again a job's parts with no state as any job's (M-2.3).
+pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.21");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
 pub const EXHAUSTIVE: usize = 500;
@@ -550,8 +562,9 @@ pub enum ChangeError {
     Asked { reason: String },
     /// The time is not finite.
     Time,
-    /// A job with state ([`mag_by::Part::with`]) submitted as a service or with no items: it
-    /// runs its items one at a time to an end, where its state is written (M-6.4).
+    /// A job with state submitted as a service or with no items: a part of it holds state
+    /// ([`mag_by::Graph::holds_state`]), a `with` pair's (M-6.4) or a learner's (M-2), which is
+    /// written at the job's end, so the job has one.
     StatefulWithoutEnd { job: String },
 }
 
@@ -583,8 +596,8 @@ impl fmt::Display for ChangeError {
             ChangeError::Time => write!(f, "the time is not finite"),
             ChangeError::StatefulWithoutEnd { job } => write!(
                 f,
-                "the job `{job}` has state and no end: a job with a back part is submitted with \
-                 its items, not as a service"
+                "the job `{job}` has state and no end: a job with a part that holds state is \
+                 submitted with its items, not as a service"
             ),
         }
     }
@@ -743,6 +756,11 @@ struct Live {
     graph: Graph,
     stamp: Stamp,
     keeps: Keeps,
+    /// Which of its parts hold state, by index ([`Graph::holds_state`]): both parts of each `with`
+    /// pair, and an atomic part that takes the results of a replicable part's copies with a state
+    /// edge of its own, such as a learner. The rules of a job with state hold for these parts'
+    /// places alone.
+    state: Vec<bool>,
     arrangement: Arrangement,
     /// The place in the ledger of the entry that last changed `arrangement`'s places, or that
     /// began its runners again: see [`Pool::arranged`].
@@ -1118,11 +1136,19 @@ impl Live {
         }
     }
 
-    /// The parts with an edge out of the job: an item is done once each has its result.
+    /// The parts with an edge out of the job, and those whose results a part takes: an item is done
+    /// once each has its result.
     fn result_parts(&self) -> Vec<&str> {
-        // A back part's state edge carries no item's result: its state comes once, at the end.
+        // A state edge carries no item's result: its state comes once, at the end. Nor does an
+        // edge that gives a weight's next version ([`mag_by::Edge::version_of`]). A replicable
+        // part whose results a learner takes ([`mag_by::Edge::take`]) has its result counted when
+        // they are taken, once, so an item is not done before.
         (0..self.graph.edges.len())
-            .filter(|&k| self.graph.edges[k].to.is_none() && !self.graph.is_state(k))
+            .filter(|&k| {
+                let e = &self.graph.edges[k];
+                (e.to.is_none() && !self.graph.is_state(k) && e.version_of.is_none())
+                    || e.take.is_some()
+            })
             .map(|k| self.graph.edges[k].from.as_str())
             .collect()
     }
@@ -1563,8 +1589,8 @@ impl Pool {
 
     /// The record [`Pool::submit`] would make of this graph and stamp at `at` seconds, or its
     /// refusal. The pool is left as it is: it holds no new job, keeps no record and does not move
-    /// its time. A graph with state ([`mag_by::Part::with`]), which is submitted with its items,
-    /// is planned as one with an end: where it goes does not depend on how many.
+    /// its time. A graph with state ([`mag_by::Graph::holds_state`]), which is submitted with its
+    /// items, is planned as one with an end: where it goes does not depend on how many.
     pub fn plan(&self, graph: &Graph, stamp: &Stamp, at: f64) -> Result<Record, ChangeError> {
         let mut trial = Pool {
             members: self.members.clone(),
@@ -1587,7 +1613,7 @@ impl Pool {
         };
         // A job with state must have an end: it is planned as submitted with one item of each
         // input, as a submission is taken, its time checked and the trials it ends ended.
-        let items = match graph.parts.iter().any(|p| p.with.is_some()) {
+        let items = match has_state(graph) {
             true => (graph.inputs.iter())
                 .map(|input| mag_by::InputItems {
                     input: input.name.clone(),
@@ -1773,14 +1799,10 @@ impl Pool {
             })
             .collect();
         let last = |o: &Offer| o.device.member == coordinator;
-        // A device that a job with state holds is given up last but the coordinator's: the job
-        // would end with it.
-        let holds_state = |o: &Offer| {
-            (now.jobs.iter()).any(|j| {
-                stateful(j)
-                    && (j.arrangement.places.iter()).any(|p| devices_of(p).contains(&&o.device))
-            })
-        };
+        // A device that a part holding state is placed on is given up last but the coordinator's:
+        // the job would end with it. One that holds only a copy of a part with no state is given
+        // up as any is: the copy is placed again.
+        let holds_state = |o: &Offer| (now.jobs.iter()).any(|j| state_on(j, &o.device));
         ranked.sort_by(|(a, la), (b, lb)| {
             last(a)
                 .cmp(&last(b))
@@ -2072,14 +2094,15 @@ impl Pool {
             } => {
                 self.advance(at);
                 let mut began = self.begins(placed, said);
-                // A job with state whose runners on the member begin again has lost its state
-                // there: it ends, and is not begun again.
+                // A job whose runners on the member begin again where a part of it that holds
+                // state is placed has lost that state: it ends, and is not begun again. One that
+                // held only parts with no state there begins its runners again, as any does.
                 let lost: Vec<(String, String)> = (began.iter())
                     .filter_map(|job| {
                         let j = self.jobs.iter().find(|j| &j.graph.job.name == job)?;
                         let on = |p: &Place| devices_of(p).iter().any(|d| &d.member == member);
-                        let i = (j.arrangement.places.iter()).position(on)?;
-                        stateful(j).then(|| (job.clone(), j.graph.parts[i].name.clone()))
+                        let i = failed_at(j, |p| on(&j.arrangement.places[p]))?;
+                        Some((job.clone(), j.graph.parts[i].name.clone()))
                     })
                     .collect();
                 began.retain(|job| !lost.iter().any(|(l, _)| l == job));
@@ -2350,14 +2373,16 @@ impl Pool {
         if self.jobs.iter().any(|j| j.graph.job.name == name) {
             return Err(ChangeError::Duplicate { job: name });
         }
-        if graph.parts.iter().any(|p| p.with.is_some()) && (service || items.is_none()) {
+        if has_state(&graph) && (service || items.is_none()) {
             return Err(ChangeError::StatefulWithoutEnd { job: name });
         }
         let parts = graph.parts.len();
+        let state = (0..parts).map(|p| graph.holds_state(p)).collect();
         let mut live = Live {
             graph,
             stamp,
             keeps,
+            state,
             arrangement: Arrangement {
                 job: name.clone(),
                 places: vec![Place::Waiting; parts],
@@ -2444,25 +2469,32 @@ impl Pool {
         Some((a.first, &a.items, a.interactive, a.entry))
     }
 
-    /// Why candidate `b` is removed for a job's state, if it is ([`Removal::Stateful`]): it moves,
-    /// spreads or stops a running job with state, whose state is on its devices and is not moved;
-    /// or it places one of `touched` from waiting where another job's part runs, so that a share's
-    /// trial is never one of a job with state.
+    /// Why candidate `b` is removed for a job's state, if it is ([`Removal::Stateful`]): it moves
+    /// a placed part of a running job that holds state, whose state is on its device and is not
+    /// moved, or stops such a job, which takes that part off; or it places a part of one of
+    /// `touched` that holds state from waiting where another job's part runs. A job's parts that
+    /// hold no state, such as a learner's rollout copies, are spread, raised and placed as any
+    /// job's are; and a job with state is never on a share's trial ([`Pool::sharing_trials`]).
     fn stateful_removal(&self, b: &Built, touched: &[usize]) -> Option<Removal> {
-        let moved = (b.migrated.iter()).find(|(i, _)| stateful(&self.jobs[*i]));
+        let moved = (b.migrated.iter()).find(|(i, _)| {
+            let (was, will) = (&self.jobs[*i], &b.jobs[*i]);
+            (0..was.state.len()).any(|p| {
+                state_placed(was, p) && will.arrangement.places[p] != was.arrangement.places[p]
+            })
+        });
         if let Some((i, _)) = moved {
             return Some(Removal::Stateful {
                 job: self.jobs[*i].graph.job.name.clone(),
             });
         }
         touched.iter().find_map(|&i| {
-            let j = &b.jobs[i];
+            let (was, j) = (&self.jobs[i], &b.jobs[i]);
             let beside = (j.arrangement.places.iter().enumerate()).any(|(p, place)| {
-                runs_on(j, p, place)
-                    .into_iter()
-                    .any(|d| others_on(&b.jobs, i, d))
+                j.state[p]
+                    && was.arrangement.places[p] == Place::Waiting
+                    && (runs_on(j, p, place).into_iter()).any(|d| others_on(&b.jobs, i, d))
             });
-            (stateful(j) && self.jobs[i].waiting() && beside).then(|| Removal::Stateful {
+            beside.then(|| Removal::Stateful {
                 job: j.graph.job.name.clone(),
             })
         })
@@ -2548,25 +2580,34 @@ impl Pool {
         self.advance(at);
         self.offers.retain(|o| &o.device != device);
         self.forget_ahead(device);
-        // A job with state on it ends: its state there is gone with it.
+        // A job with a part that holds state on it ends: its state there is gone with it. A job
+        // with state that held only parts with no state there loses those places alone, each
+        // placed again by the run that follows around the parts that hold state, where they
+        // are; any other job on it waits whole, to be placed again, as before parts held state.
         let mut lost: Vec<(String, String)> = Vec::new();
         for j in &mut self.jobs {
-            let on_it = (j.arrangement.places.iter()).position(|p| match p {
-                Place::On(d) => d == device,
-                Place::Copies(ds) => ds.contains(device),
-                Place::Waiting => false,
-            });
-            if let Some(i) = on_it {
-                if stateful(j) {
-                    lost.push((j.graph.job.name.clone(), j.graph.parts[i].name.clone()));
-                    continue;
-                }
-                j.arrangement
-                    .places
-                    .iter_mut()
-                    .for_each(|p| *p = Place::Waiting);
-                j.arrangement.counts.clear();
+            let on = |p: &Place| devices_of(p).contains(&device);
+            let Some(i) = j.arrangement.places.iter().position(on) else {
+                continue;
+            };
+            if let Some(s) = failed_at(j, |p| on(&j.arrangement.places[p])) {
+                lost.push((j.graph.job.name.clone(), j.graph.parts[s].name.clone()));
+                continue;
             }
+            if j.state.iter().any(|&s| s) {
+                let off: Vec<usize> = (i..j.arrangement.places.len())
+                    .filter(|&p| on(&j.arrangement.places[p]))
+                    .collect();
+                for p in off {
+                    take_off(j, p, device);
+                }
+                continue;
+            }
+            j.arrangement
+                .places
+                .iter_mut()
+                .for_each(|p| *p = Place::Waiting);
+            j.arrangement.counts.clear();
         }
         for (job, part) in lost {
             let reason =
@@ -2628,33 +2669,48 @@ impl Pool {
             if off.is_empty() {
                 break;
             }
-            // A job with state ends instead, for the first of its places that broke: its state
-            // is on its devices, and it cannot be placed again.
+            // A job with state ends instead where a place that broke is of a part that holds
+            // state, for the first such: its state is on its device, and it cannot be placed
+            // again. One whose places that broke are all of parts with no state loses those
+            // alone, each placed again by the run that follows around the parts that hold state.
             let mut lost: Vec<(String, String, String, String)> = Vec::new();
+            let mut parted: Vec<(usize, Vec<(usize, DeviceId)>)> = Vec::new();
             for &k in &off {
                 let j = &self.jobs[k];
-                if !stateful(j) {
+                if !j.state.iter().any(|&s| s) {
                     continue;
                 }
-                let broke = (j.arrangement.places.iter().enumerate()).find_map(|(i, place)| {
-                    devices_of(place).into_iter().find_map(|d| {
+                let mut broke: Vec<(usize, DeviceId, Removal)> = Vec::new();
+                for (i, place) in j.arrangement.places.iter().enumerate() {
+                    for d in devices_of(place) {
                         let why = match &removal {
                             Some(r @ Removal::Memory { device }) if device == d => Some(r.clone()),
                             _ => self.eligibility(j, i, d),
                         };
-                        why.map(|r| (i, d.member.clone(), r))
-                    })
-                });
-                let (i, member, why) = broke.expect("a job taken off has a place that broke");
-                lost.push((
-                    j.graph.job.name.clone(),
-                    j.graph.parts[i].name.clone(),
-                    member,
-                    format!("{why}, and its state there cannot be moved"),
-                ));
+                        broke.extend(why.map(|r| (i, d.clone(), r)));
+                    }
+                }
+                assert!(!broke.is_empty(), "a job taken off has a place that broke");
+                let failed = failed_at(j, |p| broke.iter().any(|(i, ..)| *i == p));
+                match failed.and_then(|f| broke.iter().find(|(i, ..)| *i == f)) {
+                    Some((i, d, why)) => lost.push((
+                        j.graph.job.name.clone(),
+                        j.graph.parts[*i].name.clone(),
+                        d.member.clone(),
+                        format!("{why}, and its state there cannot be moved"),
+                    )),
+                    None => parted.push((k, broke.into_iter().map(|(i, d, _)| (i, d)).collect())),
+                }
+            }
+            for (k, broke) in &parted {
+                for (i, d) in broke {
+                    take_off(&mut self.jobs[*k], *i, d);
+                }
             }
             for k in off {
-                self.unplace(k);
+                if !parted.iter().any(|(p, _)| *p == k) {
+                    self.unplace(k);
+                }
             }
             for (job, part, member, reason) in lost {
                 self.lose(&job, &part, &member, reason);
@@ -3467,7 +3523,7 @@ impl Pool {
     /// beside: each with its rate alone where it runs, measured ([`Pool::rate_before`]), and its
     /// places. None of a candidate that also moves, stops or squeezes a running job: the rates
     /// alone of the jobs beside it are not what they would then be, and its shares are made at
-    /// the sum.
+    /// the sum. None of a job with state.
     fn sharing_trials(&self, candidate: &Candidate, touched: &[usize]) -> Vec<ShareToTry> {
         if !candidate.moved.is_empty() {
             return Vec::new();
@@ -3481,7 +3537,10 @@ impl Pool {
         for (k, &j) in touched.iter().enumerate() {
             let name = self.jobs[j].graph.job.name.as_str();
             let places = &candidate.arrangements[k].places;
-            if places.contains(&Place::Waiting) {
+            // A job with state is never on a share's trial: going back to waiting would take its
+            // parts that hold state off their devices. Its parts with no state placed beside a
+            // running job are placed at the figure summed, as the candidate scores them.
+            if places.contains(&Place::Waiting) || self.jobs[j].state.iter().any(|&s| s) {
                 continue;
             }
             let mut slowed: Vec<SlowedBy> = Vec::new();
@@ -3737,11 +3796,18 @@ impl Pool {
     }
 
     /// The devices, by their index in the pool's offers, each group of `j` may go on, in the order
-    /// of its groups: those no part of it is kept off ([`Pool::group_kept_off`]).
+    /// of its groups: those no part of it is kept off ([`Pool::group_kept_off`]). A group with a
+    /// part that holds state placed already, of a job whose part with no state lost its place and
+    /// waits, may go only where it is: its state is on that device, and is not moved.
     fn group_devices(&self, j: &Live) -> Vec<Vec<usize>> {
         (j.groups().iter())
             .map(|group| {
+                let pinned = group.iter().find_map(|&p| match &j.arrangement.places[p] {
+                    Place::On(d) if j.state[p] => Some(d),
+                    _ => None,
+                });
                 (self.offers.iter().enumerate())
+                    .filter(|(_, o)| pinned.is_none_or(|d| d == &o.device))
                     .filter(|(_, o)| self.group_kept_off(j, group, &o.device).is_empty())
                     .map(|(d, _)| d)
                     .collect()
@@ -3796,15 +3862,15 @@ impl Pool {
                 .collect()
         };
         let mut sets: Vec<BTreeSet<DeviceId>> = Vec::new();
-        let mut push = |need: BTreeMap<&DeviceId, u64>| {
+        let mut push = |need: BTreeMap<&DeviceId, u64>, state: &BTreeSet<&DeviceId>| {
             // Only the devices where what it puts there does not fit beside what is held there; for
-            // a job with state, which shares no device from waiting, every device another job's
-            // part is on too.
+            // a part that holds state, which shares no device from waiting, the device it goes on
+            // if another job's part is on it too.
             let set: BTreeSet<DeviceId> = (need.into_iter())
                 .filter(|(d, bytes)| {
                     let memory = self.offer(d).map_or(0, |o| o.memory_bytes);
                     *bytes > memory.saturating_sub(memory_used(&self.jobs, d))
-                        || (stateful(j) && others_on(&self.jobs, i, d))
+                        || (state.contains(d) && others_on(&self.jobs, i, d))
                 })
                 .map(|(d, _)| d.clone())
                 .collect();
@@ -3848,6 +3914,11 @@ impl Pool {
                 continue;
             }
             seen.push(placed.clone());
+            // The devices its parts that hold state go on from waiting.
+            let state: BTreeSet<&DeviceId> = (places.iter().enumerate())
+                .filter(|&(p, _)| j.state[p] && j.arrangement.places[p] == Place::Waiting)
+                .flat_map(|(_, place)| devices_of(place))
+                .collect();
             if count <= EXHAUSTIVE {
                 let mut choices: Vec<BTreeMap<&DeviceId, u64>> = vec![placed];
                 for (p, ds) in &copies {
@@ -3863,14 +3934,14 @@ impl Pool {
                         })
                         .collect();
                 }
-                choices.into_iter().for_each(&mut push);
+                choices.into_iter().for_each(|need| push(need, &state));
             } else {
                 for (p, ds) in &copies {
                     for d in ds {
                         let mut need = placed.clone();
                         let on = need.entry(*d).or_default();
                         *on = on.saturating_add(j.graph.parts[*p].memory_bytes);
-                        push(need);
+                        push(need, &state);
                     }
                 }
             }
@@ -5155,25 +5226,51 @@ impl Pool {
                 migrated: Vec::new(),
                 raise_seconds: None,
             };
-            // A job with state placed from waiting shares no device with another job's part, as
-            // the candidates' removal holds ([`Removal::Stateful`]): neither it beside another,
-            // nor another beside it. Its groups and its copies are kept off such a device.
-            let placing = |x: usize| stateful(&trial.jobs[x]) && self.jobs[x].waiting();
-            let apart: Vec<DeviceId> = (self.offers.iter())
+            // A part that holds state placed from waiting shares no device with another job's
+            // part, as the candidates' removal holds ([`Removal::Stateful`]): neither it beside
+            // another, nor another beside it. Its group is kept off a device another job's part is
+            // on, and every group and copy of a job off a device such a part of another is placed
+            // on in this run; a job's parts with no state, and a part that holds state placed
+            // already, are not.
+            let placing = |x: usize, p: usize| {
+                self.jobs[x].state[p] && self.jobs[x].arrangement.places[p] == Place::Waiting
+            };
+            let on = |o: &Offer, j: &Live, p: usize| {
+                devices_of(&j.arrangement.places[p]).contains(&&o.device)
+            };
+            let held: Vec<DeviceId> = (self.offers.iter())
                 .filter(|o| {
-                    let on = |j: &Live| {
-                        (j.arrangement.places.iter()).any(|p| devices_of(p).contains(&&o.device))
-                    };
                     (trial.jobs.iter().enumerate())
-                        .any(|(x, j)| x != i && on(j) && (placing(i) || placing(x)))
+                        .any(|(x, j)| x != i && (0..j.state.len()).any(|p| on(o, j, p)))
                 })
                 .map(|o| o.device.clone())
                 .collect();
+            let apart: Vec<DeviceId> = (self.offers.iter())
+                .filter(|o| {
+                    (trial.jobs.iter().enumerate()).any(|(x, j)| {
+                        x != i && (0..j.state.len()).any(|p| placing(x, p) && on(o, j, p))
+                    })
+                })
+                .map(|o| o.device.clone())
+                .collect();
+            // A group with a part that holds state placed already stays on its device.
+            let pinned = |group: &[usize]| {
+                group
+                    .iter()
+                    .find_map(|&p| match &self.jobs[i].arrangement.places[p] {
+                        Place::On(d) if self.jobs[i].state[p] => Some(d.clone()),
+                        _ => None,
+                    })
+            };
             let mut devices = Vec::new();
             for group in trial.jobs[i].groups() {
                 let mut best: Option<(usize, f64)> = None;
+                let state = group.iter().any(|&p| placing(i, p));
+                let pin = pinned(&group);
                 for (d, o) in self.offers.iter().enumerate() {
                     let fits = !apart.contains(&o.device)
+                        && !(state && held.contains(&o.device))
+                        && pin.as_ref().is_none_or(|pin| pin == &o.device)
                         && group
                             .iter()
                             .all(|&p| self.eligibility(&trial.jobs[i], p, &o.device).is_none())
@@ -5366,15 +5463,18 @@ impl Pool {
             }
         }
         let rates = self.rates(jobs);
-        // A job with state that runs below its need as the pool now is, its costs having risen
-        // since it was placed, is not taken off for it, nor does every candidate fall for it: it
-        // was weighed against its need when it was placed. A candidate may leave it as slow as it
+        // A job with a part that holds state placed, which runs below its need as the pool now is,
+        // its costs having risen since it was placed or a place of a part with no state lost, is
+        // not taken off for it, nor does every candidate fall for it: it was weighed against its
+        // need when it was placed. A candidate may leave it as slow as it
         // is, and no slower; one at its need is kept at it.
         let below = |j: &Live| {
             let name = j.graph.job.name.as_str();
-            let running = (self.jobs.iter()).any(|o| o.graph.job.name == name && !o.waiting());
-            stateful(j)
-                && running
+            // Running: a part of it that holds state is placed, so that taking it off would end it.
+            let running = (self.jobs.iter()).any(|o| {
+                o.graph.job.name == name && (0..o.state.len()).any(|p| state_placed(o, p))
+            });
+            running
                 && j.graph.job.need.rate_per_second.is_some_and(|need| {
                     let now = self.rates(&self.jobs)[name].0;
                     now < need && rates[name].0 >= now
@@ -5471,10 +5571,10 @@ impl Pool {
     /// taken once it has `least` steps ([`Pool::shared_seconds`]).
     /// Each device gives what runs on it a step each in turn, so a part runs one step in the
     /// device's load; copies that share the items run at the sum of their copies' rates; a job
-    /// at its slowest part's rate. A job with state ([`stateful`]) runs one item at a time, so it
-    /// overlaps nothing: its seconds an item are the sum of each device's time an item of it,
-    /// forward and back together, and its crossings twice, each edge's tensor back as its
-    /// gradient.
+    /// at its slowest part's rate. A job every part of which is in a `with` pair ([`serial`]) runs
+    /// one item at a time, so it overlaps nothing: its seconds an item are the sum of each
+    /// device's time an item of it, forward and back together, and its crossings twice, each
+    /// edge's tensor back as its gradient.
     fn rates_by<'a>(
         &self,
         jobs: &'a [Live],
@@ -5527,7 +5627,7 @@ impl Pool {
                     .fold(f64::INFINITY, f64::min);
                 // A job with state runs an item through every device it holds in turn, forward and
                 // back: its seconds an item are the sum of theirs.
-                let serial = stateful(j);
+                let serial = serial(j);
                 let rate = if serial {
                     let sum: f64 = seconds_on.values().sum();
                     if sum > 0.0 { 1.0 / sum } else { 0.0 }
@@ -6238,10 +6338,75 @@ fn with_backs(g: &Graph, parts: &[usize]) -> Vec<usize> {
         .collect()
 }
 
-/// Whether job `j` has state: a back part ([`mag_by::Part::with`]) that updates its forward
-/// part's weights, so that it runs one item at a time (M-6.4).
-fn stateful(j: &Live) -> bool {
-    j.graph.parts.iter().any(|p| p.with.is_some())
+/// Whether a job of graph `g` has state: a part of it holds state ([`Graph::holds_state`]), both
+/// parts of a `with` pair (M-6.4) or a learner that takes a replicable part's results (M-2). What
+/// is the job's and not a part's is so for such a job whole: it is submitted with its items, as
+/// no service, so that it has an end, where its state is written. Every other rule of a job with
+/// state holds for the places of the parts that hold it ([`Live::state`]).
+fn has_state(g: &Graph) -> bool {
+    (0..g.parts.len()).any(|p| g.holds_state(p))
+}
+
+/// Whether part `p` of `j` holds state and is placed: its state is on its device, and is not
+/// moved.
+fn state_placed(j: &Live, p: usize) -> bool {
+    j.state[p] && j.arrangement.places[p] != Place::Waiting
+}
+
+/// Whether a part of `j` that holds state is placed on device `d`.
+fn state_on(j: &Live, d: &DeviceId) -> bool {
+    (j.arrangement.places.iter().enumerate())
+        .any(|(p, place)| j.state[p] && devices_of(place).contains(&d))
+}
+
+/// The part job `j` with state fails at where it loses the places of the parts `lost` says, if
+/// it ends for them: none unless one of them holds state, whose state goes with its place. The
+/// part named is the first of them placed on one device, as M-6.4 named the first of its places
+/// lost, a part that holds state among them; a copy of a part, which runs on elsewhere, is not.
+fn failed_at(j: &Live, lost: impl Fn(usize) -> bool) -> Option<usize> {
+    let n = j.arrangement.places.len();
+    (0..n).any(|p| j.state[p] && lost(p)).then(|| {
+        (0..n)
+            .find(|&p| lost(p) && matches!(j.arrangement.places[p], Place::On(_)))
+            .expect("a part that holds state is placed on one device")
+    })
+}
+
+/// Takes part `p` of `j` off device `d`, its other places as they are: a copy there, the part
+/// keeping its copies elsewhere, or its place there, the part to wait, as it does where its last
+/// copy goes. The count of its copies there goes with it (J11). For a part with no state of a job
+/// with state, whose parts that hold state are not moved: a waiting part is placed again around
+/// them ([`Pool::group_devices`]).
+fn take_off(j: &mut Live, p: usize, d: &DeviceId) {
+    let a = &mut j.arrangement;
+    a.places[p] = match std::mem::replace(&mut a.places[p], Place::Waiting) {
+        Place::Copies(on) => {
+            let on: Vec<DeviceId> = on.into_iter().filter(|e| e != d).collect();
+            match on.is_empty() {
+                true => Place::Waiting,
+                false => Place::Copies(on),
+            }
+        }
+        Place::On(e) if &e != d => Place::On(e),
+        _ => Place::Waiting,
+    };
+    match a.places[p] {
+        Place::Waiting => a.counts.retain(|c| c.part != p),
+        _ => a.counts.retain(|c| !(c.part == p && &c.device == d)),
+    }
+}
+
+/// Whether job `j` runs one item at a time, priced as serial: every part of it is in a `with`
+/// pair, a back part ([`mag_by::Part::with`]) or the forward part one names, so that each item
+/// runs forward through every pair and back and its stages overlap nothing (M-6.4). A job whose
+/// state is a learner's (M-2) is not: its copies run their items at once, and it is rated as any
+/// job is, at its slowest part's rate ([`Pool::rates_by`]).
+fn serial(j: &Live) -> bool {
+    let g = &j.graph;
+    let paired = |p: &mag_by::Part| {
+        p.with.is_some() || (g.parts.iter()).any(|b| b.with.as_deref() == Some(p.name.as_str()))
+    };
+    !g.parts.is_empty() && g.parts.iter().all(paired)
 }
 
 /// The memory the placed parts of `jobs` use on `device`.
