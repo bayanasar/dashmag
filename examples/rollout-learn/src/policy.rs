@@ -497,6 +497,18 @@ pub struct Gradient {
     pub tokens: usize,
 }
 
+/// The square root of the sum of every element's square, over `tensors` in f32: not finite if an
+/// element is not, or if the sum is past an f32.
+pub fn norm(tensors: &[Tensor]) -> Result<f32> {
+    let squares: Vec<Tensor> = (tensors.iter())
+        .map(|t| t.as_dtype(DType::F32)?.square()?.sum()?.expand_dims(0))
+        .collect::<Result<_>>()?;
+    Tensor::concat(&squares.iter().collect::<Vec<_>>(), 0)?
+        .sum()?
+        .sqrt()?
+        .item()
+}
+
 /// `flat`, one value a sampled token, as one list a sample.
 pub fn by_sample(flat: Vec<f32>, samples: &[&[i32]]) -> Vec<Vec<f32>> {
     let mut out = Vec::with_capacity(samples.len());

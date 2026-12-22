@@ -23,6 +23,11 @@
 //!   item. Its state, written at the job's end, is the adapter, the optimiser's moments and its
 //!   count of steps.
 //!
+//! A run that diverges stops: a token sampled at a log-probability that is not finite is the
+//! rollout's error, and one scored so, a loss or a gradient that is not finite the learner's,
+//! before the step is taken, so that no version is made of it. The job ends as failed, the reason
+//! naming the learner's step or the version sampled under.
+//!
 //! A version of the adapter is one file: PEFT's `adapter_model.safetensors`, with
 //! `adapter_config.json`'s text and the version's number in its metadata ([`adapter_blob`]).
 
@@ -35,7 +40,7 @@ use mag_by::Dtype;
 use mag_mar::unit::{HostTensor, Registry, Unit, UnitError, Value, Weight};
 use serde_json::json;
 
-use crate::policy::{AdapterShape, Policy, Sampled, Snapshot, advantages, by_sample};
+use crate::policy::{AdapterShape, Policy, Sampled, Snapshot, advantages, by_sample, norm};
 use crate::task::{self, Problem};
 
 /// The units, each at version 1.
@@ -332,7 +337,7 @@ pub struct Learned {
     /// and its mean reward.
     pub step_loss: f32,
     pub step_reward: f32,
-    /// The mean and the largest of the gaps; NaN if a gap is.
+    /// The mean and the largest of the gaps.
     pub gap_mean: f32,
     pub gap_max: f32,
     pub under: Under,
@@ -631,6 +636,7 @@ impl Rollout {
     }
 
     /// The group of the problem `index`, sampled from `seed`. Its seconds are the step's to say.
+    /// An error where a token's log-probability is not finite: the adapter's version is no policy.
     pub fn roll(&mut self, index: u64, seed: u64) -> Result<Rolled, String> {
         let problem = (self.problems.get(index as usize))
             .ok_or_else(|| format!("problem {index} of {}", self.problems.len()))?;
@@ -639,6 +645,14 @@ impl Rollout {
             .policy
             .rollouts(&prompt, self.run.group, seed, self.run.max_new))
         .map_err(|e| e.0)?;
+        let mut drawn = samples.iter().flat_map(|s| &s.logprobs);
+        if let Some(odd) = drawn.find(|l| !l.is_finite()) {
+            return Err(format!(
+                "a token of problem {index} sampled under version {} at a log-probability of \
+                 {odd}: the run diverged",
+                self.version
+            ));
+        }
         let rewards = rewards(&self.policy, &samples, problem)?;
         Ok(Rolled {
             problem: index,
@@ -728,7 +742,8 @@ impl Learn {
     }
 
     /// One step on `batch`, the groups taken: each item's row, and the next version's file. The
-    /// seconds it waited and worked are the unit's step's to say.
+    /// seconds it waited and worked are the unit's step's to say. An error, and no step taken,
+    /// where a token's log-probability, a group's loss or the gradient is not finite.
     pub fn learn(&mut self, batch: &[Rolled]) -> Result<(Vec<Learned>, Vec<u8>), String> {
         let e = |e: dash_mag::Error| e.0;
         let (clip, rate) = (self.run.clip, self.run.rate);
@@ -762,6 +777,12 @@ impl Learn {
                 dash_mag::eval(&sum.iter().collect::<Vec<_>>()).map_err(e)?;
                 loss = g.loss.item().map_err(e)?;
                 clipped = g.clipped.item().map_err(e)?;
+                if !loss.is_finite() {
+                    return Err(format!(
+                        "step {held}: the loss of problem {}'s group is {loss}: the run diverged",
+                        r.problem
+                    ));
+                }
                 losses.push(loss);
                 if r.version == held {
                     now = Some(by_sample(g.now.to_f32().map_err(e)?, &tokens));
@@ -790,15 +811,16 @@ impl Learn {
                     (scored, Under::Older)
                 }
             };
-            let gaps: Vec<f32> = (old.iter().flatten().zip(scored.iter().flatten()))
-                .map(|(a, b)| (a - b).abs())
-                .collect();
-            let gap_max = gaps
-                .iter()
-                .fold(0f32, |w, &g| match w.is_nan() || g.is_nan() {
-                    true => f32::NAN,
-                    false => w.max(g),
-                });
+            let both = || old.iter().flatten().zip(scored.iter().flatten());
+            if let Some((a, b)) = both().find(|(a, b)| !a.is_finite() || !b.is_finite()) {
+                return Err(format!(
+                    "step {held}: a token of problem {}, sampled under version {} at a \
+                     log-probability of {a}, is scored {b} here: the run diverged",
+                    r.problem, r.version
+                ));
+            }
+            let gaps: Vec<f32> = both().map(|(a, b)| (a - b).abs()).collect();
+            let gap_max = gaps.iter().copied().fold(0f32, f32::max);
             let gap_mean = gaps.iter().map(|&g| g as f64).sum::<f64>() / gaps.len().max(1) as f64;
             rows.push(Learned {
                 problem: r.problem,
@@ -831,6 +853,14 @@ impl Learn {
             let grads: Vec<Tensor> = (sum.iter().map(|g| g.mul_scalar(mean)))
                 .collect::<dash_mag::Result<_>>()
                 .map_err(e)?;
+            // Each group's loss can be finite and its gradient not: that of a ratio too large
+            // for an f32 is infinite where the loss takes the clip's side.
+            let size = norm(&grads).map_err(e)?;
+            if !size.is_finite() {
+                return Err(format!(
+                    "step {held}: the gradient's norm is {size}: the run diverged"
+                ));
+            }
             self.policy.apply(&grads, rate, &[]).map_err(e)?;
         }
         let step_loss = losses.iter().sum::<f32>() / losses.len().max(1) as f32;
@@ -1442,6 +1472,80 @@ mod tests {
         assert!(rows.iter().all(|r| r.learned), "{rows:?}");
         assert_eq!([0, 1].map(|i| rows[i].group_learned), [false, true]);
         assert_eq!((rows[0].loss, rows[0].step_loss), (0.0, rows[1].loss));
+    }
+
+    /// What is not finite ends the run by name, before the step is taken: a token's
+    /// log-probability, a group's loss, a gradient whose loss is finite. The learner is then as
+    /// it was, and takes the step on groups that are sound.
+    #[test]
+    fn a_step_on_what_is_not_finite_is_refused_by_name() {
+        let files = Files::new("not-finite", &small(1e-2));
+        let (mut rollout, mut learn) = (files.rollout(), files.learner());
+        let mut sound = rollout.roll(1, seed(1)).unwrap();
+        sound.rewards = vec![1.0, 0.0, 0.0, 0.0];
+        let mut twin = files.learner();
+        // The log-probability of the first token of the sample `sample` was `old`; the samples'
+        // `rewards`; and what the refusal says.
+        for (sample, old, rewards, says) in [
+            // With no group to learn from, no loss is worked, and the token's own says it.
+            (
+                0,
+                f32::NAN,
+                [1.0; 4],
+                "a token of problem 1, sampled under version 0 at",
+            ),
+            (
+                0,
+                f32::NEG_INFINITY,
+                [1.0; 4],
+                "log-probability of -inf, is scored -",
+            ),
+            // Its ratio is past an f32: times a negative advantage the loss is infinite; times a
+            // positive one the loss is the clip's, and its gradient is not a number.
+            (
+                1,
+                -200.0,
+                [1.0, 0.0, 0.0, 0.0],
+                "the loss of problem 1's group is inf",
+            ),
+            (
+                0,
+                -200.0,
+                [1.0, 0.0, 0.0, 0.0],
+                "the gradient's norm is NaN",
+            ),
+        ] {
+            let mut odd = sound.clone();
+            odd.samples[sample].logprobs[0] = old;
+            odd.rewards = rewards.to_vec();
+            let why = learn.learn(&[sound.clone(), odd]).unwrap_err();
+            assert!(
+                why.starts_with("step 0: ") && why.contains(says) && why.ends_with("diverged"),
+                "{says}: {why}"
+            );
+        }
+        let sound = std::slice::from_ref(&sound);
+        assert_eq!(learn.learn(sound).unwrap().1, twin.learn(sound).unwrap().1);
+    }
+
+    /// A rate so large that version 1 is no policy: the learner's next step says so, and so does
+    /// a rollout under version 1, whose samples all score 0, so that no loss would.
+    #[test]
+    fn a_run_that_diverges_stops_at_the_next_step() {
+        let files = Files::new("diverges", &small(1e25));
+        let (mut rollout, mut learn) = (files.rollout(), files.learner());
+        let mut group = rollout.roll(0, seed(0)).unwrap();
+        group.rewards = vec![1.0, 0.0, 0.0, 0.0];
+        let group = std::slice::from_ref(&group);
+        let (_, version_1) = learn.learn(group).unwrap();
+        let why = learn.learn(group).unwrap_err();
+        assert!(why.starts_with("step 1: the loss of problem 0's"), "{why}");
+        files.give(&mut rollout, &version_1);
+        let why = rollout.roll(3, seed(3)).unwrap_err();
+        assert!(
+            why.contains("problem 3 sampled under version 1 at a log-probability of NaN"),
+            "{why}"
+        );
     }
 
     /// Each step says what it waited for the device, here another unit's for a second, apart from
