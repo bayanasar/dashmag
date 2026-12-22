@@ -21,6 +21,8 @@ dash-core = { workspace = true }
 # dash-mag is not published yet, so a published dash-models will need it published first.
 dash-mag = { path = "../dash-mag", version = "0.0.1", default-features = false }
 safetensors = "0.8"
+# transformers' config.json, for a decoder's configuration.
+serde_json = "1"
 # burn-store's PyTorch reader, alone: it depends on no part of Burn.
 pytorch-reader = { version = "=0.22.1", optional = true }
 regex = { version = "1", optional = true }

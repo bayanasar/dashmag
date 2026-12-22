@@ -1,0 +1,11 @@
+{
+ "what": {
+  "tiny": [
+   "qwen2",
+   "llama"
+  ]
+ },
+ "torch": "2.13.0+cpu",
+ "transformers": "5.15.0",
+ "threads": 1
+}

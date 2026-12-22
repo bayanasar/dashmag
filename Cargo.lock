@@ -2498,6 +2498,7 @@ dependencies = [
  "pytorch-reader",
  "regex",
  "safetensors 0.8.0",
+ "serde_json",
 ]
 
 [[package]]

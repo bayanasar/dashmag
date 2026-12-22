@@ -1,0 +1,328 @@
+//! The decoder family against transformers 5.15 (torch 2.13, CPU, one thread, eager attention):
+//! two small models drawn by `tools/record_decoder.py tiny`, one Qwen2-shaped (a bias on q, k and
+//! v, the embeddings tied) and one Llama-shaped (`attention_bias`, its own output layer), in
+//! `tests/fixtures/decoder`. Each gives transformers' logits in f32 and in bf16, and its greedy
+//! tokens through the cache; the cache gives the hidden states of the forward over the whole
+//! sequence.
+//!
+//! The published checkpoint's test is ignored by default: it needs a transformers snapshot of
+//! Qwen2.5-0.5B-Instruct at `DASH_DECODER_SNAPSHOT` and its record from
+//! `tools/record_decoder.py checkpoint` at `DASH_DECODER_FIXTURES` (default `decoder/` in
+//! `DASH_FIXTURES`, itself by default the repository's `fixtures/`):
+//!   cargo test --release -p dash-models --test decoder -- --include-ignored
+//!
+//! The model runs on the device the build has: Flex, or with `--features dash-mag/cuda` (and
+//! `CUBECL_CUDA_TF32=0`) or `dash-mag/rocm` that card, or MLX on macOS.
+//!
+//! The bounds, from the figures of Flex and the RTX 5070 Ti. The small models' logits are within
+//! 1e-5 of their size in f32 (measured 9e-8 and 6e-8 of 0.55) and 3e-2 in bf16 (one bf16 step of
+//! their size, 2e-3). The checkpoint's last logits are within 2e-4 of transformers' in f32
+//! (1.09e-4 and 1.08e-4 of 23.8). In bf16 two roundings of one sum differ, so neither side is the
+//! answer; each is measured from transformers' f32, and this one is held to at most twice the
+//! distance of transformers' own bf16 (an rms of 0.153 on Flex and 0.118 on CUDA, against its
+//! 0.096). Greedy decoding through the cache gives transformers' tokens to the end of the turn in
+//! both dtypes.
+
+use std::path::{Path, PathBuf};
+
+use dash_mag::random::Rng;
+use dash_mag::{DType, Tensor};
+use dash_models::decoder::{Decoder, DecoderConfig};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decoder")
+}
+
+fn f32s(path: &Path) -> Vec<f32> {
+    std::fs::read(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
+}
+
+struct Tiny {
+    config: DecoderConfig,
+    weights: Vec<u8>,
+    ids: Vec<Vec<i32>>,
+    greedy: Vec<Vec<i32>>,
+    logits: Vec<f32>,
+    logits_bf16: Vec<f32>,
+}
+
+fn tiny(kind: &str) -> Tiny {
+    let dir = fixtures().join(kind);
+    let config = DecoderConfig::from_transformers(
+        &std::fs::read_to_string(dir.join("config.json")).unwrap(),
+    )
+    .unwrap();
+    let greedy: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("greedy.json")).unwrap()).unwrap();
+    let rows = |v: &serde_json::Value| -> Vec<Vec<i32>> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.as_i64().unwrap() as i32)
+                    .collect()
+            })
+            .collect()
+    };
+    Tiny {
+        config,
+        weights: std::fs::read(dir.join("model.safetensors")).unwrap(),
+        ids: rows(&greedy["ids"]),
+        greedy: rows(&greedy["greedy"]),
+        logits: f32s(&dir.join("logits.f32")),
+        logits_bf16: f32s(&dir.join("logits.bf16.f32")),
+    }
+}
+
+fn ids(rows: &[Vec<i32>]) -> Tensor {
+    let flat: Vec<i32> = rows.iter().flatten().copied().collect();
+    Tensor::from_i32(&flat, &[rows.len(), rows[0].len()]).unwrap()
+}
+
+/// The root of the mean squared difference.
+fn rms(a: &[f32], b: &[f32]) -> f64 {
+    let sum: f64 = a.iter().zip(b).map(|(x, y)| ((x - y) as f64).powi(2)).sum();
+    (sum / a.len() as f64).sqrt()
+}
+
+/// The largest difference, and the largest magnitude of the reference.
+fn gap(got: &[f32], want: &[f32]) -> (f32, f32) {
+    assert_eq!(got.len(), want.len());
+    let diff = got
+        .iter()
+        .zip(want)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    (diff, want.iter().map(|x| x.abs()).fold(0f32, f32::max))
+}
+
+#[test]
+fn configurations_read_as_transformers_writes_them() {
+    let q = tiny("qwen2").config;
+    assert!(q.qkv_bias && !q.o_bias && q.tie_embeddings, "{q:?}");
+    assert_eq!(
+        (q.heads, q.kv_heads, q.head_dim, q.rope_theta),
+        (4, 2, 8, 10000.0)
+    );
+    let l = tiny("llama").config;
+    assert!(l.qkv_bias && l.o_bias && !l.tie_embeddings, "{l:?}");
+    // transformers 4's form, as Qwen2.5-0.5B-Instruct's checkpoint has it.
+    let published = r#"{"model_type": "qwen2", "hidden_act": "silu", "hidden_size": 896,
+        "intermediate_size": 4864, "max_position_embeddings": 32768, "num_attention_heads": 14,
+        "num_hidden_layers": 24, "num_key_value_heads": 2, "rms_norm_eps": 1e-06,
+        "rope_theta": 1000000.0, "sliding_window": 32768, "tie_word_embeddings": true,
+        "use_sliding_window": false, "vocab_size": 151936}"#;
+    let p = DecoderConfig::from_transformers(published).unwrap();
+    assert_eq!((p.head_dim, p.kv_heads, p.rope_theta), (64, 2, 1e6));
+    for (from, to) in [
+        (r#""qwen2""#, r#""gemma""#),
+        (r#""silu""#, r#""gelu""#),
+        (
+            r#""use_sliding_window": false"#,
+            r#""use_sliding_window": true"#,
+        ),
+        (
+            r#""rope_theta": 1000000.0"#,
+            r#""rope_scaling": {"type": "linear", "factor": 2}"#,
+        ),
+    ] {
+        let changed = published.replace(from, to);
+        assert!(DecoderConfig::from_transformers(&changed).is_err(), "{to}");
+    }
+}
+
+#[test]
+fn logits_are_transformers_in_f32_and_bf16() {
+    for kind in ["qwen2", "llama"] {
+        let t = tiny(kind);
+        let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+        let hidden = model.forward(&ids(&t.ids)).unwrap();
+        let got = model.logits(&hidden).unwrap().to_f32().unwrap();
+        let (diff, scale) = gap(&got, &t.logits);
+        eprintln!("{kind} f32: {diff:.3e} of {scale:.3}");
+        assert!(
+            diff <= 1e-5 * scale.max(1.0),
+            "{kind} f32: {diff:e} of {scale}"
+        );
+
+        let model = Decoder::from_safetensors(&t.config, &t.weights, DType::BF16).unwrap();
+        let hidden = model.forward(&ids(&t.ids)).unwrap();
+        let got = model.logits(&hidden).unwrap().to_f32().unwrap();
+        let (diff, scale) = gap(&got, &t.logits_bf16);
+        eprintln!("{kind} bf16: {diff:.3e} of {scale:.3}");
+        assert!(
+            diff <= 3e-2 * scale.max(1.0),
+            "{kind} bf16: {diff:e} of {scale}"
+        );
+    }
+}
+
+/// Greedy from the prompt through the cache, one token a step.
+fn greedy(model: &Decoder, prompt: &[Vec<i32>], n: usize) -> Vec<Vec<i32>> {
+    let (hidden, mut cache) = model.prefill(&ids(prompt)).unwrap();
+    let t = prompt[0].len() as isize;
+    let mut last = hidden
+        .slice(1, (t - 1) as usize..t as usize)
+        .unwrap()
+        .squeeze(1)
+        .unwrap();
+    let mut out = vec![Vec::new(); prompt.len()];
+    for _ in 0..n {
+        let next = model.logits(&last).unwrap().argmax(-1, false).unwrap();
+        let next = next.as_dtype(DType::I32).unwrap();
+        for (row, id) in out.iter_mut().zip(next.to_i32().unwrap()) {
+            row.push(id);
+        }
+        last = model.step(&next, &mut cache).unwrap();
+    }
+    out
+}
+
+#[test]
+fn greedy_through_the_cache_is_transformers() {
+    for kind in ["qwen2", "llama"] {
+        let t = tiny(kind);
+        let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+        assert_eq!(
+            greedy(&model, &t.ids, t.greedy[0].len()),
+            t.greedy,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
+fn the_cache_gives_the_whole_forward() {
+    let t = tiny("qwen2");
+    let model = Decoder::init(&t.config, &mut Rng::new(7), DType::F32).unwrap();
+    let rows = ids(&t.ids);
+    let whole = model.forward(&rows).unwrap().to_f32().unwrap();
+    let (b, len, d) = (t.ids.len(), t.ids[0].len(), t.config.hidden);
+    let split = 3;
+    let (first, mut cache) = model.prefill(&rows.slice(1, 0..split).unwrap()).unwrap();
+    let mut got = vec![Vec::new(); b];
+    for (r, row) in first.to_f32().unwrap().chunks(split * d).enumerate() {
+        got[r].extend_from_slice(row);
+    }
+    for p in split..len {
+        let token = rows.slice(1, p..p + 1).unwrap().reshape(&[-1]).unwrap();
+        let h = model.step(&token, &mut cache).unwrap().to_f32().unwrap();
+        for (r, row) in h.chunks(d).enumerate() {
+            got[r].extend_from_slice(row);
+        }
+    }
+    assert_eq!(cache.len(), len);
+    let got: Vec<f32> = got.into_iter().flatten().collect();
+    let (diff, scale) = gap(&got, &whole);
+    assert!(diff <= 1e-5 * scale.max(1.0), "{diff:e} of {scale}");
+}
+
+#[test]
+fn loading_is_strict() {
+    let t = tiny("qwen2");
+    // The Qwen2 file read as a Llama with its own output layer: lm_head.weight is missing.
+    let mut untied = t.config.clone();
+    untied.tie_embeddings = false;
+    let why = Decoder::from_safetensors(&untied, &t.weights, DType::F32).unwrap_err();
+    assert!(why.0.contains("lm_head.weight"), "{why:?}");
+    // Read with no bias on q, k and v: the file's biases have no parameter.
+    let mut unbiased = t.config.clone();
+    unbiased.qkv_bias = false;
+    let why = Decoder::from_safetensors(&unbiased, &t.weights, DType::F32).unwrap_err();
+    assert!(why.0.contains("q_proj.bias"), "{why:?}");
+}
+
+#[test]
+fn every_projection_is_named_as_peft_names_it() {
+    let t = tiny("llama");
+    let mut model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    let names: Vec<String> = model.linears_mut().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names.len(), 7 * t.config.layers);
+    assert_eq!(names[0], "model.layers.0.self_attn.q_proj");
+    assert_eq!(names[13], "model.layers.1.mlp.down_proj");
+    let read: Vec<String> = model.linears().into_iter().map(|(n, _)| n).collect();
+    assert_eq!(read, names);
+}
+
+fn checkpoint_dir() -> Option<PathBuf> {
+    std::env::var_os("DASH_DECODER_SNAPSHOT").map(PathBuf::from)
+}
+
+fn checkpoint_fixtures() -> PathBuf {
+    std::env::var_os("DASH_DECODER_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("DASH_FIXTURES")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures"))
+                .join("decoder")
+        })
+}
+
+#[test]
+#[ignore = "needs Qwen2.5-0.5B-Instruct's snapshot and its record"]
+fn the_published_checkpoint_is_transformers() {
+    let snapshot = checkpoint_dir().expect("DASH_DECODER_SNAPSHOT");
+    let record = checkpoint_fixtures();
+    let mut config = DecoderConfig::from_transformers(
+        &std::fs::read_to_string(snapshot.join("config.json")).unwrap(),
+    )
+    .unwrap();
+    config.max_positions = 512;
+    let weights = std::fs::read(snapshot.join("model.safetensors")).unwrap();
+    let prompt: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(record.join("prompt.json")).unwrap())
+            .unwrap();
+    let prompt: Vec<i32> = prompt["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_i64().unwrap() as i32)
+        .collect();
+    let greedy_record: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(record.join("qwen2.5-0.5b-instruct.greedy.json")).unwrap(),
+    )
+    .unwrap();
+    let exact = f32s(&record.join("qwen2.5-0.5b-instruct.last.f32"));
+    for (dtype, suffix) in [(DType::F32, ""), (DType::BF16, ".bf16")] {
+        let model = Decoder::from_safetensors(&config, &weights, dtype).unwrap();
+        let rows = vec![prompt.clone()];
+        let hidden = model.forward(&ids(&rows)).unwrap();
+        let t = prompt.len();
+        let last = hidden
+            .slice(1, t - 1..t)
+            .unwrap()
+            .reshape(&[-1, config.hidden as isize])
+            .unwrap();
+        let got = model.logits(&last).unwrap().to_f32().unwrap();
+        let want = f32s(&record.join(format!("qwen2.5-0.5b-instruct.last{suffix}.f32")));
+        let (diff, scale) = gap(&got, &want);
+        let (here, there) = (rms(&got, &exact), rms(&want, &exact));
+        eprintln!(
+            "{dtype:?}: the last position's logits {diff:.3e} from transformers' (of {scale:.3}); \
+             from its f32, rms {here:.3e} here, {there:.3e} in transformers at this dtype"
+        );
+        match dtype {
+            DType::F32 => assert!(diff <= 2e-4, "f32: {diff:e}"),
+            _ => assert!(here <= 2.0 * there, "{dtype:?}: {here:e} against {there:e}"),
+        }
+        let want: Vec<i32> = greedy_record[format!("greedy{suffix}")]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_i64().unwrap() as i32)
+            .collect();
+        // transformers stops at the end-of-turn token; the tokens to it are compared.
+        let tokens = greedy(&model, &rows, want.len());
+        assert_eq!(tokens[0], want, "{dtype:?} greedy");
+    }
+}
