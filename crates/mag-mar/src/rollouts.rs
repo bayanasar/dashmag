@@ -14,8 +14,10 @@
 //! - A result is too old to be taken when more versions were given since its step began than the
 //!   edge's `stale` allows: it is not given, `mag_by::Change::Stale` is written, and its item is
 //!   free again under its own number, so that its seed is the same.
-//! - The coordinator holds a copy's pull while the results made and not yet taken are K or more:
-//!   a copy that ran on would make results only older by the time they are taken.
+//! - The coordinator gives a copy an item only while the results made and not yet taken and
+//!   those out to copies are fewer than the learner's next step takes, and, while the learner's
+//!   pull waits, one to each idle copy: a copy that ran on would make results only older by the
+//!   time they are taken (the coordinator's `cap`).
 //! - Each step of the learner sends the next version of the weight to the coordinator, which
 //!   keeps it, writes `mag_by::Change::Weights`, names each member running a copy a reader of it,
 //!   and tells it the version's hash (`mag_by::Control::Weights`). A copy runs under the version
@@ -358,8 +360,8 @@ impl Loop {
         next
     }
 
-    /// The results made and not given: what holds a copy's pull once it is the learner's
-    /// `take` or more.
+    /// The results made and not given: with those out to copies, what holds a copy's pull once
+    /// they are the learner's `take` or more.
     pub(crate) fn untaken(&self) -> u64 {
         self.held.len() as u64
     }
