@@ -324,7 +324,9 @@ pub enum Control {
     ///
     /// `batch`: to a learner's pull (M-2, [`crate::Edge::take`]), the hash of the blob that holds
     /// the results its step takes, one for each of `items` in their order, each its edge's
-    /// bytes. The coordinator holds the blob and names the learner's member its reader in a
+    /// bytes, and after them the version of the weights each was made under, in the same order, a
+    /// `u64` in little endian each: the version its step began under, as the ledger has it. The
+    /// coordinator holds the blob and names the learner's member its reader in a
     /// [`Control::Placed`] said before; the learner runs its step `items`' count of results at
     /// once, and the batches given it are its steps, in the order given. Written only when
     /// present: never to a copy (version 4).

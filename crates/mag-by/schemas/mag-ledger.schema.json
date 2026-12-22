@@ -602,7 +602,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "The coordinator gave `member` every byte of the version `version` of the blob `blob` of\n`part`'s weights in `job` ([`Change::Weights`]): recorded by the end that sent the bytes,\nnot by the member's word that it holds them, so that each member is seen to be given each\nversion once while it is a member (version 5). The pool's arrangement is unchanged.",
+          "description": "The coordinator gave `member` every byte of the version `version` of the blob `blob` of\n`part`'s weights in `job` ([`Change::Weights`]): recorded by the end that sent the bytes,\nnot by the member's word that it holds them, each time it has, so that a version given a\nmember twice is two entries (version 5). The pool's arrangement is unchanged.",
           "properties": {
             "weights_given": {
               "additionalProperties": false,

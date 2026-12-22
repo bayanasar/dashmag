@@ -1341,8 +1341,8 @@ pub enum Change {
     },
     /// The coordinator gave `member` every byte of the version `version` of the blob `blob` of
     /// `part`'s weights in `job` ([`Change::Weights`]): recorded by the end that sent the bytes,
-    /// not by the member's word that it holds them, so that each member is seen to be given each
-    /// version once while it is a member (version 5). The pool's arrangement is unchanged.
+    /// not by the member's word that it holds them, each time it has, so that a version given a
+    /// member twice is two entries (version 5). The pool's arrangement is unchanged.
     WeightsGiven {
         job: String,
         part: String,
