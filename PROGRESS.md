@@ -2416,14 +2416,19 @@ On `main`, and re-runnable by anyone who checks it out.
   `DASH_DECODER_FIXTURES`. Sealed with M-2.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
-  problems and trained by a clipped policy gradient, the algorithm the example's. On the RTX 5070
-  Ti in bf16, 40 learner steps of 4 problems by 8 samples moved the reward on GSM8K's first 64 test
-  problems by 8, from the same seeds, from 0.277 to 0.377 (the samples finished within 384 tokens
-  from 348 to 414 of 512: part of the gain is answers finished in time); one run, one seed. A
-  token's two log-probabilities, the rollout's and the learner's, differ by 0.0077 on average on
-  one device. Standalone rollouts: 499 and 529 sampled tokens a second, in two runs of the same
-  tokens (`bench --prompts 16 --group 8 --max-new 384`), the decoding step replayed, which on that
-  card takes 17 to 24 ms a step against 29 to 32 run as written. On the Radeon 890M it runs and
+  problems and trained by a policy gradient with group-normalised rewards, the algorithm the
+  example's: PPO's clipped surrogate, whose clip is inert on one device, where `old` is the
+  learner's own log-probabilities a moment before (every ratio 1, a `clipped` share of 0 in all
+  40 steps); in M-2's pool `old` is the rollout device's, under its version. On the RTX 5070 Ti in
+  bf16, 40 learner steps of 4 problems by 8 samples moved the reward on GSM8K's first 64 test
+  problems by 8, from the same seeds, from 0.277 to 0.377, a paired difference of 0.100 with a
+  standard error of 0.022 (the samples finished within 384 tokens from 348 to 414 of 512: part of
+  the gain is answers finished in time); one run, one seed. A token's two log-probabilities, the
+  rollout's and the learner's, differ by 0.0077 on average on one device, and a Flex test holds
+  them within the f32 bound on a drawn decoder. Standalone rollouts: 499 and 529 sampled tokens a
+  second, in two runs of the same tokens (`bench --prompts 16 --group 8 --max-new 384`), the
+  decoding step replayed, which on that card takes 12 to 14 ms a step from 1 to 16 samples and 20
+  at 64, against 25 to 26 and 37 run as written. On the Radeon 890M it runs and
   learns at 208 to 216 tokens a second, with or without replay. Not measured: the R9700 and the
   Mac, which ran other work; their figures come before M-2's run, for its throughput item and the
   staleness bound. Sealed with M-2.
