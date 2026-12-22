@@ -93,17 +93,32 @@ impl Run {
     /// `part` of `job` ran its next item on `member`'s device in `seconds`, settled: the copies
     /// there take the items in turn, each its own runner's step.
     fn step(&mut self, job: &str, part: &str, member: &str, seconds: f64) -> Record {
+        let there = self.there(job, part, member);
+        self.told_after(job, part, member, seconds, seconds / f64::from(there))
+    }
+
+    /// How many copies of `part` of `job` `member`'s device holds.
+    fn there(&self, job: &str, part: &str, member: &str) -> u32 {
+        let index = usize::from(part == "learn");
+        (self.pool.arrangement(job)).map_or(1, |a| a.copies(index, &device(member, 0)).max(1))
+    }
+
+    /// [`Run::step`], its end told `after` seconds after the change before it.
+    fn told_after(
+        &mut self,
+        job: &str,
+        part: &str,
+        member: &str,
+        seconds: f64,
+        after: f64,
+    ) -> Record {
+        let there = self.there(job, part, member);
         let told = self.told.entry((part.into(), member.into())).or_default();
         let turn = *told;
         *told += 1;
         let item = self.items;
         self.items += 1;
         let device = device(member, 0);
-        let index = usize::from(part == "learn");
-        let there = self
-            .pool
-            .arrangement(job)
-            .map_or(1, |a| a.copies(index, &device).max(1));
         let step = Change::Step {
             job: job.into(),
             part: part.into(),
@@ -118,7 +133,7 @@ impl Run {
             seed: None,
             took: vec![],
         };
-        self.apply(step, seconds / f64::from(there))
+        self.apply(step, after)
     }
 
     /// `n` steps of `rl`'s `part` on `member`'s device, each in `seconds`.
@@ -1393,4 +1408,37 @@ fn a_loop_s_next_trial_is_given_its_time_at_what_the_copies_raised_took() {
         .expect("tried on the device that joined");
     let rate = TRIAL_SHARE * moved.items_left as f64 / seconds;
     assert!(close(rate, 0.45), "{rate}");
+}
+
+/// A copy, its learner and another job's part on one device: the copy's item and the learner's
+/// step each are what they were measured to take beside that part, which is in both, and the copy's
+/// what is left of its steps without the learner's, for which it stands still. Alone an item takes
+/// 1 s and a step 2 s. Beside a part of 1 s, a device that takes a step of each in turn runs an
+/// item in 2 s and a step in 3 s, four items and a step in 11 s; and one that runs both at once at
+/// half their speed in 2 s and 4 s, 12 s in all. Before a step is told, the costs stated say 11 s.
+#[test]
+fn a_copy_its_learner_and_another_job_on_one_device_are_rated_at_what_each_was_measured_at() {
+    for (learner, period) in [(3.0, 11.0), (4.0, 12.0)] {
+        let costs = [("roll", 1.0), ("learn", 2.0), ("u", 1.0)];
+        let mut run = Run::of(Pool::new(
+            vec![member("l", Owner)],
+            vec![offer(device("l", 0), Backend::Cuda, 16, &costs)],
+        ));
+        run.apply(submit_items(rl(4, 3), 4000), 1.0);
+        run.apply(other(100), 1.0);
+        assert_eq!(run.places("rl"), [copies(&["l"]), on("l")]);
+        assert_eq!(run.places("o"), [on("l")]);
+        assert!(close(run.rate(), 4.0 / 11.0), "stated: {}", run.rate());
+        for _ in 0..MEASURED + 4 {
+            // The learner steps from the last of its batch on; the copy, given its next item then,
+            // stands still to the step's end and tells both as one step.
+            run.told_after("rl", "learn", "l", learner, learner);
+            for seconds in [learner + 2.0, 2.0, 2.0, 2.0] {
+                run.told_after("o", "p", "l", 2.0, 0.0);
+                run.told_after("rl", "rollout", "l", seconds, 2.0);
+            }
+        }
+        assert_eq!(run.places("o"), [on("l")]);
+        assert!(close(run.rate(), 4.0 / period), "{period}: {}", run.rate());
+    }
 }

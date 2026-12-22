@@ -1123,7 +1123,8 @@ pub struct Shared {
 /// The steps of a job's part on a device past its runner's settled window, by the other jobs'
 /// parts that shared the device with each ([`Sharing`]): keyed by the device, the job's name, the
 /// part's, and the names of the job's parts on the device, the part's own among them, as it was
-/// placed when it stepped. The pool keeps them for as long as it holds the job, wherever the job
+/// placed when it stepped. A copy's beside its learner are its own seconds
+/// ([`Live::own_seconds`]). The pool keeps them for as long as it holds the job, wherever the job
 /// goes meanwhile: a job placed beside the same parts again, with its own parts on the device as
 /// they were, is priced at what it was measured at there.
 type Beside = BTreeMap<(DeviceId, String, String, BTreeSet<String>), BTreeMap<Sharing, Tally>>;
@@ -2592,7 +2593,7 @@ impl Pool {
                             if traced.past(copies) {
                                 let key = (device.clone(), job.clone(), part.clone(), own);
                                 let by = self.beside.entry(key).or_default();
-                                by.entry(sharing).or_default().add(seconds);
+                                by.entry(sharing).or_default().add(alone);
                             }
                             if traced.add(seconds, *settled, (*copy, copies)) && copies == 1 {
                                 let key = (device.clone(), unit.name.clone(), unit.version);
@@ -6602,7 +6603,8 @@ impl Pool {
     /// device's load for the cost stated until what they take there is measured, as on a trial.
     /// A device runs a step of each part on it in turn; the learner steps once a version, not
     /// every turn, so of its device's time it takes its own cost's share, the rest the copies'.
-    /// Another job's part there takes its turns beside either: its share is in both's seconds.
+    /// Another job's part there takes its turns beside either: its share is in both's seconds,
+    /// each part's as it was measured beside it, once it was ([`Pool::shared_tally`]).
     fn takings(
         &self,
         jobs: &[Live],
@@ -6657,24 +6659,35 @@ impl Pool {
                 true => round * cost.clamp(0.0, whole) / whole,
                 false => round,
             };
-            let learner_own = of(cost);
+            // What its steps were measured to take beside another job's part, where that is what
+            // its device's seconds are of: the rest of them is then the copy's.
+            let given = over.is_some_and(|(o, _)| o == k);
+            let told = (self.shared_seconds(jobs, k, device, least))
+                .filter(|_| !(given && fresh.contains(&device)))
+                .and_then(|_| {
+                    let beside = (&own_on(j, device), &sharing_on(jobs, k, device));
+                    self.shared_tally((j, learner), device, beside, least)
+                })
+                .map(Tally::mean);
+            let learner_own = told.unwrap_or_else(|| of(cost));
             // A figure of the part alone on `d`, or, beside another job, whether what the two take
             // together there was measured.
             let alone = |p: usize, d: &DeviceId| match others_on(jobs, k, d) {
                 true => Err(self.shared_seconds(jobs, k, d, least).is_some()),
                 false => self.settled(d, &g.parts[p].unit).ok_or(false),
             };
-            let (learner_seconds, learner_settled) = match alone(learner, device) {
-                Ok(settled) => (settled, true),
-                Err(measured) if others_on(jobs, k, device) => {
+            let (learner_seconds, learner_settled) = match (alone(learner, device), told) {
+                (Ok(settled), _) => (settled, true),
+                (_, Some(told)) => (told, true),
+                _ if others_on(jobs, k, device) => {
                     let own: f64 = (0..g.parts.len())
                         .flat_map(costs)
                         .filter(|(d, ..)| *d == device)
                         .map(|(_, cost, _)| cost)
                         .sum();
-                    (of(cost + whole - own), measured)
+                    (of(cost + whole - own), false)
                 }
-                Err(_) => (learner_own, false),
+                _ => (learner_own, false),
             };
             // The bytes of a version of the source's blob the learner gives, through the
             // coordinator: the hop from the learner's member to it at that member's rate.
@@ -6753,24 +6766,35 @@ impl Pool {
         let on = (j.arrangement.places.iter().enumerate())
             .filter(|(i, place)| runs_on(j, *i, place).contains(&d));
         for (p, _) in on {
-            let key = (
-                d.clone(),
-                j.graph.job.name.clone(),
-                j.graph.parts[p].name.clone(),
-                own.clone(),
-            );
-            let tally = self.beside.get(&key)?.get(&sharing)?;
-            let tried = self.tried.get(&key).is_some_and(|by| by.contains(&sharing));
-            // `least` steps of each copy there: its copies' steps are kept together.
-            let least = least.max(1) * u64::from(copies_on(j, p, d));
-            if tally.count < if tried { 1 } else { least } {
-                return None;
-            }
+            let tally = self.shared_tally((j, p), d, (&own, &sharing), least)?;
             seconds += tally.mean();
             band = band.max(tally.band());
             count = count.min(tally.count);
         }
         (seconds > 0.0).then_some((seconds, band, count))
+    }
+
+    /// The steps of part `p` of `j` on `d` while the parts `sharing` stepped beside its own,
+    /// `own` ([`Beside`]), once each copy of it there has `least` of them, or that set was judged
+    /// on a trial ([`Tried`]).
+    fn shared_tally(
+        &self,
+        (j, p): (&Live, usize),
+        d: &DeviceId,
+        (own, sharing): (&BTreeSet<String>, &Sharing),
+        least: u64,
+    ) -> Option<&Tally> {
+        let key = (
+            d.clone(),
+            j.graph.job.name.clone(),
+            j.graph.parts[p].name.clone(),
+            own.clone(),
+        );
+        let tally = self.beside.get(&key)?.get(sharing)?;
+        let tried = self.tried.get(&key).is_some_and(|by| by.contains(sharing));
+        // `least` steps of each copy there: its copies' steps are kept together.
+        let least = least.max(1) * u64::from(copies_on(j, p, d));
+        (tally.count >= if tried { 1 } else { least }).then_some(tally)
     }
 
     /// The seconds of an item of a copy of job `jobs[k]`'s one part on `d`, alone there, at a count
