@@ -896,6 +896,9 @@ impl Runners {
         if let Some(running) = learner {
             match (batch, &running.told) {
                 (Some(hash), Some(told)) => {
+                    if let Some(wants) = &self.context.wants {
+                        wants.batch((job, submission), &hash);
+                    }
                     let _ = told.send(Told::Batch(items, hash));
                 }
                 _ => fail(
@@ -2202,7 +2205,21 @@ fn run_copy(
             let Some(item) = batch.pop_front() else {
                 continue;
             };
-            // At the item's boundary, the latest version of its weight held here, if later.
+            ran.push(item);
+            if reading.front() == Some(&item) {
+                reading.pop_front();
+            } else {
+                // Asked for none, or for others, whose inputs are dropped as they come.
+                reading.clear();
+                if ask.send(item).is_err() {
+                    return;
+                }
+            }
+            let Some(inputs) = taken(&reads, stop, item) else {
+                return;
+            };
+            // At the item's boundary, the latest version of its weight held here, if later: once its
+            // inputs are here, as one may have come whole while they were waited for.
             if let Some(weight) = &versioned
                 && let Some((v, hash)) = (context.versions).latest(weight, version, |h| {
                     let path = context.store.path(h)?;
@@ -2246,19 +2263,6 @@ fn run_copy(
                     None => return,
                 }
             }
-            ran.push(item);
-            if reading.front() == Some(&item) {
-                reading.pop_front();
-            } else {
-                // Asked for none, or for others, whose inputs are dropped as they come.
-                reading.clear();
-                if ask.send(item).is_err() {
-                    return;
-                }
-            }
-            let Some(inputs) = taken(&reads, stop, item) else {
-                return;
-            };
             let turn = settling.next();
             // The next items' inputs read while this one steps.
             for next_item in to_read(&batch, &mut reading) {

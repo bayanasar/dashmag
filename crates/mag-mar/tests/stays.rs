@@ -1,7 +1,8 @@
 //! A runner that stays where it is through an arrangement of its job (mag.md 8.8, rule 3): that of
 //! a copy which shares the job's items, and a learner's. It is not begun again: the item it runs
 //! ends, and what it says from then on, its steps, its results, its pulls and its failure, it says
-//! under the arrangement now.
+//! under the arrangement now. And a copy that runs on while its member fetches the next version of
+//! its weight (question 21): neither its items nor a learner's batches wait for a version's bytes.
 //!
 //! In most, the laptop's member runs alone, its coordinator the test's stand-in, so that each word
 //! comes to it at the moment a case is about: while a runner of it is in a step, which its unit
@@ -47,6 +48,18 @@ fn main() -> std::process::ExitCode {
                 test::a_learner_that_failed_before_an_arrangement_says_so_again_under_it,
             ),
             (
+                "a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole",
+                test::a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole,
+            ),
+            (
+                "one_version_is_fetched_at_a_time_and_none_superseded",
+                test::one_version_is_fetched_at_a_time_and_none_superseded,
+            ),
+            (
+                "a_learner_s_batch_and_a_copy_s_item_wait_for_neither_s_bytes_nor_a_version_s",
+                test::a_learner_s_batch_and_a_copy_s_item_wait_for_neither_s_bytes_nor_a_version_s,
+            ),
+            (
                 "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
                 test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
             ),
@@ -62,7 +75,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 mod test {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
@@ -80,14 +93,22 @@ mod test {
     /// How long the test waits for a word: more than any machine takes to say one.
     const PATIENCE: Duration = Duration::from_secs(120);
 
-    /// `pick`, version 1: its one number squared; refused where it is below zero.
+    /// `pick`, version 1: its one number squared; refused where it is below zero. It may hold a
+    /// weight, of which it takes the next version as it comes.
     struct Pick;
 
     impl Pick {
-        fn make(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
-            unit::no_weights("pick", weights)?;
+        fn make(_: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
             Ok(Box::new(Pick))
         }
+    }
+
+    /// The bytes of the version `version` of `pick`'s weight.
+    fn version_bytes(version: u64) -> Vec<u8> {
+        [version as f32, 0.5]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect()
     }
 
     /// The file a member's environment names: while it is there, each step of the member's units
@@ -142,16 +163,22 @@ mod test {
                 ..x.clone()
             })])
         }
+
+        fn weight(&mut self, _: usize, _: Weight<'_>) -> Result<bool, UnitError> {
+            Ok(true)
+        }
     }
 
-    /// `learn`, version 1: its batch as it came, each item's result its row; refused where the
-    /// batch's first number is below zero.
-    struct Learn;
+    /// `learn`, version 1: the next version of `pick`'s weight, and its batch as it came, each
+    /// item's result its row; refused where the batch's first number is below zero.
+    struct Learn {
+        steps: u64,
+    }
 
     impl Learn {
         fn make(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
             unit::no_weights("learn", weights)?;
-            Ok(Box::new(Learn))
+            Ok(Box::new(Learn { steps: 0 }))
         }
     }
 
@@ -162,7 +189,14 @@ mod test {
             };
             held();
             first("learn", batch)?;
-            Ok(vec![Value::Host(batch.clone())])
+            self.steps += 1;
+            let bytes = version_bytes(self.steps);
+            let version = HostTensor {
+                dtype: Dtype::Bytes,
+                shape: vec![bytes.len() as u64],
+                bytes,
+            };
+            Ok(vec![Value::Host(version), Value::Host(batch.clone())])
         }
 
         fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
@@ -190,32 +224,46 @@ mod test {
     }
 
     /// The graph file of the job `job`: `pick`, replicable, on the input `numbers` of one f32 an
-    /// item, its output the result; or, with `learner`, taken two at a time by `learn`, whose
-    /// output is the result.
+    /// item, its output the result; or, with `learner`, taken two at a time and two versions old
+    /// at most by `learn`, which gives the versions of `pick`'s weight and whose output is the
+    /// result.
     fn graph_file(job: &str, learner: bool) -> String {
-        let part = |name: &str, mark: &str| {
+        let part = |name: &str, mark: &str, weights: serde_json::Value| {
             serde_json::json!({
                 "name": name,
                 "unit": { "name": name, "version": 1 },
                 "mark": mark,
                 "step": "item",
                 "memory_bytes": 1 << 20,
-                "weights": [],
+                "weights": weights,
                 "tolerance": "f32"
             })
         };
+        let none = serde_json::json!([]);
+        let weight = version_bytes(0);
+        let weight = serde_json::json!([{
+            "hash": mag_mar::store::hash_of(&weight), "bytes": weight.len(), "keep": "site"
+        }]);
         let (parts, edges) = match learner {
             false => (
-                vec![part("pick", "replicable")],
+                vec![part("pick", "replicable", none)],
                 vec![serde_json::json!({ "from": "pick", "dtype": "f32", "bytes": 4 })],
             ),
             true => (
-                vec![part("pick", "replicable"), part("learn", "atomic")],
+                vec![
+                    part("pick", "replicable", weight),
+                    part("learn", "atomic", none),
+                ],
                 vec![
                     serde_json::json!({
-                        "from": "pick", "to": "learn", "dtype": "f32", "bytes": 4, "take": 2
+                        "from": "pick", "to": "learn", "dtype": "f32", "bytes": 4, "take": 2,
+                        "stale": 2
                     }),
                     serde_json::json!({ "from": "learn", "dtype": "bytes", "bytes": 0 }),
+                    serde_json::json!({
+                        "from": "learn", "dtype": "bytes", "bytes": 0,
+                        "version_of": { "part": "pick", "blob": 0 }
+                    }),
                     serde_json::json!({ "from": "learn", "dtype": "f32", "bytes": 4 }),
                 ],
             ),
@@ -239,17 +287,29 @@ mod test {
         Graph::from_json(&graph_file("picked", learner)).unwrap()
     }
 
+    /// What the stand-in holds.
+    #[derive(Default)]
+    struct Blobs {
+        /// By hash: each item's number, and what a test adds.
+        bytes: BTreeMap<String, Vec<u8>>,
+        /// Those asked for that it gives only once they are taken out of here.
+        kept_back: BTreeSet<String>,
+        /// The hash of each it was asked for, in the order asked.
+        asked: Vec<String>,
+    }
+
     /// The laptop's member running, and the test its coordinator.
     struct Stand {
         laptop: Program,
         /// What the member says, but `Alive` and what its fetches took, in order.
         words: mpsc::Receiver<Control>,
-        control: TlsSender,
+        /// Said on by a thread of its own too: that its coordinator is there, however long a test
+        /// has nothing else to say.
+        control: Arc<Mutex<TlsSender>>,
         /// The tensors it sent, each said taken.
         tensors: mpsc::Receiver<(Tensor, Vec<u8>)>,
         graph: Graph,
-        /// The blobs the stand-in gives, by hash: each item's number, and what a test adds.
-        blobs: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        blobs: Arc<Mutex<Blobs>>,
         items: Vec<String>,
         /// The coordinator's address.
         at: String,
@@ -284,6 +344,13 @@ mod test {
                 .unwrap();
             laptop.says("joined the pool");
             let (control, mut hearing) = control.split();
+            let control = Arc::new(Mutex::new(control));
+            let alive = control.clone();
+            thread::spawn(move || {
+                while alive.lock().unwrap().send_word(&Control::Alive).is_ok() {
+                    thread::sleep(Duration::from_millis(500));
+                }
+            });
             let (said, words) = mpsc::channel();
             thread::spawn(move || {
                 while let Ok(word) = hearing.recv_word::<Control>() {
@@ -296,12 +363,12 @@ mod test {
                     }
                 }
             });
-            let mut blobs = BTreeMap::new();
+            let mut blobs = Blobs::default();
             let items: Vec<String> = (items.iter())
                 .map(|x| {
                     let bytes = x.to_le_bytes().to_vec();
                     let hash = mag_mar::store::hash_of(&bytes);
-                    blobs.insert(hash.clone(), bytes);
+                    blobs.bytes.insert(hash.clone(), bytes);
                     hash
                 })
                 .collect();
@@ -341,7 +408,7 @@ mod test {
                 .map(|hash| Holding {
                     job: "picked".into(),
                     hash: hash.clone(),
-                    bytes: self.blobs.lock().unwrap()[hash].len() as u64,
+                    bytes: self.blobs.lock().unwrap().bytes[hash].len() as u64,
                     keep: Trust::Site,
                     holder: "workstation".into(),
                     reader: "laptop".into(),
@@ -376,7 +443,7 @@ mod test {
                     interactive: vec![],
                 }],
             };
-            self.control.send_word(&word).unwrap();
+            self.control.lock().unwrap().send_word(&word).unwrap();
         }
 
         /// Gives its runner of `part` the items `items` under `arrangement`: a copy, or, with the
@@ -392,7 +459,15 @@ mod test {
                 items: vec![items],
                 batch,
             };
-            self.control.send_word(&word).unwrap();
+            self.control.lock().unwrap().send_word(&word).unwrap();
+        }
+
+        /// Keeps the blob `bytes` for its member to ask for; its hash.
+        fn holds(&self, bytes: Vec<u8>) -> String {
+            let hash = mag_mar::store::hash_of(&bytes);
+            let mut blobs = self.blobs.lock().unwrap();
+            blobs.bytes.insert(hash.clone(), bytes);
+            hash
         }
 
         /// A batch of two results the stand-in gives as a blob, each made under version 0, as the
@@ -400,9 +475,44 @@ mod test {
         fn batch(&self, numbers: [f32; 2]) -> String {
             let mut bytes = numbers.map(f32::to_le_bytes).concat();
             bytes.extend([0u64; 2].map(u64::to_le_bytes).concat());
-            let hash = mag_mar::store::hash_of(&bytes);
-            self.blobs.lock().unwrap().insert(hash.clone(), bytes);
-            hash
+            self.holds(bytes)
+        }
+
+        /// Tells its copies of `pick` that the version `version` of their weight is the blob
+        /// `hash`.
+        fn version(&mut self, version: u64, hash: &str) {
+            let word = Control::Weights {
+                job: "picked".into(),
+                part: "pick".into(),
+                blob: 0,
+                version,
+                hash: hash.into(),
+            };
+            self.control.lock().unwrap().send_word(&word).unwrap();
+        }
+
+        /// Gives the blob `hash`, asked for from now on, only once it is let go.
+        fn keeps_back(&self, hash: &str) {
+            (self.blobs.lock().unwrap().kept_back).insert(hash.into());
+        }
+
+        fn lets_go(&self, hash: &str) {
+            assert!(self.blobs.lock().unwrap().kept_back.remove(hash));
+        }
+
+        /// Waits until it was asked for the blob `hash`.
+        fn asked_for(&mut self, hash: &str) {
+            let limit = Instant::now() + PATIENCE;
+            while !self.asked().iter().any(|h| h == hash) {
+                let said = Instant::now() < limit;
+                assert!(said, "{hash} not asked for: {:#?}", self.laptop.all_said());
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// The blobs it was asked for, in the order asked.
+        fn asked(&self) -> Vec<String> {
+            self.blobs.lock().unwrap().asked.clone()
         }
 
         /// Its next word.
@@ -440,6 +550,14 @@ mod test {
             }
         }
 
+        /// Its next word, which is a step: its item, and the version of its weight it ran under.
+        fn runs_under(&mut self) -> (u64, u64) {
+            match self.next() {
+                Control::Stepped { item, version, .. } => (item, version),
+                word => panic!("not a step: {word:?}"),
+            }
+        }
+
         /// Its next word, which is a failure: the arrangement it is said under, the places, the
         /// item and why.
         fn fails(&mut self) -> (Option<u64>, Vec<Place>, Option<u64>, String) {
@@ -466,6 +584,14 @@ mod test {
             }
         }
 
+        /// What a step of its learner sent, in order of item and of number: the version it made,
+        /// at the step, and its items' results.
+        fn sends_batch(&mut self) -> [(u64, u64, f32); 3] {
+            let mut sent = [self.sends(), self.sends(), self.sends()];
+            sent.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            sent
+        }
+
         /// Holds its units' steps from the next on.
         fn hold(&self) {
             std::fs::write(&self.hold, b"").unwrap();
@@ -485,13 +611,17 @@ mod test {
     /// it sends, said taken and reported.
     fn serve(
         mut channel: impl Channel,
-        blobs: &Mutex<BTreeMap<String, Vec<u8>>>,
+        blobs: &Mutex<Blobs>,
         sent: &mpsc::Sender<(Tensor, Vec<u8>)>,
     ) {
         let mut taken = 0;
         while let Ok(incoming) = channel.recv() {
             if let Ok(Fetch::Ask { hash }) = serde_json::from_slice(&incoming.header) {
-                let body = blobs.lock().unwrap()[&hash].clone();
+                blobs.lock().unwrap().asked.push(hash.clone());
+                while blobs.lock().unwrap().kept_back.contains(&hash) {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let body = blobs.lock().unwrap().bytes[&hash].clone();
                 let word = Fetch::Blob {
                     hash,
                     bytes: body.len() as u64,
@@ -642,8 +772,7 @@ mod test {
         stand.laptop.says("runs on under its arrangement 2");
         stand.release();
         assert_eq!(stand.steps(), (0, 2, false));
-        assert_eq!(stand.sends(), (0, 2, 0.0));
-        assert_eq!(stand.sends(), (1, 2, 1.0));
+        assert_eq!(stand.sends_batch(), [(0, 2, 0.0), (0, 2, 1.0), (1, 2, 1.0)]);
         assert_eq!(stand.pulls(), (2, vec![]));
     }
 
@@ -661,8 +790,7 @@ mod test {
         assert_eq!(stand.pulls(), (1, vec![]));
         stand.gives("learn", 1, [0, 2], Some(first));
         assert_eq!(stand.steps(), (0, 1, false));
-        assert_eq!(stand.sends(), (0, 1, 0.0));
-        assert_eq!(stand.sends(), (1, 1, 1.0));
+        assert_eq!(stand.sends_batch(), [(0, 1, 0.0), (0, 1, 1.0), (1, 1, 1.0)]);
         assert_eq!(stand.pulls(), (1, vec![]));
         stand.hold();
         stand.gives("learn", 1, [2, 4], Some(second));
@@ -698,6 +826,113 @@ mod test {
         assert_eq!(again, reason);
         let said = stand.laptop.all_said().join("\n");
         assert_eq!(said.matches("runs `learn`").count(), 1, "{said}");
+    }
+
+    /// The loop's copy on the laptop, its learner elsewhere, its weight's version 0 held: it is
+    /// told of a version whose bytes do not come. It runs the item it is given meanwhile, under the
+    /// version it holds; and the next, whose input comes once the version is whole, under that.
+    pub fn a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole() {
+        let mut stand = Stand::new("version", graph(true), &[1.0, 2.0, 3.0]);
+        let on = [copies(&["laptop"]), Place::On(device("phone"))];
+        let [zero, one] = [0, 1].map(|v| stand.holds(version_bytes(v)));
+        stand.placed(1, &on, [0, 3], (3, std::slice::from_ref(&zero)));
+        assert_eq!(stand.pulls(), (1, vec![]));
+        stand.gives("pick", 1, [0, 1], None);
+        assert_eq!(stand.runs_under(), (0, 0));
+        stand.pulls();
+        stand.keeps_back(&one);
+        stand.placed(1, &on, [0, 3], (3, &[zero, one.clone()]));
+        stand.version(1, &one);
+        stand.asked_for(&one);
+        stand.gives("pick", 1, [1, 2], None);
+        assert_eq!(stand.runs_under(), (1, 0));
+        stand.pulls();
+        let last = stand.items[2].clone();
+        stand.keeps_back(&last);
+        stand.gives("pick", 1, [2, 3], None);
+        stand.asked_for(&last);
+        stand.lets_go(&one);
+        stand.laptop.says(&format!("fetched {one}"));
+        stand.lets_go(&last);
+        assert_eq!(stand.runs_under(), (2, 1));
+    }
+
+    /// Two versions more are told while a blob is on its way: the first version, or a batch the
+    /// learner was not given yet, which its member cannot tell from one. None is asked for
+    /// meanwhile, and once that blob is whole the newest is, those before it never.
+    pub fn one_version_is_fetched_at_a_time_and_none_superseded() {
+        for batch in [false, true] {
+            let mut stand = Stand::new("superseded", graph(true), &[1.0, 2.0]);
+            let on = [copies(&["laptop"]), Place::On(device("phone"))];
+            let versions = [0, 1, 2, 3].map(|v| stand.holds(version_bytes(v)));
+            let [zero, one, _, three] = &versions;
+            // Before the versions in the order of their hashes, in which they are asked for.
+            let ahead = (0..)
+                .map(|n| stand.batch([n as f32, 4.0]))
+                .find(|hash| versions.iter().all(|version| hash < version));
+            let slow = if batch { &ahead.unwrap() } else { one };
+            stand.placed(1, &on, [0, 2], (2, std::slice::from_ref(zero)));
+            stand.pulls();
+            stand.keeps_back(slow);
+            for (v, told) in versions.iter().enumerate().skip(1) {
+                let mut named = vec![zero.clone(), told.clone()];
+                if batch {
+                    named.push(slow.clone());
+                }
+                stand.placed(1, &on, [0, 2], (2, &named));
+                stand.version(v as u64, told);
+                stand.laptop.says(&format!("version {v} of the weight"));
+                stand.asked_for(slow);
+                // An item asked for after the second was told, and here before any of its bytes.
+                if v == 2 {
+                    stand.gives("pick", 1, [0, 1], None);
+                    assert_eq!(stand.runs_under(), (0, 0));
+                    stand.pulls();
+                }
+            }
+            stand.lets_go(slow);
+            stand.laptop.says(&format!("fetched {three}"));
+            stand.gives("pick", 1, [1, 2], None);
+            assert_eq!(stand.runs_under(), (1, 3));
+            let [first, second] = [0, 1].map(|i| stand.items[i].clone());
+            let asked = [zero, slow, &first, three, &second];
+            assert_eq!(stand.asked(), asked.map(String::clone));
+        }
+    }
+
+    /// The laptop runs the learner and a copy. The version its learner's last step made and the
+    /// next batch are told in one word, as they are once a version is written: the batch comes, and
+    /// its step is run, while the version is on its way; and the copy's item while a batch is.
+    pub fn a_learner_s_batch_and_a_copy_s_item_wait_for_neither_s_bytes_nor_a_version_s() {
+        let mut stand = Stand::new("batch", graph(true), &[1.0, 2.0, 3.0, 4.0]);
+        let on = [copies(&["laptop"]), Place::On(device("laptop"))];
+        let [zero, one] = [0, 1].map(|v| stand.holds(version_bytes(v)));
+        // The first after the version in the order of their hashes, in which they are asked for.
+        let first = (0..)
+            .map(|n| stand.batch([n as f32, 4.0]))
+            .find(|hash| *hash > one);
+        let (first, second) = (first.unwrap(), stand.batch([9.0, 16.0]));
+        let mut named = vec![zero, one.clone(), first.clone()];
+        stand.keeps_back(&one);
+        stand.placed(1, &on, [0, 4], (4, &named));
+        stand.version(1, &one);
+        // The copy's pull and the learner's.
+        stand.pulls();
+        stand.pulls();
+        stand.asked_for(&one);
+        stand.gives("learn", 1, [0, 2], Some(first));
+        assert_eq!(stand.runs_under(), (0, 0));
+        stand.pulls();
+        stand.keeps_back(&second);
+        named.push(second.clone());
+        stand.placed(1, &on, [2, 4], (4, &named));
+        stand.gives("learn", 1, [2, 4], Some(second.clone()));
+        stand.asked_for(&second);
+        stand.gives("pick", 1, [2, 3], None);
+        assert_eq!(stand.runs_under(), (2, 0));
+        stand.pulls();
+        stand.lets_go(&second);
+        assert_eq!(stand.runs_under(), (1, 1));
     }
 
     /// `member`'s program in the pool of [`pool`], coordinated by `workstation` at `at`, each step

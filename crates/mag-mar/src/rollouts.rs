@@ -35,10 +35,10 @@
 //!   keeps it, writes `mag_by::Change::Weights`, names each member running a copy a reader of it,
 //!   and tells it the version's hash (`mag_by::Control::Weights`). A copy runs under the version
 //!   it holds until its member holds every byte of a later one, and takes the latest so at an
-//!   item's boundary (`Versions`). Each time the coordinator gives a member every byte of a
-//!   version it writes `mag_by::Change::WeightsGiven`: a member fetches each version it changes to
-//!   once, and one it had to be given again, as when a channel was cut under the first, is seen
-//!   to be.
+//!   item's boundary (`Versions`): its items are fetched beside the version, and wait for none
+//!   of its bytes. Each time the coordinator gives a member every byte of a version it writes
+//!   `mag_by::Change::WeightsGiven`: a member fetches each version it changes to once, and one it
+//!   had to be given again, as when a channel was cut under the first, is seen to be.
 //! - The learner's pull waits until the version its last step made is written: its next step
 //!   runs under that one, and by it the results are judged. The pull is a word and the version
 //!   may be megabytes, on a channel of its own, so the pull can come first. A channel cut in
