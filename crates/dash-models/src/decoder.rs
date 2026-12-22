@@ -459,13 +459,18 @@ impl Decoder {
         }
         for (layer, pair) in layers.iter().zip(values.as_chunks::<2>().0) {
             let lora = layer.lora().expect("chosen");
-            if pair[0].shape() != lora.a.shape() || pair[1].shape() != lora.b.shape() {
+            let same = |t: &Tensor, f: &Tensor| t.shape() == f.shape() && t.dtype() == f.dtype();
+            if !same(&pair[0], &lora.a) || !same(&pair[1], &lora.b) {
                 return Err(Error(format!(
-                    "set_factors: {:?} and {:?} for factors {:?} and {:?}",
+                    "set_factors: {:?} {:?} and {:?} {:?} for factors {:?} {:?} and {:?} {:?}",
                     pair[0].shape(),
+                    pair[0].dtype(),
                     pair[1].shape(),
+                    pair[1].dtype(),
                     lora.a.shape(),
-                    lora.b.shape()
+                    lora.a.dtype(),
+                    lora.b.shape(),
+                    lora.b.dtype()
                 )));
             }
         }

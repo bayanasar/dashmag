@@ -377,6 +377,68 @@ fn with_adapter(t: &Tiny) -> Decoder {
     model
 }
 
+#[test]
+fn factors_are_set_whole_or_not_at_all() {
+    let _device = device();
+    let t = tiny("qwen2");
+    let mut model = with_adapter(&t);
+    let factors = model.factors();
+    let before: Vec<Vec<f32>> = factors.iter().map(|f| f.to_f32().unwrap()).collect();
+    let doubled: Vec<Tensor> = factors.iter().map(|f| f.mul_scalar(2.0).unwrap()).collect();
+    let mut short = doubled.clone();
+    short.pop();
+    let mut misshapen = doubled.clone();
+    let last = misshapen.len() - 1;
+    misshapen[last] = misshapen[last].t().unwrap();
+    let mut halved = doubled.clone();
+    halved[last] = halved[last].as_dtype(DType::BF16).unwrap();
+    for (what, wrong) in [("count", short), ("shape", misshapen), ("dtype", halved)] {
+        assert!(model.set_factors(&wrong).is_err(), "{what}");
+        let now: Vec<Vec<f32>> = model
+            .factors()
+            .iter()
+            .map(|f| f.to_f32().unwrap())
+            .collect();
+        assert_eq!(now, before, "{what}: a refused set changed a factor");
+    }
+    model.set_factors(&doubled).unwrap();
+    let now = model.factors();
+    for (n, b) in now.iter().zip(&before) {
+        let twice: Vec<f32> = b.iter().map(|x| 2.0 * x).collect();
+        assert_eq!(n.to_f32().unwrap(), twice);
+    }
+}
+
+#[test]
+fn a_configuration_with_nothing_in_it_is_refused() {
+    let _device = device();
+    let good = tiny("qwen2").config;
+    let zeroed: [fn(&mut DecoderConfig); 8] = [
+        |c| c.vocab = 0,
+        |c| c.hidden = 0,
+        |c| c.layers = 0,
+        |c| c.heads = 0,
+        |c| c.kv_heads = 0,
+        |c| c.head_dim = 0,
+        |c| c.intermediate = 0,
+        |c| c.max_positions = 0,
+    ];
+    for (i, zero) in zeroed.iter().enumerate() {
+        let mut c = good.clone();
+        zero(&mut c);
+        assert!(
+            Decoder::init(&c, &mut Rng::new(1), DType::F32).is_err(),
+            "count {i}"
+        );
+    }
+    let mut ragged = good.clone();
+    ragged.head_dim = 7;
+    assert!(Decoder::init(&ragged, &mut Rng::new(1), DType::F32).is_err());
+    let mut uneven = good;
+    uneven.kv_heads = 3;
+    assert!(Decoder::init(&uneven, &mut Rng::new(1), DType::F32).is_err());
+}
+
 /// The mean negative log-likelihood of each next token: `-mean(log p(ids[:, 1:]))`.
 fn next_token_loss(model: &Decoder, rows: &[Vec<i32>]) -> dash_mag::Result<Tensor> {
     let (b, t) = (rows.len(), rows[0].len());
