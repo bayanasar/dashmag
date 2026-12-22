@@ -21,6 +21,11 @@
 //!   those out to copies are together fewer than K while the learner steps, and than `stale`
 //!   times K while its pull waits for results: more would only make results older by the
 //!   time they are taken (the coordinator's `cap`).
+//! - A batch is given on the channel its pull came on, and is lost with it if that is cut before
+//!   it comes. The learner pulls again once its member has joined again, and is given the same
+//!   batch while its step is not heard. Its member says the steps it ran before it pulls, so that
+//!   a batch it took is not given again; one that comes twice all the same, the learner drops by
+//!   its items.
 //! - Each step of the learner sends the next version of the weight to the coordinator, which
 //!   keeps it, writes `mag_by::Change::Weights`, names each member running a copy a reader of it,
 //!   and tells it the version's hash (`mag_by::Control::Weights`). A copy runs under the version
@@ -429,6 +434,13 @@ impl Loop {
             }),
         }
         self.given += 1;
+    }
+
+    /// The last batch given, if its step is not heard: what a pull that comes is given again, as
+    /// the learner pulls its next batch only after its step.
+    pub(crate) fn unheard(&self) -> Option<&Batch> {
+        let last = self.batches.len().checked_sub(1)?;
+        (self.batches.last()).filter(|_| !self.steps.contains(&(last as u64)))
     }
 
     /// The version current: the latest given.
@@ -1257,6 +1269,22 @@ pub(crate) mod tests {
                 "the learner `l` has no state edge of its own, and is not run"
             );
         }
+    }
+
+    #[test]
+    fn the_last_batch_is_unheard_until_its_step_is() {
+        let mut l = Loop::default();
+        assert_eq!(l.unheard(), None);
+        let batch = |items: &[u64]| Batch {
+            items: items.to_vec(),
+            hash: format!("{items:?}"),
+        };
+        l.batches.push(batch(&[3, 1]));
+        assert_eq!(l.unheard(), Some(&batch(&[3, 1])));
+        l.steps.insert(0);
+        assert_eq!(l.unheard(), None);
+        l.batches.push(batch(&[2]));
+        assert_eq!(l.unheard(), Some(&batch(&[2])));
     }
 
     #[test]

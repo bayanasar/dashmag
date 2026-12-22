@@ -3154,6 +3154,21 @@ impl Keeper {
                     ),
                 );
             }
+            // The batch it was given last, its step not heard: lost on the way, with the channel
+            // it was said on, or on its way still. The learner takes it once, by its items.
+            let run = self.runs.get_mut(&job).expect("found above");
+            if let Some(batch) = run.rollouts.unheard().cloned() {
+                let step = run.rollouts.batches.len() - 1;
+                let pull = run.rollouts.pull.take().expect("set above");
+                say(
+                    &self.name,
+                    format_args!(
+                        "gives `{part}` of `{job}` its step {step} again: it pulls, and that \
+                         step is not heard"
+                    ),
+                );
+                return self.give(&job, part, pull, batch);
+            }
             if let Err(e) = self.next_batch(&job) {
                 say(
                     &self.name,
@@ -4453,7 +4468,6 @@ impl Keeper {
             graph.parts[shape.source].name.clone(),
             graph.parts[shape.learner].name.clone(),
         );
-        let submission = self.submissions.get(job).copied().unwrap_or_default();
         let (Some(run), Some(store)) = (self.runs.get_mut(job), self.store.as_ref()) else {
             return Ok(());
         };
@@ -4528,12 +4542,12 @@ impl Keeper {
                 });
                 taken.push((item, made));
             }
-            run.rollouts.batches.push(Batch {
+            let batch = Batch {
                 items: next.given.clone(),
                 hash: hash.clone(),
-            });
-            let (on, device, copy) = run.rollouts.pull.take().expect("a batch is given a pull");
-            let arrangement = run.arranged.unwrap_or_default();
+            };
+            run.rollouts.batches.push(batch.clone());
+            let pull = run.rollouts.pull.take().expect("a batch is given a pull");
             self.note(changes);
             changes = Vec::new();
             let at = self.len();
@@ -4575,24 +4589,41 @@ impl Keeper {
                     next.given[0]
                 ),
             );
-            self.rollouts.retell = true;
-            self.rollouts.given.push((
-                on,
-                Control::Given {
-                    job: job.into(),
-                    submission,
-                    arrangement,
-                    part: learner,
-                    device,
-                    copy,
-                    items: crate::placed::runs(&next.given),
-                    batch: Some(hash),
-                },
-            ));
+            self.give(job, learner, pull, batch);
         }
         self.note(changes);
         self.pace(job);
         Ok(())
+    }
+
+    /// Gives `batch` to the learner `part` of `job`, whose pull is `pull`
+    /// ([`crate::rollouts::Loop`]'s): said once its member is told that it reads the batch's
+    /// blob.
+    fn give(
+        &mut self,
+        job: &str,
+        part: String,
+        (on, device, copy): (On, DeviceId, u32),
+        batch: Batch,
+    ) {
+        let submission = self.submissions.get(job).copied().unwrap_or_default();
+        let arrangement = (self.runs.get(job))
+            .and_then(|run| run.arranged)
+            .unwrap_or_default();
+        self.rollouts.retell = true;
+        self.rollouts.given.push((
+            on,
+            Control::Given {
+                job: job.into(),
+                submission,
+                arrangement,
+                part,
+                device,
+                copy,
+                items: crate::placed::runs(&batch.items),
+                batch: Some(batch.hash),
+            },
+        ));
     }
 
     /// Holds a loop's source's copies as [`cap`] says, and answers their pulls held that it
@@ -9291,6 +9322,35 @@ mod tests {
         assert_eq!(l.counts(), (0, 1));
         l.made("phone", 0, 2.0);
         assert_eq!(l.batches(), [vec![0]]);
+    }
+
+    /// A batch is lost with the channel it was said on, its step then never heard: the learner,
+    /// its member joined again, pulls again, and is given that batch and not the next, which it
+    /// would take for that step's. Each step is then written with what it took.
+    #[test]
+    fn a_batch_whose_step_is_not_heard_is_given_again_to_a_learner_that_pulls_again() {
+        let mut l = Looped::new("batch-again", 4, 2, true);
+        for item in [1, 0, 2, 3] {
+            l.runs(PHONE, item, 0);
+        }
+        assert_eq!(l.learner_pulls(), [[1, 0]]);
+        let entries = l.keeper.len();
+        for _ in 0..2 {
+            assert_eq!(l.learner_pulls(), [[1, 0]]);
+        }
+        assert_eq!(l.keeper.len(), entries);
+        l.learned(0);
+        l.at_version(1);
+        // Its pull was answered: it is given the next batch for its next one.
+        assert_eq!(l.batches(), Vec::<Vec<u64>>::new());
+        assert_eq!(l.learner_pulls(), [[2, 3]]);
+        assert_eq!(l.learner_pulls(), [[2, 3]]);
+        l.learned(1);
+        let took = l.written().filter_map(|c| match c {
+            Change::Step { part, took, .. } if part == "learn" => Some(took.clone()),
+            _ => None,
+        });
+        assert_eq!(Vec::from_iter(took), [[1, 0], [2, 3]]);
     }
 
     /// The learner's pull comes before the version its last step made: no batch is given until

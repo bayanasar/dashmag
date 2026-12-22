@@ -1462,7 +1462,10 @@ fn run(
 /// ([`Control::Pull`]); given one through `inbox`, its step's items and the blob their results
 /// are, one after another in the order given, it waits until the blob is in this member's store,
 /// and steps its unit on it as one tensor of shape `[n, elements]` of the `take` edge's dtype,
-/// `n` the batch's items; then it pulls again. Its step is counted from 0 and is the step's item
+/// `n` the batch's items; then it pulls again. It pulls again too when its member has joined
+/// again, as the batch given for the pull before may have been lost with the channel it was said
+/// on; one of the items it took last is that batch come after all, and is not taken again.
+/// Its step is counted from 0 and is the step's item
 /// ([`Control::Stepped`]), its seed said to the unit first, and the version it ran under is the
 /// step's, as it makes the next; 0 throughout if it makes none.
 ///
@@ -1578,6 +1581,8 @@ fn run_learner(
         });
     };
     let (mut step, mut taken, mut asked) = (0u64, 0u64, false);
+    // The items it took last.
+    let mut last = Vec::new();
     while taken < target {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -1587,6 +1592,7 @@ fn run_learner(
             asked = true;
         }
         let (items, hash) = match inbox.recv_timeout(LOOK) {
+            Ok(Told::Batch(items, _)) if items == last => continue,
             Ok(Told::Batch(items, hash)) => (items, hash),
             Ok(Told::Joined) => {
                 pull();
@@ -1725,6 +1731,7 @@ fn run_learner(
         }
         step += 1;
         taken += n;
+        last = items;
     }
     let state = match unit.state() {
         Ok(named) => match crate::tensors::files(&named) {
@@ -3498,6 +3505,30 @@ mod learner_tests {
     /// The blob of a batch whose results are `results`.
     fn batch(results: &[f32]) -> Vec<u8> {
         results.iter().flat_map(|r| r.to_le_bytes()).collect()
+    }
+
+    /// Its member joins again as it waits, and as it steps: it pulls again each time, and may be
+    /// given twice the batch it pulled for. It takes it once: taken for its next step, the batch
+    /// would be that step's, and the one after never taken.
+    #[test]
+    fn a_batch_given_again_to_a_learner_whose_member_joined_again_is_taken_once() {
+        let l = Learner::run("learner-again", crate::rollouts::tests::graph(2, true), 6);
+        l.pulls();
+        l.told.send(Told::Joined).unwrap();
+        l.pulls();
+        for _ in 0..2 {
+            l.given(&[1, 0], &batch(&[1.0, 0.0]));
+        }
+        l.told.send(Told::Joined).unwrap();
+        assert_eq!(l.steps(), (0, 0));
+        // For its next step, and for the join.
+        l.pulls();
+        l.pulls();
+        for _ in 0..2 {
+            l.given(&[2, 3], &batch(&[2.0, 3.0]));
+        }
+        assert_eq!(l.steps(), (1, 1));
+        assert_eq!(l.back(4), [(1, 1.0), (0, 0.0), (2, 2.0), (3, 3.0)]);
     }
 
     /// Its step `v` runs under the version `v`, which its step before made: said so, or 0 of
