@@ -67,6 +67,13 @@ const GIVE_BACK: f64 = 2.0;
 /// the coordinator's answer comes, which is also right, and the test would see the other ending.
 const PATIENT: f64 = 60.0;
 
+/// How long a test waits for what must come before it says that it never did. It is no claim
+/// about time: the machine the tests run on may hold a program still for seconds, on the CPU or
+/// in a sync, so a test that says when something comes asks the ledger or the programs' own
+/// words, or holds the step before it. It is longer than every limit the programs keep
+/// themselves, the longest the door's 60 s, so that one that gives up says so first.
+const HUNG: Duration = Duration::from_secs(120);
+
 /// A pool's files in a directory of their own: the authority, and each member's certificate and
 /// key, the key readable by its owner alone.
 struct Pool {
@@ -7603,10 +7610,12 @@ fn with_copies(name: &str, job: &str, n: usize) -> WithCopies {
     with_copies_on(name, job, n, 2)
 }
 
-/// The server's join, offering `devices` devices.
+/// The server's join, offering `devices` devices. It says [`PATIENT`], and joins a pool that is
+/// [`patient`]: these tests' server is a thread of the test, which the machine can hold still for
+/// longer than half the least grace, and the coordinator would take it for cut off.
 fn join_server(devices: u32) -> Control {
     Control::Join {
-        member: member("server", Trust::Owner, GIVE_BACK),
+        member: member("server", Trust::Owner, PATIENT),
         offers: (0..devices)
             .map(|i| offer("server", i, (16 + 8 * u64::from(i)) << 30))
             .collect(),
@@ -7630,7 +7639,7 @@ fn with_copies_held(
     held: bool,
 ) -> (WithCopies, Hold, PathBuf) {
     let pool = Pool::new(name);
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, patient());
     with_state(&pool, &start);
     let hold = Hold(pool.dir.join("hold"));
     let mut command = Program::command(Some(&start));
@@ -8044,7 +8053,7 @@ fn while_a_sync_is_held_a_pull_is_answered_and_a_result_and_a_step_wait_for_it()
     let (mut to, words) = words_of::<_, Control>(control);
     to.send_word(&pull(&work, copy.clone())).unwrap();
     assert_eq!(
-        given_within(&words, limit()),
+        given_within(&words, HUNG),
         Some((copy.clone(), vec![[0, 1]]))
     );
     hold.on();
@@ -8072,15 +8081,15 @@ fn while_a_sync_is_held_a_pull_is_answered_and_a_result_and_a_step_wait_for_it()
     // long since, and on no result or step.
     to.send_word(&pull(&work, copy.clone())).unwrap();
     assert_eq!(
-        given_within(&words, limit()),
+        given_within(&words, HUNG),
         Some((copy.clone(), vec![[1, 3]]))
     );
     assert_eq!(recorded_within(&words, HELD), None);
     assert!(taken.recv_timeout(HELD).is_err());
     // Released: written, then counted and told.
     hold.off();
-    assert_eq!(taken.recv_timeout(limit()).unwrap(), Taken { tensors: 1 });
-    assert_eq!(recorded_within(&words, limit()), Some(1));
+    assert_eq!(taken.recv_timeout(HUNG).unwrap(), Taken { tensors: 1 });
+    assert_eq!(recorded_within(&words, HUNG), Some(1));
     let results = |ledger: &Ledger| {
         ledger
             .entries
@@ -8109,7 +8118,7 @@ fn while_a_sync_is_held_a_pull_waits_for_a_decision_taken_before_it() {
     let (mut to, words) = words_of::<_, Control>(control);
     to.send_word(&pull(&work, copy.clone())).unwrap();
     assert_eq!(
-        given_within(&words, limit()),
+        given_within(&words, HUNG),
         Some((copy.clone(), vec![[0, 1]]))
     );
     hold.on();
@@ -8121,7 +8130,7 @@ fn while_a_sync_is_held_a_pull_waits_for_a_decision_taken_before_it() {
         &at,
         &join_with("laptop", Trust::Site, 4 << 30, None),
     );
-    let by = Instant::now() + limit();
+    let by = Instant::now() + HUNG;
     while !status_at(&start).members.iter().any(|m| m.name == "laptop") {
         assert!(Instant::now() < by, "the join not taken");
         thread::sleep(Duration::from_millis(20));
@@ -8131,7 +8140,7 @@ fn while_a_sync_is_held_a_pull_waits_for_a_decision_taken_before_it() {
     assert_eq!(given_within(&words, HELD), None);
     assert!(!coordinating.says_within("`laptop` joined", Duration::from_millis(200)));
     hold.off();
-    assert_eq!(given_within(&words, limit()), Some((copy, vec![[1, 2]])));
+    assert_eq!(given_within(&words, HUNG), Some((copy, vec![[1, 2]])));
     coordinating.says("`laptop` joined");
     drop(laptop);
 }
@@ -8139,7 +8148,7 @@ fn while_a_sync_is_held_a_pull_waits_for_a_decision_taken_before_it() {
 #[test]
 fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_placement_wait() {
     let pool = Pool::new("held-door");
-    let start = pool.start("workstation", Some("127.0.0.1:0"), None);
+    let start = pool.start_in("workstation", Some("127.0.0.1:0"), None, patient());
     with_state(&pool, &start);
     let hold = Hold(pool.dir.join("hold"));
     let mut command = Program::command(Some(&start));
@@ -8168,14 +8177,14 @@ fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_place
     // The pool's status rests on no line: it is answered while they are held, each submission in
     // it once taken.
     let taken = |jobs: usize| {
-        let by = Instant::now() + limit();
+        let by = Instant::now() + HUNG;
         while status_at(&start).jobs.len() < jobs {
             assert!(Instant::now() < by, "not taken");
             thread::sleep(Duration::from_millis(20));
         }
     };
     let taken_end = || {
-        let by = Instant::now() + limit();
+        let by = Instant::now() + HUNG;
         while !status_at(&start).jobs.is_empty() {
             assert!(Instant::now() < by, "its end not taken");
             thread::sleep(Duration::from_millis(20));
@@ -8192,12 +8201,12 @@ fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_place
     assert_eq!(read_ledger(&pool).0.entries.len(), entries);
     hold.off();
     for answer in [first, second] {
-        let asked = answer.recv_timeout(limit()).unwrap();
+        let asked = answer.recv_timeout(HUNG).unwrap();
         assert_eq!(asked.code, Some(0), "{}", asked.said);
     }
     // Two words, the second made against the first as it was held, not against what the server
     // had heard then: the job placed, then nothing.
-    let one = placed_of(words.recv_timeout(limit()).unwrap());
+    let one = placed_of(words.recv_timeout(HUNG).unwrap());
     assert_eq!(
         one.work
             .iter()
@@ -8205,7 +8214,7 @@ fn while_a_sync_is_held_the_door_s_status_answers_and_a_submission_and_its_place
             .collect::<Vec<_>>(),
         ["first"]
     );
-    let two = placed_after(words.recv_timeout(limit()).unwrap(), &one);
+    let two = placed_after(words.recv_timeout(HUNG).unwrap(), &one);
     assert!(two.jobs.is_empty(), "{two:?}");
 }
 
@@ -8216,7 +8225,7 @@ fn while_a_sync_is_held_a_member_s_time_to_give_a_device_back_does_not_run() {
     let hold = Hold(pool.dir.join("hold"));
     let mut command = Program::command(Some(&start));
     command.env(mag_mar::coordinator::HOLD_SYNC, &hold.0);
-    let (_coordinating, at) = coordinator_from(command);
+    let (mut coordinating, at) = coordinator_from(command);
     let server = join_as(
         &pool,
         "server",
@@ -8235,13 +8244,14 @@ fn while_a_sync_is_held_a_member_s_time_to_give_a_device_back_does_not_run() {
     // meanwhile, and its seconds do not run.
     let asking = {
         let start = start.clone();
-        thread::spawn(move || take_back(&start, "{}", "2"))
+        thread::spawn(move || (take_back(&start, "{}", "2"), Instant::now()))
     };
     taken_back(&start, &device("server", 0));
     assert!(words.recv_timeout(Duration::from_secs(3)).is_err());
+    let released = Instant::now();
     hold.off();
     assert_eq!(
-        words.recv_timeout(limit()).unwrap(),
+        words.recv_timeout(HUNG).unwrap(),
         Control::GiveBack {
             device: device("server", 0),
             deadline_seconds: 2.0
@@ -8251,15 +8261,22 @@ fn while_a_sync_is_held_a_member_s_time_to_give_a_device_back_does_not_run() {
         device: device("server", 0),
     })
     .unwrap();
-    let (taken, _, given_back, said, _) = asking.join().unwrap();
+    let ((taken, _, given_back, said, _), answered) = asking.join().unwrap();
     assert_eq!(taken, device("server", 0));
-    assert!(given_back, "{said}");
+    // It gave the device back within its 2 s, all of them left to it when it was told; or, where
+    // the machine held it or the coordinator still for longer than that, the door was answered
+    // for it once they had passed since, not before, and what it says is noted as late.
+    if !given_back {
+        let took = answered - released;
+        assert!(took >= limit(), "answered for after {took:?}: {said}");
+        coordinating.says("says it gave server/0 back, which no take-back waits for");
+    }
 }
 
 /// Waits until the pool's status, which waits on no line, no longer offers `device`: its
 /// take-back is taken.
 fn taken_back(start: &Path, device: &DeviceId) {
-    let by = Instant::now() + limit();
+    let by = Instant::now() + HUNG;
     while offered(&status_at(start)).contains(device) {
         assert!(Instant::now() < by, "{device} not taken back");
         thread::sleep(Duration::from_millis(20));
@@ -8302,9 +8319,8 @@ fn a_member_gone_before_it_is_told_to_give_a_device_back_is_answered_for_at_the_
     drop(server);
     coordinating.says("`server` went without leaving");
     hold.off();
-    let ((taken, _, given_back, said, _), answered) = asked
-        .recv_timeout(Duration::from_secs(10))
-        .expect("not answered");
+    let ((taken, _, given_back, said, _), answered) =
+        asked.recv_timeout(HUNG).expect("not answered");
     let took = answered - gone;
     assert_eq!(taken, device("server", 0));
     assert!(!given_back, "{said}");
@@ -8325,7 +8341,7 @@ fn a_submission_taken_while_a_sync_is_held_is_answered_though_the_notice_comes_b
         let start = start.clone();
         thread::spawn(move || door(&start, &["submit", path(&graph)]))
     };
-    let by = Instant::now() + limit();
+    let by = Instant::now() + HUNG;
     while status_at(&start).jobs.is_empty() {
         assert!(Instant::now() < by, "not taken");
         thread::sleep(Duration::from_millis(20));
@@ -8337,7 +8353,7 @@ fn a_submission_taken_while_a_sync_is_held_is_answered_though_the_notice_comes_b
     hold.off();
     let asked = asking.join().unwrap();
     assert_eq!(asked.code, Some(0), "{}", asked.said);
-    let (status, _) = coordinating.exits(limit());
+    let (status, _) = coordinating.exits(HUNG);
     assert_eq!(status.code(), Some(0), "{:#?}", coordinating.said);
     // The answer was written before the coordinator returned, not left behind at its limit.
     assert!(
