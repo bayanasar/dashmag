@@ -374,9 +374,13 @@
 //! placed only while its item's seconds T_d and its version's lag F_d are within s less a result's
 //! wait in the queue ([`QUEUE_PERIODS`]) periods, the period worked with d counted:
 //! T_d + F_d ≤ (s − c) × P_d. A copy well past it makes results too old to take, and adds nothing
-//! to the rate; one just past it may still add a few percent, which the rule gives up. The copy
-//! beside the learner has the s periods less the learner's steps in them, its own seconds held to
-//! T_d + F_d ≤ s × (P_d − L): it runs in no other part of a period, and its result waits for no
+//! to the rate. One just past it makes one of every (s − c) × K results, few of them too old, so
+//! where the copies and not the learner's step make the period, the rule gives up about that share
+//! of the rate with it: at a staleness of 2, a half with K = 2, a quarter with K = 4, an eighth
+//! with K = 8. Of copies alike it may leave out more than one: of three with K = 2 it may count
+//! one, at 0.4 of the rate the three run at, though few results of theirs would be too old. The
+//! copy beside the learner has the s periods less the learner's steps in them, its own seconds held
+//! to T_d + F_d ≤ s × (P_d − L): it runs in no other part of a period, and its result waits for no
 //! batch. The copies breaking the rule are left out slowest first, the period worked again each
 //! time, so that one device has one answer however the others go; the last is counted whatever its
 //! figure, as a loop with one copy waits for it and passes no version by.
