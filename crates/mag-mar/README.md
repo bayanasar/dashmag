@@ -187,6 +187,8 @@ places the jobs' parts on it as it joins, and the ledger wins on where parts are
   runner of the job is replaced, its pending items are worked out again, and each item without a
   result runs again from its first part, its result counted once; but a copy that shares the
   items, or a learner, on another member runs on, and the items it holds run once;
+- a job with a part there that holds state has lost it, and ends as failed, though the member's own
+  join, as with a device more, has placed its other parts otherwise since;
 - every difference is written (`Change::Differs`, ledger version 3), and only the second changes a
   number (`Event::Differs` names the jobs it began again).
 

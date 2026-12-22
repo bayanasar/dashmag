@@ -2593,25 +2593,17 @@ impl Pool {
                 said,
             } => {
                 self.advance(at);
-                let mut began = self.begins(placed, said);
-                // A job whose runners on the member begin again where a part of it that holds
-                // state is placed has lost that state: it ends, and is not begun again. One that
-                // held only parts with no state there begins its runners again, as any does.
-                let lost: Vec<(String, String)> = (began.iter())
-                    .filter_map(|job| {
-                        let j = self.jobs.iter().find(|j| &j.graph.job.name == job)?;
-                        let on = |p: &Place| devices_of(p).iter().any(|d| &d.member == member);
-                        let i = failed_at(j, |p| on(&j.arrangement.places[p]))?;
-                        Some((job.clone(), j.graph.parts[i].name.clone()))
-                    })
-                    .collect();
-                began.retain(|job| !lost.iter().any(|(l, _)| l == job));
-                for (job, part) in &lost {
-                    let reason = format!(
-                        "its member `{member}` began its runners again, and its state there is gone"
-                    );
-                    self.lose(job, part, member, reason);
+                // Before those that begin again: a job that lost a state is not one of them.
+                for p in placed {
+                    if let Some(part) = self.lost_state(member, p, said) {
+                        let reason = format!(
+                            "its member `{member}` began its runners again, and its state there is \
+                             gone"
+                        );
+                        self.lose(&p.job, &part, member, reason);
+                    }
                 }
+                let began = self.begins(placed, said);
                 Record {
                     event: Event::Differs {
                         member: member.clone(),
@@ -2819,11 +2811,34 @@ impl Pool {
         Ok(&self.ledger.entries.last().expect("just pushed").record)
     }
 
+    /// The part the job of `placed` fails at ([`failed_at`]) where `member` runs nothing of it, by
+    /// what it said it runs, `said`, and `placed` names a part that holds state there: that state
+    /// is gone. Whatever the job's arrangement is now: the member's own join may have changed it,
+    /// as by a copy on a device it brings, but a part that holds state is where it was.
+    fn lost_state(
+        &self,
+        member: &str,
+        placed: &mag_by::Runs,
+        said: &[mag_by::Runs],
+    ) -> Option<String> {
+        if said.iter().any(|s| s.job == placed.job) {
+            return None;
+        }
+        let j = (self.jobs.iter()).find(|j| j.graph.job.name == placed.job)?;
+        let name = |i: usize| &j.graph.parts[i].name;
+        let i = failed_at(j, |i| {
+            placed.parts.contains(name(i))
+                && (devices_of(&j.arrangement.places[i]).iter()).any(|d| d.member == member)
+        })?;
+        Some(name(i).clone())
+    }
+
     /// The jobs whose runners a [`Change::Differs`] begins again, in the order `placed` names
     /// them: each the ledger places a part of on the member, that the member said it runs nothing
     /// of, and that the pool still holds under the arrangement `placed` gives. One the member runs
     /// under another arrangement, or another submission, missed a word and is told again; one
-    /// placed otherwise since, by the member's own join, begins its runners again anyway.
+    /// placed otherwise since, by the member's own join, begins its runners again anyway. One that
+    /// lost a state there has ended before.
     fn begins(&self, placed: &[mag_by::Runs], said: &[mag_by::Runs]) -> Vec<String> {
         let mut began: Vec<String> = Vec::new();
         for p in placed {

@@ -233,6 +233,11 @@ fn an_ineligible_rollout_copy_is_taken_off_and_an_ineligible_learner_ends_the_jo
 
 fn differs(pool: &mut Pool, member: &str, parts: &[&str], at: f64) -> Record {
     let arranged = pool.arranged("rl").unwrap();
+    differs_from(pool, member, parts, arranged, at)
+}
+
+/// `member` runs nothing of the parts `parts` it held under the arrangement `arranged`.
+fn differs_from(pool: &mut Pool, member: &str, parts: &[&str], arranged: u64, at: f64) -> Record {
     pool.apply(
         Change::Differs {
             member: member.into(),
@@ -272,6 +277,33 @@ fn a_member_that_held_only_rollouts_begins_them_again_and_the_learner_s_ends_the
     };
     assert_eq!(lost.failure.part, "learn");
     assert!(pool.arrangement("rl").is_none());
+}
+
+/// A member's program begins again, and offers a device more than before: its join puts a copy of
+/// `rollout` there, so the job is under another arrangement by the time what the member runs of the
+/// one before is weighed. Where only copies ran, the runners begin again under the new one, and
+/// nothing is written as begun again or lost; the learner's state is gone, and the job ends.
+#[test]
+fn a_learner_begun_again_with_a_device_more_on_its_member_ends_the_job() {
+    let mut pool = pool(&["a"]);
+    pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+    for (at, (name, part)) in [("a", "rollout"), ("l", "learn")].into_iter().enumerate() {
+        let (at, before) = (1.0 + at as f64, pool.arranged("rl").unwrap());
+        pool.join(None, offer(device(name, 1), Backend::Cuda, 2, &COSTS), at)
+            .unwrap();
+        assert_ne!(pool.arranged("rl").unwrap(), before);
+        let record = differs_from(&mut pool, name, &[part], before, at);
+        let began = mag_by::Event::Differs {
+            member: name.into(),
+            began: vec![],
+        };
+        assert_eq!(record.event, began);
+        let lost = record.lost.iter().map(|l| (&*l.job, &*l.failure.part));
+        let ends: &[(&str, &str)] = if name == "l" { &[("rl", "learn")] } else { &[] };
+        assert_eq!(Vec::from_iter(lost), ends);
+    }
+    assert!(pool.arrangement("rl").is_none());
+    assert_eq!(Pool::replay(pool.ledger()).unwrap().ledger(), pool.ledger());
 }
 
 /// A device given up for a need is one that holds only copies of `rollout` before the learner's,

@@ -1399,9 +1399,11 @@ pub enum Change {
     /// member's runners held of it is gone, so its arrangement number becomes this entry's place,
     /// every member's runner of it is replaced, and each item without a result runs again from its
     /// first part ([`Event::Differs`]); but a copy that shares the items, or a learner, on another
-    /// member runs on, and what it holds runs once. Any other difference changes nothing: a member
-    /// running an earlier arrangement missed a word, and is told the ledger's, and one running a
-    /// job the ledger does not place on it is told so, and stops it.
+    /// member runs on, and what it holds runs once. Where `placed` names a part of it that holds
+    /// state ([`crate::Graph::holds_state`]), that state is gone, and the job ends as failed, under
+    /// whatever arrangement it is by then ([`Record::lost`]). Any other difference changes nothing:
+    /// a member running an earlier arrangement missed a word, and is told the ledger's, and one
+    /// running a job the ledger does not place on it is told so, and stops it.
     Differs {
         member: String,
         placed: Vec<crate::Runs>,
