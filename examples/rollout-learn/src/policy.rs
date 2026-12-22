@@ -544,13 +544,9 @@ mod tests {
 
     use super::*;
 
-    /// The learner's log-probabilities of a group's sampled tokens are the rollouts' own, within
-    /// the f32 bound of the decoder's tests: the decoding step at the fixed capacity against the
-    /// forward over the whole sequence, read at the rows [`Policy::batch`] gives. A drawn decoder
-    /// stands in for the checkpoint, its adapter's factors drawn too, and the group's samples end
-    /// at different lengths, so that the shorter are padded.
-    #[test]
-    fn the_learner_scores_the_rollouts_as_they_were_drawn() {
+    /// A small drawn decoder in f32 in the checkpoint's place, a tenth of its vocabulary ending a
+    /// turn, so that a group's samples end at different lengths and the shorter are padded.
+    fn drawn() -> Policy {
         let config = DecoderConfig {
             vocab: 128,
             hidden: 32,
@@ -573,23 +569,34 @@ mod tests {
             norm_from_one: false,
         };
         let model = Decoder::init(&config, &mut Rng::new(11), DType::F32).unwrap();
-        // A tenth of the vocabulary ends a turn, so that the samples end at different lengths.
         let ends: Vec<i32> = (0..13).collect();
         let shape = AdapterShape {
             rank: 4,
             alpha: 8.0,
         };
-        let mut policy = Policy::from_decoder(model, ends, shape, 5, false).unwrap();
+        Policy::from_decoder(model, ends, shape, 5, false).unwrap()
+    }
+
+    /// Factors of the shapes of `policy`'s, drawn within `bound` of 0.
+    fn draw(policy: &Policy, rng: &mut Rng, bound: f64) -> Vec<Tensor> {
+        (policy.model.factors().iter())
+            .map(|f| rng.uniform_tensor(&f.shape(), -bound, bound).unwrap())
+            .collect()
+    }
+
+    const PROMPT: [i32; 6] = [20, 31, 42, 53, 64, 75];
+
+    /// The learner's log-probabilities of a group's sampled tokens are the rollouts' own, within
+    /// the f32 bound of the decoder's tests: the decoding step at the fixed capacity against the
+    /// forward over the whole sequence, read at the rows [`Policy::batch`] gives, the adapter's
+    /// factors drawn.
+    #[test]
+    fn the_learner_scores_the_rollouts_as_they_were_drawn() {
+        let mut policy = drawn();
         assert!(policy.encode("a").is_err());
-        let mut rng = Rng::new(17);
-        let factors: Vec<Tensor> = policy
-            .model
-            .factors()
-            .iter()
-            .map(|f| rng.uniform_tensor(&f.shape(), -0.1, 0.1).unwrap())
-            .collect();
+        let factors = draw(&policy, &mut Rng::new(17), 0.1);
         policy.model.set_factors(&factors).unwrap();
-        let prompt = [20, 31, 42, 53, 64, 75];
+        let prompt = PROMPT;
         let samples = policy.rollouts(&prompt, 8, 3, 24).unwrap();
         let lengths: Vec<usize> = samples.iter().map(|s| s.tokens.len()).collect();
         assert!(lengths.iter().any(|&n| n != lengths[0]), "{lengths:?}");
@@ -605,6 +612,93 @@ mod tests {
         }
         eprintln!("lengths {lengths:?}: the learner's {worst:.3e} from the rollouts' of {size:.3}");
         assert!(worst <= 1e-5 * size.max(1.0), "{worst:e} of {size}");
+    }
+
+    /// The loss, by a plain reading of its formula in f64 from the log-probabilities `now` and
+    /// `old`; the share of tokens whose ratio is outside the clip; and the side each is on.
+    fn by_hand(
+        now: &[Vec<f32>],
+        old: &[Vec<f32>],
+        advantages: &[f32],
+        clip: f64,
+    ) -> (f64, f64, Vec<std::cmp::Ordering>) {
+        let (mut sum, mut sides) = (0f64, Vec::new());
+        for ((now, old), &a) in now.iter().zip(old).zip(advantages) {
+            for (&now, &old) in now.iter().zip(old) {
+                let ratio = (now as f64 - old as f64).exp();
+                let clipped = ratio.clamp(1.0 - clip, 1.0 + clip);
+                sum += (ratio * a as f64).min(clipped * a as f64);
+                sides.push(ratio.total_cmp(&clipped));
+            }
+        }
+        let n = sides.len() as f64;
+        let outside = sides.iter().filter(|s| s.is_ne()).count();
+        (-sum / n, outside as f64 / n, sides)
+    }
+
+    /// [`Policy::gradient`]'s loss and share clipped are the formula's, read by hand, and its
+    /// gradient is that loss's: along six directions drawn, its central differences. `old` is of
+    /// other factors, so that some tokens are clipped, and the samples are of different lengths.
+    /// Once with a clip no ratio reaches, where the loss is smooth, and once with 0.2, at whose
+    /// kinks it is not: a difference with a token on another side at its two ends is left out.
+    #[test]
+    fn the_gradient_is_the_loss_s() {
+        let mut policy = drawn();
+        let mut rng = Rng::new(17);
+        let before = draw(&policy, &mut rng, 0.3);
+        policy.model.set_factors(&before).unwrap();
+        let samples = policy.rollouts(&PROMPT, 8, 3, 24).unwrap();
+        let tokens: Vec<&[i32]> = samples.iter().map(|s| s.tokens.as_slice()).collect();
+        assert!(
+            tokens.iter().any(|t| t.len() != tokens[0].len()),
+            "{tokens:?}"
+        );
+        let old: Vec<Vec<f32>> = samples.iter().map(|s| s.logprobs.clone()).collect();
+        let factors: Vec<Tensor> = (before.iter().zip(draw(&policy, &mut rng, 0.05)))
+            .map(|(a, b)| a.add(&b).unwrap())
+            .collect();
+        let advantage = advantages(&[1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        let directions: Vec<Vec<Tensor>> = (0..6).map(|_| draw(&policy, &mut rng, 1.0)).collect();
+        for clip in [1e6f32, 0.2] {
+            // The loss and the sides at the factors, `far` along `direction` from them.
+            let mut at = |direction: &[Tensor], far: f64| {
+                let there: Vec<Tensor> = (factors.iter().zip(direction))
+                    .map(|(f, d)| f.add(&d.mul_scalar(far).unwrap()).unwrap())
+                    .collect();
+                policy.model.set_factors(&there).unwrap();
+                let now = policy.score(&PROMPT, &tokens).unwrap();
+                by_hand(&now, &old, &advantage, clip as f64)
+            };
+            let differences: Vec<f64> = (directions.iter())
+                .map(|d| {
+                    let near = [1e-3, 3e-4, 1e-4, 3e-5].into_iter().find_map(|far| {
+                        let (up, down) = (at(d, far), at(d, -far));
+                        (up.2 == down.2).then(|| (up.0 - down.0) / (2.0 * far))
+                    });
+                    near.expect("two ends on the same sides of the clip")
+                })
+                .collect();
+            let (loss, share, _) = at(&directions[0], 0.0);
+            assert_eq!(share > 0.0, clip < 1.0, "{share} of the tokens clipped");
+            let g = policy
+                .gradient(&PROMPT, &tokens, &old, &advantage, clip)
+                .unwrap();
+            let (given, clipped) = (g.loss.item().unwrap(), g.clipped.item().unwrap());
+            println!("clip {clip}: the loss {given} and {loss} by hand, {clipped} clipped");
+            assert!((given as f64 - loss).abs() < 1e-5, "{given} for {loss}");
+            assert!((clipped as f64 - share).abs() < 1e-6, "{clipped}: {share}");
+            for (direction, difference) in directions.iter().zip(differences) {
+                let along: f64 = (g.grads.iter().zip(direction))
+                    .flat_map(|(g, d)| g.to_f32().unwrap().into_iter().zip(d.to_f32().unwrap()))
+                    .map(|(g, d)| g as f64 * d as f64)
+                    .sum();
+                println!("  along a direction {along:.6}, by differences {difference:.6}");
+                assert!(
+                    (along - difference).abs() < 5e-3 * along.abs().max(1e-3),
+                    "{along} for {difference}"
+                );
+            }
+        }
     }
 
     /// The checkpoint's tokenizer gives transformers' ids for transformers' chat template of a

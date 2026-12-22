@@ -1379,9 +1379,10 @@ mod tests {
         // Step 1, under version 1, of groups sampled under 0: each scored under version 0, kept.
         let (rows, _) = learn.learn(&rolled[2..]).unwrap();
         assert!(
-            rows.iter()
-                .all(|r| r.under == Under::Older && r.older_groups == 2)
+            (rows.iter()).all(|r| r.under == Under::Older && r.older_groups == 2),
+            "{rows:?}"
         );
+        assert!(rows.iter().all(|r| r.older_seconds > 0.0), "{rows:?}");
         let gaps = [gaps[0], worst(&rows), 0.0];
         // The rollout takes version 1 at its item's boundary.
         files.give(&mut rollout, &version_1);
@@ -1472,6 +1473,92 @@ mod tests {
         assert!(rows.iter().all(|r| r.learned), "{rows:?}");
         assert_eq!([0, 1].map(|i| rows[i].group_learned), [false, true]);
         assert_eq!((rows[0].loss, rows[0].step_loss), (0.0, rows[1].loss));
+    }
+
+    /// A step is one of AdamW on the mean of the gradients of the groups that have an advantage,
+    /// each under the version held, whatever version it was sampled under, `old` the rollout's own
+    /// log-probabilities: taken by hand on a second learner with the policy's `gradient` and
+    /// `apply`, it gives the same factors, bit for bit. Of groups 0, 1 and 2 versions old, one of
+    /// them without an advantage at the second step.
+    #[test]
+    fn a_step_is_one_of_adamw_on_the_mean_of_its_groups_gradients() {
+        let run = small(1e-2);
+        let files = Files::new("mean", &run);
+        let (mut rollout, mut learn) = (files.rollout(), files.learner());
+        let mut twin = files.learner();
+        for step in 0..3 {
+            let mut batch: Vec<Rolled> = (0..4)
+                .map(|i| rollout.roll(i, seed(step * 4 + i)).unwrap())
+                .collect();
+            for (k, r) in batch.iter_mut().enumerate() {
+                let one = |i: usize| f32::from((i + k).is_multiple_of(3));
+                r.rewards = (0..r.rewards.len()).map(one).collect();
+            }
+            if step == 1 {
+                batch[2].rewards = vec![1.0; batch[2].rewards.len()];
+            }
+            let gradients: Vec<Vec<Tensor>> = (batch.iter())
+                .filter(|r| step != 1 || r.problem != 2)
+                .map(|r| {
+                    let tokens: Vec<&[i32]> =
+                        r.samples.iter().map(|s| s.tokens.as_slice()).collect();
+                    let old: Vec<Vec<f32>> = r.samples.iter().map(|s| s.logprobs.clone()).collect();
+                    let advantage = advantages(&r.rewards);
+                    let g = twin
+                        .policy
+                        .gradient(&r.prompt, &tokens, &old, &advantage, run.clip);
+                    g.unwrap().grads
+                })
+                .collect();
+            let mean: Vec<Tensor> = (0..gradients[0].len())
+                .map(|k| {
+                    let sum = gradients[1..]
+                        .iter()
+                        .fold(gradients[0][k].clone(), |sum, g| sum.add(&g[k]).unwrap());
+                    sum.mul_scalar(1.0 / gradients.len() as f64).unwrap()
+                })
+                .collect();
+            twin.policy.apply(&mean, run.rate, &[]).unwrap();
+            let before = learn.policy.factors();
+            let (rows, _) = learn.learn(&batch).unwrap();
+            let learned = rows.iter().filter(|r| r.group_learned).count();
+            assert_eq!(learned, if step == 1 { 3 } else { 4 });
+            let mut moved = 0f32;
+            for ((ours, by_hand), before) in (learn.policy.factors().iter())
+                .zip(&twin.policy.factors())
+                .zip(&before)
+            {
+                let (ours, before) = (ours.to_f32().unwrap(), before.to_f32().unwrap());
+                assert_eq!(ours, by_hand.to_f32().unwrap(), "step {step}");
+                moved = (ours.iter().zip(&before)).fold(moved, |m, (a, b)| m.max((a - b).abs()));
+            }
+            assert!(moved > 1e-3, "step {step} moved no factor past {moved}");
+        }
+    }
+
+    /// Each token's gap is the distance of the rollout's log-probability from the learner's,
+    /// whichever is the larger; a row's mean and largest are those of its gaps.
+    #[test]
+    fn a_gap_is_the_distance_of_the_two_log_probabilities() {
+        let files = Files::new("gaps", &small(1e-2));
+        let (mut rollout, mut learn) = (files.rollout(), files.learner());
+        let mut group = rollout.roll(0, seed(0)).unwrap();
+        group.rewards = vec![1.0, 0.0, 0.0, 0.0];
+        // Half a unit more, half a unit less, and a quarter more for the rest.
+        let apart = |i: usize| [0.5, -0.5, 0.25][i.min(2)];
+        let drawn = group.samples.iter_mut().flat_map(|s| &mut s.logprobs);
+        for (i, l) in drawn.enumerate() {
+            *l += apart(i);
+        }
+        let (rows, _) = learn.learn(std::slice::from_ref(&group)).unwrap();
+        let row = &rows[0];
+        assert_eq!((row.gaps.len(), row.under), (row.tokens, Under::Gradient));
+        for (i, gap) in row.gaps.iter().enumerate() {
+            assert!((gap - apart(i).abs()).abs() < TOLERANCE, "{i}: {gap}");
+        }
+        assert!((row.gap_max - 0.5).abs() < TOLERANCE, "{row:?}");
+        let mean = (1.0 + 0.25 * (row.tokens - 2) as f32) / row.tokens as f32;
+        assert!((row.gap_mean - mean).abs() < TOLERANCE, "{row:?}");
     }
 
     /// What is not finite ends the run by name, before the step is taken: a token's
