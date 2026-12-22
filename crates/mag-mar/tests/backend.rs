@@ -53,6 +53,10 @@ const TF32_SWITCH: &str = if cfg!(target_os = "macos") {
 /// More memory than any device holds: what the backend reports of a card is less.
 const PLENTY: u64 = 1 << 50;
 
+/// How long a test waits for what must come before it says that it never did: no claim about
+/// time, the machine the tests run on holding a program still for seconds at times.
+const HUNG: Duration = Duration::from_secs(120);
+
 /// The pool's files in a directory of their own.
 struct Files {
     dir: PathBuf,
@@ -69,6 +73,16 @@ impl Files {
 
     fn ledger(&self) -> PathBuf {
         self.dir.join("ledger.jsonl")
+    }
+
+    /// The ledger's entries, after its header, those written whole: a line the coordinator is
+    /// writing as it is read, which no newline ends yet, is left out.
+    fn entries(&self) -> Vec<serde_json::Value> {
+        let text = std::fs::read_to_string(self.ledger()).unwrap();
+        let whole = &text[..text.rfind('\n').map_or(0, |end| end + 1)];
+        (whole.lines().skip(1))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
     }
 
     /// The start file of `workstation`, the coordinator of a pool of its own, which lists
@@ -209,7 +223,7 @@ impl Program {
 
     /// Waits for a line that holds `what`, and returns it.
     fn says(&mut self, what: &str) -> String {
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         if let Some(line) = self.said.iter().find(|l| l.contains(what)) {
             return line.clone();
         }
@@ -227,9 +241,9 @@ impl Program {
         }
     }
 
-    /// Its exit status, once it ends, failing the test after a minute; with all it said.
+    /// Its exit status, once it ends, failing the test after [`HUNG`]; with all it said.
     fn ends(&mut self) -> ExitStatus {
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 while let Ok(line) = self.lines.recv_timeout(Duration::from_secs(1)) {
@@ -239,7 +253,7 @@ impl Program {
             }
             if Instant::now() > limit {
                 let _ = self.child.kill();
-                panic!("still running after a minute; it said {:#?}", self.said);
+                panic!("still running after {HUNG:?}; it said {:#?}", self.said);
             }
             thread::sleep(Duration::from_millis(5));
         }
@@ -569,7 +583,7 @@ fn run_mlp(files: &Files, start: &Path, items: usize) -> PathBuf {
 
     // Asked for its results until it is done: refused (4) while it runs.
     let results = files.dir.join("results");
-    let limit = Instant::now() + Duration::from_secs(60);
+    let limit = Instant::now() + HUNG;
     loop {
         let (code, said) = door(start, &["result", "mlp", &path(&results)]);
         if code == Some(0) {
@@ -577,7 +591,7 @@ fn run_mlp(files: &Files, start: &Path, items: usize) -> PathBuf {
         }
         assert_eq!(code, Some(4), "{said}");
         assert!(said.contains("not done"), "{said}");
-        assert!(Instant::now() < limit, "not done after a minute: {said}");
+        assert!(Instant::now() < limit, "not done after {HUNG:?}: {said}");
         thread::sleep(Duration::from_millis(50));
     }
     results
@@ -625,12 +639,10 @@ fn a_job_of_units_over_tensors_handed_in_at_the_door_runs_to_its_results() {
     assert_eq!(results.len(), ITEMS);
 
     // The ledger counts each item's result once.
-    let ledger = std::fs::read_to_string(files.ledger()).unwrap();
-    let mut counted: Vec<(String, String, u64)> = ledger
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+    let mut counted: Vec<(String, String, u64)> = files
+        .entries()
+        .iter()
+        .filter_map(|entry| {
             let result = entry["change"].get("result")?;
             Some((
                 result["job"].as_str().unwrap().to_string(),
@@ -663,21 +675,28 @@ fn a_step_is_settled_in_a_settled_item_and_one_that_pays_for_queued_work_is_not(
     program.says("serves the door");
     let items = 2 * 32 + 2;
     run_mlp(&files, &start, items);
-    let ledger = std::fs::read_to_string(files.ledger()).unwrap();
-    let mut steps: Vec<(u64, String, bool)> = ledger
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let entry: serde_json::Value = serde_json::from_str(line).unwrap();
-            let step = entry["change"].get("step")?;
-            Some((
-                step["item"].as_u64().unwrap(),
-                step["part"].as_str().unwrap().to_string(),
-                // Written only when false.
-                step.get("settled").is_none_or(|s| s.as_bool().unwrap()),
-            ))
-        })
-        .collect();
+    // A step is said apart from its item's result: the last can reach the ledger after the job is
+    // done, so they are waited for.
+    let limit = Instant::now() + HUNG;
+    let mut steps: Vec<(u64, String, bool)> = loop {
+        let steps: Vec<_> = files
+            .entries()
+            .iter()
+            .filter_map(|entry| {
+                let step = entry["change"].get("step")?;
+                Some((
+                    step["item"].as_u64().unwrap(),
+                    step["part"].as_str().unwrap().to_string(),
+                    // Written only when false.
+                    step.get("settled").is_none_or(|s| s.as_bool().unwrap()),
+                ))
+            })
+            .collect();
+        if steps.len() >= 5 * items || Instant::now() > limit {
+            break steps;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     steps.sort();
     assert_eq!(steps.len(), 5 * items, "{steps:?}");
     let settles = |item: u64| item >= 1 && (item <= 8 || item.is_multiple_of(32));

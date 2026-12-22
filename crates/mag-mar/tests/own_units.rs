@@ -34,8 +34,10 @@ fn main() -> std::process::ExitCode {
 #[cfg(unix)]
 mod test {
     use std::path::Path;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
-    use super::programs::{Files, Program, door, graph, pool, results, submit};
+    use super::programs::{Files, HUNG, Program, door, graph, pool, results, submit};
 
     /// Items, each of so many elements.
     const ELEMENTS: usize = 8;
@@ -100,20 +102,28 @@ mod test {
     }
 
     /// By the ledger: `square` ran on `member` alone, once an item, and each result was counted
-    /// once.
+    /// once. A step is said on the control channel, its item's result on another: the last steps
+    /// can reach the ledger after the job is done, so they are waited for.
     fn square_ran_on(files: &Files, member: &str) {
-        let entries = files.ledger();
-        let steps: Vec<(String, u64)> = entries
-            .iter()
-            .filter_map(|e| e.pointer("/change/step"))
-            .filter(|s| s["part"] == "square")
-            .map(|s| {
-                (
-                    s["device"]["member"].as_str().unwrap().into(),
-                    s["item"].as_u64().unwrap(),
-                )
-            })
-            .collect();
+        let limit = Instant::now() + HUNG;
+        let (entries, steps) = loop {
+            let entries = files.ledger();
+            let steps: Vec<(String, u64)> = entries
+                .iter()
+                .filter_map(|e| e.pointer("/change/step"))
+                .filter(|s| s["part"] == "square")
+                .map(|s| {
+                    (
+                        s["device"]["member"].as_str().unwrap().into(),
+                        s["item"].as_u64().unwrap(),
+                    )
+                })
+                .collect();
+            if steps.len() >= ITEMS || Instant::now() > limit {
+                break (entries, steps);
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
         let each_once: Vec<(String, u64)> =
             (0..ITEMS as u64).map(|i| (member.to_string(), i)).collect();
         assert_eq!(steps, each_once, "{entries:#?}");
