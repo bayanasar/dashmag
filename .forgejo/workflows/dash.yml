@@ -66,6 +66,10 @@ jobs:
         run: cargo test --locked -p dash-mag
       - name: dash-models, on Flex, with pytorch
         run: cargo test --locked -p dash-models --features pytorch
+      # M-2's rollout-and-learn example: its task and its algorithm's arithmetic. The tests on
+      # the published checkpoint are ignored here, as dash-models' are: they need the download.
+      - name: The rollout-and-learn example, on Flex
+        run: cargo test --locked -p rollout-learn --features flex
       - name: dash-burn, on Flex
         run: cargo test --locked -p dash-burn
       - name: dash-tract

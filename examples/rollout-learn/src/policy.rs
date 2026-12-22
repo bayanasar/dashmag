@@ -1,0 +1,351 @@
+//! The policy: a decoder of dash-models (Qwen2.5-0.5B-Instruct, as published) with a LoRA
+//! adapter on its attention's four projections, and the tokenizer. It samples rollouts, scores
+//! tokens as a learner does, and takes the learner's step on the adapter. The algorithm, a clipped
+//! policy gradient with rewards normalised within each prompt's group, is the example's.
+
+use std::path::Path;
+use std::time::Instant;
+
+use dash_mag::lora::{DEFAULT_ADAPTER, Lora, PeftAdapter, PeftConfig, set_adapter};
+use dash_mag::ops::{LogprobOptions, SampleOptions, chosen_logprob, sample};
+use dash_mag::optim::AdamW;
+use dash_mag::random::Rng;
+use dash_mag::{DType, Result, Tensor, vjp};
+use dash_models::decoder::{Decoder, DecoderConfig};
+use tokenizers::Tokenizer;
+
+/// The projections the adapter is on.
+pub const TARGETS: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
+
+/// The adapter's rank and PEFT's `lora_alpha`: the scale on its product is `alpha / rank`.
+#[derive(Clone, Copy, Debug)]
+pub struct AdapterShape {
+    pub rank: usize,
+    pub alpha: f64,
+}
+
+/// One sample of a prompt.
+#[derive(Clone, Debug)]
+pub struct Sampled {
+    /// The tokens generated, up to and with the end of the turn if it came.
+    pub tokens: Vec<i32>,
+    /// Each one's log-probability on the device that drew it, at temperature 1.
+    pub logprobs: Vec<f32>,
+    /// Whether it ended with the end of the turn, rather than at the length.
+    pub finished: bool,
+}
+
+/// What the learner's step did.
+#[derive(Clone, Debug)]
+pub struct Stepped {
+    pub loss: f32,
+    pub tokens: usize,
+    /// The share of tokens whose ratio was clipped.
+    pub clipped: f32,
+}
+
+pub struct Policy {
+    model: Decoder,
+    tokenizer: Tokenizer,
+    /// The ids that end a turn: `<|im_end|>` and `<|endoftext|>`.
+    ends: Vec<i32>,
+    adapter: PeftConfig,
+    optimiser: AdamW,
+}
+
+fn err(e: impl std::fmt::Display) -> dash_mag::Error {
+    dash_mag::Error(e.to_string())
+}
+
+impl Policy {
+    /// The checkpoint in a transformers snapshot directory (`config.json`, `model.safetensors`,
+    /// `tokenizer.json`) at `dtype`, its rotation holding `positions`, with a new adapter of
+    /// `shape` drawn from `seed` as PEFT starts one: `lora_A` uniform in Kaiming's bounds,
+    /// `lora_B` zero, so that the policy starts as the checkpoint.
+    pub fn load(
+        snapshot: &Path,
+        dtype: DType,
+        positions: usize,
+        shape: AdapterShape,
+        seed: u64,
+    ) -> Result<Self> {
+        let read = |name: &str| std::fs::read(snapshot.join(name)).map_err(err);
+        let text = String::from_utf8(read("config.json")?).map_err(err)?;
+        let mut config = DecoderConfig::from_transformers(&text)?;
+        config.max_positions = positions.min(config.max_positions);
+        let mut model = Decoder::from_safetensors(&config, &read("model.safetensors")?, dtype)?;
+        let tokenizer = Tokenizer::from_file(snapshot.join("tokenizer.json")).map_err(err)?;
+        let ends = ["<|im_end|>", "<|endoftext|>"]
+            .iter()
+            .filter_map(|t| tokenizer.token_to_id(t))
+            .map(|id| id as i32)
+            .collect();
+        let scale = shape.alpha / shape.rank as f64;
+        let mut rng = Rng::new(seed);
+        for (path, layer) in model.linears_mut() {
+            if !TARGETS.iter().any(|t| path.ends_with(t)) {
+                continue;
+            }
+            let (inp, out) = (layer.in_features(), layer.out_features());
+            // PEFT's `kaiming_uniform_(a=sqrt(5))`: uniform in ±1/sqrt(in).
+            let bound = 1.0 / (inp as f64).sqrt();
+            let a = rng.uniform_tensor(&[shape.rank, inp], -bound, bound)?;
+            let b = Tensor::zeros(&[out, shape.rank], DType::F32)?;
+            layer.insert_adapter(DEFAULT_ADAPTER, Lora::new(&a, &b, scale)?)?;
+        }
+        set_adapter(
+            model.linears_mut().into_iter().map(|(_, l)| l),
+            Some(DEFAULT_ADAPTER),
+        )?;
+        Ok(Self {
+            model,
+            tokenizer,
+            ends,
+            adapter: PeftConfig::new(shape.rank, shape.alpha, &TARGETS),
+            optimiser: AdamW::new((0.9, 0.999), 1e-8, 0.0),
+        })
+    }
+
+    pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
+        let encoding = self.tokenizer.encode(text, false).map_err(err)?;
+        Ok(encoding.get_ids().iter().map(|&id| id as i32).collect())
+    }
+
+    pub fn decode(&self, ids: &[i32]) -> Result<String> {
+        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        self.tokenizer.decode(&ids, true).map_err(err)
+    }
+
+    /// The adapter in PEFT's format: `adapter_config.json`'s text and the safetensors bytes.
+    pub fn adapter(&self) -> Result<(String, Vec<u8>)> {
+        let layers = self.model.linears();
+        let adapter = PeftAdapter::from_layers(self.adapter.clone(), layers).map_err(err)?;
+        adapter.to_bytes().map_err(err)
+    }
+
+    /// Puts an adapter in PEFT's format, as [`Policy::adapter`] gives it, in the place of this
+    /// one: a rollout member taking the learner's next version.
+    pub fn set_adapter(&mut self, config: &str, weights: &[u8]) -> Result<()> {
+        let adapter = PeftAdapter::from_bytes(config, weights).map_err(err)?;
+        let layers: Vec<(String, &mut dash_mag::lora::LoraLinear)> = self
+            .model
+            .linears_mut()
+            .into_iter()
+            .filter(|(path, _)| TARGETS.iter().any(|t| path.ends_with(t)))
+            .collect();
+        adapter.apply(layers, &()).map_err(err)
+    }
+
+    /// `group` samples of one prompt, each up to `max_new` tokens or the end of the turn, drawn
+    /// at temperature 1 from `seed`, the counter advanced a step at a time.
+    pub fn rollouts(
+        &self,
+        prompt: &[i32],
+        group: usize,
+        seed: u64,
+        max_new: usize,
+    ) -> Result<Vec<Sampled>> {
+        let rows: Vec<i32> = prompt
+            .iter()
+            .copied()
+            .cycle()
+            .take(group * prompt.len())
+            .collect();
+        let ids = Tensor::from_i32(&rows, &[group, prompt.len()])?;
+        let (hidden, mut cache) = self.model.prefill(&ids)?;
+        let t = prompt.len();
+        let mut last = hidden.slice(1, t - 1..t)?.squeeze(1)?;
+        let mut out = vec![
+            Sampled {
+                tokens: Vec::new(),
+                logprobs: Vec::new(),
+                finished: false,
+            };
+            group
+        ];
+        for step in 0..max_new {
+            let options = SampleOptions {
+                seed,
+                offset: step as u64,
+                ..SampleOptions::default()
+            };
+            let drawn = sample(&self.model.logits(&last)?, &options)?;
+            let tokens = drawn.tokens.to_i32()?;
+            let logprobs = drawn.logprob.to_f32()?;
+            for ((s, &token), &logprob) in out.iter_mut().zip(&tokens).zip(&logprobs) {
+                if s.finished {
+                    continue;
+                }
+                s.tokens.push(token);
+                s.logprobs.push(logprob);
+                s.finished = self.ends.contains(&token);
+            }
+            if out.iter().all(|s| s.finished) || step + 1 == max_new {
+                break;
+            }
+            last = self.model.step(&drawn.tokens, &mut cache)?;
+        }
+        Ok(out)
+    }
+
+    /// The batch of a prompt's samples as the learner reads it: the prompt and each sample, the
+    /// shorter padded at the end, and the rows of the hidden states that predict each sampled
+    /// token with the tokens they predict.
+    fn batch(&self, prompt: &[i32], samples: &[&[i32]]) -> Result<(Tensor, Tensor, Tensor)> {
+        let longest = samples.iter().map(|s| s.len()).max().unwrap_or(0);
+        let width = prompt.len() + longest;
+        let pad = self.ends[0];
+        let mut rows = Vec::with_capacity(samples.len() * width);
+        let (mut at, mut targets) = (Vec::new(), Vec::new());
+        for (r, s) in samples.iter().enumerate() {
+            rows.extend_from_slice(prompt);
+            rows.extend_from_slice(s);
+            rows.extend(std::iter::repeat_n(pad, longest - s.len()));
+            for (k, &token) in s.iter().enumerate() {
+                // Position `prompt.len() + k - 1` predicts the k-th sampled token.
+                at.push((r * width + prompt.len() + k - 1) as i32);
+                targets.push(token);
+            }
+        }
+        Ok((
+            Tensor::from_i32(&rows, &[samples.len(), width])?,
+            Tensor::from_i32(&at, &[at.len()])?,
+            Tensor::from_i32(&targets, &[targets.len()])?,
+        ))
+    }
+
+    fn logprobs_of(model: &Decoder, ids: &Tensor, at: &Tensor, targets: &Tensor) -> Result<Tensor> {
+        let hidden = model.forward(ids)?;
+        let d = model.config().hidden as isize;
+        let hidden = hidden.reshape(&[-1, d])?.take(at, 0)?;
+        let options = LogprobOptions::default();
+        Ok(chosen_logprob(&hidden, model.output_weight(), targets, &[], options)?.logprob)
+    }
+
+    /// Each sampled token's log-probability as the learner computes it, over the whole sequence
+    /// at once, under the adapter it holds: one list a sample.
+    pub fn score(&self, prompt: &[i32], samples: &[&[i32]]) -> Result<Vec<Vec<f32>>> {
+        let (ids, at, targets) = self.batch(prompt, samples)?;
+        let flat = Self::logprobs_of(&self.model, &ids, &at, &targets)?.to_f32()?;
+        let mut out = Vec::with_capacity(samples.len());
+        let mut next = flat.into_iter();
+        for s in samples {
+            out.push(next.by_ref().take(s.len()).collect());
+        }
+        Ok(out)
+    }
+
+    /// One step of the learner on one prompt's samples: the clipped policy gradient
+    /// `-sum_t min(r_t A, clip(r_t, 1 - clip, 1 + clip) A) / tokens`, `r_t` the ratio of the
+    /// token's probability now to `old`'s, `A` its sample's advantage; then AdamW on the adapter
+    /// at `rate`.
+    pub fn learn(
+        &mut self,
+        prompt: &[i32],
+        samples: &[&[i32]],
+        old: &[Vec<f32>],
+        advantages: &[f32],
+        clip: f32,
+        rate: f64,
+    ) -> Result<Stepped> {
+        let (ids, at, targets) = self.batch(prompt, samples)?;
+        let n = targets.size();
+        let mut per_token_advantage = Vec::with_capacity(n);
+        for (s, &a) in samples.iter().zip(advantages) {
+            per_token_advantage.extend(std::iter::repeat_n(a, s.len()));
+        }
+        let old: Vec<f32> = old.iter().flatten().copied().collect();
+        let advantage = Tensor::from_f32(&per_token_advantage, &[n])?;
+        let old = Tensor::from_f32(&old, &[n])?;
+        let mut held = self.model.clone();
+        let (out, grads) = vjp(
+            |p| {
+                held.set_factors(p)?;
+                let now = Self::logprobs_of(&held, &ids, &at, &targets)?;
+                let ratio = now.sub(&old)?.exp()?;
+                let clipped = ratio.clip(1.0 - clip as f64, 1.0 + clip as f64)?;
+                let surrogate = ratio.mul(&advantage)?.minimum(&clipped.mul(&advantage)?)?;
+                let loss = surrogate.sum()?.mul_scalar(-1.0 / n as f64)?;
+                let outside = ratio
+                    .sub(&clipped)?
+                    .abs()?
+                    .gt(&Tensor::scalar(0.0, DType::F32)?)?;
+                Ok(vec![loss, outside.as_dtype(DType::F32)?.mean()?])
+            },
+            &self.model.factors(),
+            &[Some(Tensor::scalar(1.0, DType::F32)?), None],
+        )?;
+        let factors = self.model.factors();
+        self.optimiser.begin_step();
+        let mut next = Vec::with_capacity(factors.len());
+        for (i, (p, g)) in factors.iter().zip(&grads).enumerate() {
+            next.push(self.optimiser.update(&format!("factor.{i}"), p, g, rate)?);
+        }
+        self.model.set_factors(&next)?;
+        Ok(Stepped {
+            loss: out[0].item()?,
+            tokens: n,
+            clipped: out[1].item()?,
+        })
+    }
+}
+
+/// The advantages of a group's rewards: each less the group's mean, over its standard deviation
+/// (plus `1e-6`); all 0 where every reward is the same.
+pub fn advantages(rewards: &[f32]) -> Vec<f32> {
+    let n = rewards.len() as f32;
+    let mean = rewards.iter().sum::<f32>() / n;
+    let var = rewards.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / n;
+    let sd = var.sqrt();
+    rewards.iter().map(|r| (r - mean) / (sd + 1e-6)).collect()
+}
+
+/// Seconds since `start`.
+pub fn seconds(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::advantages;
+
+    /// The checkpoint's tokenizer gives transformers' ids for transformers' chat template of a
+    /// turn: `prompt.json` from `tools/record_decoder.py checkpoint`, at `DASH_DECODER_FIXTURES`,
+    /// the snapshot at `DASH_DECODER_SNAPSHOT`.
+    #[test]
+    #[ignore = "needs Qwen2.5-0.5B-Instruct's snapshot and its record"]
+    fn prompts_are_transformers() {
+        let var = |name: &str| std::path::PathBuf::from(std::env::var_os(name).expect(name));
+        let (snapshot, record) = (var("DASH_DECODER_SNAPSHOT"), var("DASH_DECODER_FIXTURES"));
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(record.join("prompt.json")).unwrap())
+                .unwrap();
+        let text = crate::task::chatml("What is 17 times 23? Answer with the number.");
+        assert_eq!(text, recorded["text"].as_str().unwrap());
+        let tokenizer = tokenizers::Tokenizer::from_file(snapshot.join("tokenizer.json")).unwrap();
+        let ids: Vec<u64> = tokenizer
+            .encode(text, false)
+            .unwrap()
+            .get_ids()
+            .iter()
+            .map(|&i| i as u64)
+            .collect();
+        let want: Vec<u64> = recorded["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, want);
+    }
+
+    #[test]
+    fn a_group_all_alike_has_no_advantage() {
+        assert_eq!(advantages(&[1.0, 1.0, 1.0]), [0.0, 0.0, 0.0]);
+        let a = advantages(&[1.0, 0.0]);
+        assert!(
+            (a[0] - 1.0).abs() < 1e-5 && (a[1] + 1.0).abs() < 1e-5,
+            "{a:?}"
+        );
+    }
+}
