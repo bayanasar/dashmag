@@ -119,6 +119,9 @@ pub enum AskError {
     /// The coordinator took the request and closed without answering: it stopped, perhaps on a
     /// ledger it could not write. Whether a change it asked for was taken is for status to say.
     NoAnswer,
+    /// The coordinator gave no answer in the time the command waits for one ([`answer_wait`]). It
+    /// may take the request all the same, before or after: as for `NoAnswer`, status says.
+    NoAnswerIn(Duration),
     /// The request could not be written, or the answer read: why. As for `NoAnswer`, status
     /// says whether a change was taken.
     Io(io::Error),
@@ -134,6 +137,11 @@ impl fmt::Display for AskError {
                 f,
                 "the coordinator closed the door without answering; ask its status to see whether \
                  the request was taken"
+            ),
+            AskError::NoAnswerIn(wait) => write!(
+                f,
+                "no answer in {} s; ask its status to see whether the request was taken",
+                wait.as_secs_f64()
             ),
             AskError::Io(e) => write!(
                 f,
@@ -178,6 +186,7 @@ mod unix {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::thread;
+    use std::time::Duration;
 
     use mag_by::{DoorAnswer, DoorRefusal, DoorRequest};
 
@@ -406,6 +415,15 @@ mod unix {
     /// coordinator answers there, and waits at most [`ANSWER_WAIT`](super::ANSWER_WAIT) for the
     /// answer, beyond the deadline of a take-back.
     pub fn ask(path: &str, request: &DoorRequest) -> Result<DoorAnswer, AskError> {
+        ask_waiting(path, request, super::answer_wait(request))
+    }
+
+    /// [`ask`], waiting `wait` for the answer.
+    pub(super) fn ask_waiting(
+        path: &str,
+        request: &DoorRequest,
+        wait: Duration,
+    ) -> Result<DoorAnswer, AskError> {
         let mut stream = UnixStream::connect(path).map_err(AskError::NoCoordinator)?;
         let mut line = serde_json::to_vec(request).expect("a request always serialises");
         line.push(b'\n');
@@ -413,11 +431,13 @@ mod unix {
         stream
             .shutdown(std::net::Shutdown::Write)
             .map_err(AskError::Io)?;
-        stream
-            .set_read_timeout(Some(super::answer_wait(request)))
-            .map_err(AskError::Io)?;
+        stream.set_read_timeout(Some(wait)).map_err(AskError::Io)?;
         let mut text = Vec::new();
-        stream.read_to_end(&mut text).map_err(AskError::Io)?;
+        stream.read_to_end(&mut text).map_err(|e| match e.kind() {
+            // The time set above, as Linux and macOS report it, and as others do.
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => AskError::NoAnswerIn(wait),
+            _ => AskError::Io(e),
+        })?;
         if text.is_empty() {
             return Err(AskError::NoAnswer);
         }
@@ -435,7 +455,8 @@ pub const CANNOT_ASK: u8 = 2;
 pub const WAITS: u8 = 3;
 /// The door refused the request; nothing was written.
 pub const REFUSED: u8 = 4;
-/// No coordinator answered: none at the door, or it closed without answering.
+/// No coordinator answered: none at the door, or it closed without answering, or gave no answer
+/// in the time the command waits.
 pub const NO_ANSWER: u8 = 5;
 
 const USAGE: &str = "usage: mag-mar door submit GRAPH.json [--stamp STAMP.json] \
@@ -796,6 +817,35 @@ mod tests {
         assert!(std::os::unix::net::UnixStream::connect(&longest).is_ok());
         drop(door);
         assert!(!std::path::Path::new(&longest).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A coordinator that takes a request and gives no answer in the time waited for one: the
+    /// command says so, and how long it waited, not what the system calls a read that ran out.
+    #[cfg(unix)]
+    #[test]
+    fn a_door_that_gives_no_answer_in_time_is_said_as_that() {
+        let dir = std::env::temp_dir().join(format!("mag-mar-door-silent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s");
+        // Bound and never answered: a request goes into its queue.
+        let _silent = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let wait = Duration::from_millis(250);
+        let path = path.to_str().unwrap();
+        let unanswered = unix::ask_waiting(path, &DoorRequest::Status, wait).unwrap_err();
+        assert!(
+            matches!(unanswered, AskError::NoAnswerIn(w) if w == wait),
+            "{unanswered:?}"
+        );
+        assert_eq!(
+            unanswered.to_string(),
+            "no answer in 0.25 s; ask its status to see whether the request was taken"
+        );
+        assert_eq!(
+            AskError::NoAnswerIn(ANSWER_WAIT).to_string(),
+            "no answer in 60 s; ask its status to see whether the request was taken"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
