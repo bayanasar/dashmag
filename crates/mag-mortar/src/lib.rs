@@ -560,8 +560,8 @@ pub const TRIAL_DEADLINE: f64 = 2.0;
 /// at most for the step running when it is made to end. Measured by M-2.3's first pool test of
 /// the loop (mag-mar's `tests/rollouts.rs`): with K = 2 and a staleness of 2, a copy at the rule's
 /// bound beside one of a sixth of a period, the most a result waited from its step's line to the
-/// line that took it was 0.92 periods, 0.52 on average, and none came stale; half a period past
-/// the bound, the copy's results came stale until it was taken off. With [`mag_by::STALE_FLOOR`] it
+/// line that took it was 0.92 periods, 0.52 on average, and none came stale; a period past the
+/// bound, the copy's results came stale until it was taken off. With [`mag_by::STALE_FLOOR`] it
 /// keeps a graph the check takes one the loop can place: at the least staleness the check takes,
 /// a copy whose item and fetch take almost no time is counted and placed, its bound
 /// `(STALE_FLOOR − QUEUE_PERIODS)` periods of at least the learner's step.

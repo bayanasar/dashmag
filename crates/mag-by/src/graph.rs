@@ -40,8 +40,9 @@ pub const GRAPH_VERSION: u64 = 4;
 /// the first two are within the staleness less that wait, which it counts as one version period
 /// (`mag-mortar`'s `QUEUE_PERIODS`). At a staleness of 1 that leaves no time at all, and no copy
 /// would ever be placed; at 2, a copy on a device whose items and fetches take almost no time is,
-/// as `mag-mortar`'s tests hold. Provisional with the wait: M-2.3's first pool test of the loop
-/// sets the wait, and the floor follows it.
+/// as `mag-mortar`'s tests hold. The wait is measured: in M-2.3's first pool test of the loop
+/// (`mag-mar`'s `tests/rollouts.rs`), with a copy at the rule's bound, a result waited 0.92
+/// periods at most and 0.52 on average, so the wait stays one period and the floor stays 2.
 pub const STALE_FLOOR: u32 = 2;
 
 /// One submitted job.
