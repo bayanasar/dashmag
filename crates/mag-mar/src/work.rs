@@ -1718,14 +1718,8 @@ fn run_learner(
     if let Some(why) = crate::rollouts::refused(graph) {
         return failed(None, why);
     }
-    let Some(shape) = crate::rollouts::Shape::of(graph) else {
-        return failed(
-            None,
-            "it takes another part's results K at a time, and has no state edge of its own, on \
-             which to send its state after its last step"
-                .into(),
-        );
-    };
+    // A loop without its state's edge is refused above.
+    let shape = crate::rollouts::Shape::of(graph).expect("a loop not refused has its shape");
     let device = match places.get(p) {
         Some(Place::On(device)) if device.member == me => device.clone(),
         _ => {
