@@ -729,8 +729,7 @@ impl Runners {
                     &running.places,
                     part,
                     None,
-                    "it was given a batch whose blob is not among what is placed on its member"
-                        .into(),
+                    "it was given a batch that names no blob of its results".into(),
                 ),
             }
             return;

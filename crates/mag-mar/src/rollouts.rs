@@ -8,8 +8,9 @@
 //!   given (`mag_by::Control::Given`) K results at a time, its step's items, in the order they
 //!   came; each taken result's line is written as it is given (`mag_by::Change::Result`), once.
 //!   The K results' bytes, one after another in the order given, are one blob in the
-//!   coordinator's store, which the learner's member is named a reader of and fetches by hash as
-//!   it fetches an item ([`Batch`]).
+//!   coordinator's store, which the learner's member is named a reader of, and which the `Given`
+//!   names by its hash (`batch`): the member fetches it as it fetches an item ([`Batch`]), and a
+//!   batch given before the last is fetched is told from it by its word alone.
 //! - A result is too old to be taken when more versions were given since its step began than the
 //!   edge's `stale` allows: it is not given, `mag_by::Change::Stale` is written, and its item is
 //!   free again under its own number, so that its seed is the same.
@@ -254,15 +255,6 @@ impl Versions {
     pub(crate) fn keep_jobs(&self, jobs: &BTreeSet<&str>) {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         all.retain(|(job, ..), _| jobs.contains(job.as_str()));
-    }
-
-    /// The blobs of every version of `job` told.
-    pub(crate) fn hashes(&self, job: &str) -> BTreeSet<String> {
-        let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        (all.iter())
-            .filter(|((j, ..), _)| j == job)
-            .flat_map(|(_, v)| v.values().map(|t| t.hash.clone()))
-            .collect()
     }
 }
 
@@ -513,6 +505,5 @@ mod tests {
         assert_eq!(v.latest(&w, 0, |_| then), Some((2, "a2".into())));
         assert_eq!(v.latest(&w, 2, |_| then), None);
         assert_eq!(v.forget_before(&w, 2), vec!["a1".to_string()]);
-        assert_eq!(v.hashes("j"), BTreeSet::from(["a2".to_string()]));
     }
 }

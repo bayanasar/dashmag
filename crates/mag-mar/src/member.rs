@@ -76,7 +76,7 @@
 //! coordinator was gone, and stopping its parts once it has been cut off from the coordinator for
 //! as long as the coordinator keeps its devices for it.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::sync::mpsc;
@@ -581,45 +581,6 @@ enum Event {
 /// for the tests, which so make a step longer than a member's grace. Read once.
 pub const HOLD_STEP: &str = "MAG_MAR_HOLD_STEP";
 
-/// The blob of the batch the learner `part` of `job` on `me` was given, `items` results, as
-/// `placed` names it a reader of: the one blob for the job read by `me` that is no item of its
-/// inputs, no weight of its parts, no version of a weight told (`versions`) and no batch found
-/// before (`batches`), of the bytes `items` results of the `take` edge are; found, it is added to
-/// `batches`. None for a part that is no learner, or if no blob, or more than one, is so: no word
-/// names the batch's hash, which the coordinator writes into its store as it gives it
-/// ([`crate::rollouts`]).
-fn batch_of(
-    placed: &crate::placed::Placed,
-    (me, job, part): (&str, &str, &str),
-    (items, versions, batches): (u64, &crate::rollouts::Versions, &mut BTreeSet<String>),
-) -> Option<String> {
-    let work = placed.work(job)?;
-    let graph = &work.graph;
-    let shape = crate::rollouts::Shape::of(graph)?;
-    if graph.parts[shape.learner].name != part {
-        return None;
-    }
-    let bytes = items * graph.edges[shape.take].bytes;
-    let mut known: BTreeSet<String> = versions.hashes(job);
-    known.extend(work.items.iter().flat_map(|i| i.items.iter().cloned()));
-    known.extend(
-        graph
-            .parts
-            .iter()
-            .flat_map(|p| p.weights.iter().map(|w| w.hash.clone())),
-    );
-    let mut found = (placed.blobs.iter())
-        .filter(|b| b.job == job && b.reader == me && b.bytes == bytes)
-        .filter(|b| !known.contains(&b.hash) && !batches.contains(&b.hash))
-        .map(|b| b.hash.clone());
-    let hash = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
-    batches.insert(hash.clone());
-    Some(hash)
-}
-
 pub(crate) fn say(member: &str, what: impl fmt::Display) {
     eprintln!("mag-mar {member}: {what}");
 }
@@ -918,10 +879,8 @@ pub fn run(
             let _ = events.send(Event::Silent);
         });
     }
-    // The versions of each weight it is told, which its copies switch to, and the batches its
-    // learner was given, whose blobs it found among what is placed on it.
+    // The versions of each weight it is told, which its copies switch to.
     let versions = Arc::new(crate::rollouts::Versions::default());
-    let mut batches: BTreeSet<String> = BTreeSet::new();
     let deliver: crate::placed::Deliver = {
         let (mailboxes, placed) = (mailboxes.clone(), placed.clone());
         Arc::new(move |arrived| crate::work::post(&mailboxes, &placed, arrived))
@@ -1193,15 +1152,9 @@ pub fn run(
                 device,
                 items,
                 copy,
+                batch,
             }) => {
                 let items: Vec<u64> = items.iter().flat_map(|&[first, end]| first..end).collect();
-                // A learner's batch is the one blob placed on it, for its job, that none of
-                // the job's items, weights, versions or batches before it is.
-                let batch = batch_of(
-                    &placed.lock().unwrap_or_else(|e| e.into_inner()),
-                    (&name, &job, &part),
-                    (items.len() as u64, &versions, &mut batches),
-                );
                 match runners.as_mut() {
                     Some(runners) => runners.given(
                         (&job, submission, arrangement),

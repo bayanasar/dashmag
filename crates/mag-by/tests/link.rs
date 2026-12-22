@@ -739,6 +739,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             },
             items: vec![[0, 3], [5, 6]],
             copy: 0,
+            batch: None,
         },
         json!({ "given": {
             "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
@@ -776,6 +777,7 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
             },
             copy: 3,
             items: vec![[0, 1]],
+            batch: None,
         },
         json!({ "given": {
             "job": "tally", "submission": 4, "arrangement": 9, "part": "total", "device": device,
@@ -944,9 +946,10 @@ fn a_member_is_told_each_jobs_work_and_says_each_step_it_ran() {
 }
 
 /// A loop's words, version 4's: a step says the version of its part's weights it began under,
-/// when not 0, and the coordinator tells a member a weight's next version by its hash.
+/// when not 0, the coordinator tells a member a weight's next version by its hash, and gives a
+/// learner its batch by the hash of the blob that holds it.
 #[test]
-fn a_step_says_its_weights_version_and_a_member_is_told_the_next() {
+fn a_step_says_its_weights_version_a_member_is_told_the_next_and_a_learner_its_batch() {
     let stepped = |version| Control::Stepped {
         job: "loop".into(),
         part: "rollout".into(),
@@ -994,6 +997,28 @@ fn a_step_says_its_weights_version_and_a_member_is_told_the_next() {
             "blob": 0,
             "version": 3,
             "hash": format!("sha256:{}", "d".repeat(64)),
+        } }),
+    );
+    // A learner is given its batch's blob by hash; a copy's answer names none, as above.
+    let batch = format!("sha256:{}", "b".repeat(64));
+    round_trip(
+        &Control::Given {
+            job: "loop".into(),
+            submission: 1,
+            arrangement: 2,
+            part: "learn".into(),
+            device: DeviceId {
+                member: "workstation".into(),
+                index: 0,
+            },
+            copy: 0,
+            items: vec![[4, 6]],
+            batch: Some(batch.clone()),
+        },
+        json!({ "given": {
+            "job": "loop", "submission": 1, "arrangement": 2, "part": "learn",
+            "device": { "member": "workstation", "index": 0 },
+            "items": [[4, 6]], "batch": batch,
         } }),
     );
     // Every field is said: a version told without its blob is refused.

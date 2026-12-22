@@ -1092,8 +1092,6 @@ enum Held {
 enum Own {
     Placed(Placed),
     Given(Control),
-    /// A batch given to a learner on its devices, with the blob its results are.
-    Taken(Control, String),
 }
 
 /// What the coordinator holds until it is synced: each member's words ([`Attached::held`]), its
@@ -1245,6 +1243,7 @@ fn release(
                 device,
                 items,
                 copy,
+                batch,
             }) => match runners.as_mut() {
                 Some(runners) => {
                     let items = items.iter().flat_map(|&[first, end]| first..end).collect();
@@ -1253,7 +1252,7 @@ fn release(
                         &part,
                         (&device, copy),
                         items,
-                        None,
+                        batch,
                     );
                 }
                 None => say(
@@ -1264,30 +1263,7 @@ fn release(
                     ),
                 ),
             },
-            Own::Taken(
-                Control::Given {
-                    job,
-                    submission,
-                    arrangement,
-                    part,
-                    device,
-                    items,
-                    copy,
-                },
-                hash,
-            ) => {
-                if let Some(runners) = runners.as_mut() {
-                    let items = items.iter().flat_map(|&[first, end]| first..end).collect();
-                    runners.given(
-                        (&job, submission, arrangement),
-                        &part,
-                        (&device, copy),
-                        items,
-                        Some(hash),
-                    );
-                }
-            }
-            Own::Given(_) | Own::Taken(..) => {}
+            Own::Given(_) => {}
         }
     }
     members.retain(|_, m| !(m.gone && m.held.is_empty()));
@@ -1553,9 +1529,9 @@ fn give(members: &mut BTreeMap<u64, Attached>, holding: &mut Holding, keeper: &m
     // A learner's batch goes after its results' lines, and after the word that names its
     // member a reader of its blob, which went before it.
     let taken = keeper.len();
-    for (on, word, hash) in std::mem::take(&mut keeper.rollouts.given) {
+    for (on, word) in std::mem::take(&mut keeper.rollouts.given) {
         match on {
-            None => holding.own.push_back((taken, Own::Taken(word, hash))),
+            None => holding.own.push_back((taken, Own::Given(word))),
             Some(id) => match members.get_mut(&id) {
                 Some(m) => m.held.push_back((taken, Held::Word(word, None))),
                 None => say(
@@ -1780,9 +1756,9 @@ struct Rollouts {
     /// blob, or a weight's next version, was named a reader's since they were last told, and a
     /// batch's `Given` goes after the holding that names its blob.
     retell: bool,
-    /// The batches given and not yet said, each a [`Control::Given`] with the channel its
-    /// learner's pull came on and its blob.
-    given: Vec<(On, Control, String)>,
+    /// The batches given and not yet said, each a [`Control::Given`] naming its blob, with the
+    /// channel its learner's pull came on.
+    given: Vec<(On, Control)>,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -3176,6 +3152,7 @@ impl Keeper {
                     device,
                     copy,
                     items: crate::placed::runs(&items),
+                    batch: None,
                 },
             ));
         }
@@ -4484,8 +4461,8 @@ impl Keeper {
                     device,
                     copy,
                     items: crate::placed::runs(&next.given),
+                    batch: Some(hash),
                 },
-                hash,
             ));
         }
         self.note(changes);

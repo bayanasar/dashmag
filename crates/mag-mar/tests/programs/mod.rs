@@ -222,6 +222,19 @@ impl Files {
         file
     }
 
+    /// `member`'s credentials, from a certificate of its own the pool's authority issues: for a
+    /// test that speaks for a member, as a stand-in coordinator does.
+    pub fn credentials(&self, member: &str) -> mag_mar::Credentials {
+        let issued = self.authority.issue(member, 1).unwrap();
+        mag_mar::Credentials::from_pem(
+            member,
+            self.authority.certificate(),
+            &issued.certificate,
+            &issued.key,
+        )
+        .unwrap()
+    }
+
     /// A safetensors file of the one `f32` tensor `name` of `values`, in the directory.
     pub fn f32_file(&self, file: &str, name: &str, values: &[f32]) -> PathBuf {
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();

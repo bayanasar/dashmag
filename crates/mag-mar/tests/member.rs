@@ -4366,6 +4366,7 @@ fn a_copy_fetches_only_the_items_it_is_given_in_order_and_pulls_again_as_it_begi
         device: laptop_copy.clone(),
         items,
         copy: 0,
+        batch: None,
     };
     control.send_word(&given(vec![[3, 4], [1, 2]])).unwrap();
     // Items 3 and 1 asked, in the order given, both before either is answered.
@@ -4430,6 +4431,7 @@ fn a_copy_names_in_its_pulls_the_items_whose_results_it_has_not_sent_yet() {
         device: laptop_copy.clone(),
         items: vec![items],
         copy: 0,
+        batch: None,
     };
     // Each pull, as the copy begins a batch, is answered with the batch after it.
     assert_eq!(pull(&mut control), Vec::<[u64; 2]>::new());

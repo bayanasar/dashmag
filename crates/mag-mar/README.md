@@ -340,7 +340,8 @@ each step. The rollouts' copies run their items one at a time, and send their re
 coordinator, which holds them: a copy is given an item only while the results held and those being
 made are fewer than the learner's next step takes, so that a result waits at most for the step
 running when it is made. The learner pulls, and is given its K as one blob, the oldest version first,
-each result's `Change::Result` written as it is taken; one too old is written `Change::Stale`, and
+the `Control::Given` naming the blob by its hash (`batch`), each result's `Change::Result` written
+as it is taken; one too old is written `Change::Stale`, and
 its item runs again under its own seed. Each step the learner sends the next version, which the
 coordinator keeps and writes (`Change::Weights`), and tells each member that runs a copy of
 (`Control::Weights`). A member fetches the latest, keeps its copies running under the version it

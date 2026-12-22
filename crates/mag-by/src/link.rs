@@ -32,7 +32,8 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 ///
 /// Version 4 adds, for a loop (M-2): the version of its part's weights a step began under
 /// ([`Control::Stepped`]'s `version`); the next version of a part's weight, said to each member
-/// running a copy of the part ([`Control::Weights`]); and a work's graph of version 4
+/// running a copy of the part ([`Control::Weights`]); the blob that holds a learner's batch
+/// ([`Control::Given`]'s `batch`); and a work's graph of version 4
 /// ([`crate::Edge::take`], [`crate::Edge::stale`], [`crate::Edge::version_of`],
 /// [`crate::Job::seed`], in [`Work`] and [`WorkTold`]). It is open until M-2's acceptance, with
 /// the graph file's version 4 and the ledger's version 5.
@@ -317,6 +318,13 @@ pub enum Control {
     /// result to the coordinator. An item may be given to two copies at the end of the job's
     /// items; the first result is counted, once. `copy` is the pull's: which of the part's copies
     /// on `device` runs them. Written only when not 0 (version 3).
+    ///
+    /// `batch`: to a learner's pull (M-2, [`crate::Edge::take`]), the hash of the blob that holds
+    /// the results its step takes, one for each of `items` in their order, each its edge's
+    /// bytes. The coordinator holds the blob and names the learner's member its reader in a
+    /// [`Control::Placed`] said before; the learner runs its step `items`' count of results at
+    /// once, and the batches given it are its steps, in the order given. Written only when
+    /// present: never to a copy (version 4).
     Given {
         job: String,
         submission: u64,
@@ -329,6 +337,11 @@ pub enum Control {
         )]
         copy: u32,
         items: Vec<[u64; 2]>,
+        #[cfg_attr(
+            feature = "graph",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        batch: Option<String>,
     },
     /// The member's word: a part placed on it failed, on the item `item` if it had begun one,
     /// and runs no more of the job's `submission`: its unit could not be made, refused a step, or

@@ -24,6 +24,9 @@
 //! - In each, every step's version and seed are in the ledger, each item a step took has one
 //!   result of `rollout`, no result written stale is taken, and a version is given a member at
 //!   most once.
+//! - A learner given two batches before it has fetched either takes each by the hash its word
+//!   names (`Control::Given`'s `batch`), its steps in the order given: a member alone, the test
+//!   standing in for its coordinator.
 //!
 //! The test runs without libtest's harness, so that its binary is also the members' program,
 //! carrying `roll` and `learn` (`programs::main`).
@@ -47,6 +50,10 @@ fn main() -> std::process::ExitCode {
             (
                 "a_copy_s_member_leaving_loses_only_the_rollout_it_holds",
                 test::a_copy_s_member_leaving_loses_only_the_rollout_it_holds,
+            ),
+            (
+                "a_learner_given_two_batches_at_once_takes_each_by_the_hash_its_word_names",
+                test::a_learner_given_two_batches_at_once_takes_each_by_the_hash_its_word_names,
             ),
         ],
     );
@@ -741,5 +748,229 @@ mod test {
             1,
             "{said}"
         );
+    }
+    /// A learner given two batches before it has fetched either takes each by the hash its word
+    /// names: the laptop's member alone, the learner placed on it, its coordinator the test's
+    /// stand-in. The stand-in names the member a reader of both batches' blobs, of the same size,
+    /// and gives both at its first pull; the learner runs its steps 0 and 1 on items 0 and 1 and on
+    /// 2 and 3, each result its own row of its own batch. Told apart by elimination, as before the
+    /// word, neither blob is the one blob new to the member at the first batch, and the learner
+    /// failed.
+    pub fn a_learner_given_two_batches_at_once_takes_each_by_the_hash_its_word_names() {
+        use mag_by::{
+            Announced, Arrangement, Control, Fetch, Holding, InputItems, PROBE, Place, Taken,
+            Tensor, Trust, WorkTold,
+        };
+        use mag_mar::{ChannelEnd, Link, Receiver, Sender, TlsLink};
+        use std::sync::{Arc, mpsc};
+
+        let files = Files::new("rollouts", "two-batches");
+        let link = TlsLink::bind(files.credentials("workstation"), "127.0.0.1:0")
+            .unwrap()
+            .with_silence(Some(Duration::from_secs(20)));
+        let link = Arc::new(link);
+        let at = link.local_addr().unwrap().to_string();
+        // The next word that is not `Alive`, which either end says on a quiet channel; and the
+        // next message so.
+        fn word(channel: &mut impl Receiver) -> Control {
+            loop {
+                match channel.recv_word::<Control>().unwrap() {
+                    Control::Alive => {}
+                    word => return word,
+                }
+            }
+        }
+        fn frame(channel: &mut impl Receiver) -> Option<mag_mar::Incoming> {
+            loop {
+                let incoming = channel.recv().ok()?;
+                if incoming.header != b"\"alive\"" || incoming.body != 0 {
+                    return Some(incoming);
+                }
+            }
+        }
+        let start = files.start_among(
+            &pool(0.1),
+            "laptop",
+            ("127.0.0.1:0", Some(&at)),
+            &["workstation"],
+        );
+        let mut laptop = Program::start(&start, true, &[(LEARN_SECONDS, "0.05")]);
+        let mut control = link.accept(&["laptop"]).unwrap();
+        let probe = link.accept(&["laptop"]).unwrap();
+        assert_eq!(probe.job(), PROBE);
+        probe.close().unwrap();
+        assert!(matches!(word(&mut control), Control::Join { .. }));
+        control
+            .send_word(&Control::Joined {
+                give_back_seconds: 10.0,
+            })
+            .unwrap();
+        laptop.says("joined the pool");
+        // Two batches of two results each, `[item, 10 + item, 20 + item]`, of the same bytes.
+        let row = |i: u64| [i as f32, 10.0 + i as f32, 20.0 + i as f32];
+        let batch = |items: [u64; 2]| -> Vec<u8> {
+            (items.iter())
+                .flat_map(|&i| row(i))
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        };
+        let blobs = [batch([0, 1]), batch([2, 3])];
+        let hashes: Vec<String> = blobs.iter().map(|b| mag_mar::store::hash_of(b)).collect();
+        let held: std::collections::BTreeMap<String, Vec<u8>> =
+            hashes.iter().cloned().zip(blobs.iter().cloned()).collect();
+        let adapter = mag_mar::store::hash_of(&vec![0u8; ADAPTER as usize]);
+        let graph =
+            mag_by::Graph::from_json(&std::fs::read_to_string(graph(&files, &adapter)).unwrap())
+                .unwrap();
+        let learner = DeviceId {
+            member: "laptop".into(),
+            index: 0,
+        };
+        control
+            .send_word(&Control::Placed {
+                jobs: vec![Arrangement {
+                    job: "loop".into(),
+                    places: vec![
+                        Place::Copies(vec![DeviceId {
+                            member: "phone".into(),
+                            index: 0,
+                        }]),
+                        Place::On(learner.clone()),
+                    ],
+                    counts: Vec::new(),
+                }],
+                peers: vec![Announced {
+                    member: "workstation".into(),
+                    address: Some(at.clone()),
+                    serial: "01".into(),
+                    trust: Trust::Owner,
+                }],
+                blobs: (hashes.iter())
+                    .map(|hash| Holding {
+                        job: "loop".into(),
+                        hash: hash.clone(),
+                        bytes: 2 * 12,
+                        keep: Trust::Site,
+                        holder: "workstation".into(),
+                        reader: "laptop".into(),
+                    })
+                    .collect(),
+                items_held: vec![],
+                work: vec![WorkTold {
+                    submission: 1,
+                    arrangement: 1,
+                    graph,
+                    items: Some(vec![InputItems {
+                        input: "x".into(),
+                        dtype: Dtype::F32,
+                        shape: vec![1],
+                        items: (0..4).map(|i| format!("sha256:{:064x}", i)).collect(),
+                    }]),
+                    pending: vec![[0, 4]],
+                    service: false,
+                    interactive: vec![],
+                }],
+            })
+            .unwrap();
+        // The stand-in's other end: each blob asked for, given; each tensor sent, said taken,
+        // and reported with its bytes.
+        let (sent, tensors) = mpsc::channel::<(Tensor, Vec<u8>)>();
+        {
+            let link = link.clone();
+            thread::spawn(move || {
+                while let Ok(mut channel) = link.accept(&["laptop"]) {
+                    let (held, sent) = (held.clone(), sent.clone());
+                    thread::spawn(move || {
+                        let Some(first) = frame(&mut channel) else {
+                            return;
+                        };
+                        if let Ok(Fetch::Ask { hash }) = serde_json::from_slice(&first.header) {
+                            let mut hash = hash;
+                            loop {
+                                let body = &held[&hash];
+                                let word = Fetch::Blob {
+                                    hash: hash.clone(),
+                                    bytes: body.len() as u64,
+                                };
+                                let word = serde_json::to_vec(&word).unwrap();
+                                if channel.send(&word, body).is_err() {
+                                    return;
+                                }
+                                match channel.recv_word::<Fetch>() {
+                                    Ok(Fetch::Ask { hash: next }) => hash = next,
+                                    _ => return,
+                                }
+                            }
+                        }
+                        let mut incoming = first;
+                        let mut taken = 0;
+                        loop {
+                            let tensor: Tensor = serde_json::from_slice(&incoming.header).unwrap();
+                            let mut bytes = vec![0; incoming.body as usize];
+                            if channel.read_body(&mut bytes).is_err() {
+                                return;
+                            }
+                            taken += 1;
+                            let _ = sent.send((tensor, bytes));
+                            if channel.send_word(&Taken { tensors: taken }).is_err() {
+                                return;
+                            }
+                            match frame(&mut channel) {
+                                Some(next) => incoming = next,
+                                None => return,
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        // Its learner pulls: both batches given at once, each by its blob's hash.
+        let limit = Instant::now() + Duration::from_secs(30);
+        let mut steps = Vec::new();
+        let mut pulls = 0;
+        while steps.len() < 2 {
+            assert!(Instant::now() < limit, "{:#?}", laptop.all_said());
+            match word(&mut control) {
+                Control::Pull { part, .. } if part == "learn" => {
+                    pulls += 1;
+                    if pulls == 1 {
+                        for (k, items) in [[0, 2], [2, 4]].into_iter().enumerate() {
+                            control
+                                .send_word(&Control::Given {
+                                    job: "loop".into(),
+                                    submission: 1,
+                                    arrangement: 1,
+                                    part: "learn".into(),
+                                    device: learner.clone(),
+                                    copy: 0,
+                                    items: vec![items],
+                                    batch: Some(hashes[k].clone()),
+                                })
+                                .unwrap();
+                        }
+                    }
+                }
+                Control::Stepped { part, item, .. } if part == "learn" => steps.push(item),
+                Control::Failed { reason, .. } => panic!("the learner failed: {reason}"),
+                _ => {}
+            }
+        }
+        assert_eq!(steps, [0, 1]);
+        // Each item's result is its own row, of the batch given with it.
+        let mut results = std::collections::BTreeMap::new();
+        while results.len() < 4 {
+            let (tensor, bytes) = tensors
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the learner's results within 30 s");
+            if tensor.from == "learn" && tensor.dtype == Dtype::F32 {
+                results.insert(tensor.step, bytes);
+            }
+        }
+        for (item, bytes) in results {
+            let got: Vec<f32> = (bytes.as_chunks::<4>().0.iter())
+                .map(|e| f32::from_le_bytes(*e))
+                .collect();
+            assert_eq!(got, row(item), "item {item}");
+        }
     }
 }
