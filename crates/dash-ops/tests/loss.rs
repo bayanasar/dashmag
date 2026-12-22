@@ -26,7 +26,11 @@
 //! reference runs on the device and is held to the same fixtures.
 //!
 //! Errors are stated as `max |got - want|` and that over `max |want|` ("relative"), per output;
-//! each tolerance sits just above the largest error measured over the five builds.
+//! each tolerance sits just above the largest error measured over the five builds. The entropy from
+//! bf16 inputs on CUDA has none: there autotune picks the kernel of the logits' matmul by timing,
+//! anew in every process that begins without its table, and with it the order in which the products
+//! are added, so no run measures the largest error. Each row's is held to what its roundings allow
+//! instead (`Case::entropy_allowed`).
 //!
 //!   cargo test --release -p dash-ops --test loss
 //!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test loss
@@ -175,6 +179,8 @@ struct Outputs {
     entropy: Vec<f32>,
     grad_hidden: Vec<f32>,
     grad_weight: Vec<f32>,
+    /// The reference's: what each row's entropy may be off by ([`Case::entropy_allowed`]).
+    entropy_allowed: Vec<f64>,
 }
 
 fn f32s(bytes: &[u8], key: &str) -> Vec<f32> {
@@ -278,7 +284,66 @@ impl Case {
             entropy: key("entropy"),
             grad_hidden: grad("grad_hidden"),
             grad_weight: grad("grad_weight"),
+            entropy_allowed: self.entropy_allowed(precision, variant),
         }
+    }
+
+    /// What each row's entropy may be off by, from the roundings a path computing in f32 is allowed
+    /// and the row's own terms, not from any run; 0 for a row the loss ignores. With `z` the row's
+    /// logits, `m` the largest, `p` their softmax, `s = sum exp(z - m)` and `a = sum p (m - z)`,
+    /// the entropy is `ln s + a`: two terms `>= 0`, so nothing cancels between them. To first
+    /// order in `u = 2^-24`, with `gamma(n) = n u / (1 - n u)`:
+    ///
+    /// - A logit is a sum of `d` products in any order, off by at most `gamma(d) sum_k |h_k w_k|`
+    ///   (`gamma(d - 1)` from bf16 inputs, whose products are exact in f32); its distance from the
+    ///   maximum is rounded too, by at most `u (m - z)` over all chunks. An error in one logit
+    ///   moves the entropy by `p (m - z - a)` times itself.
+    /// - On its way into either sum a term takes at most `chunk + 7 chunks` roundings: 4 for its
+    ///   exponential (within 2 units in the last place, CUDA's bound for `expf`), 1 for its product
+    ///   with the distance, `chunk` for the sum over its chunk, in any order, and into the running
+    ///   sum, and 7 at every later chunk, which rescales the running sum to the new maximum by
+    ///   another exponential. That moves `ln s` by as much, and `a`, a quotient of two such sums,
+    ///   by twice as much times itself.
+    /// - The logarithm (within 1 unit in the last place), the quotient, the sum of the two terms,
+    ///   and the reference, stored as f32.
+    ///
+    /// Every other operation is taken to round to nearest; an accumulator that truncates could be
+    /// off by twice the logits' part.
+    fn entropy_allowed(&self, precision: Precision, variant: &str) -> Vec<f64> {
+        let options = self.options(variant);
+        let u = 2f64.powi(-24);
+        let gamma = |n: usize| n as f64 * u / (1.0 - n as f64 * u);
+        let logit = match precision {
+            Precision::F32 => self.d,
+            Precision::Bf16 => self.d - 1,
+        };
+        let chunk = options.chunks.vocab_chunk;
+        let term = chunk + 7 * self.v.div_ceil(chunk);
+        let (hidden, weight) = (precision.round(&self.hidden), precision.round(&self.weight));
+        let row = |(h, &target): (&[f32], &i64)| {
+            if target == options.ignore_index {
+                return 0.0;
+            }
+            // Each unmasked token's logit, and the sum of its products' magnitudes.
+            let z: Vec<(f64, f64)> = (0u32..)
+                .zip(weight.chunks(self.d))
+                .filter(|(id, _)| !options.masked.contains(id))
+                .map(|(_, w)| {
+                    let x = h.iter().zip(w).map(|(&h, &w)| h as f64 * w as f64);
+                    x.fold((0.0, 0.0), |(z, size), x| (z + x, size + x.abs()))
+                })
+                .collect();
+            let m = z.iter().fold(f64::NEG_INFINITY, |m, &(z, _)| m.max(z));
+            let s: f64 = z.iter().map(|&(z, _)| (z - m).exp()).sum();
+            let p = |z: f64| (z - m).exp() / s;
+            let a: f64 = z.iter().map(|&(z, _)| p(z) * (m - z)).sum();
+            let logits: f64 = z
+                .iter()
+                .map(|&(z, size)| p(z) * (m - z - a).abs() * (gamma(logit) * size + u * (m - z)))
+                .sum();
+            logits + gamma(term) * (1.0 + 2.0 * a) + u * (4.0 * s.ln() + 3.0 * a)
+        };
+        hidden.chunks(self.d).zip(&self.targets).map(row).collect()
     }
 }
 
@@ -349,6 +414,7 @@ fn run(
         entropy,
         grad_hidden: vec![],
         grad_weight: vec![],
+        entropy_allowed: vec![],
     };
     if !(setup.hidden || setup.weight) {
         assert_launches(device, dtypes, [n, v], options.chunks, before);
@@ -426,9 +492,32 @@ fn error(what: &str, got: &[f32], want: &[f32]) -> (f64, f64) {
 /// grad_weight.
 type Tolerance = [f64; 5];
 
+/// In the entropy's place among the tolerances: each row's is held to what its roundings allow
+/// ([`Case::entropy_allowed`]).
+const BY_ROW: f64 = f64::INFINITY;
+
+/// Asserts that no row's entropy is further from the reference than `allowed` says, and returns the
+/// largest share of its allowance a row takes.
+fn check_rows(label: &str, got: &[f32], want: &[f32], allowed: &[f64]) -> f64 {
+    assert_eq!(allowed.len(), want.len(), "{label}: one allowance a row");
+    let mut share = 0.0f64;
+    for (i, ((&g, &w), &allowed)) in got.iter().zip(want).zip(allowed).enumerate() {
+        let off = (g as f64 - w as f64).abs();
+        assert!(
+            off <= allowed,
+            "{label} entropy[{i}]: off by {off:.3e}, allowed {allowed:.3e}"
+        );
+        if allowed > 0.0 {
+            share = share.max(off / allowed);
+        }
+    }
+    share
+}
+
 /// Asserts each output's relative error is within its tolerance, and prints the measured ones;
 /// an empty `got` is not checked (not computed in that run).
 fn check(label: &str, got: &Outputs, want: &Outputs, tolerance: Tolerance) {
+    let allowed = &want.entropy_allowed;
     for ((what, got, want), tolerance) in [
         ("loss", &got.loss, &want.loss),
         ("logprob", &got.logprob, &want.logprob),
@@ -443,9 +532,14 @@ fn check(label: &str, got: &Outputs, want: &Outputs, tolerance: Tolerance) {
             continue;
         }
         let (abs, rel) = error(what, got, want);
-        println!(
-            "{label:34} {what:12} max abs {abs:9.3e}  relative {rel:9.3e}  (tolerance {tolerance:.0e})"
-        );
+        let held_to = match tolerance == BY_ROW {
+            true => {
+                let share = check_rows(label, got, want, allowed);
+                format!("at most {share:.3} of a row's allowance")
+            }
+            false => format!("tolerance {tolerance:.0e}"),
+        };
+        println!("{label:34} {what:12} max abs {abs:9.3e}  relative {rel:9.3e}  ({held_to})");
         assert!(
             rel <= tolerance,
             "{label} {what}: relative error {rel:e} above {tolerance:e} (max abs {abs:e})"
@@ -984,8 +1078,11 @@ mod cube {
 
     /// bf16 inputs: the tensor-core path, the gradient of the logits rounded to bf16 for the
     /// matmuls of the second pass, the gradients rounded to bf16 on the way out. Measured:
-    /// 1.4e-7, 1.4e-7, 2.6e-7, 4.4e-3, 4.9e-3.
-    const CUBE_BF16: Tolerance = [2e-7, 2e-7, 3e-7, 5e-3, 5e-3];
+    /// 1.4e-7, 1.4e-7, 2.6e-7, 4.4e-3, 4.9e-3, each the same whichever of the seven kernels
+    /// autotune weighs forms the logits, but for the entropy: 2.6e-7 with the four on tensor cores,
+    /// 4.3e-7 with the three on the ordinary ones, which add a logit's products one after another.
+    /// Either is at most 0.023 of a row's allowance.
+    const CUBE_BF16: Tolerance = [2e-7, 2e-7, BY_ROW, 5e-3, 5e-3];
     /// f32 inputs: f32 matmuls (IEEE, `CUBECL_CUDA_TF32=0`), nothing rounded. Measured: 1.4e-7,
     /// 9.3e-8, 7.4e-7, 2.7e-6, 3.6e-6.
     const CUBE_F32: Tolerance = [2e-7, 2e-7, 1e-6, 4e-6, 4e-6];
