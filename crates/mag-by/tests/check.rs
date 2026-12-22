@@ -601,6 +601,29 @@ fn a_take_or_a_stale_is_refused_unless_it_is_as_the_edge_s_docs_say() {
                 name: "rollout".into(),
             },
         ),
+        // The copies of `rollout` do not share the items with a part before it, nor with another
+        // part than `learn` after it.
+        (
+            Box::new(|g| {
+                g.parts.push(part("decode", Mark::Atomic));
+                g.edges[0].to = Some("decode".into());
+                g.edges.push(edge("decode", Some("rollout")));
+            }),
+            1,
+            TakeFault::NotShared {
+                name: "rollout".into(),
+            },
+        ),
+        (
+            Box::new(|g| {
+                g.parts.push(part("score", Mark::Atomic));
+                g.edges.push(edge("rollout", Some("score")));
+            }),
+            1,
+            TakeFault::NotShared {
+                name: "rollout".into(),
+            },
+        ),
         (
             Box::new(|g| {
                 g.edges.push(Edge {
@@ -680,6 +703,11 @@ fn a_take_or_a_stale_is_refused_unless_it_is_as_the_edge_s_docs_say() {
             "{what}"
         );
     }
+    // A result of `rollout`'s own leaves its copies sharing the items.
+    let mut g = rollout_and_learn();
+    g.edges.push(edge("rollout", None));
+    g.check().unwrap();
+    assert!(g.shares_items(0));
 }
 
 /// A `take` enters no part of a `with` pair, though both of its parts hold state: neither the
@@ -813,6 +841,17 @@ fn the_least_stale_taken_is_the_floor() {
 
 #[test]
 fn a_loop_s_refusals_say_what_is_wrong() {
+    let bad = |why| Refusal::BadTake { edge: 1, why }.to_string();
+    let name = || "p".to_string();
+    assert_eq!(
+        bad(TakeFault::NotShared { name: name() }),
+        "edge 1: it has a `take` and leaves `p`, whose copies do not share the job's items: an \
+         edge enters it from a part, or one with no `take` leaves it for one"
+    );
+    assert_eq!(
+        bad(TakeFault::InPair { name: name() }),
+        "edge 1: it has a `take` and enters `p`, a part of a `with` pair, which steps once an item"
+    );
     let take = Refusal::BadTake {
         edge: 1,
         why: TakeFault::StaleFloor { stale: 0 },

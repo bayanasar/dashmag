@@ -438,13 +438,14 @@ pub struct Edge {
     )]
     pub release: Option<Trust>,
     /// How many items' results one step of the edge's part takes (version 4): K, at least 1. Such
-    /// an edge goes from a replicable part, whose copies share the job's items, into an atomic part
-    /// that holds state of its own ([`Graph::holds_state`]), such as a learner that takes K
-    /// rollouts a step; a part has at most one edge with a `take` into it. It enters no part of a
-    /// `with` pair ([`Part::with`]): a pair steps once an item, forward and back, and its edges
-    /// carry one item's values, so that a step of it over K items has no meaning. The copies
-    /// still share the items with it: their results go to the coordinator, which gives them to
-    /// the part K at a time.
+    /// an edge goes from a replicable part whose copies share the job's items
+    /// ([`Graph::shares_items`]): every edge into that part is from an input, and every edge out of
+    /// it has a `take` or is a result. It goes into an atomic part that holds state of its own
+    /// ([`Graph::holds_state`]), such as a learner that takes K rollouts a step, and a part has at
+    /// most one edge with a `take` into it. It enters no part of a `with` pair ([`Part::with`]): a
+    /// pair steps once an item, forward and back, and its edges carry one item's values, so that a
+    /// step of it over K items has no meaning. The copies' results go to the coordinator, which
+    /// gives them to the part K at a time.
     #[cfg_attr(
         feature = "graph",
         serde(
@@ -575,6 +576,9 @@ pub enum TakeFault {
     Zero,
     /// It leaves `name`, which is an input or a part that is not replicable.
     NotReplicable { name: String },
+    /// It leaves `name`, a replicable part whose copies do not share the job's items
+    /// ([`Graph::shares_items`]): it runs on one device through every item, as an atomic part does.
+    NotShared { name: String },
     /// It goes to no part.
     ToNoPart,
     /// It enters `name`, a part of a `with` pair ([`Part::with`]), whose step is an item's.
@@ -600,6 +604,11 @@ impl fmt::Display for TakeFault {
             TakeFault::NotReplicable { name } => write!(
                 f,
                 "it has a `take` and leaves `{name}`, which is not a replicable part"
+            ),
+            TakeFault::NotShared { name } => write!(
+                f,
+                "it has a `take` and leaves `{name}`, whose copies do not share the job's items: \
+                 an edge enters it from a part, or one with no `take` leaves it for one"
             ),
             TakeFault::ToNoPart => write!(f, "it has a `take` and goes to no part"),
             TakeFault::InPair { name } => write!(
@@ -961,7 +970,8 @@ impl Graph {
         self.check_chains(&names)?;
         self.check_withs(&names)?;
         self.check_takes(&names)?;
-        self.check_versions(&names)
+        self.check_versions(&names)?;
+        self.check_sources(&names)
     }
 
     /// Refuses an edge's `take` or `stale` that is not as [`Edge::take`] and [`Edge::stale`] say.
@@ -1058,6 +1068,27 @@ impl Graph {
             }
             if given.insert((of.part.as_str(), of.blob), ()).is_some() {
                 return Err(bad(VersionOfFault::Twice));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses an edge's `take` from a part whose copies do not share the job's items, as
+    /// [`Edge::take`] says. The last of the checks: an edge that is wrong in itself, as one with a
+    /// `version_of` that enters the part it is of, is refused as that, and not as what it makes of
+    /// the part's copies.
+    fn check_sources(&self, names: &BTreeMap<&str, Named>) -> Result<(), Refusal> {
+        for (i, edge) in self.edges.iter().enumerate() {
+            if edge.take.is_some()
+                && let Some(&Named::Part(source)) = names.get(edge.from.as_str())
+                && !self.shares_items(source)
+            {
+                return Err(Refusal::BadTake {
+                    edge: i,
+                    why: TakeFault::NotShared {
+                        name: edge.from.clone(),
+                    },
+                });
             }
         }
         Ok(())

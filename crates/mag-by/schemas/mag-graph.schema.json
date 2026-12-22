@@ -112,7 +112,7 @@
           "type": "integer"
         },
         "take": {
-          "description": "How many items' results one step of the edge's part takes (version 4): K, at least 1. Such\nan edge goes from a replicable part, whose copies share the job's items, into an atomic part\nthat holds state of its own ([`Graph::holds_state`]), such as a learner that takes K\nrollouts a step; a part has at most one edge with a `take` into it. It enters no part of a\n`with` pair ([`Part::with`]): a pair steps once an item, forward and back, and its edges\ncarry one item's values, so that a step of it over K items has no meaning. The copies\nstill share the items with it: their results go to the coordinator, which gives them to\nthe part K at a time.",
+          "description": "How many items' results one step of the edge's part takes (version 4): K, at least 1. Such\nan edge goes from a replicable part whose copies share the job's items\n([`Graph::shares_items`]): every edge into that part is from an input, and every edge out of\nit has a `take` or is a result. It goes into an atomic part that holds state of its own\n([`Graph::holds_state`]), such as a learner that takes K rollouts a step, and a part has at\nmost one edge with a `take` into it. It enters no part of a `with` pair ([`Part::with`]): a\npair steps once an item, forward and back, and its edges carry one item's values, so that a\nstep of it over K items has no meaning. The copies' results go to the coordinator, which\ngives them to the part K at a time.",
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
