@@ -485,6 +485,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use mag_by::{
     Arrangement, Asks, Backend, Candidate, Change, CopyCount, Cost, Description, DeviceId,
@@ -921,9 +922,12 @@ struct Live {
     /// Whether it is a service: it has no end of its own, items are asked of it while it runs.
     service: bool,
     /// A service's asks, by key: the first item's number, the items, and whether interactive.
-    asks: BTreeMap<String, Ask>,
-    /// The results counted, by part and item.
-    results: BTreeSet<(String, u64)>,
+    /// They grow as it runs, as its results do: every copy of the job has the same, so that a
+    /// candidate, or a question asked of the job with another copy placed
+    /// ([`Pool::late_there`]), costs no more the longer the job has run.
+    asks: Arc<BTreeMap<String, Ask>>,
+    /// The results counted, by part and item; shared as `asks` is.
+    results: Arc<BTreeSet<(String, u64)>>,
     /// The items every part with an edge out of the job has a result for.
     done: u64,
     /// For each item without a result, the seconds the steps run on it took, by the runner that
@@ -1635,7 +1639,7 @@ impl Live {
     /// Counts the result of `part` for `item`, once.
     fn result(&mut self, part: &str, item: u64) {
         let was = self.has_results(item);
-        self.results.insert((part.into(), item));
+        Arc::make_mut(&mut self.results).insert((part.into(), item));
         if !was && self.has_results(item) {
             self.steps.remove(&item);
             if self.items.is_some_and(|n| item < n) {
@@ -2945,8 +2949,8 @@ impl Pool {
                 items
             },
             service,
-            asks: BTreeMap::new(),
-            results: BTreeSet::new(),
+            asks: Arc::default(),
+            results: Arc::default(),
             done: 0,
             steps: BTreeMap::new(),
             trace: BTreeMap::new(),
@@ -3030,7 +3034,7 @@ impl Pool {
             .expect("found above");
         let first = j.items.unwrap_or(0);
         j.items = Some(first + count);
-        j.asks.insert(
+        Arc::make_mut(&mut j.asks).insert(
             key.into(),
             Ask {
                 first,
