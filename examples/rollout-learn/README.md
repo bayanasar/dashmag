@@ -304,19 +304,19 @@ one run or two.
 - **5, a member's leaving**: a line `went` for each member that left or came back, with the items
   it had in flight, the results that were on their way, and whatever else was lost by it, its own
   or another member's, which breaks the condition. Not judged where no member left with a rollout
-  in flight. A member started again before its `Leave` is written has not left: wait for that line
-  first.
+  that was surely in flight, and a member back within its grace has not left.
 
 What the ledger cannot show: it has no line of an item given out, only of a step ended. An item in
-flight on a member that died is told by a later item's having begun while it had not, and by the
-copy that ran it next having run others meanwhile, since the lowest item free is given first and a
-copy holds one at a time. If nothing was given out after it, it cannot be told from one never
-given, and the report shows none; and if the copy that ran it next had stood idle since, it may
-have been that copy's from the start, which `or_another_s` says. A result's line names its item
-and member and not its step. Of two steps of one item on one member, the report takes the first
-under one arrangement, as the coordinator does, and between two arrangements the one whose version
-the rollout's own row says. And a step that was not taken has no row in the results, so its wait
-for the device is counted with its work.
+flight on a member that died is told by a later item's having begun while it had not, since the
+lowest item free is given first, and by the copy that ran it next having run others meanwhile, a
+copy holding one at a time, or having been placed only after, by the ledger's arrangements. If
+nothing was given out after it, it cannot be told from one never given, and the report shows none;
+and if the copy that ran it next had stood idle since, or the pool took another copy off
+meanwhile, it may have been that copy's, which `or_another_s` says: such an item alone does not
+show a leaving. A result's line names its item and member and not its step. Of two steps of one
+item on one member, the report takes the first under one arrangement, as the coordinator does, and
+between two arrangements the one whose version the rollout's own row says. And a step that was not
+taken has no row in the results, so its wait for the device is counted with its work.
 
 **What is held, and where.** On Flex, in the workflow, over the small Qwen2-shaped decoder
 dash-models' tests hold to transformers' (f32) and a tokenizer of its ids word by word, so that
@@ -334,8 +334,8 @@ a sample's reward is 1 or 0 about as often.
   gradient that is not finite; and each step's seconds, waited and worked.
 - `tests/pool.rs`, pools of two and three members running the program. A run nothing disturbs:
   `prepare`, the door's submission of `submit.args`, 4 learner steps of K = 2 at a `stale` of 2,
-  and `report` on its ledger and results, every check holding and each pair's gaps within 1e-4.
-  A run at a rate of 1e25, which ends as failed and says so. And a member killed in the middle
-  of a rollout, the other copy in the middle of its own when the leave is written, once for good
-  and once started again: the rollout it held is made by the other and taken once, no other runs
-  again, and the learner runs on.
+  and `report` on its ledger and results, every check holding and each pair's gaps within 1e-4. A
+  run at a rate of 1e25, which ends as failed and says so. And a member killed in the middle of a
+  rollout, the other copy in the middle of its own when the leave is written, once for good and
+  once started again: the rollout it held is made by the other and taken once, no other runs
+  again, and the learner runs on. The report names that rollout, from the ledger alone.

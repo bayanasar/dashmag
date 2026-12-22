@@ -627,6 +627,11 @@ fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
     let killed = run.files.ledger().len();
     run.programs[2].child.kill().unwrap();
     run.programs[2].child.wait().unwrap();
+    // A later item is given out while the phone's is: without one the ledger, and so the report,
+    // has nothing that tells the phone's from one never given.
+    run.until("a later item given to the laptop", |l| {
+        l.given("laptop").iter().any(|item| *item > held)
+    });
     // The laptop is held too, so that it is in a rollout when the leave is written, however long
     // the pool takes to see that the phone has gone.
     let through = run.holding("laptop");
@@ -705,7 +710,26 @@ fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
     taken.sort();
     let items: Vec<u64> = (0..(K * steps) as u64).collect();
     assert_eq!((&results, &taken), (&items, &items));
-    run.report();
+    // The report tells the same from the ledger alone, which has no line of the item held.
+    let lines = run.report();
+    let went: Vec<&serde_json::Value> = lines.iter().filter_map(|l| l.get("went")).collect();
+    let how: Vec<&str> = went.iter().map(|w| w["how"].as_str().unwrap()).collect();
+    let expected = ["left", "joined again"];
+    assert_eq!(how, expected[..1 + usize::from(returns)], "{went:#?}");
+    let lost = &went[0]["in_flight"];
+    assert_eq!(lost.as_array().unwrap().len(), 1, "{went:#?}");
+    assert_eq!(
+        (&lost[0]["item"], &lost[0]["or_another_s"]),
+        (&held.into(), &false.into()),
+        "{went:#?}"
+    );
+    for w in &went {
+        for none in ["made_before", "of_the_others"] {
+            assert_eq!(w[none], serde_json::json!([]), "{went:#?}");
+        }
+    }
+    let summary = lines.iter().find_map(|l| l.get("summary")).unwrap();
+    assert_eq!(summary["conditions"]["5"]["holds"], true, "{summary:#}");
 }
 
 #[test]
