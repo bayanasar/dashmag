@@ -7888,8 +7888,8 @@ mod tests {
     }
 
     /// A loop whose learner reads a reward kept at `owner`: each version of `rollout`'s adapter is
-    /// kept at `owner`, though the adapter was submitted at `outside` and the version's edge
-    /// releases it, and a later submission naming it lower is refused.
+    /// kept at `owner`, though the adapter was submitted at `outside` and the learner's result is
+    /// released to it, and a later submission naming the version lower is refused.
     #[test]
     fn a_weight_s_version_is_kept_at_its_learner_s_level() {
         let part = |name: &str, mark: &str, weights: serde_json::Value| {
@@ -7929,9 +7929,9 @@ mod tests {
                     { "from": "reward", "to": "learn", "dtype": "f32", "bytes": 8 },
                     whole(serde_json::json!({})),
                     whole(serde_json::json!({
-                        "version_of": { "part": "rollout", "blob": 0 }, "release": "outside"
+                        "version_of": { "part": "rollout", "blob": 0 }
                     })),
-                    { "from": "learn", "dtype": "f32", "bytes": 4 }
+                    { "from": "learn", "dtype": "f32", "bytes": 4, "release": "outside" }
                 ]
             })
             .to_string(),

@@ -15,9 +15,9 @@
 //! versions (below), so levels are raised to a fixed point rather than set in one pass.
 //!
 //! A weight's versions ([`crate::Edge::version_of`]) are kept at the level of the part that makes
-//! them, the highest among what it read, local-only included: a release on their edge does not
-//! lower them. The part they are versions of holds them as weights, so it is kept at least as
-//! high, and so is what it computes; a device not trusted that far is not eligible for it.
+//! them, the highest among what it read, local-only included: their edge has no release, which
+//! the check refuses. The part they are versions of holds them as weights, so it is kept at least
+//! as high, and so is what it computes; a device not trusted that far is not eligible for it.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -73,8 +73,8 @@ impl Graph {
     /// The level each part and edge is kept at: the highest among what it reads, unless
     /// released; a back part and its forward part ([`crate::Part::with`]) each at the higher of
     /// the two, since they share their state; and a part a weight's versions are of
-    /// ([`crate::Edge::version_of`]) at least at the level of the part that makes them, which no
-    /// release lowers.
+    /// ([`crate::Edge::version_of`]) at least at the level of the part that makes them, whose
+    /// edge has no release.
     ///
     /// The graph is checked first, and a graph [`Graph::check`] refuses gets its refusal, not
     /// levels: on a malformed graph the levels would say less than the author meant, and a level
@@ -121,11 +121,9 @@ impl Graph {
                     parts.get(edge.from.as_str()),
                 ) {
                     (Some(&keep), _) => keep,
-                    // A weight's versions carry what made them, local-only included: a release
-                    // on their edge does not lower them.
                     (None, Some(&p)) => match edge.release {
-                        Some(to) if edge.version_of.is_none() => keeps.parts[p].min(to),
-                        _ => keeps.parts[p],
+                        Some(to) => keeps.parts[p].min(to),
+                        None => keeps.parts[p],
                     },
                     (None, None) => Trust::Owner,
                 };

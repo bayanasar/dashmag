@@ -426,7 +426,8 @@ pub struct Edge {
     pub bytes: u64,
     /// The level the producing part releases this output to, if it releases it: the output is
     /// then kept at that level where what the part read is kept higher. A release never keeps
-    /// data higher than it is. Only a part releases; an input is never released.
+    /// data higher than it is. Only a part releases; an input is never released, and nor are a
+    /// weight's versions ([`Edge::version_of`]).
     #[cfg_attr(
         feature = "graph",
         serde(
@@ -473,6 +474,8 @@ pub struct Edge {
     /// state ([`Graph::holds_state`]), and names a part with a `take` edge into its source: each
     /// step of the source writes the next version of that part's blob, which goes to the
     /// coordinator and from it to each member running a copy of the part. It is no item's result.
+    /// It has no `release`: the versions are kept at the level of the part that makes them, and so
+    /// is the part that holds them ([`Graph::keeps`]). What a learner releases is its result.
     #[cfg_attr(
         feature = "graph",
         serde(
@@ -646,6 +649,9 @@ pub enum VersionOfFault {
     ToPart,
     /// It is not of `bytes` and 0 bytes, a state edge's form: a version is the unit's size.
     Form,
+    /// It has a `release`, to whatever level: a version goes to every member running a copy of
+    /// the part, at the level of what made it.
+    Released,
     /// It leaves `name`, which is an input or a part that holds no state
     /// ([`Graph::holds_state`]).
     NoState { name: String },
@@ -671,6 +677,11 @@ impl fmt::Display for VersionOfFault {
                 f,
                 "it has a `version_of` and is not of `bytes` and 0 bytes; a version is the unit's \
                  size"
+            ),
+            VersionOfFault::Released => write!(
+                f,
+                "it has a `version_of` and a `release`; a version goes to every member running a \
+                 copy, at the level of what made it, and what a learner releases is its result"
             ),
             VersionOfFault::NoState { name } => write!(
                 f,
@@ -1038,6 +1049,9 @@ impl Graph {
             }
             if edge.dtype != Dtype::Bytes || edge.bytes != 0 {
                 return Err(bad(VersionOfFault::Form));
+            }
+            if edge.release.is_some() {
+                return Err(bad(VersionOfFault::Released));
             }
             match names.get(edge.from.as_str()) {
                 Some(&Named::Part(s)) if self.holds_state(s) => {}

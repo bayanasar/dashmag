@@ -410,7 +410,7 @@ fn a_back_part_s_level_is_its_forward_part_s_and_back() {
 }
 
 /// A loop whose learner reads a reward kept at owner: the versions it makes of the rollouts'
-/// adapter are kept at owner, a release on their edge included, and so the rollouts that hold
+/// adapter are kept at owner, whatever its result is released to, and so the rollouts that hold
 /// them are too, though nothing they read is kept above outside.
 #[test]
 fn a_weight_s_versions_carry_their_learner_s_level_to_the_part_that_holds_them() {
@@ -447,10 +447,11 @@ fn a_weight_s_versions_carry_their_learner_s_level_to_the_part_that_holds_them()
     let k = g.keeps().unwrap();
     assert_eq!(k.parts, [Owner, Owner]);
     assert_eq!(k.edges, [Outside, Owner, Owner, Owner, Owner, Owner]);
-    // Released to outside, the versions are still kept at owner.
-    g.edges[4].release = Some(Outside);
-    assert_eq!(g.keeps().unwrap().parts, [Owner, Owner]);
-    assert_eq!(g.keeps().unwrap().edges[4], Owner);
+    // Its result released to outside, its state and its versions are still kept at owner.
+    g.edges[5].release = Some(Outside);
+    let k = g.keeps().unwrap();
+    assert_eq!(k.parts, [Owner, Owner]);
+    assert_eq!(k.edges, [Outside, Owner, Owner, Owner, Owner, Outside]);
     // With the reward at outside nothing is kept above it.
     g.inputs[1].keep = Outside;
     let k = g.keeps().unwrap();

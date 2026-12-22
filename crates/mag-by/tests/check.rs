@@ -753,6 +753,17 @@ fn a_version_of_is_refused_unless_it_is_as_the_edge_s_docs_say() {
             VersionOfFault::Form,
         ),
         (Box::new(|g| g.edges[3].bytes = 1), 3, VersionOfFault::Form),
+        // A release to any level, one that would lower nothing too.
+        (
+            Box::new(|g| g.edges[3].release = Some(Trust::Outside)),
+            3,
+            VersionOfFault::Released,
+        ),
+        (
+            Box::new(|g| g.edges[3].release = Some(Trust::Owner)),
+            3,
+            VersionOfFault::Released,
+        ),
         (
             Box::new(|g| g.edges[3].from = "rollout".into()),
             3,
@@ -815,6 +826,13 @@ fn a_version_of_is_refused_unless_it_is_as_the_edge_s_docs_say() {
     let mut g = rollout_and_learn();
     g.edges.push(version_of("learn", "rollout", 0));
     g.check().unwrap();
+    // The learner's result, its state and the rollouts' results are released where they leave.
+    for edge in [1, 2, 4] {
+        let mut g = rollout_and_learn();
+        g.edges[edge].release = Some(Trust::Outside);
+        g.check().unwrap();
+        assert_eq!(g.keeps().unwrap().edges[edge], Trust::Outside);
+    }
 }
 
 /// The least staleness the check takes is taken, and one below it is not. That a graph with it is
@@ -873,6 +891,15 @@ fn a_loop_s_refusals_say_what_is_wrong() {
         version.to_string(),
         "edge 3: its `version_of` names `learn`, which has no edge with a `take` into the edge's \
          source"
+    );
+    let released = Refusal::BadVersionOf {
+        edge: 3,
+        why: VersionOfFault::Released,
+    };
+    assert_eq!(
+        released.to_string(),
+        "edge 3: it has a `version_of` and a `release`; a version goes to every member running a \
+         copy, at the level of what made it, and what a learner releases is its result"
     );
 }
 

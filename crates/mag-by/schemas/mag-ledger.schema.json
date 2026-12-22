@@ -981,7 +981,7 @@
         },
         "release": {
           "$ref": "#/$defs/Trust",
-          "description": "The level the producing part releases this output to, if it releases it: the output is\nthen kept at that level where what the part read is kept higher. A release never keeps\ndata higher than it is. Only a part releases; an input is never released."
+          "description": "The level the producing part releases this output to, if it releases it: the output is\nthen kept at that level where what the part read is kept higher. A release never keeps\ndata higher than it is. Only a part releases; an input is never released, and nor are a\nweight's versions ([`Edge::version_of`])."
         },
         "stale": {
           "description": "The most versions old a result on this edge may be when its part takes it (version 4): the\nversions given between the one the result's step began under and the one current when it\nwould be taken. A result older than that is not taken, and its item runs again. Only on an\nedge with a `take` whose source part a [`Edge::version_of`] edge gives versions of, and at\nleast [`STALE_FLOOR`].",
@@ -1001,7 +1001,7 @@
         },
         "version_of": {
           "$ref": "#/$defs/VersionOf",
-          "description": "The blob of a part's weights whose next version this edge's bytes are (version 4). Such an\nedge goes to no part, of `bytes` and 0 bytes as a state edge is, from a part that holds\nstate ([`Graph::holds_state`]), and names a part with a `take` edge into its source: each\nstep of the source writes the next version of that part's blob, which goes to the\ncoordinator and from it to each member running a copy of the part. It is no item's result."
+          "description": "The blob of a part's weights whose next version this edge's bytes are (version 4). Such an\nedge goes to no part, of `bytes` and 0 bytes as a state edge is, from a part that holds\nstate ([`Graph::holds_state`]), and names a part with a `take` edge into its source: each\nstep of the source writes the next version of that part's blob, which goes to the\ncoordinator and from it to each member running a copy of the part. It is no item's result.\nIt has no `release`: the versions are kept at the level of the part that makes them, and so\nis the part that holds them ([`Graph::keeps`]). What a learner releases is its result."
         }
       },
       "required": [
