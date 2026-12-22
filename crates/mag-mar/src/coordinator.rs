@@ -4344,9 +4344,10 @@ impl Keeper {
     /// step `step` ([`crate::rollouts`]): the version `step + 1`, kept by hash in the store and
     /// written ([`Change::Weights`]). Each member running a copy of the part is named a reader of
     /// it in place of the version before, and told its hash; the coordinator's own copies hold
-    /// it at once ([`Change::WeightsGiven`]). The learner's pull may have waited for it, and is
-    /// then given its batch. A version it has, or one not next, is not taken; one it cannot keep
-    /// fails the job, as its learner sends it no more and no batch would be given after it.
+    /// it at once, given it once ([`Change::WeightsGiven`]). The learner's pull may have waited for
+    /// it, and is then given its batch. A version it has, or one not next, is not taken; one it
+    /// cannot keep fails the job, as its learner sends it no more and no batch would be given
+    /// after it.
     fn take_version(
         &mut self,
         job: &str,
@@ -4406,12 +4407,7 @@ impl Keeper {
             .find(|h| h.arrangement.job == job)
             .and_then(|h| h.arrangement.places.get(q))
             .is_some_and(|place| crate::placed::devices(place).any(|d| d.member == self.name));
-        if here
-            && run
-                .rollouts
-                .weights_given
-                .insert((self.name.clone(), version))
-        {
+        if here {
             changes.push(Change::WeightsGiven {
                 job: job.into(),
                 part: part.clone(),
@@ -4649,8 +4645,9 @@ impl Keeper {
     }
 
     /// Takes its word that it gave `member` every byte of the blob `hash` for `job`
-    /// ([`Event::Gave`]): for a version of a loop's weight, written once for the member and the
-    /// version while it stays ([`Change::WeightsGiven`]). Any other blob changes nothing.
+    /// ([`Event::Gave`]): for a version of a loop's weight, written each time
+    /// ([`Change::WeightsGiven`]), so that one given it twice is seen to be. Any other blob
+    /// changes nothing.
     fn gave(&mut self, member: &str, job: &str, hash: &str) {
         let Some(graph) = self.data.get(job).and_then(|d| d.graph.as_ref()) else {
             return;
@@ -4659,33 +4656,20 @@ impl Keeper {
             return;
         };
         let part = graph.parts[q].name.clone();
-        let Some(run) = self.runs.get_mut(job) else {
+        let Some(run) = self.runs.get(job) else {
             return;
         };
-        let rollouts = &mut run.rollouts;
-        let Some(version) = (1..rollouts.versions.len())
-            .rev()
-            .find(|&v| rollouts.versions[v] == hash)
-        else {
+        let versions = &run.rollouts.versions;
+        let Some(version) = (1..versions.len()).rev().find(|&v| versions[v] == hash) else {
             return;
         };
-        let version = version as u64;
-        if rollouts.weights_given.insert((member.into(), version)) {
-            self.note(vec![Change::WeightsGiven {
-                job: job.into(),
-                part,
-                blob,
-                version,
-                member: member.into(),
-            }]);
-        }
-    }
-
-    /// `member` left: the versions given it are given anew if it joins again.
-    fn forget_given(&mut self, member: &str) {
-        for run in self.runs.values_mut() {
-            run.rollouts.weights_given.retain(|(m, _)| m != member);
-        }
+        self.note(vec![Change::WeightsGiven {
+            job: job.into(),
+            part,
+            blob,
+            version: version as u64,
+            member: member.into(),
+        }]);
     }
 
     /// Ends `job` as done once every result and every state is in: a job with state is done only
@@ -6097,7 +6081,6 @@ pub(crate) fn run(
                 let Some(mut m) = members.remove(&id) else {
                     continue;
                 };
-                keeper.forget_given(&m.peer.member);
                 // Told to give a device back, or about to be: what would tell it goes with its
                 // channel, and the door's answer is left to the deadline, which runs from now.
                 giving
@@ -9398,6 +9381,30 @@ mod tests {
         let entries = l.keeper.len();
         (l.keeper.take_version("loop", "server", 0, vec![1])).unwrap();
         assert_eq!((l.batches().len(), l.keeper.len()), (0, entries));
+    }
+
+    /// Every give of a version is written, so that whether a member was given one twice is read
+    /// off the ledger, not promised by what writes it. No other blob's is, the submitted
+    /// weight's, which is version 0, among them.
+    #[test]
+    fn each_time_a_member_is_given_a_version_it_is_written() {
+        let mut l = Looped::new("versions-given", 2, 1, true);
+        l.at_version(2);
+        let versions = l.keeper.runs["loop"].rollouts.versions.clone();
+        for (member, version) in [("phone", 0), ("phone", 2), ("laptop", 1), ("phone", 2)] {
+            l.keeper.gave(member, "loop", &versions[version]);
+        }
+        l.keeper.gave("phone", "loop", "sha256:x0");
+        let given = l.written().filter_map(|c| match c {
+            Change::WeightsGiven {
+                member, version, ..
+            } => Some((member.as_str(), *version)),
+            _ => None,
+        });
+        assert_eq!(
+            Vec::from_iter(given),
+            [("phone", 2), ("laptop", 1), ("phone", 2)]
+        );
     }
 
     /// A version the coordinator cannot keep is lost, as its sender is told it came: the job

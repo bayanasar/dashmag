@@ -30,7 +30,10 @@
 //!   keeps it, writes `mag_by::Change::Weights`, names each member running a copy a reader of it,
 //!   and tells it the version's hash (`mag_by::Control::Weights`). A copy runs under the version
 //!   it holds until its member holds every byte of a later one, and takes the latest so at an
-//!   item's boundary (`Versions`).
+//!   item's boundary (`Versions`). Each time the coordinator gives a member every byte of a
+//!   version it writes `mag_by::Change::WeightsGiven`: a member fetches each version it changes to
+//!   once, and one it had to be given again, as when a channel was cut under the first, is seen
+//!   to be.
 //! - The learner's pull waits until the version its last step made is written: its next step
 //!   runs under that one, and by it the results are judged. The pull is a word and the version
 //!   may be megabytes, on a channel of its own, so the pull can come first. A channel cut in
@@ -406,9 +409,6 @@ pub(crate) struct Loop {
     pub pull: Option<(crate::queue::On, mag_by::DeviceId, u32)>,
     /// The weight's versions, by version, each its blob: 0 the one the job was submitted with.
     pub versions: Vec<String>,
-    /// Each member given every byte of a version since it joined, with the version: written
-    /// once ([`mag_by::Change::WeightsGiven`]).
-    pub weights_given: BTreeSet<(String, u64)>,
     /// The learner's steps heard, by step: one said again is recorded once.
     pub steps: BTreeSet<u64>,
 }
