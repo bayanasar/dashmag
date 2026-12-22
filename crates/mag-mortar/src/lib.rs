@@ -5103,8 +5103,9 @@ impl Pool {
     /// raised, it is not judged, and the count stays. Else their items a second, measured from
     /// those steps however few, at the top of their mean's band, against what they ran at the
     /// count before, measured: where that is less, or the job's need breaks at its rate now, the
-    /// count goes back, and the job's trace with it, its steps at the count raised no measure of
-    /// the count it goes back to. A count judged is tried there, and not raised to again.
+    /// count goes back, and the trace of the copies raised with it, their steps at the count raised
+    /// no measure of the count they go back to. A count judged is tried there, and not raised to
+    /// again.
     ///
     /// Copies a learner takes from are judged by the rate their loop runs at with each of those
     /// three figures ([`Pool::loop_rate`]), and not by their own: more copies are held back more
@@ -5172,7 +5173,8 @@ impl Pool {
         if went_back {
             let j = &mut self.jobs[i];
             j.arrangement.counts = t.counts;
-            j.trace.clear();
+            j.trace
+                .retain(|(p, d), _| !t.moved.contains(&(*p, d.clone())));
         }
         trial
     }

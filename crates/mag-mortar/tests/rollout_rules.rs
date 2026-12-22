@@ -928,3 +928,28 @@ fn a_device_known_late_that_joins_with_another_offer_is_measured_anew() {
         assert_eq!(run.places("rl"), if stays { with } else { without });
     }
 }
+
+/// A raise of the copies that goes back does not begin the learner's count of steps again: `d` runs
+/// fewer items a second with two copies than with one, its trial takes the count back, and
+/// `learn`, on its own device, is past its window all along.
+#[test]
+fn a_learner_s_steps_go_on_being_counted_through_a_raise_that_goes_back() {
+    let mut run = Run::new(0.5, &[("d", 5, 10.0)]);
+    run.apply(submit_items(rl(16, 2), 4000), 1.0);
+    let past = |run: &Run| -> u64 {
+        (run.pool.shared("rl", "learn", &device("l", 0), &[]).iter())
+            .map(|s| s.count)
+            .sum()
+    };
+    run.steps("learn", "l", TRIAL_STEPS + 3, 0.5);
+    assert_eq!(past(&run), 3);
+    run.items("d", MEASURED, 10.0);
+    run.tick();
+    assert_eq!(run.count("d"), 2);
+    run.steps("learn", "l", 1, 0.5);
+    assert_eq!(past(&run), 4, "after the raise");
+    run.items("d", 2 * MEASURED, 30.0);
+    assert_eq!(run.count("d"), 1, "gone back");
+    run.steps("learn", "l", 1, 0.5);
+    assert_eq!(past(&run), 5, "after it went back");
+}
