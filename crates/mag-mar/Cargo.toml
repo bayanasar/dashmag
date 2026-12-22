@@ -98,6 +98,10 @@ name = "stays"
 harness = false
 
 [[test]]
+name = "fails"
+harness = false
+
+[[test]]
 name = "train"
 harness = false
 

@@ -9,9 +9,10 @@
 //! runs it, and a result goes to the coordinator. A member sends only as [`Placed::may_send`]
 //! allows when it sends: to itself, or to a member announced at the edge's level or above. What it
 //! sends another member is held until that member says it took it ([`crate::outbox`]). Each
-//! step it says how long it took ([`Control::Stepped`]). A part that fails, its unit not made or
-//! refusing a step, its outputs not what its edges carry, or an item it reads unreadable, stops the
-//! runner, and the member says why ([`Control::Failed`]): the coordinator ends the job as failed.
+//! step it says how long it took ([`Control::Stepped`]). A part that fails, its unit not made,
+//! refusing a step or panicking ([`caught`]), its outputs not what its edges carry, or an item it
+//! reads unreadable, stops the runner, and the member says why ([`Control::Failed`]): the
+//! coordinator ends the job as failed.
 //!
 //! What other members send this member's parts waits in a mailbox ([`Mailbox`]) until a part
 //! takes it: one for each arrangement of a job's work ([`Work::arrangement`]), which only that
@@ -1625,7 +1626,7 @@ fn run(
                 return failed(part, None, "it has no state edge".into());
             };
             let unit = units.get(&f).expect("made above");
-            let bytes = match unit.state() {
+            let bytes = match caught(|| unit.state()) {
                 Ok(named) => match crate::tensors::files(&named) {
                     Ok(bytes) => bytes,
                     Err(why) => {
@@ -1824,13 +1825,22 @@ fn run_learner(
             shape: vec![n, elements],
             bytes,
         });
-        if let Some(seed) = graph.job.seed {
-            unit.seed(mag_by::item_seed(seed, step));
+        if let Some(seed) = graph.job.seed
+            && let Err(e) = seeded(unit.as_mut(), mag_by::item_seed(seed, step))
+        {
+            return failed(Some(step), e);
         }
-        unit.versions(&versions);
+        let told = caught(|| {
+            unit.versions(&versions);
+            Ok::<_, String>(())
+        });
+        if let Err(e) = told {
+            let why = format!("its unit did not take its batch's versions: {e}");
+            return failed(Some(step), why);
+        }
         hold_step();
         let began = Instant::now();
-        let outputs = match unit.step(&[input]) {
+        let outputs = match caught(|| unit.step(&[input])) {
             Ok(outputs) => outputs,
             Err(e) => return failed(Some(step), format!("its unit refused the step: {e}")),
         };
@@ -1846,7 +1856,7 @@ fn run_learner(
         }
         let mut hosted = Vec::with_capacity(outputs.len());
         for output in outputs {
-            match output.into_host() {
+            match caught(|| output.into_host()) {
                 Ok(t) => hosted.push(t),
                 Err(why) => {
                     return failed(
@@ -1932,7 +1942,7 @@ fn run_learner(
         taken += n;
         last = items;
     }
-    let state = match unit.state() {
+    let state = match caught(|| unit.state()) {
         Ok(named) => match crate::tensors::files(&named) {
             Ok(bytes) => bytes,
             Err(why) => return failed(None, format!("its state could not be written: {why}")),
@@ -2403,7 +2413,7 @@ fn take_version(
         blob: &changed.weights[blob],
         path: &path,
     };
-    match unit.weight(blob, weight) {
+    match caught(|| unit.weight(blob, weight)) {
         Ok(true) => Some(Ok(None)),
         Ok(false) => match make_unit(context, &changed, stop)? {
             Ok(unit) => Some(Ok(Some(unit))),
@@ -2413,6 +2423,41 @@ fn take_version(
             "its unit did not take the version {hash} of its weight {blob}: {e}"
         ))),
     }
+}
+
+/// What `call`, a call into a unit or onto its device, gives, and why it gave nothing: the error it
+/// returned, or what it panicked with, as a library whose device is out of memory may. So a unit
+/// that panics fails its part as one that refuses does ([`Under::fail`]), and its job ends with
+/// why. Left to end its runner's thread, the panic was said to nobody: the job kept its devices and
+/// waited for good.
+///
+/// It does not cover:
+/// - a program that ends without unwinding, as an abort does, a panic in a build that aborts at
+///   one, or a kill: its member is lost then, as any program's that ends;
+/// - a panic on a thread of the unit's own that the call does not raise again in its runner's;
+/// - what the panic leaves of the device. The unit is dropped with its runner, but the device's
+///   memory and its client are the whole program's: what the unit's library does not free, and a
+///   client left unfit for work, the other jobs on the device find so.
+fn caught<T, E: fmt::Display>(call: impl FnOnce() -> Result<T, E>) -> Result<T, String> {
+    // Nothing the call left half done is used after: the runner ends at the error, and its unit
+    // with it.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(done) => done.map_err(|e| e.to_string()),
+        Err(panic) => {
+            let said = (panic.downcast_ref::<String>().map(String::as_str))
+                .or_else(|| panic.downcast_ref::<&str>().copied());
+            Err(format!("it panicked: {}", said.unwrap_or("it says no why")))
+        }
+    }
+}
+
+/// Says `seed` to `unit` as its next step's ([`Unit::seed`]); why it did not take it.
+fn seeded(unit: &mut dyn Unit, seed: u64) -> Result<(), String> {
+    let told = caught(|| {
+        unit.seed(seed);
+        Ok::<_, String>(())
+    });
+    told.map_err(|e| format!("its unit did not take its step's seed: {e}"))
 }
 
 /// The unit of `part`, made with its weights once they are fetched; why not, if it could not be
@@ -2435,9 +2480,7 @@ fn make_unit(
         .map(|(blob, path)| Weight { blob, path })
         .collect();
     Some(
-        context
-            .registry
-            .make(&part.unit, &weights)
+        caught(|| context.registry.make(&part.unit, &weights))
             .map_err(|e| format!("its unit could not be made: {e}")),
     )
 }
@@ -2565,7 +2608,7 @@ fn step_part(
     };
     // A settled item begins with nothing of the runner's queued on the device.
     if turn.settle && settling.queued {
-        if let Err(why) = synchronize() {
+        if let Err(why) = caught(synchronize) {
             failed(why);
             return None;
         }
@@ -2573,21 +2616,24 @@ fn step_part(
     }
     let clear = !settling.queued;
     // A job that states a seed has each item's said to its unit before the item's step.
-    if let Some(seed) = graph.job.seed {
-        unit.seed(mag_by::item_seed(seed, item));
+    if let Some(seed) = graph.job.seed
+        && let Err(why) = seeded(unit, mag_by::item_seed(seed, item))
+    {
+        failed(why);
+        return None;
     }
     let before = under.arrangement();
     hold_step();
     let began = Instant::now();
-    if let Err(why) = hand_in(unit.takes_device(), &mut inputs) {
+    if let Err(why) = caught(|| hand_in(unit.takes_device(), &mut inputs)) {
         failed(why);
         return None;
     }
     // A back part's step is its forward part's unit's step back.
-    let stepped = match back {
+    let stepped = caught(|| match back {
         true => unit.back(&inputs),
         false => unit.step(&inputs),
-    };
+    });
     let outputs = match stepped {
         Ok(outputs) => outputs,
         Err(e) => {
@@ -2600,13 +2646,14 @@ fn step_part(
     // it, as a back part's step that sends only its state later: its step waits for the device
     // on a settled turn all the same, and otherwise leaves that work to the next.
     let device_work = unit.takes_device();
-    let made = hand_out(graph, &part.name, outputs, kept).and_then(|made| {
+    let made = caught(|| {
+        let made = hand_out(graph, &part.name, outputs, kept)?;
         let mut waited = turn.settle && settle(&made)?;
         if turn.settle && !waited && device_work {
             synchronize()?;
             waited = true;
         }
-        Ok((made, waited))
+        Ok::<_, String>((made, waited))
     });
     let seconds = began.elapsed().as_secs_f64();
     // The bytes it sends to parts on other members: every output not kept here but a result.
