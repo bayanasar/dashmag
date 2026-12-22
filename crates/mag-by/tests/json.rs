@@ -2,7 +2,7 @@
 
 use mag_by::{
     Backend, Blob, Dtype, Edge, Graph, Input, Job, Mark, Need, Part, Pin, ReadError, Refusal, Step,
-    Tolerance, Trust, Unit,
+    TakeFault, Tolerance, Trust, Unit, VersionOf,
 };
 
 const EXAMPLE: &str = include_str!("../graphs/example.json");
@@ -57,14 +57,14 @@ fn a_wrong_format_is_refused_first() {
 #[test]
 fn a_newer_version_is_refused_as_newer_not_for_its_fields() {
     let newer = changed(|v| {
-        v["version"] = 4.into();
+        v["version"] = 5.into();
         v["objective"] = "makespan".into();
     });
     let err = Graph::from_json(&newer).unwrap_err();
-    assert!(matches!(&err, ReadError::Version { found: Some(f) } if f == "4"));
+    assert!(matches!(&err, ReadError::Version { found: Some(f) } if f == "5"));
     assert_eq!(
         err.to_string(),
-        "the version is 4; this reader reads versions 1 to 3"
+        "the version is 5; this reader reads versions 1 to 4"
     );
     let zero = changed(|v| v["version"] = 0.into());
     assert!(matches!(
@@ -219,6 +219,7 @@ fn everything() -> Graph {
                 rate_per_second: Some(0.1),
                 deadline_seconds: Some(1e300),
             },
+            seed: None,
             note: Some("the job's note, with \"quotes\" and a\nnewline".into()),
         },
         inputs: vec![
@@ -244,6 +245,9 @@ fn everything() -> Graph {
                 dtype: Dtype::F64,
                 bytes: 1,
                 release: None,
+                take: None,
+                stale: None,
+                version_of: None,
                 note: None,
             },
             Edge {
@@ -252,6 +256,9 @@ fn everything() -> Graph {
                 dtype: Dtype::F32,
                 bytes: 2,
                 release: Some(Trust::Site),
+                take: None,
+                stale: None,
+                version_of: None,
                 note: Some("an edge's note".into()),
             },
             Edge {
@@ -260,6 +267,9 @@ fn everything() -> Graph {
                 dtype: Dtype::Bf16,
                 bytes: 3,
                 release: None,
+                take: None,
+                stale: None,
+                version_of: None,
                 note: None,
             },
             Edge {
@@ -268,6 +278,9 @@ fn everything() -> Graph {
                 dtype: Dtype::F16,
                 bytes: 4,
                 release: None,
+                take: None,
+                stale: None,
+                version_of: None,
                 note: None,
             },
             Edge {
@@ -276,6 +289,9 @@ fn everything() -> Graph {
                 dtype: Dtype::I64,
                 bytes: 5,
                 release: Some(Trust::Outside),
+                take: None,
+                stale: None,
+                version_of: None,
                 note: None,
             },
         ],
@@ -361,7 +377,7 @@ fn a_repeated_key_is_refused_wherever_it_stands() {
             with_text("\"release\": \"outside\"", ", \"release\": \"owner\""),
             "edges[7].release",
         ),
-        (with_text("\"version\": 3", ", \"version\": 3"), "version"),
+        (with_text("\"version\": 4", ", \"version\": 4"), "version"),
     ];
     for (text, at) in cases {
         let err = Graph::from_json(&text).unwrap_err();
@@ -375,7 +391,7 @@ fn a_repeated_key_is_refused_wherever_it_stands() {
 #[test]
 fn format_and_version_are_still_checked_before_a_repeated_key() {
     let text = with_text("\"keep\": \"owner\"", ", \"keep\": \"outside\"")
-        .replace("\"version\": 3", "\"version\": 4");
+        .replace("\"version\": 4", "\"version\": 5");
     assert!(matches!(
         Graph::from_json(&text),
         Err(ReadError::Version { .. })
@@ -418,6 +434,9 @@ fn with_a_back_part() -> Graph {
         dtype: Dtype::Bytes,
         bytes: 0,
         release: None,
+        take: None,
+        stale: None,
+        version_of: None,
         note: None,
     });
     g.check().unwrap();
@@ -435,16 +454,148 @@ fn a_back_part_reads_and_writes_back_and_is_version_3s() {
     // A part with no `with` writes none.
     assert!(!EXAMPLE.contains("\"with\""));
     // A file of version 2 has no `with`: one that has is refused for it.
-    let two = text.replacen("\"version\": 3", "\"version\": 2", 1);
+    let two = text.replacen("\"version\": 4", "\"version\": 2", 1);
     let err = Graph::from_json(&two).unwrap_err();
     assert!(
         matches!(&err, ReadError::Json(_)) && err.to_string().contains("version 3"),
         "{err}"
     );
     // And one of version 2 without it is read as it was.
-    let example_two = EXAMPLE.replacen("\"version\": 3", "\"version\": 2", 1);
+    let example_two = EXAMPLE.replacen("\"version\": 4", "\"version\": 2", 1);
     assert_eq!(
         Graph::from_json(&example_two).unwrap(),
         Graph::from_json(EXAMPLE).unwrap()
     );
+}
+
+/// M-2's loop as a file of version 4: `rollout`, replicable, holds an adapter; `learn` takes 4 of
+/// its results a step, at most 2 versions old, holds state on its state edge, and gives the next
+/// version of the adapter on its version edge. The job states its seed.
+fn rollout_and_learn() -> serde_json::Value {
+    let part = |name: &str, mark: &str| {
+        serde_json::json!({
+            "name": name,
+            "unit": { "name": name, "version": 1 },
+            "mark": mark,
+            "step": "item",
+            "memory_bytes": 1024,
+            "weights": [{ "hash": format!("{name}-weights"), "bytes": 4, "keep": "outside" }],
+            "tolerance": "bf16"
+        })
+    };
+    serde_json::json!({
+        "format": "mag-graph",
+        "version": 4,
+        "job": { "name": "loop", "priority": 1, "seed": 7 },
+        "inputs": [{ "name": "prompts", "bytes": 512, "keep": "owner" }],
+        "parts": [part("rollout", "replicable"), part("learn", "atomic")],
+        "edges": [
+            { "from": "prompts", "to": "rollout", "dtype": "bytes", "bytes": 512 },
+            {
+                "from": "rollout", "to": "learn", "dtype": "bytes", "bytes": 4096,
+                "take": 4, "stale": 2
+            },
+            { "from": "learn", "dtype": "bytes", "bytes": 0 },
+            {
+                "from": "learn", "dtype": "bytes", "bytes": 0,
+                "version_of": { "part": "rollout", "blob": 0 }
+            }
+        ]
+    })
+}
+
+#[test]
+fn a_loop_reads_and_writes_back_and_is_version_4s() {
+    let text = rollout_and_learn().to_string();
+    let g = Graph::from_json(&text).unwrap();
+    assert_eq!(g.job.seed, Some(7));
+    assert_eq!((g.edges[1].take, g.edges[1].stale), (Some(4), Some(2)));
+    assert_eq!(
+        g.edges[3].version_of,
+        Some(VersionOf {
+            part: "rollout".into(),
+            blob: 0
+        })
+    );
+    assert!(g.holds_state(1) && g.is_state(2) && !g.is_state(3));
+    let written = g.to_json();
+    assert!(written.contains("\"take\": 4") && written.contains("\"seed\": 7"));
+    assert_eq!(Graph::from_json(&written).unwrap(), g);
+    assert_eq!(Graph::from_json(&written).unwrap().to_json(), written);
+    // An edge or a job without them writes none.
+    assert!(!EXAMPLE.contains("\"take\"") && !EXAMPLE.contains("\"seed\""));
+    assert!(!EXAMPLE.contains("\"stale\"") && !EXAMPLE.contains("\"version_of\""));
+}
+
+/// A change made to a file's JSON.
+type FileChange = fn(&mut serde_json::Value);
+
+/// Each of version 4's fields in a file of version 3 is refused for it, and the same file with
+/// none of them is read as version 3 read it: `learn`'s edge to no part a result, not a state.
+#[test]
+fn a_file_of_version_3_with_a_field_of_version_4_is_refused() {
+    let three = |change: FileChange| {
+        let mut v = rollout_and_learn();
+        v["version"] = 3.into();
+        change(&mut v);
+        Graph::from_json(&v.to_string())
+    };
+    let cases: [(&str, FileChange); 4] = [
+        ("an edge's `take`", |v| {
+            v["edges"][1].as_object_mut().unwrap().remove("stale");
+            v["edges"].as_array_mut().unwrap().pop();
+            v["job"].as_object_mut().unwrap().remove("seed");
+        }),
+        ("an edge's `stale`", |v| {
+            v["edges"][1].as_object_mut().unwrap().remove("take");
+            v["edges"].as_array_mut().unwrap().pop();
+            v["job"].as_object_mut().unwrap().remove("seed");
+        }),
+        ("an edge's `version_of`", |v| {
+            let e = v["edges"][1].as_object_mut().unwrap();
+            e.remove("take");
+            e.remove("stale");
+            v["job"].as_object_mut().unwrap().remove("seed");
+        }),
+        ("the job's `seed`", |v| {
+            let e = v["edges"][1].as_object_mut().unwrap();
+            e.remove("take");
+            e.remove("stale");
+            v["edges"].as_array_mut().unwrap().pop();
+        }),
+    ];
+    for (what, change) in cases {
+        let err = three(change).unwrap_err();
+        assert!(
+            matches!(&err, ReadError::Json(_))
+                && err.to_string().contains(&format!(
+                    "{what} is a field of version 4, and the file is of an earlier version"
+                )),
+            "{what}: {err}"
+        );
+    }
+    let g = three(|v| {
+        let e = v["edges"][1].as_object_mut().unwrap();
+        e.remove("take");
+        e.remove("stale");
+        v["edges"].as_array_mut().unwrap().pop();
+        v["job"].as_object_mut().unwrap().remove("seed");
+    })
+    .unwrap();
+    assert!(!g.holds_state(1) && !g.is_state(2));
+}
+
+/// A refusal of a loop's edge reads back as the check's.
+#[test]
+fn a_loop_s_refusal_is_the_check_s() {
+    let mut v = rollout_and_learn();
+    v["edges"][1]["take"] = 0.into();
+    let err = Graph::from_json(&v.to_string()).unwrap_err();
+    assert!(matches!(
+        err,
+        ReadError::Refused(Refusal::BadTake {
+            edge: 1,
+            why: TakeFault::Zero
+        })
+    ));
 }

@@ -46,7 +46,7 @@ fn files_the_reader_takes_are_valid() {
     // Fields with defaults left out.
     let minimal = json!({
         "format": "mag-graph",
-        "version": 3,
+        "version": 4,
         "job": { "name": "j", "priority": 1 },
         "parts": [{
             "name": "p",
@@ -74,7 +74,7 @@ fn files_the_reader_refuses_for_their_form_are_invalid() {
         }),
         ("a null release", |f| f["edges"][7]["release"] = Value::Null),
         ("another format", |f| f["format"] = "other".into()),
-        ("a newer version", |f| f["version"] = 4.into()),
+        ("a newer version", |f| f["version"] = 5.into()),
         ("no format", |f| {
             f.as_object_mut().unwrap().remove("format");
         }),
@@ -93,6 +93,63 @@ fn files_the_reader_refuses_for_their_form_are_invalid() {
     ];
     for (what, change) in changes {
         let mut f = example();
+        change(&mut f);
+        assert!(
+            Graph::from_json(&f.to_string()).is_err(),
+            "the reader takes {what}"
+        );
+        assert!(!v.is_valid(&f), "the schema takes {what}");
+    }
+}
+
+/// A loop's file, version 4's words in it, is valid; a `take` below 0 or a `version_of` without
+/// its blob is not, as the reader refuses either.
+#[test]
+fn a_loop_s_file_is_valid() {
+    let v = validator();
+    let part = |name: &str, mark: &str| {
+        json!({
+            "name": name,
+            "unit": { "name": name, "version": 1 },
+            "mark": mark,
+            "step": "item",
+            "memory_bytes": 10,
+            "weights": [{ "hash": name, "bytes": 4, "keep": "outside" }],
+            "tolerance": "bf16"
+        })
+    };
+    let file = json!({
+        "format": "mag-graph",
+        "version": 4,
+        "job": { "name": "j", "priority": 1, "seed": 7 },
+        "inputs": [{ "name": "prompts", "bytes": 8, "keep": "owner" }],
+        "parts": [part("rollout", "replicable"), part("learn", "atomic")],
+        "edges": [
+            { "from": "prompts", "to": "rollout", "dtype": "bytes", "bytes": 8 },
+            {
+                "from": "rollout", "to": "learn", "dtype": "bytes", "bytes": 8,
+                "take": 4, "stale": 2
+            },
+            { "from": "learn", "dtype": "bytes", "bytes": 0 },
+            {
+                "from": "learn", "dtype": "bytes", "bytes": 0,
+                "version_of": { "part": "rollout", "blob": 0 }
+            }
+        ]
+    });
+    assert!(Graph::from_json(&file.to_string()).is_ok());
+    assert!(v.is_valid(&file));
+    let changes: [(&str, Change); 2] = [
+        ("a take below 0", |f| f["edges"][1]["take"] = (-1).into()),
+        ("a version_of without its blob", |f| {
+            f["edges"][3]["version_of"]
+                .as_object_mut()
+                .unwrap()
+                .remove("blob");
+        }),
+    ];
+    for (what, change) in changes {
+        let mut f = file.clone();
         change(&mut f);
         assert!(
             Graph::from_json(&f.to_string()).is_err(),

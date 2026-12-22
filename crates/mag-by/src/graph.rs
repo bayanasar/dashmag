@@ -22,7 +22,24 @@ pub const GRAPH_FORMAT: &str = "mag-graph";
 /// that runs a forward part's backward on its device and shares its state ([`Part::with`]), as a
 /// training job's graph has (M-6.4). It closed with M-6's acceptance on 2026-12-20, with the
 /// ledger's version 4 and the wire's version 3, which carry a graph.
-pub const GRAPH_VERSION: u64 = 3;
+///
+/// Version 4 only adds to version 3, so that every file of version 3 is one of version 4: for a
+/// loop (M-2), an edge from the copies of a replicable part into an atomic part that holds state,
+/// one step of which takes the results of a stated number of items ([`Edge::take`]), with the
+/// most versions old a result may be when it is taken ([`Edge::stale`]); an edge on which a part
+/// that holds state gives the next version of a weight of the part whose results it takes
+/// ([`Edge::version_of`]); the job's seed ([`Job::seed`]); and a part with no `with` that holds
+/// state, which its state edge marks once a `take` edge enters it ([`Graph::holds_state`]). It is
+/// open until M-2's acceptance, with the ledger's version 5 and the wire's version 4, which carry
+/// a graph.
+pub const GRAPH_VERSION: u64 = 4;
+
+/// The least [`Edge::stale`] a graph may state. Provisional: M-2.3's first pool test of the loop
+/// sets it, as the least staleness under which a copy on a device whose items and fetches take
+/// almost no time is placed, so that a graph the check takes is one the loop can place. Until
+/// then the check refuses only 0, under which a result would have to be taken under the version
+/// its step began with, which no step of the taking part overlapping the copies allows.
+pub const STALE_FLOOR: u32 = 1;
 
 /// One submitted job.
 ///
@@ -76,6 +93,20 @@ pub struct Job {
     pub priority: u32,
     #[cfg_attr(feature = "graph", serde(default))]
     pub need: Need,
+    /// The job's seed (version 4): the one number its items' randomness is drawn from, so that a
+    /// rollout can be made again from the ledger alone. It is the job's and not a part's or an
+    /// item's, as its name, priority and need are: the coordinator, which does not read items,
+    /// gives each item its own seed from it ([`item_seed`]), the same on every run of the item.
+    /// Left out, the job states none.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub seed: Option<u64>,
     /// Free text: the author's reasons. mag never reads it.
     #[cfg_attr(
         feature = "graph",
@@ -257,11 +288,11 @@ pub enum Mark {
     /// As many copies as there are devices to hold them, each pulling items from one queue.
     ///
     /// Only a part whose copies share the job's items is placed so ([`Graph::shares_items`]):
-    /// every edge into it from an input, every edge out of it a result. A part marked replicable
-    /// that cannot share is placed as an atomic part and counts as a group, exactly as if it were
-    /// marked atomic, so a graph with several such parts reaches the bound on candidates sooner
-    /// (`mag-mortar`'s `EXHAUSTIVE`). The mark changes what the graph tells its reader, not the
-    /// plan.
+    /// every edge into it from an input, every edge out of it a result or one with a `take`
+    /// ([`Edge::take`]). A part marked replicable that cannot share is placed as an atomic part
+    /// and counts as a group, exactly as if it were marked atomic, so a graph with several such
+    /// parts reaches the bound on candidates sooner (`mag-mortar`'s `EXHAUSTIVE`). The mark
+    /// changes what the graph tells its reader, not the plan.
     Replicable,
 }
 
@@ -402,6 +433,48 @@ pub struct Edge {
         )
     )]
     pub release: Option<Trust>,
+    /// How many items' results one step of the edge's part takes (version 4): K, at least 1. Such
+    /// an edge goes from a replicable part, whose copies share the job's items, into an atomic part
+    /// that holds state ([`Graph::holds_state`]), such as a learner that takes K rollouts a step;
+    /// a part has at most one edge with a `take` into it. The copies still share the items with
+    /// it: their results go to the coordinator, which gives them to the part K at a time.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub take: Option<u32>,
+    /// The most versions old a result on this edge may be when its part takes it (version 4): the
+    /// versions given between the one the result's step began under and the one current when it
+    /// would be taken. A result older than that is not taken, and its item runs again. Only on an
+    /// edge with a `take` whose source part a [`Edge::version_of`] edge gives versions of, and at
+    /// least [`STALE_FLOOR`].
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub stale: Option<u32>,
+    /// The blob of a part's weights whose next version this edge's bytes are (version 4). Such an
+    /// edge goes to no part, of `bytes` and 0 bytes as a state edge is, from a part that holds
+    /// state ([`Graph::holds_state`]), and names a part with a `take` edge into its source: each
+    /// step of the source writes the next version of that part's blob, which goes to the
+    /// coordinator and from it to each member running a copy of the part. It is no item's result.
+    #[cfg_attr(
+        feature = "graph",
+        serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )
+    )]
+    pub version_of: Option<VersionOf>,
     /// Free text: the author's reasons. mag never reads it.
     #[cfg_attr(
         feature = "graph",
@@ -412,6 +485,30 @@ pub struct Edge {
         )
     )]
     pub note: Option<String>,
+}
+
+/// What an edge's bytes become the next version of ([`Edge::version_of`]): the blob of index
+/// `blob`, counted from 0, in the `weights` of the part `part`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "graph",
+    derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)
+)]
+#[cfg_attr(feature = "graph", serde(deny_unknown_fields))]
+pub struct VersionOf {
+    pub part: String,
+    pub blob: usize,
+}
+
+/// The seed of the item of index `item` of a job whose seed is `seed` ([`Job::seed`]): the
+/// output, numbered `item` from 0, of SplitMix64 begun at `seed`. That is the mix of
+/// `seed + (item + 1) × 0x9E3779B97F4A7C15`, wrapping, so that any item's seed is had without the
+/// ones before it, and the same item has the same seed on every run.
+pub fn item_seed(seed: u64, item: u64) -> u64 {
+    let mut z = seed.wrapping_add(item.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// Why a graph is refused.
@@ -458,6 +555,122 @@ pub enum Refusal {
     /// A part with a `with` ([`Part::with`]) is not as such a part must be, or a part without
     /// one has a back part's unit.
     BadWith { part: String, why: WithFault },
+    /// An edge's `take` or `stale` ([`Edge::take`], [`Edge::stale`]) is not as it must be.
+    BadTake { edge: usize, why: TakeFault },
+    /// An edge's `version_of` ([`Edge::version_of`]) is not as it must be.
+    BadVersionOf { edge: usize, why: VersionOfFault },
+}
+
+/// Why an edge's `take` or `stale` is refused ([`Refusal::BadTake`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TakeFault {
+    /// Its `take` is 0: a step takes at least one item's result.
+    Zero,
+    /// It leaves `name`, which is an input or a part that is not replicable.
+    NotReplicable { name: String },
+    /// It goes to no part.
+    ToNoPart,
+    /// It enters `name`, which is not an atomic part that holds state ([`Graph::holds_state`]).
+    NoState { name: String },
+    /// Another edge with a `take` enters `name` too.
+    Twice { name: String },
+    /// It has a `stale` and no `take`.
+    StaleWithoutTake,
+    /// Its `stale` is below [`STALE_FLOOR`].
+    StaleFloor { stale: u32 },
+    /// It has a `stale`, but no `version_of` edge gives versions of its source part `name`, so
+    /// nothing it carries can grow old.
+    StaleUnversioned { name: String },
+}
+
+impl fmt::Display for TakeFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TakeFault::Zero => write!(f, "its `take` is 0; a step takes at least 1 item's result"),
+            TakeFault::NotReplicable { name } => write!(
+                f,
+                "it has a `take` and leaves `{name}`, which is not a replicable part"
+            ),
+            TakeFault::ToNoPart => write!(f, "it has a `take` and goes to no part"),
+            TakeFault::NoState { name } => write!(
+                f,
+                "it has a `take` and enters `{name}`, which is not an atomic part that holds state: \
+                 a part of a `with` pair, or one with one state edge, to no part, of `bytes` and 0 \
+                 bytes"
+            ),
+            TakeFault::Twice { name } => write!(
+                f,
+                "another edge with a `take` enters `{name}` too; a part takes from one edge"
+            ),
+            TakeFault::StaleWithoutTake => write!(f, "it has a `stale` and no `take`"),
+            TakeFault::StaleFloor { stale } => write!(
+                f,
+                "its `stale` is {stale}; it must be at least {STALE_FLOOR}, as a result taken only \
+                 under the version its step began with is one no overlap of steps allows"
+            ),
+            TakeFault::StaleUnversioned { name } => write!(
+                f,
+                "it has a `stale`, but no edge gives versions of `{name}`'s weights, so nothing \
+                 it carries grows old"
+            ),
+        }
+    }
+}
+
+/// Why an edge's `version_of` is refused ([`Refusal::BadVersionOf`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionOfFault {
+    /// It enters a part: a version goes to the coordinator, on an edge to no part.
+    ToPart,
+    /// It is not of `bytes` and 0 bytes, a state edge's form: a version is the unit's size.
+    Form,
+    /// It leaves `name`, which is an input or a part that holds no state
+    /// ([`Graph::holds_state`]).
+    NoState { name: String },
+    /// It names `name`, which is no part.
+    Unknown { name: String },
+    /// It names the blob of index `blob` of a part with `count` blobs in its weights.
+    Blob { blob: usize, count: usize },
+    /// The part it names, `name`, has no edge with a `take` into the edge's source: a version
+    /// goes to the part whose results its source takes.
+    NoTake { name: String },
+    /// Another edge gives versions of the same blob.
+    Twice,
+}
+
+impl fmt::Display for VersionOfFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VersionOfFault::ToPart => write!(
+                f,
+                "it has a `version_of` and enters a part; a version goes to no part"
+            ),
+            VersionOfFault::Form => write!(
+                f,
+                "it has a `version_of` and is not of `bytes` and 0 bytes; a version is the unit's \
+                 size"
+            ),
+            VersionOfFault::NoState { name } => write!(
+                f,
+                "it has a `version_of` and leaves `{name}`, which is not a part that holds state"
+            ),
+            VersionOfFault::Unknown { name } => {
+                write!(f, "its `version_of` names `{name}`, which is no part")
+            }
+            VersionOfFault::Blob { blob, count } => write!(
+                f,
+                "its `version_of` names blob {blob}, and the part has {count} in its weights"
+            ),
+            VersionOfFault::NoTake { name } => write!(
+                f,
+                "its `version_of` names `{name}`, which has no edge with a `take` into the \
+                 edge's source"
+            ),
+            VersionOfFault::Twice => {
+                write!(f, "another edge gives versions of the same blob")
+            }
+        }
+    }
 }
 
 /// Why a part with a `with`, or one with a back part's unit, is refused ([`Refusal::BadWith`]).
@@ -589,6 +802,8 @@ impl fmt::Display for Refusal {
                 "in the chain `{chain}`, no edge goes from `{from}` to the next part, `{to}`"
             ),
             Refusal::BadWith { part, why } => write!(f, "the part `{part}`: {why}"),
+            Refusal::BadTake { edge, why } => write!(f, "edge {edge}: {why}"),
+            Refusal::BadVersionOf { edge, why } => write!(f, "edge {edge}: {why}"),
         }
     }
 }
@@ -607,6 +822,11 @@ where
     T::deserialize(d).map(Some)
 }
 
+/// Whether an edge has a state edge's form: `bytes`, and 0 bytes, its size the unit's.
+fn is_state_form(e: &Edge) -> bool {
+    e.dtype == Dtype::Bytes && e.bytes == 0
+}
+
 /// What a name in a graph refers to.
 #[derive(Clone, Copy)]
 enum Named {
@@ -618,19 +838,23 @@ enum Named {
 impl Graph {
     /// Whether the copies of the part of index `part`, placed at `place`, share the job's items:
     /// it is placed as copies, every edge into it is from an input of the job, and every edge out
-    /// of it is a result. Each copy then runs its share of the items, and the part runs at the
-    /// sum of its copies' rates. A part placed as copies with an edge from or to another part
-    /// runs on its first copy alone, through every item, as one placed on a device does; its
-    /// other copies hold its memory. The members run the parts so (`mag-mar`), and the loop rates
-    /// them so (`mag-mortar`). Since loop 9 the loop places no such part as copies, but a ledger
-    /// written before may hold one.
+    /// of it is a result or has a `take` ([`Edge::take`]). Each copy then runs its share of the
+    /// items, and the part runs at the sum of its copies' rates. A part placed as copies with
+    /// another edge from or to another part runs on its first copy alone, through every item, as
+    /// one placed on a device does; its other copies hold its memory. The members run the parts so
+    /// (`mag-mar`), and the loop rates them so (`mag-mortar`). Since loop 9 the loop places no such
+    /// part as copies, but a ledger written before may hold one.
     pub fn shares(&self, part: usize, place: &Place) -> bool {
         matches!(place, Place::Copies(_)) && self.shares_items(part)
     }
 
     /// Whether copies of the part of index `part` would share the job's items, from the graph
     /// alone, before it has a place: every edge into it is from an input of the job, and every
-    /// edge out of it is a result. [`Graph::shares`] is this and a place of copies.
+    /// edge out of it is a result or has a `take` ([`Edge::take`]), whose results the coordinator
+    /// holds and gives to the part it enters. [`Graph::shares`] is this and a place of copies.
+    ///
+    /// It is read from the edges, not from the file's version: no graph before version 4 has a
+    /// `take`, so an older graph means what it meant.
     pub fn shares_items(&self, part: usize) -> bool {
         let Some(name) = self.parts.get(part).map(|p| p.name.as_str()) else {
             return false;
@@ -638,7 +862,7 @@ impl Graph {
         let is_input = |from: &str| self.inputs.iter().any(|i| i.name == from);
         self.edges.iter().all(|e| {
             (e.to.as_deref() != Some(name) || is_input(&e.from))
-                && (e.from != name || e.to.is_none())
+                && (e.from != name || e.to.is_none() || e.take.is_some())
         })
     }
 
@@ -646,8 +870,10 @@ impl Graph {
     /// but a back part needing some memory, a priority of at least 1, a need that is finite and
     /// above 0, edges that leave an input or a part and enter a part (or leave the job), no input
     /// released, every replicable part fed by an edge, and chains of at least 2 parts that exist,
-    /// are not replicable, appear in one chain only and are joined by edges in order, and each back
-    /// part as [`Part::with`] says. The first problem found is returned.
+    /// are not replicable, appear in one chain only and are joined by edges in order, each back
+    /// part as [`Part::with`] says, and each edge's `take`, `stale` and `version_of` as
+    /// [`Edge::take`], [`Edge::stale`] and [`Edge::version_of`] say. The first problem found is
+    /// returned.
     ///
     /// Cycles are allowed: a loop is one.
     pub fn check(&self) -> Result<(), Refusal> {
@@ -719,7 +945,110 @@ impl Graph {
             }
         }
         self.check_chains(&names)?;
-        self.check_withs(&names)
+        self.check_withs(&names)?;
+        self.check_takes(&names)?;
+        self.check_versions(&names)
+    }
+
+    /// Refuses an edge's `take` or `stale` that is not as [`Edge::take`] and [`Edge::stale`] say.
+    fn check_takes(&self, names: &BTreeMap<&str, Named>) -> Result<(), Refusal> {
+        let mut entered = BTreeMap::new();
+        for (i, edge) in self.edges.iter().enumerate() {
+            let bad = |why| Refusal::BadTake { edge: i, why };
+            if let Some(take) = edge.take {
+                if take == 0 {
+                    return Err(bad(TakeFault::Zero));
+                }
+                match names.get(edge.from.as_str()) {
+                    Some(&Named::Part(p)) if self.parts[p].mark == Mark::Replicable => {}
+                    _ => {
+                        return Err(bad(TakeFault::NotReplicable {
+                            name: edge.from.clone(),
+                        }));
+                    }
+                }
+                let Some(to) = &edge.to else {
+                    return Err(bad(TakeFault::ToNoPart));
+                };
+                let holds = match names.get(to.as_str()) {
+                    Some(&Named::Part(t)) => {
+                        self.parts[t].mark == Mark::Atomic && self.holds_state(t)
+                    }
+                    _ => false,
+                };
+                if !holds {
+                    return Err(bad(TakeFault::NoState { name: to.clone() }));
+                }
+                if entered.insert(to.as_str(), ()).is_some() {
+                    return Err(bad(TakeFault::Twice { name: to.clone() }));
+                }
+            }
+            if let Some(stale) = edge.stale {
+                if edge.take.is_none() {
+                    return Err(bad(TakeFault::StaleWithoutTake));
+                }
+                if stale < STALE_FLOOR {
+                    return Err(bad(TakeFault::StaleFloor { stale }));
+                }
+                let versioned = (self.edges.iter())
+                    .any(|e| e.version_of.as_ref().is_some_and(|v| v.part == edge.from));
+                if !versioned {
+                    return Err(bad(TakeFault::StaleUnversioned {
+                        name: edge.from.clone(),
+                    }));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses an edge's `version_of` that is not as [`Edge::version_of`] says.
+    fn check_versions(&self, names: &BTreeMap<&str, Named>) -> Result<(), Refusal> {
+        let mut given = BTreeMap::new();
+        for (i, edge) in self.edges.iter().enumerate() {
+            let Some(of) = &edge.version_of else {
+                continue;
+            };
+            let bad = |why| Refusal::BadVersionOf { edge: i, why };
+            if edge.to.is_some() {
+                return Err(bad(VersionOfFault::ToPart));
+            }
+            if edge.dtype != Dtype::Bytes || edge.bytes != 0 {
+                return Err(bad(VersionOfFault::Form));
+            }
+            match names.get(edge.from.as_str()) {
+                Some(&Named::Part(s)) if self.holds_state(s) => {}
+                _ => {
+                    return Err(bad(VersionOfFault::NoState {
+                        name: edge.from.clone(),
+                    }));
+                }
+            }
+            let Some(&Named::Part(p)) = names.get(of.part.as_str()) else {
+                return Err(bad(VersionOfFault::Unknown {
+                    name: of.part.clone(),
+                }));
+            };
+            let count = self.parts[p].weights.len();
+            if of.blob >= count {
+                return Err(bad(VersionOfFault::Blob {
+                    blob: of.blob,
+                    count,
+                }));
+            }
+            let takes = (self.edges.iter()).any(|e| {
+                e.take.is_some() && e.from == of.part && e.to.as_deref() == Some(edge.from.as_str())
+            });
+            if !takes {
+                return Err(bad(VersionOfFault::NoTake {
+                    name: of.part.clone(),
+                }));
+            }
+            if given.insert((of.part.as_str(), of.blob), ()).is_some() {
+                return Err(bad(VersionOfFault::Twice));
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a part with a `with` that is not as [`Part::with`] says.
@@ -774,13 +1103,56 @@ impl Graph {
         Ok(())
     }
 
-    /// Whether edge `k` is a back part's state edge ([`Part::with`]): its one edge to no part,
-    /// which carries its state once, at the job's end, and no item's result.
+    /// Whether edge `k` is a state edge, which carries its part's state once, at the job's end,
+    /// and no item's result: a back part's one edge to no part ([`Part::with`]), or, in graph
+    /// version 4, the one edge to no part of `bytes` and 0 bytes, with no `version_of`, of a part
+    /// with no `with` that holds state ([`Graph::holds_state`]).
     pub fn is_state(&self, k: usize) -> bool {
         let Some(e) = self.edges.get(k) else {
             return false;
         };
-        e.to.is_none() && (self.parts.iter()).any(|p| p.name == e.from && p.with.is_some())
+        if e.to.is_some() || e.version_of.is_some() {
+            return false;
+        }
+        let Some(p) = self.parts.iter().position(|p| p.name == e.from) else {
+            return false;
+        };
+        self.parts[p].with.is_some() || (self.own_state(p) && is_state_form(e))
+    }
+
+    /// Whether the part of index `part` holds state, which the job writes once, at its end, on a
+    /// state edge ([`Graph::is_state`]). A part of a `with` pair does, back or forward
+    /// ([`Part::with`]): the back part's state edge carries the pair's. So, in graph version 4,
+    /// does an atomic part with no `with` that no part names in its `with`, that an edge with a
+    /// `take` enters ([`Edge::take`]), and that has one state edge of its own, an edge to no part
+    /// of `bytes` and 0 bytes with no `version_of`, such as a learner that takes rollouts.
+    ///
+    /// The `take` is what marks it: a file of version 3 has none, and there an edge to no part of
+    /// `bytes` and 0 bytes from a part with no `with` is a result of the job, as it was. So an
+    /// older graph means what it meant, read from the graph and not from the file's version, as
+    /// [`Graph::shares_items`] is.
+    pub fn holds_state(&self, part: usize) -> bool {
+        let Some(p) = self.parts.get(part) else {
+            return false;
+        };
+        p.with.is_some()
+            || (self.parts.iter()).any(|b| b.with.as_deref() == Some(p.name.as_str()))
+            || self.own_state(part)
+    }
+
+    /// Whether the part of index `part` holds state of its own, with no `with` pair, as
+    /// [`Graph::holds_state`] says.
+    fn own_state(&self, part: usize) -> bool {
+        let p = &self.parts[part];
+        let name = p.name.as_str();
+        let named = (self.parts.iter()).any(|b| b.with.as_deref() == Some(name));
+        let taken = (self.edges.iter()).any(|e| e.take.is_some() && e.to.as_deref() == Some(name));
+        let states = (self.edges.iter())
+            .filter(|e| {
+                e.from == name && e.to.is_none() && e.version_of.is_none() && is_state_form(e)
+            })
+            .count();
+        p.with.is_none() && !named && p.mark == Mark::Atomic && taken && states == 1
     }
 
     /// Every name, with what it refers to; refuses an empty or repeated one.

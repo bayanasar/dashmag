@@ -11,6 +11,7 @@ fn graph(inputs: &[(&str, Trust)], parts: &[&str], edges: &[(&str, &str, Option<
             name: "job".into(),
             priority: 1,
             need: Need::default(),
+            seed: None,
             note: None,
         },
         inputs: inputs
@@ -48,6 +49,9 @@ fn graph(inputs: &[(&str, Trust)], parts: &[&str], edges: &[(&str, &str, Option<
                 dtype: Dtype::Bf16,
                 bytes: 1,
                 release,
+                take: None,
+                stale: None,
+                version_of: None,
                 note: None,
             })
             .collect(),

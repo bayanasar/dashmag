@@ -35,7 +35,7 @@
 //!   coordinator's [`DoorAnswer`], or its [`DoorRefusal`].
 //! - With the `graph` feature, `Graph::from_json` and `Graph::to_json`: the graph file, a
 //!   graph in JSON, as an agent writes, reads back and edits it (`format` `"mag-graph"`,
-//!   `version` 2); `graph_schema`, its JSON Schema; `Graph::to_dot`, the graph as Graphviz DOT
+//!   `version` 4); `graph_schema`, its JSON Schema; `Graph::to_dot`, the graph as Graphviz DOT
 //!   for a person to look at; `Ledger::header_line`, `Ledger::line` and `Ledger::from_lines`,
 //!   the ledger as JSON Lines (`format` `"mag-ledger"`, `version` 2), for the host of a pool to
 //!   append and read back, with `ledger_schema`, the schema of a line; `Description::from_json`
@@ -69,7 +69,8 @@ mod v1;
 pub use door::{DoorAnswer, DoorRefusal, DoorRequest, Items, Progress, ResultFile};
 pub use graph::{
     Backend, Blob, Chain, Dtype, Edge, GRAPH_FORMAT, GRAPH_VERSION, Graph, Input, Job, Mark, Need,
-    Part, Pin, Refusal, Step, Tolerance, Unit, WithFault,
+    Part, Pin, Refusal, STALE_FLOOR, Step, TakeFault, Tolerance, Unit, VersionOf, VersionOfFault,
+    WithFault, item_seed,
 };
 pub use host::{Asks, DeviceKind, Peer, START_FORMAT, START_VERSION, Stamp, Start, TakeBack};
 #[cfg(feature = "graph")]

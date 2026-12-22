@@ -837,9 +837,25 @@
           "$ref": "#/$defs/Trust",
           "description": "The level the producing part releases this output to, if it releases it: the output is\nthen kept at that level where what the part read is kept higher. A release never keeps\ndata higher than it is. Only a part releases; an input is never released."
         },
+        "stale": {
+          "description": "The most versions old a result on this edge may be when its part takes it (version 4): the\nversions given between the one the result's step began under and the one current when it\nwould be taken. A result older than that is not taken, and its item runs again. Only on an\nedge with a `take` whose source part a [`Edge::version_of`] edge gives versions of, and at\nleast [`STALE_FLOOR`].",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "take": {
+          "description": "How many items' results one step of the edge's part takes (version 4): K, at least 1. Such\nan edge goes from a replicable part, whose copies share the job's items, into an atomic part\nthat holds state ([`Graph::holds_state`]), such as a learner that takes K rollouts a step;\na part has at most one edge with a `take` into it. The copies still share the items with\nit: their results go to the coordinator, which gives them to the part K at a time.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "to": {
           "description": "A part, or `None` for a result of the job.",
           "type": "string"
+        },
+        "version_of": {
+          "$ref": "#/$defs/VersionOf",
+          "description": "The blob of a part's weights whose next version this edge's bytes are (version 4). Such an\nedge goes to no part, of `bytes` and 0 bytes as a state edge is, from a part that holds\nstate ([`Graph::holds_state`]), and names a part with a `take` edge into its source: each\nstep of the source writes the next version of that part's blob, which goes to the\ncoordinator and from it to each member running a copy of the part. It is no item's result."
         }
       },
       "required": [
@@ -1623,6 +1639,12 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "seed": {
+          "description": "The job's seed (version 4): the one number its items' randomness is drawn from, so that a\nrollout can be made again from the ledger alone. It is the job's and not a part's or an\nitem's, as its name, priority and need are: the coordinator, which does not read items,\ngives each item its own seed from it ([`item_seed`]), the same on every run of the item.\nLeft out, the job states none.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -1659,7 +1681,7 @@
         },
         {
           "const": "replicable",
-          "description": "As many copies as there are devices to hold them, each pulling items from one queue.\n\nOnly a part whose copies share the job's items is placed so ([`Graph::shares_items`]):\nevery edge into it from an input, every edge out of it a result. A part marked replicable\nthat cannot share is placed as an atomic part and counts as a group, exactly as if it were\nmarked atomic, so a graph with several such parts reaches the bound on candidates sooner\n(`mag-mortar`'s `EXHAUSTIVE`). The mark changes what the graph tells its reader, not the\nplan.",
+          "description": "As many copies as there are devices to hold them, each pulling items from one queue.\n\nOnly a part whose copies share the job's items is placed so ([`Graph::shares_items`]):\nevery edge into it from an input, every edge out of it a result or one with a `take`\n([`Edge::take`]). A part marked replicable that cannot share is placed as an atomic part\nand counts as a group, exactly as if it were marked atomic, so a graph with several such\nparts reaches the bound on candidates sooner (`mag-mortar`'s `EXHAUSTIVE`). The mark\nchanges what the graph tells its reader, not the plan.",
           "type": "string"
         }
       ]
@@ -2761,6 +2783,25 @@
       "required": [
         "name",
         "version"
+      ],
+      "type": "object"
+    },
+    "VersionOf": {
+      "additionalProperties": false,
+      "description": "What an edge's bytes become the next version of ([`Edge::version_of`]): the blob of index\n`blob`, counted from 0, in the `weights` of the part `part`.",
+      "properties": {
+        "blob": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "part": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "part",
+        "blob"
       ],
       "type": "object"
     },

@@ -78,6 +78,9 @@ pub fn edge(from: &str, to: Option<&str>) -> Edge {
         dtype: Dtype::Bf16,
         bytes: 1 << 20,
         release: None,
+        take: None,
+        stale: None,
+        version_of: None,
         note: None,
     }
 }
@@ -94,6 +97,7 @@ pub fn job(
             name: name.into(),
             priority,
             need: Need::default(),
+            seed: None,
             note: None,
         },
         inputs,

@@ -1987,6 +1987,9 @@ fn a_job_with_state_its_bytes_sent_and_its_state_are_written_and_are_version_4s(
             dtype: mag_by::Dtype::Bytes,
             bytes: 0,
             release: None,
+            take: None,
+            stale: None,
+            version_of: None,
             note: None,
         });
         graph.check().unwrap();

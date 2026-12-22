@@ -1,6 +1,6 @@
 //! The graph file: a [`Graph`] in JSON, as an agent writes, reads back and edits it.
 //!
-//! The file is one object. `format` is `"mag-graph"` and `version` is `3`; then the graph's
+//! The file is one object. `format` is `"mag-graph"` and `version` is `4`; then the graph's
 //! fields: `job`, `inputs`, `parts`, `chains`, `edges` and `note`. The file's version is its own,
 //! apart from the wire form's and from the crate's. Enumerations are written in
 //! snake case (`"replicable"`, `"optimiser_step"`, `"bf16"`, a level `"owner"`), and a pin as
@@ -10,14 +10,17 @@
 //! Reading checks `format` and `version` first, so that a file of a newer version is refused as
 //! that rather than for fields this reader does not know. A file of version 1 is read to the same
 //! meaning, its `local_only` and `release` taken as levels; one of version 2 is one of version 3
-//! with no part's `with`. It refuses a key repeated in one object, at any depth: JSON allows one
-//! and keeps the last, so a file saying `"keep": "owner"` and then `"outside"` would otherwise be
-//! read by its last word, and a schema cannot see it. It refuses unknown fields, so that a misspelt
-//! field is an error and not a silent default, and then runs [`Graph::check`]. Fields with a
-//! default may be left out: `inputs`, `chains` and `edges` (empty), a job's `need` (none), a part's
-//! `mark` (atomic), `weights` (none), `pin` (none) and `with` (none), an edge's `to` (a result of
-//! the job), `release` (none) and every `note` (none). An input's and a blob's `keep` and an
-//! edge's `dtype` have no default. An option is present or left out; `null` is refused.
+//! with no part's `with`; and one of version 3 is one of version 4 with no edge's `take`, `stale`
+//! or `version_of` and no job's `seed`, each refused in a file of an earlier version. It refuses a
+//! key repeated in one object, at any depth: JSON allows one and keeps the last, so a file saying
+//! `"keep": "owner"` and then `"outside"` would otherwise be read by its last word, and a schema
+//! cannot see it. It refuses unknown fields, so that a misspelt field is an error and not a silent
+//! default, and then runs [`Graph::check`]. Fields with a default may be left out: `inputs`,
+//! `chains` and `edges` (empty), a job's `need` and `seed` (none), a part's `mark` (atomic),
+//! `weights` (none), `pin` (none) and `with` (none), an edge's `to` (a result of the job),
+//! `release`, `take`, `stale` and `version_of` (none), and every `note` (none). An input's and a
+//! blob's `keep` and an edge's `dtype` have no default. An option is present or left out; `null`
+//! is refused.
 //!
 //! [`graph_schema`] is the file's JSON Schema, generated from the types it is read into, so that
 //! an agent in any language can have its output constrained to a valid file before it submits.
@@ -54,7 +57,7 @@ pub enum ReadError {
     Json(serde_json::Error),
     /// `format` is not `"mag-graph"`, or the file is not an object. The JSON found, if any.
     Format { found: Option<String> },
-    /// `version` is not 1, 2 or 3. The JSON found, if any.
+    /// `version` is not 1, 2, 3 or 4. The JSON found, if any.
     Version { found: Option<String> },
     /// A key appears twice in one object. Where, as a path such as `inputs[0].keep`.
     RepeatedKey { at: String },
@@ -340,12 +343,31 @@ impl Graph {
                 "a part's `with` is a field of version 3, and the file is of an earlier version",
             )));
         }
+        // An edge's `take`, `stale` and `version_of`, and the job's `seed`, are version 4's.
+        if version < 4 {
+            let edges = value.get("edges").and_then(|e| e.as_array());
+            let on_edge =
+                |field: &str| edges.is_some_and(|es| es.iter().any(|e| e.get(field).is_some()));
+            let later = ["take", "stale", "version_of"]
+                .into_iter()
+                .find(|f| on_edge(f))
+                .map(|f| format!("an edge's `{f}`"))
+                .or_else(|| {
+                    (value.get("job").and_then(|j| j.get("seed")).is_some())
+                        .then(|| "the job's `seed`".to_string())
+                });
+            if let Some(what) = later {
+                return Err(ReadError::Json(serde::de::Error::custom(format!(
+                    "{what} is a field of version 4, and the file is of an earlier version"
+                ))));
+            }
+        }
         let graph: Graph = serde_json::from_value(value).map_err(ReadError::Json)?;
         graph.check().map_err(ReadError::Refused)?;
         Ok(graph)
     }
 
-    /// Writes the graph as a graph file, of version 3. The graph is written as it is, checked or
+    /// Writes the graph as a graph file, of version 4. The graph is written as it is, checked or
     /// not.
     pub fn to_json(&self) -> String {
         write(FORMAT, VERSION, self)

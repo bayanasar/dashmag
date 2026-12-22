@@ -133,6 +133,10 @@
       "version": 3
     },
     {
+      "name": "mag-graph",
+      "version": 4
+    },
+    {
       "name": "mag-ledger",
       "version": 1
     },

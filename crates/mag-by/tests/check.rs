@@ -1,8 +1,9 @@
 //! Each refusal of `Graph::check`, triggered once, and graphs that pass.
 
 use mag_by::{
-    Backend, Blob, Chain, Dtype, Edge, Graph, Input, Job, Mark, Need, Part, Pin, Refusal, Step,
-    Tolerance, Trust, Unit, WithFault,
+    Backend, Blob, Chain, Dtype, Edge, Graph, Input, Job, Mark, Need, Part, Pin, Refusal,
+    STALE_FLOOR, Step, TakeFault, Tolerance, Trust, Unit, VersionOf, VersionOfFault, WithFault,
+    item_seed,
 };
 
 fn part(name: &str, mark: Mark) -> Part {
@@ -34,6 +35,9 @@ fn edge(from: &str, to: Option<&str>) -> Edge {
         dtype: Dtype::Bf16,
         bytes: 8,
         release: None,
+        take: None,
+        stale: None,
+        version_of: None,
         note: None,
     }
 }
@@ -48,6 +52,7 @@ fn valid() -> Graph {
                 rate_per_second: Some(20.0),
                 deadline_seconds: None,
             },
+            seed: None,
             note: None,
         },
         inputs: vec![Input {
@@ -486,4 +491,339 @@ fn a_back_part_s_state_edge_is_known_as_such() {
     let states: Vec<usize> = (0..g.edges.len()).filter(|&k| g.is_state(k)).collect();
     assert_eq!(states, [5, 6]);
     assert!(!g.is_state(g.edges.len()));
+}
+
+/// M-2's loop, graph version 4: `rollout`, replicable, reads the frames and holds two blobs;
+/// `learn`, atomic, takes 4 of its results a step (edge 1, at most 2 versions old), holds state on
+/// its state edge (edge 2), gives the next version of `rollout`'s second blob on its version edge
+/// (edge 3), and has a result of its own (edge 4).
+fn rollout_and_learn() -> Graph {
+    let mut g = valid();
+    g.job.seed = Some(7);
+    let mut rollout = part("rollout", Mark::Replicable);
+    rollout.weights.push(Blob {
+        hash: "adapter".into(),
+        bytes: 4,
+        keep: Trust::Outside,
+    });
+    g.parts = vec![rollout, part("learn", Mark::Atomic)];
+    g.chains = vec![];
+    g.edges = vec![
+        edge("frames", Some("rollout")),
+        Edge {
+            take: Some(4),
+            stale: Some(2),
+            ..edge("rollout", Some("learn"))
+        },
+        state("learn"),
+        version_of("learn", "rollout", 1),
+        edge("learn", None),
+    ];
+    g
+}
+
+/// An edge from `from` that gives the next version of blob `blob` of `part`.
+fn version_of(from: &str, part: &str, blob: usize) -> Edge {
+    Edge {
+        version_of: Some(VersionOf {
+            part: part.into(),
+            blob,
+        }),
+        ..state(from)
+    }
+}
+
+/// Why [`rollout_and_learn`], changed, is refused: the edge and the fault.
+fn loop_refused(change: impl FnOnce(&mut Graph)) -> Refusal {
+    let mut g = rollout_and_learn();
+    change(&mut g);
+    g.check().expect_err("the change should be refused")
+}
+
+#[test]
+fn a_loop_passes_and_its_learner_holds_state() {
+    let g = rollout_and_learn();
+    g.check().unwrap();
+    assert_eq!(
+        (0..2).map(|p| g.holds_state(p)).collect::<Vec<_>>(),
+        [false, true]
+    );
+    // Its state edge is a state edge; its version edge and its result are not.
+    let states: Vec<usize> = (0..g.edges.len()).filter(|&k| g.is_state(k)).collect();
+    assert_eq!(states, [2]);
+    // The copies of `rollout` share the items: its one edge out has a `take`.
+    assert!(g.shares_items(0));
+    assert!(!g.shares_items(1));
+    assert!(!g.holds_state(2));
+}
+
+/// The parts of a `with` pair hold state, both of them; no part of a graph without a pair or a
+/// `take` does.
+#[test]
+fn a_pair_holds_state_and_other_parts_do_not() {
+    let g = training();
+    assert!((0..g.parts.len()).all(|p| g.holds_state(p)));
+    let g = valid();
+    assert!((0..g.parts.len()).all(|p| !g.holds_state(p)));
+}
+
+/// Without graph version 4's words, the same graph means what version 3 made it mean: the edge
+/// to no part of `bytes` and 0 bytes is a result of `learn`, which holds no state, and `rollout`,
+/// with an edge to another part, does not share the items.
+#[test]
+fn without_a_take_an_older_graph_means_what_it_meant() {
+    let mut g = rollout_and_learn();
+    g.job.seed = None;
+    g.edges[1].take = None;
+    g.edges[1].stale = None;
+    g.edges.remove(3);
+    g.check().unwrap();
+    assert!(!g.holds_state(1));
+    assert!((0..g.edges.len()).all(|k| !g.is_state(k)));
+    assert!(!g.shares_items(0));
+}
+
+#[test]
+fn a_take_or_a_stale_is_refused_unless_it_is_as_the_edge_s_docs_say() {
+    let cases: Vec<(Change, usize, TakeFault)> = vec![
+        (Box::new(|g| g.edges[1].take = Some(0)), 1, TakeFault::Zero),
+        (
+            Box::new(|g| g.edges[0].take = Some(1)),
+            0,
+            TakeFault::NotReplicable {
+                name: "frames".into(),
+            },
+        ),
+        (
+            Box::new(|g| g.parts[0].mark = Mark::Atomic),
+            1,
+            TakeFault::NotReplicable {
+                name: "rollout".into(),
+            },
+        ),
+        (
+            Box::new(|g| {
+                g.edges.push(Edge {
+                    take: Some(1),
+                    ..edge("rollout", None)
+                })
+            }),
+            5,
+            TakeFault::ToNoPart,
+        ),
+        // `learn` with no state edge, with two, or replicable holds no state.
+        (
+            Box::new(|g| {
+                g.edges.remove(2);
+            }),
+            1,
+            TakeFault::NoState {
+                name: "learn".into(),
+            },
+        ),
+        (
+            Box::new(|g| g.edges.push(state("learn"))),
+            1,
+            TakeFault::NoState {
+                name: "learn".into(),
+            },
+        ),
+        (
+            Box::new(|g| g.parts[1].mark = Mark::Replicable),
+            1,
+            TakeFault::NoState {
+                name: "learn".into(),
+            },
+        ),
+        (
+            Box::new(|g| {
+                g.parts.push(part("rollout2", Mark::Replicable));
+                g.edges.push(edge("frames", Some("rollout2")));
+                g.edges.push(Edge {
+                    take: Some(1),
+                    ..edge("rollout2", Some("learn"))
+                });
+            }),
+            6,
+            TakeFault::Twice {
+                name: "learn".into(),
+            },
+        ),
+        (
+            Box::new(|g| g.edges[0].stale = Some(2)),
+            0,
+            TakeFault::StaleWithoutTake,
+        ),
+        (
+            Box::new(|g| g.edges[1].stale = Some(0)),
+            1,
+            TakeFault::StaleFloor { stale: 0 },
+        ),
+        (
+            Box::new(|g| {
+                g.edges.remove(3);
+            }),
+            1,
+            TakeFault::StaleUnversioned {
+                name: "rollout".into(),
+            },
+        ),
+    ];
+    for (change, edge, fault) in cases {
+        let what = format!("{fault:?}");
+        assert_eq!(
+            loop_refused(change),
+            Refusal::BadTake {
+                edge,
+                why: fault.clone()
+            },
+            "{what}"
+        );
+    }
+}
+
+#[test]
+fn a_version_of_is_refused_unless_it_is_as_the_edge_s_docs_say() {
+    let cases: Vec<(Change, usize, VersionOfFault)> = vec![
+        (
+            Box::new(|g| g.edges[3].to = Some("rollout".into())),
+            3,
+            VersionOfFault::ToPart,
+        ),
+        (
+            Box::new(|g| g.edges[3].dtype = Dtype::F32),
+            3,
+            VersionOfFault::Form,
+        ),
+        (Box::new(|g| g.edges[3].bytes = 1), 3, VersionOfFault::Form),
+        (
+            Box::new(|g| g.edges[3].from = "rollout".into()),
+            3,
+            VersionOfFault::NoState {
+                name: "rollout".into(),
+            },
+        ),
+        (
+            Box::new(|g| g.edges[3].from = "frames".into()),
+            3,
+            VersionOfFault::NoState {
+                name: "frames".into(),
+            },
+        ),
+        // With no `stale` on the `take` edge, which would be refused first for naming a part no
+        // version is given of.
+        (
+            Box::new(|g| {
+                g.edges[1].stale = None;
+                g.edges[3] = version_of("learn", "nothing", 0);
+            }),
+            3,
+            VersionOfFault::Unknown {
+                name: "nothing".into(),
+            },
+        ),
+        (
+            Box::new(|g| g.edges[3] = version_of("learn", "rollout", 2)),
+            3,
+            VersionOfFault::Blob { blob: 2, count: 2 },
+        ),
+        (
+            Box::new(|g| {
+                g.edges[1].stale = None;
+                g.edges[3] = version_of("learn", "learn", 0);
+            }),
+            3,
+            VersionOfFault::NoTake {
+                name: "learn".into(),
+            },
+        ),
+        (
+            Box::new(|g| g.edges.push(version_of("learn", "rollout", 1))),
+            5,
+            VersionOfFault::Twice,
+        ),
+    ];
+    for (change, edge, fault) in cases {
+        let what = format!("{fault:?}");
+        assert_eq!(
+            loop_refused(change),
+            Refusal::BadVersionOf {
+                edge,
+                why: fault.clone()
+            },
+            "{what}"
+        );
+    }
+    // Another blob of the same part is another version's.
+    let mut g = rollout_and_learn();
+    g.edges.push(version_of("learn", "rollout", 0));
+    g.check().unwrap();
+}
+
+/// The least staleness the check takes is taken, and one below it is not: a graph the check takes
+/// with it is one the loop can place, once the first pool test sets the floor.
+#[test]
+fn the_least_stale_taken_is_the_floor() {
+    let mut g = rollout_and_learn();
+    g.edges[1].stale = Some(STALE_FLOOR);
+    g.check().unwrap();
+    g.edges[1].stale = Some(STALE_FLOOR - 1);
+    assert_eq!(
+        g.check().unwrap_err(),
+        Refusal::BadTake {
+            edge: 1,
+            why: TakeFault::StaleFloor {
+                stale: STALE_FLOOR - 1
+            }
+        }
+    );
+    // No staleness at all is taken: the edge then states no bound.
+    g.edges[1].stale = None;
+    g.check().unwrap();
+}
+
+#[test]
+fn a_loop_s_refusals_say_what_is_wrong() {
+    let take = Refusal::BadTake {
+        edge: 1,
+        why: TakeFault::StaleFloor { stale: 0 },
+    };
+    assert_eq!(
+        take.to_string(),
+        format!(
+            "edge 1: its `stale` is 0; it must be at least {STALE_FLOOR}, as a result taken only \
+             under the version its step began with is one no overlap of steps allows"
+        )
+    );
+    let version = Refusal::BadVersionOf {
+        edge: 3,
+        why: VersionOfFault::NoTake {
+            name: "learn".into(),
+        },
+    };
+    assert_eq!(
+        version.to_string(),
+        "edge 3: its `version_of` names `learn`, which has no edge with a `take` into the edge's \
+         source"
+    );
+}
+
+/// An item's seed is SplitMix64's output of the item's number, begun at the job's seed: the
+/// generator's published outputs from the seed 1234567.
+#[test]
+fn an_item_s_seed_is_splitmix64_s() {
+    let seeds: Vec<u64> = (0..5).map(|i| item_seed(1234567, i)).collect();
+    assert_eq!(
+        seeds,
+        [
+            6457827717110365317,
+            3203168211198807973,
+            9817491932198370423,
+            4593380528125082431,
+            16408922859458223821,
+        ]
+    );
+    // It wraps, and any item's is had alone.
+    assert_eq!(item_seed(0, 0), 16294208416658607535);
+    assert_eq!(item_seed(u64::MAX, 1 << 40), 7550352060150933567);
 }
