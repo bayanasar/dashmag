@@ -45,6 +45,17 @@ pub struct Stepped {
     pub clipped: f32,
 }
 
+/// The three files of a transformers snapshot the policy reads.
+#[derive(Clone, Copy, Debug)]
+pub struct Snapshot<'a> {
+    /// `config.json`.
+    pub config: &'a Path,
+    /// `model.safetensors`.
+    pub model: &'a Path,
+    /// `tokenizer.json`.
+    pub tokenizer: &'a Path,
+}
+
 pub struct Policy {
     model: Decoder,
     /// The checkpoint's tokenizer; none for a drawn decoder, which only samples and scores ids.
@@ -78,12 +89,30 @@ impl Policy {
         seed: u64,
         replay: bool,
     ) -> Result<Self> {
-        let read = |name: &str| std::fs::read(snapshot.join(name)).map_err(err);
-        let text = String::from_utf8(read("config.json")?).map_err(err)?;
+        let files = Snapshot {
+            config: &snapshot.join("config.json"),
+            model: &snapshot.join("model.safetensors"),
+            tokenizer: &snapshot.join("tokenizer.json"),
+        };
+        Self::from_files(files, dtype, positions, shape, seed, replay)
+    }
+
+    /// [`Policy::load`] from the snapshot's three files wherever each is: a member of a pool
+    /// holds each as a blob of its own, by its hash.
+    pub fn from_files(
+        files: Snapshot<'_>,
+        dtype: DType,
+        positions: usize,
+        shape: AdapterShape,
+        seed: u64,
+        replay: bool,
+    ) -> Result<Self> {
+        let read = |path: &Path| std::fs::read(path).map_err(|e| err(format!("{path:?}: {e}")));
+        let text = String::from_utf8(read(files.config)?).map_err(err)?;
         let mut config = DecoderConfig::from_transformers(&text)?;
         config.max_positions = positions.min(config.max_positions);
-        let model = Decoder::from_safetensors(&config, &read("model.safetensors")?, dtype)?;
-        let tokenizer = Tokenizer::from_file(snapshot.join("tokenizer.json")).map_err(err)?;
+        let model = Decoder::from_safetensors(&config, &read(files.model)?, dtype)?;
+        let tokenizer = Tokenizer::from_file(files.tokenizer).map_err(err)?;
         let ends: Vec<i32> = ["<|im_end|>", "<|endoftext|>"]
             .iter()
             .filter_map(|t| tokenizer.token_to_id(t))
@@ -149,6 +178,16 @@ impl Policy {
         self.tokenizer
             .as_ref()
             .ok_or_else(|| err("a policy of a drawn decoder has no tokenizer"))
+    }
+
+    /// The positions a sequence holds, prompt and samples together.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The optimiser, whose moments a learner's state keeps.
+    pub fn optimiser(&self) -> &AdamW {
+        &self.optimiser
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<i32>> {
@@ -324,19 +363,34 @@ impl Policy {
     pub fn score(&self, prompt: &[i32], samples: &[&[i32]]) -> Result<Vec<Vec<f32>>> {
         let (ids, at, targets) = self.batch(prompt, samples)?;
         let flat = Self::logprobs_of(&self.model, &ids, &at, &targets)?.to_f32()?;
-        let mut out = Vec::with_capacity(samples.len());
-        let mut next = flat.into_iter();
-        for s in samples {
-            out.push(next.by_ref().take(s.len()).collect());
-        }
-        Ok(out)
+        Ok(by_sample(flat, samples))
     }
 
-    /// One step of the learner on one prompt's samples: the clipped policy gradient
-    /// `-sum_t min(r_t A, clip(r_t, 1 - clip, 1 + clip) A) / tokens`, `r_t` the ratio of the
-    /// token's probability now to `old`'s, `A` its sample's advantage; then AdamW on the adapter
-    /// at `rate`. Where `old` is [`Policy::score`]'s under the adapter the policy holds, as on one
-    /// device, every ratio is 1 and nothing is clipped: the step is the plain policy gradient.
+    /// Each sampled token's log-probability as [`Policy::score`] gives it, under the adapter's
+    /// `factors` in the place of those the policy holds, as [`Policy::factors`] gave them: a
+    /// learner scoring a rollout under the version it was sampled under.
+    pub fn score_under(
+        &self,
+        factors: &[Tensor],
+        prompt: &[i32],
+        samples: &[&[i32]],
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut held = self.model.clone();
+        held.set_factors(factors)?;
+        let (ids, at, targets) = self.batch(prompt, samples)?;
+        let flat = Self::logprobs_of(&held, &ids, &at, &targets)?.to_f32()?;
+        Ok(by_sample(flat, samples))
+    }
+
+    /// The adapter's factors as they are, in the decoder's order.
+    pub fn factors(&self) -> Vec<Tensor> {
+        self.model.factors()
+    }
+
+    /// One step of the learner on one prompt's samples: [`Policy::gradient`], then
+    /// [`Policy::apply`] at `rate`. Where `old` is [`Policy::score`]'s under the adapter the
+    /// policy holds, as on one device, every ratio is 1 and nothing is clipped: the step is the
+    /// plain policy gradient.
     pub fn learn(
         &mut self,
         prompt: &[i32],
@@ -346,6 +400,27 @@ impl Policy {
         clip: f32,
         rate: f64,
     ) -> Result<Stepped> {
+        let g = self.gradient(prompt, samples, old, advantages, clip)?;
+        self.apply(&g.grads, rate, &[&g.loss, &g.clipped])?;
+        Ok(Stepped {
+            loss: g.loss.item()?,
+            tokens: g.tokens,
+            clipped: g.clipped.item()?,
+        })
+    }
+
+    /// The gradient of the clipped policy gradient on one prompt's samples, under the adapter
+    /// the policy holds: `-sum_t min(r_t A, clip(r_t, 1 - clip, 1 + clip) A) / tokens`, `r_t` the
+    /// ratio of the token's probability now to `old`'s, `A` its sample's advantage. Its forward's
+    /// log-probabilities of the sampled tokens come with it.
+    pub fn gradient(
+        &self,
+        prompt: &[i32],
+        samples: &[&[i32]],
+        old: &[Vec<f32>],
+        advantages: &[f32],
+        clip: f32,
+    ) -> Result<Gradient> {
         let (ids, at, targets) = self.batch(prompt, samples)?;
         let n = targets.size();
         if n == 0 {
@@ -359,7 +434,7 @@ impl Policy {
         let advantage = Tensor::from_f32(&per_token_advantage, &[n])?;
         let old = Tensor::from_f32(&old, &[n])?;
         let mut held = self.model.clone();
-        let (out, grads) = vjp(
+        let (mut out, grads) = vjp(
             |p| {
                 held.set_factors(p)?;
                 let now = Self::logprobs_of(&held, &ids, &at, &targets)?;
@@ -371,15 +446,30 @@ impl Policy {
                     .sub(&clipped)?
                     .abs()?
                     .gt(&Tensor::scalar(0.0, DType::F32)?)?;
-                Ok(vec![loss, outside.as_dtype(DType::F32)?.mean()?])
+                Ok(vec![loss, outside.as_dtype(DType::F32)?.mean()?, now])
             },
             &self.model.factors(),
-            &[Some(Tensor::scalar(1.0, DType::F32)?), None],
+            &[Some(Tensor::scalar(1.0, DType::F32)?), None, None],
         )?;
+        let now = out.pop().expect("three outputs");
+        let clipped = out.pop().expect("three outputs");
+        let loss = out.pop().expect("three outputs");
+        Ok(Gradient {
+            loss,
+            clipped,
+            now,
+            grads,
+            tokens: n,
+        })
+    }
+
+    /// One AdamW step on the adapter's factors from `grads`, in their order, at `rate`; `with`
+    /// computed beside it.
+    pub fn apply(&mut self, grads: &[Tensor], rate: f64, with: &[&Tensor]) -> Result<()> {
         let factors = self.model.factors();
         self.optimiser.begin_step();
         let mut next = Vec::with_capacity(factors.len());
-        for (i, (p, g)) in factors.iter().zip(&grads).enumerate() {
+        for (i, (p, g)) in factors.iter().zip(grads).enumerate() {
             next.push(self.optimiser.update(&format!("factor.{i}"), p, g, rate)?);
         }
         // The step is computed here, not on the next read: on MLX, which computes lazily, the
@@ -387,17 +477,34 @@ impl Policy {
         // counted in their time and holding this step's activations meanwhile.
         let mut done: Vec<&Tensor> = next.iter().collect();
         done.extend(self.optimiser.state());
-        done.extend(out.iter());
+        done.extend(with.iter().copied());
         dash_mag::eval(&done)?;
         self.model.set_factors(&next)?;
         // The recorded step read the old factors' buffers.
         self.stepper.reset();
-        Ok(Stepped {
-            loss: out[0].item()?,
-            tokens: n,
-            clipped: out[1].item()?,
-        })
+        Ok(())
     }
+}
+
+/// The gradient of one prompt's samples ([`Policy::gradient`]): the loss, the share of tokens
+/// whose ratio was clipped, the forward's log-probability of each sampled token in order, one
+/// tensor of them all, the gradient of each factor, and the tokens.
+pub struct Gradient {
+    pub loss: Tensor,
+    pub clipped: Tensor,
+    pub now: Tensor,
+    pub grads: Vec<Tensor>,
+    pub tokens: usize,
+}
+
+/// `flat`, one value a sampled token, as one list a sample.
+pub fn by_sample(flat: Vec<f32>, samples: &[&[i32]]) -> Vec<Vec<f32>> {
+    let mut out = Vec::with_capacity(samples.len());
+    let mut next = flat.into_iter();
+    for s in samples {
+        out.push(next.by_ref().take(s.len()).collect());
+    }
+    out
 }
 
 /// The advantages of a group's rewards: each less the group's mean, over its standard deviation
