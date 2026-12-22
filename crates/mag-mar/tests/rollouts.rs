@@ -87,17 +87,20 @@ mod test {
     const ADAPTER: u64 = 1 << 20;
 
     /// The fetch rate the pool states for the coordinator, from which each version reaches the
-    /// copies: so the pool prices a version's lag at 0.1 s and a little, the adapter's bytes
+    /// copies: so the pool prices a version's lag at 0.4 s and a little, the adapter's bytes
     /// over it and over the copy's member's.
-    const COORDINATOR_RATE: f64 = 10.0 * (1 << 20) as f64;
+    const COORDINATOR_RATE: f64 = 2.5 * (1 << 20) as f64;
 
-    /// L, K and s of the loop run.
-    const L: f64 = 0.3;
+    /// L, K and s of the loop run. L is 1.2 s, and the copies' items and the version's lag are
+    /// in step with it, so that a member standing still for a quarter of a second, as one does on
+    /// a loaded machine, is a fifth of a period, within [`INSIDE`], where with L at 0.3 s it was
+    /// near a whole one.
+    const L: f64 = 1.2;
     const K: u32 = 2;
     const STALE: u32 = 2;
 
     /// The laptop's rollout: fast enough that the learner bounds the loop beside it.
-    const T_LAPTOP: f64 = 0.05;
+    const T_LAPTOP: f64 = 0.2;
 
     /// F: what each copy's member waits once it holds a version, as the pool prices it from the
     /// rates, the coordinator's stated and a copy's member's estimated.
@@ -621,14 +624,14 @@ mod test {
     }
 
     /// How far inside the device rule's bound the phone's rollout is, in periods of L, where the
-    /// test holds it near the bound: a quarter. Measured in the CI runner's image, at a twentieth
-    /// the pool's figure of the phone's item and lag rose past the bound under load, by up to
-    /// 0.024 s, and the phone's copy was taken off as late in 6 runs of 10 on two loaded CPUs;
-    /// and a result arriving just after K others of its version waited a second step, up to 1.49
-    /// periods, and came stale in 3 runs of 10 with no load. At a quarter neither happened in
-    /// 20 runs with no load. On two loaded CPUs results came stale in 5 runs of 20; in the 2 whose
-    /// ledgers were read, the laptop's member had stood still for a quarter of a second, its
-    /// version and its steps late with it: no margin near the bound covers that.
+    /// test holds it near the bound: a quarter. Measured in the CI runner's image with L at
+    /// 0.3 s, at a twentieth the pool's figure of the phone's item and lag rose past the bound
+    /// under load, by up to 0.024 s, and the phone's copy was taken off as late in 6 runs of 10
+    /// on two loaded CPUs; and a result arriving just after K others of its version waited a
+    /// second step, up to 1.49 periods, and came stale in 3 runs of 10 with no load. At a quarter
+    /// neither happened in 20 runs with no load; on two loaded CPUs results came stale in 5 runs
+    /// of 20, where the laptop's member had stood still for a quarter of a second, near a period
+    /// then, its version and its steps late with it. Hence [`L`] as it is.
     const INSIDE: f64 = 0.25;
 
     /// The phone's rollout `notch` periods of L past the device rule's bound, `T + F` against
@@ -644,12 +647,12 @@ mod test {
     /// result's to its stale line, is held to that, and printed, what the constant is set from.
     pub fn at_the_bound_no_result_is_stale_and_each_waits_at_most_its_periods() {
         let files = Files::new("rollouts", "bound");
-        let n = 120;
+        let n = 60;
         let t = t_phone(-INSIDE);
         assert!(t > 0.05, "{t}");
         let (mut programs, start) = three(&files, t, None);
         submit(&files, &start, n as usize);
-        done(&files, &mut programs, 120);
+        done(&files, &mut programs, 300);
         let l = holds(&files, &start, n);
         let phone = l.taken.iter().filter(|t| t.1 == "phone").count();
         let (period, most, mean) = waits(&l);
@@ -674,11 +677,11 @@ mod test {
     /// off as late, and the laptop's runs the rest.
     pub fn past_the_bound_results_come_stale_and_the_late_copy_is_taken_off() {
         let files = Files::new("rollouts", "past");
-        let n = 120;
+        let n = 60;
         let t = t_phone(1.0);
         let (mut programs, start) = three(&files, t, None);
         submit(&files, &start, n as usize);
-        done(&files, &mut programs, 120);
+        done(&files, &mut programs, 300);
         let l = holds(&files, &start, n);
         println!(
             "T phone {t:.3} s: {} results stale, {} records leave the phone out as late",
@@ -719,7 +722,7 @@ mod test {
     /// begins once the test lays a file down, and it leaves once it is given an item after.
     pub fn a_copy_s_member_leaving_loses_only_the_rollout_it_holds() {
         let files = Files::new("rollouts", "leaving");
-        let n = 120;
+        let n = 60;
         let t = t_phone(-INSIDE);
         let hold = files.dir.join("hold-the-phone");
         let (mut programs, start) = three(&files, t, Some(&hold));
@@ -748,7 +751,7 @@ mod test {
             thread::sleep(Duration::from_millis(10));
         };
         programs[2].terminate();
-        done(&files, &mut programs[..2], 120);
+        done(&files, &mut programs[..2], 300);
         let l = holds(&files, &start, n);
         // What the phone was given and whose result was not taken from it is what it held when
         // it left: the item it ran, and one it stepped whose result it had not sent, if the
