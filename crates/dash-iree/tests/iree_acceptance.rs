@@ -1,4 +1,4 @@
-//! Phase-0 known-answer acceptance for the IREE backend (CPU `.vmfb`).
+//! Known-answer acceptance for the IREE backend (CPU `.vmfb`).
 //!
 //! Ignored by default: needs `iree-run-module` (on PATH or `DASH_IREE_RUN_MODULE`)
 //! and a compiled llvm-cpu module (see `tools/compile_iree.sh`). Run:

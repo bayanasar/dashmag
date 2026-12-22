@@ -55,11 +55,11 @@
 //! is still decided operation by operation. On a stack of MLP blocks whose projections carry
 //! LoRA adapters it keeps more, not less: the f32 base product and low-rank term feeding each
 //! sum are backed up, where plain autodiff frees them. Over 6144 tokens through 24 such blocks
-//! at Qwen3.5-0.8B's shapes on an RTX 5070 Ti (`examples/recompute_memory.rs`), the
-//! peak above the weights is 7.2 GiB with plain autodiff, 14.2 GiB with balanced checkpointing,
-//! and 0.69 GiB with this module (PyTorch with `torch.utils.checkpoint` around each block: 0.73
-//! GiB). Each layer's forward pass runs twice: the step is 11 to 42% longer than plain
-//! autodiff's, depending on the build (PyTorch's, 45%).
+//! (hidden 1024, MLP 3584, rank 16) on an RTX 5070 Ti (`examples/recompute_memory.rs`), the peak
+//! above the weights is 7.2 GiB with plain autodiff, 14.2 GiB with balanced checkpointing, and
+//! 0.69 GiB with this module (PyTorch with `torch.utils.checkpoint` around each block: 0.73 GiB).
+//! Each layer's forward pass runs twice: the step is 11 to 42% longer than plain autodiff's,
+//! depending on the build (PyTorch's, 45%).
 //! This module runs on a device with balanced checkpointing too: the leaves it makes carry the
 //! strategy of the stack's parameters, so no operation mixes two.
 //!

@@ -1,5 +1,6 @@
-//! The one crate an application names: the gateway to dash, which runs on this machine, and to
-//! the `mag-` crates, planned and not started, which will pool devices across machines. A model and
+//! The one crate an application names: the gateway to dash, which runs on this machine. The `mag-`
+//! crates pool devices across machines; the gateway does not reach them yet, and `mag-mar`, the
+//! program each machine of a pool runs, runs its units over this crate's [`Tensor`]. A model and
 //! an algorithm are written once against it and run on every platform.
 //!
 //! ```text

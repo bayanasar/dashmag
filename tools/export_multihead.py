@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export a five-headed toy model, because every hardware run so far had one output.
+"""Export a five-headed toy model: before it, every hardware run had one output.
 
     python tools/export_multihead.py [out_dir]     # default: fixtures
 
@@ -125,8 +125,9 @@ def main():
     # tract has no torch frontend, so this fixture reaches it the way the MobileNet
     # one does — through ONNX, which is tolerated for tract's sake, not a supported path.
     # The legacy exporter *at opset 13* is the recorded pair: torch's newer default
-    # opset emits ops tract 0.21 cannot parse. This file is the template the next
-    # torch->ONNX export gets copied from, so the pin stays even where it is moot.
+    # opset emits ops tract 0.21 could not parse, and no run of tract 0.23 on them is
+    # recorded. This file is the template the next torch->ONNX export gets copied from,
+    # so the pin stays even where it is moot.
     torch.onnx.export(model, (x,), f"{OUT}/mh5.onnx",
                       input_names=["input"], output_names=list(HEADS),
                       opset_version=13, dynamo=False)

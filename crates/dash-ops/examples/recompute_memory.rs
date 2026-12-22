@@ -1,6 +1,6 @@
 //! Peak device memory and time of one training step's forward and backward passes over a long
-//! sequence through a stack of LoRA'd MLP blocks at Qwen3.5-0.8B's shapes (hidden 1024, MLP
-//! 3584, 24 layers; r 16, alpha 32; bf16 base, f32 adapters), in three modes:
+//! sequence through a stack of LoRA'd MLP blocks (silu-gated, residual; a frozen bf16 base and a
+//! rank-16 f32 adapter in each projection; hidden 1024, MLP 3584, 24 layers), in three modes:
 //!
 //! - `none`: plain autodiff, one graph through every block;
 //! - `balanced`: Burn's own gradient checkpointing (`Device::gradient_checkpointing()`), which
@@ -21,11 +21,11 @@
 //! Each projection is LoRA's layer as dash-mag and PEFT compute it ([`LoraProj`]). The figures
 //! below were measured on 2026-10-27 with dash-lora's layer, which computed the same, in this
 //! example when it was dash-lora's. On an RTX 5070 Ti, 24 layers, 6144 tokens: the peak in use
-//! above the weights and input
-//! (536 MiB), the largest over repeated runs of this workspace's build (a sampled peak varies by
-//! some 60 MiB from run to run), and the median step, the median over runs; PyTorch 2.13 with
-//! PEFT 0.20 on the same blocks and card beside it (`torch.utils.checkpoint` around each block
-//! for `layer`; its peak is the allocator's exact `max_memory_allocated`):
+//! above the weights and input (536 MiB), the largest over repeated runs of this workspace's
+//! build (a sampled peak varies by some 60 MiB from run to run), and the median step, the median
+//! over runs; PyTorch 2.13 with PEFT 0.20 on the same blocks and card beside it
+//! (`torch.utils.checkpoint` around each block for `layer`; its peak is the allocator's exact
+//! `max_memory_allocated`):
 //!
 //! | mode       | peak above | step, this workspace's build | with Burn's `autotune` | `autotune` + `fusion` | PyTorch          |
 //! |------------|-----------:|-----------------------------:|-----------------------:|----------------------:|-----------------:|

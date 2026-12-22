@@ -24,6 +24,8 @@
 //!   here that is not a backend extension, since Burn has the operation.
 //! - [`lowrank`]: low-rank products `base + scale · (x Aᵀ) Bᵀ` of small rank, as LoRA and the
 //!   adapters built on it add to a frozen layer, with f32 factors over inputs of any float dtype.
+//! - [`quant`]: a linear layer over weights quantized to 4 bits by group, read packed as GPTQ
+//!   stores them, for inference, with the gradients of its input and its bias.
 //! - [`sample`]: sampling the next token on the device, with temperature, top-k, top-p and
 //!   masked ids, from a counter-based generator, and the token's log-probabilities.
 //! - [`checkpoint`]: activation checkpointing, not an operation but built on Burn's tensor API:

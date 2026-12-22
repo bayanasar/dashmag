@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Generate Phase-0 fixtures: MobileNetV3-Small (ImageNet) as tract-parseable
+"""Generate the known-answer fixtures: MobileNetV3-Small (ImageNet) as tract-parseable
 ONNX + a preprocessed Samoyed input + the ImageNet label list.
 
 Requires torch + torchvision (CPU is fine). Usage:
     python tools/export_mobilenet.py [out_dir]   # default: ./fixtures
 
 NOTE: uses the LEGACY opset-13 TorchScript ONNX exporter on purpose — torch's
-newer dynamo exporter (opset 18) emits ops tract 0.21 cannot parse.
+newer dynamo exporter (opset 18) emits ops tract 0.21 could not parse, and no run
+of tract 0.23, the one dash-tract is built on now, on them is recorded.
 """
 import sys, os, urllib.request, torch
 from torchvision.models import mobilenet_v3_small, MobileNet_V3_Small_Weights

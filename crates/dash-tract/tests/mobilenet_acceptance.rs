@@ -1,4 +1,4 @@
-//! Phase-0 known-answer acceptance: MobileNetV3-Small on the fixed Samoyed image
+//! Known-answer acceptance: MobileNetV3-Small on the fixed Samoyed image
 //! must return ImageNet class 258 through the `dash-core` trait — with the right
 //! logit and the right shape, not merely the right argmax.
 //!

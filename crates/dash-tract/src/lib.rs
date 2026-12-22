@@ -6,8 +6,8 @@
 //! zero-C-dependency fallback everywhere else.
 //!
 //! It is deliberately the "interpret-a-graph-file" extreme of the backend
-//! design — paired against IREE's "run-a-compiled-artifact" extreme — so the
-//! `dash-core` trait is forced honest before a third backend arrives.
+//! design, paired against IREE's "run-a-compiled-artifact" extreme, so that
+//! the `dash-core` trait has to fit both.
 //!
 //! # A bound session
 //!
@@ -66,7 +66,7 @@ impl TractRuntime {
                 accel: AccelClass::Cpu,
                 // f32 compute; i64 appears as detector index/label outputs.
                 dtypes: DTypeSet::of(&[DType::F32, DType::I64]),
-                // Phase 0 pins static shapes; dynamic-shape support is a later step.
+                // Static shapes only: an artifact that says it needs dynamic ones is refused.
                 dynamic_shapes: false,
                 quantized: false,
                 // This host build links std. A genuine no_std embedded build of

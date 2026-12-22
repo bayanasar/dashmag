@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-21
+updated: 2026-12-22
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -22,7 +22,7 @@ harness.
 
 Dashmag is two families of crates: dash, the operations, the same on every platform, in the
 `dash-` crates above, on one machine; and mag, the pathway from one algorithm to whatever devices
-are there, in three `mag-` crates, just begun. `mag-by` holds the words they share, and
+are there, in three `mag-` crates. `mag-by` holds the words they share, and
 `mag-mortar`, the placement library of a pool, has its loop: a library that one of the pool's
 machines runs as coordinator, never a server of mag's own. A host gives the pool its machines;
 the pool places its jobs.
@@ -53,8 +53,8 @@ whatever hosts the pool runs: `mag-mortar`'s loop exists on offers given as data
 state kept as a ledger to replay and a command that plans a graph on a pool described in a file;
 `mag-mar`, the engine each machine runs, runs a job's parts on the members they are placed on and
 brings their results back, in three containers on one machine (recipe 1c) and on three machines,
-CUDA, ROCm and MLX, a small MLP of units over `dash-mag` (recipe 1d); trying candidates on a job's
-own steps is not built.
+CUDA, ROCm and MLX, a small MLP of units over `dash-mag` (recipe 1d); a running job's move is tried
+on its own steps where the prediction cannot say that it pays, and undone where it does not.
 
 ## Sealed
 On `main`, and re-runnable by anyone who checks it out.
@@ -2883,12 +2883,14 @@ On `main`, and re-runnable by anyone who checks it out.
   By wall clock under Nsight Systems the host's part of a dash-ops call, about 0.12 ms, sets the
   time where the device's is shorter: greedy at batch 8 takes 0.15 ms against PyTorch's 0.11, and
   top-k with top-p at batch 8 0.18 against FlashInfer's 0.14.
-  LoRA's layer is in no class until its benchmark's timed loop is fixed (Open): from the benchmarks'
-  warm-up passes, which run without gaps, it takes with `fusion` and `autotune` 0.63 to 0.94 times
-  PEFT's time over 6144 tokens and 0.78 to 1.12 over 2048, and with Burn's default kernels 0.83 to
-  1.09 where its bf16 product is near cuBLAS's and 2.2 to 9.1 times over 6144 tokens and at narrow
-  outputs, all of that the base's bf16 product; its low-rank product within 1.1 times PEFT's in
-  every build.
+  LoRA's layer is in no class: its benchmark's timed passes ran 100 ms of idle device apart, in
+  which the card lowered its clocks, and the benchmark went with `dash-lora` on 2026-11-20 before
+  that was mended (`crates/dash-ops/README.md`).
+  From its warm-up passes, which ran without gaps, that crate's layer took with `fusion` and
+  `autotune` 0.63 to 0.94 times PEFT's time over 6144 tokens and 0.78 to 1.12 over 2048, and with
+  Burn's default kernels 0.83 to 1.09 where its bf16 product is near cuBLAS's and 2.2 to 9.1 times
+  over 6144 tokens and at narrow outputs, all of that the base's bf16 product; its low-rank product
+  within 1.1 times PEFT's in every build.
 - dash-mlx's speed and memory — measured on one Apple M6 (32 GB) with MLX 0.32.3 (2026-10-28), not
   rerun on MLX 0.32.4 but for recompute, below; `crates/dash-mlx/README.md` has the tables and
   `examples/` the benchmarks.
@@ -4265,10 +4267,9 @@ On `main`, and re-runnable by anyone who checks it out.
   Trained PyTorch weights come in through `dash-import` (checkpoint to `model.safetensors`, strict),
   and `tests/recorded.rs` holds an imported model to logits its old framework recorded.
   Image preprocessing is already one crate, `dash-image`, for training and inference to share; the
-  workspace is on Rust 1.95 and edition 2024, which Burn 0.22 needs.
+  workspace is on edition 2024 and asks for Rust 1.95 or later, which Burn 0.22 needs.
 - IREE stays until Burn covers its targets, then is archived; tract stays only as an independent
   check over the exported ONNX.
-- `main` is not protected on the forge; the no-direct-push rule is a convention.
 - Each unfused operation costs 30-40 us of host-side scheduling on WSL2: three threads hand work
   along in batches of 32 and sleep while idle (`examples/dispatch_bench.rs`).
   A decoding step pays it per kernel unless it is replayed (`dash_mag::step`, which reaches CubeCL's
@@ -4339,4 +4340,4 @@ On `main`, and re-runnable by anyone who checks it out.
   by a `ModelSpec`'s `arch`, with a description of their two raw outputs, so that `dash-burn` can
   load them from an artifact and bind them: they are types of their own here, `BlazeFace` and
   `FaceMesh`, outside `Model`, so `dash-burn` can do neither yet.
-  The dash line's next step once they are on main; not started.
+  Not started.

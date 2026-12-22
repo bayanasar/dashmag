@@ -552,8 +552,9 @@ impl HostTensor {
 /// A backend-owned handle to a tensor resident in accelerator memory.
 ///
 /// The point of the variant is zero-copy residency across calls (no host
-/// round-trip = no perf leak). It is a stub through Phase 0 (CPU-only); the
-/// shape must not ossify around host-only tensors before Phase 2 lands it.
+/// round-trip = no perf leak). No backend here implements it yet: each returns
+/// host tensors. The trait has it from the start, so that what is written
+/// against it does not come to assume that every tensor is on the host.
 pub trait DeviceTensor: Send + Sync {
     fn shape(&self) -> &[usize];
     fn dtype(&self) -> DType;
