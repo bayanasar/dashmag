@@ -2396,6 +2396,19 @@ On `main`, and re-runnable by anyone who checks it out.
   Not measured: each operation's own time at 1 and 20 threads, which wants a sampling profiler that
   neither machine has; the region's cost is measured instead, with no model in it.
 ## Not sealed
+- The decoder family (M-2.1; `dash_models::decoder`): the Llama and Qwen2 decoder-only transformer,
+  loaded from transformers' checkpoint by its names, a cache and a decoding step at a fixed
+  capacity that `dash_mag::step::Stepper` replays, and LoRA on each projection as PEFT names it.
+  Held, with bounds stated in its test before each side ran, to transformers 5.15 and PEFT 0.20 on
+  Flex, CUDA (RTX 5070 Ti), ROCm (Radeon 890M, not the R9700, which ran other work that day) and
+  MLX (Apple M5): two small drawn models' logits in f32 within 1.0e-7 of 0.55 and in bf16 within
+  one step; Qwen2.5-0.5B-Instruct's last logits within 1.09e-4 of 23.8 in f32, and in bf16 at an
+  rms from transformers' f32 of 0.153, 0.118, 0.099 and 0.084 against transformers' own bf16 at
+  0.096 (the bound twice that); greedy through the cache transformers' tokens; an adapter's logits
+  within 4.0e-7 of PEFT's, its loss PEFT's and its gradients within 5.6e-8. `cargo test -p
+  dash-models --test decoder -- --include-ignored`, with the checkpoint and its record
+  (`tools/record_decoder.py checkpoint`) at `DASH_DECODER_SNAPSHOT` and `DASH_DECODER_FIXTURES`.
+  Sealed with M-2.
 - After a member is cut off, a job's results may come from it and from the member its parts were
   placed on again, the first counted: the coordinator counts each part's result for an item once
   and refuses a later one (`take_result`), and ignores a failure said by a member a part no longer
