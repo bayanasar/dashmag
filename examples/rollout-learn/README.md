@@ -16,7 +16,22 @@ pool's members and the learner on one of them ([below](#over-a-pool-m-2s-loop)).
 | GSM8K | `grade_school_math/data/train.jsonl` (7,473 problems, sha256 `17f347dc…3465`) and `test.jsonl` (1,319, `3730d312…9d14`) at commit `3101c7d5072418e28b9008a6636bde82a006892c` | MIT: the repository's `LICENSE` | `https://github.com/openai/grade-school-math` |
 
 Neither is in this repository. The model is read from a transformers snapshot directory, and the
-problems from the two files as published.
+problems from the two files as published. To have them, about 1 GB, in a directory of your
+choice:
+
+```sh
+DATA=$HOME/rollout-learn     # absolute
+MODEL=7ae557604adf67be50417f59c2c2f167def9a775 GSM8K=3101c7d5072418e28b9008a6636bde82a006892c
+mkdir -p $DATA/snapshot
+for f in config.json model.safetensors tokenizer.json; do
+    curl -fL -o $DATA/snapshot/$f \
+        https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/resolve/$MODEL/$f
+done
+for f in train.jsonl test.jsonl; do
+    curl -fL -o $DATA/$f \
+        https://raw.githubusercontent.com/openai/grade-school-math/$GSM8K/grade_school_math/data/$f
+done
+```
 
 ## The task and the algorithm
 
@@ -176,44 +191,64 @@ cargo build --locked --release -p rollout-learn --features rocm   # the ROCm mac
 cargo build --locked --release -p rollout-learn --features mlx    # the Mac
 ```
 
-Each machine's standalone rollout throughput first, on its card alone, with the run's group and
-length, `bench` at the same settings: M-2 asks the pool's at least 90% of their sum.
+Each also needs the snapshot and `train.jsonl` ([above](#what-it-uses)): the CUDA machine for the
+run's files, and each for its own `bench`. One rule for the paths below: they are absolute, by
+these four names, set in each terminal used, in the repository's root. The commands of `cargo` and
+`python3` are run there too, and those with `MAG_START` in the member's own directory, to which
+its start file's paths are relative.
 
 ```sh
-B=target/release/rollout-learn
-CUBECL_CUDA_TF32=0 $B bench $SNAP train.jsonl --prompts 16 --group 8 --max-new 384
+B=$PWD/target/release/rollout-learn
+DATA=$HOME/rollout-learn     # as above
+SNAP=$DATA/snapshot TRAIN=$DATA/train.jsonl
+RUN=$DATA/run-1              # the CUDA machine: everything of this run
 ```
 
-Its line's `rollout_tokens_per_second` is the figure. A copy in the pool also records its
-decoding step again after each version it takes, which `bench` does once.
-
-The start files are the list-of-machines recipe's ([`three-machines.py write`](../machine-list)):
-the CUDA machine as `workstation`, the ROCm machine as `server`, the Mac as `laptop`. Three things
-in each offer there are changed for this run:
-
-- `memory_bytes`, 1 GiB there: what one copy takes, the graph's figure for `rollout`, and on the
-  CUDA machine the learner's and one copy's. Not all the memory the card has free: with that
-  offered `mag plan` puts the learner on the Mac, where its step takes about 15 s, or on the
-  ROCm machine, and with these limits on the CUDA machine, a copy on each, with no pin.
-- `costs`, none there: the seconds of an item of `rollout-learn.rollout` (`bench`'s
-  `rollout_seconds` over its prompts) and of a step of `rollout-learn.learn` (the scoring's and
-  the learning's seconds of `standalone --prompts 4`), as measured on that machine. Left out,
-  the devices tie until their steps are heard, and where more than one has the room the learner
-  goes to the first by name.
-- `tolerances`, `f32` there: `bf16` too for a run in bf16, since the parts' tolerance is the
-  run's dtype.
-
-On the CUDA machine, the run's files, the staleness bound from the dated entry that sets it from
-measured figures (`--stale` has no default; the device rule, T + F within (s - 1) × P, gives a
-copy's bound from its rollout's seconds T, a version's lag F and the version period P):
+**1. Each machine alone.** Its standalone rollout throughput first, nothing else on its card, with
+the run's group and length: M-2 asks the pool's at least 90% of their sum.
 
 ```sh
-$B prepare RUN $SNAP train.jsonl --k 4 --group 8 --steps 100 --max-new 384 --rate 2e-5 \
-    --stale S
+# The CUDA machine:
+CUBECL_CUDA_TF32=0 $B bench $SNAP $TRAIN --prompts 16 --group 8 --max-new 384
+# The ROCm machine; the variable under WSL2 alone:
+HSA_ENABLE_DXG_DETECTION=1 $B bench $SNAP $TRAIN --prompts 16 --group 8 --max-new 384
+# The Mac:
+MLX_ENABLE_TF32=0 $B bench $SNAP $TRAIN --prompts 16 --group 8 --max-new 384
 ```
 
-It writes in RUN the settings, the adapter's first version, an item for each of the 400
-problems, the graph `rollout-learn.json`, and `submit.args`, the door's arguments that submit
+The variables are those each member is started with below. Without the first, dash-mag refuses the
+first tensor on that card; without the second, ROCm finds no card under WSL2; and without the
+third, MLX may run f32 products in TF32, and the figure is of other arithmetic than the member's.
+
+Two figures are taken from the line it prints: `rollout_tokens_per_second`, which `report` is
+given in the end, and T, the seconds of one item, a group: `rollout_seconds` over the 16 prompts.
+A copy in the pool also records its decoding step again after each version it takes, which `bench`
+does once. On the CUDA machine also L, the seconds of a learner's step on four groups: the mean,
+over the lines this prints, of `score_seconds` and `learn_seconds` together.
+
+```sh
+CUBECL_CUDA_TF32=0 $B standalone $SNAP $TRAIN --steps 10 --prompts 4 --group 8 --max-new 384
+```
+
+**2. The run's files**, on the CUDA machine:
+
+```sh
+CUBECL_CUDA_TF32=0 $B prepare $RUN/job $SNAP $TRAIN --k 4 --group 8 --steps 100 --max-new 384 \
+    --rate 2e-5 --stale 3
+```
+
+`--stale`, s, has no default: it is set from measured seconds. The pool counts a copy only while
+its T and F, the seconds a version takes to reach it, are within (s - 1) × P together, P being the
+seconds from one version to the next; and the copy beside the learner, which stands still for the
+learner's step, while they are within s × (P - L). M-2 uses 3. With T of 4.9 s on an RTX 5070 Ti,
+4.2 on an R9700 and 6.1 on an Apple M5, and L of 2.5, P is about 7.4 s, and F to the Mac was
+0.9 s. At 2 the Mac would be held to 7.4 s, which its T and F of 7.0 are just within and its
+longest item, 6.9 s before F, is not; at 3 it is held to 14.9 s, and the RTX 5070 Ti's copy, at
+its 4.9 s, to 14.8. A graph with less than 2 is refused, since a result's wait for the learner
+would leave no time to make it in.
+
+`prepare` writes in `$RUN/job` the settings, the adapter's first version, an item for each of the
+400 problems, the graph `rollout-learn.json`, and `submit.args`, the door's arguments that submit
 them with the six weights, the snapshot's files by their paths on this machine. And it prints
 each part's memory, which the graph states: what the part's own unit took of this card, by every
 byte its side has reserved, those kept for reuse too, once `rollout` has sampled a group of the
@@ -227,46 +262,148 @@ What was seen of the checkpoint at K = 4 and groups of 8 to 384 tokens:
 |---|---|---|
 | R9700, the card's memory over the desktop's | 2.6 GB | 9.5 GB with a copy beside it, by the difference of two readings |
 | Apple M5, the process's footprint | live arrays 2.3 GB at the most, the cache beside them | 9.1 GB at the most, 7.6 GB of it live arrays |
-| RTX 5070 Ti | not measured | not measured |
+| RTX 5070 Ti, as `prepare` prints it | 2.23 GB | 8.26 GB |
+| RTX 5070 Ti, the card's memory over the desktop's | 2.45 GB | 8.51 GB; 10.85 GB with a copy beside it, over 8 steps |
 
 The process's own context on a card, some hundreds of MB, is in the card's figure and not in
 `prepare`'s. On the Mac the program bounds MLX's cache of freed buffers at 2 GiB, whatever
 command it runs: without a bound it grew by half a GB an item, to 9 GB of footprint after 16
 items and 17 GB as the learner.
 
-Start each member in its directory, the CUDA machine's first, `MAG_START=start.json
-rollout-learn`, with `CUBECL_CUDA_TF32=0` on the CUDA machine and `MLX_ENABLE_TF32=0` on the
-Mac. Built there with a prebuilt MLX (`MLX_SYS_PREBUILT`), the program looks for `libmlx` where
-the build found it, by the rpath `build.rs` adds. That has not been run on a Mac yet: where `libmlx`
-is not found, set `DYLD_LIBRARY_PATH` to its directory, and start the member through none of
-`nohup`, `nice` and `caffeinate`: macOS takes the variable from what those start. Then at the CUDA
-machine's door:
+**3. The pool's certificates and start files**, on the CUDA machine, by the list-of-machines
+recipe's programs ([`three-machines.py`](../machine-list/three-machines.py)). The CUDA machine is
+`workstation` there, the ROCm machine `server` and the Mac `laptop`:
 
 ```sh
-mapfile -t args < RUN/submit.args
-MAG_START=start.json rollout-learn door submit "${args[@]}"
+cargo run --locked -q -p mag-mar --features issue --example certs -- \
+    new $RUN/certs workstation server laptop
+python3 examples/machine-list/three-machines.py loop $RUN ADDRESS:7340 \
+    $RUN/job/rollout-learn.json workstation=4.94,2.49 server=4.17 laptop=6.1
+cargo run --locked -q -p mag-mortar --features files --example mag -- \
+    plan $RUN/pool.json $RUN/job/rollout-learn.json
 ```
+
+ADDRESS is the CUDA machine's, as the other two dial it, and after each name goes its T, on the
+CUDA machine with L after a comma: those here are of the three cards above. `loop` writes a
+directory for each member, `$RUN/workstation`, `$RUN/server` and `$RUN/laptop`, with its
+`start.json` and its certificate and key under `certs/`. Each start file lists the whole pool, an
+offer a device. The CUDA machine's, from the graph `prepare` wrote on the RTX 5070 Ti, with
+2,227,175,424 bytes for `rollout` and 8,261,730,304 for `learn`:
+
+```json
+{
+  "device": { "member": "workstation", "index": 0 },
+  "backend": "cuda",
+  "memory_bytes": 10488905728,
+  "tolerances": ["f32", "bf16"],
+  "dtypes": ["f32"],
+  "costs": [
+    {
+      "unit": { "name": "rollout-learn.rollout", "version": 1 },
+      "seconds_per_step": 4.94, "band": 0.5, "estimate": false
+    },
+    {
+      "unit": { "name": "rollout-learn.learn", "version": 1 },
+      "seconds_per_step": 2.49, "band": 1.0, "estimate": false
+    }
+  ]
+}
+```
+
+- `memory_bytes`: on the ROCm machine and the Mac the graph's figure for `rollout`, and on the CUDA
+  machine that and the one for `learn`. Not all the memory the card has free: with that offered
+  the loop puts the learner on the Mac, where its step takes about 15 s, or on the ROCm machine,
+  and with these limits on the CUDA machine, a copy on each, with no pin. Nothing checks that the
+  card has it free: whatever else is on the card is for you to end first.
+- `costs`: for each unit the machine has room for, its measured seconds a step, and the `band` a
+  step may be from them, 0.5 being half as much more or less. Left out, the devices tie until
+  their steps are heard.
+- `tolerances`: `bf16` beside `f32`, since the parts' tolerance is the run's dtype, and a device
+  is given no part of a tolerance it does not list.
+
+`mag plan` says where the loop would put the job, before any member runs. It is to say
+
+```
+  rollout  copies on laptop/0, server/0, workstation/0
+  learn    on workstation/0
+```
+
+and if it does not, or says that the job waits, the offers want another look before going on.
+
+Then `$RUN/server` goes to the ROCm machine and `$RUN/laptop` to the Mac, each whole (`scp -rp`)
+into `$DATA` there, the key readable by its user alone. `$RUN/certs`, with the authority's key,
+goes nowhere. A machine the others cannot dial has the `listen` line taken out of its start file:
+it dials them.
+
+**4. The members**, each in a terminal of its own, in its directory, the CUDA machine's first:
+
+```sh
+# The CUDA machine:
+cd $RUN/workstation && CUBECL_CUDA_TF32=0 MAG_START=start.json $B
+# The ROCm machine; the first variable under WSL2 alone:
+cd $DATA/server && HSA_ENABLE_DXG_DETECTION=1 MAG_START=start.json $B
+# The Mac:
+cd $DATA/laptop && MLX_ENABLE_TF32=0 MAG_START=start.json $B
+```
+
+Built on the Mac with a prebuilt MLX (`MLX_SYS_PREBUILT`), the program looks for `libmlx` where the
+build found it, by the rpath `build.rs` adds. That has not been run on a Mac yet: where `libmlx` is
+not found, set `DYLD_LIBRARY_PATH` to its directory, and start the member through none of `nohup`,
+`nice` and `caffeinate`: macOS takes the variable from what those start.
+
+**5. The job**, at the CUDA machine's door, in another terminal there, in bash:
+
+```sh
+cd $RUN/workstation
+mapfile -t args < $RUN/job/submit.args
+MAG_START=start.json $B door submit "${args[@]}" > $RUN/submitted.json
+MAG_START=start.json $B door status > $RUN/status.json
+```
+
+Each prints the pool's answer as JSON on standard output, long and so kept in a file here, and a
+line to read on standard error.
 
 `door submit` waits 60 s for its answer. An exit status of 5 is no refusal: the coordinator may
 still be writing the model to a slow disk, and `door status` says whether it took the job.
 
-For M-2's fifth item, a member leaving with a rollout in hand: SIGKILL to the ROCm machine's
+**6. A member leaving with a rollout in hand**, M-2's fifth item: SIGKILL to the ROCm machine's
 member while the job runs. SIGTERM does not show it: a member told to leave ends the step it
 runs and gives its result first where the step is shorter than its `give_back_seconds`, and
 loses nothing. To have it back, wait for its `leave` in the ledger, `give_back_seconds` after
-the kill, and start it again over the same state directory, which holds the model and the
-versions it was given. It is given items again only where the pool finds that a copy more pays
-for its trial in what is left of the job: near the end it may stay idle.
+the kill, 30 s here, and start it again as before, over the same state directory, which holds the
+model and the versions it was given. It is given items again only where the pool finds that a copy
+more pays for its trial in what is left of the job: near the end it may stay idle.
 
-Once `door status` says the job is done:
+After SIGKILL the member's certificate still serves. After SIGTERM it does not: the ledger then has
+the certificate's lease as `ended`, and a member that comes back on it is refused, says so, and
+stays out, its process still there and holding its port. End it, and start it again on a new
+certificate, made on the CUDA machine in the repository's root, whose two files, `server.pem` and
+`server.key`, go over the old ones in the ROCm machine's `$DATA/server/certs`:
 
 ```sh
-MAG_START=start.json rollout-learn door result rollout-learn RUN/results
-rollout-learn report ledger.jsonl RUN/results --standalone workstation/0=A \
-    --standalone server/0=B --standalone laptop/0=C
+cargo run --locked -q -p mag-mar --features issue --example certs -- add $RUN/certs server
 ```
 
-A, B and C are the three `bench` figures, in tokens a second.
+A member that left costs the pool throughput, so M-2 can take the fifth item from a second run,
+the first left alone. The same pool runs it, as another job: `prepare $RUN/job-2` with the flags
+above and `--job NAME`, `$RUN/job-2/submit.args` at the door once the first is done, and NAME for
+`rollout-learn` in what follows. Prepare both before the members start: `prepare` takes memory on
+the card as they do.
+
+**7. The results.** Once `door status` says `` `rollout-learn` done ``, in the same terminal:
+
+```sh
+cd $RUN/workstation
+MAG_START=start.json $B door result rollout-learn $RUN/results > $RUN/results.json
+$B report ledger.jsonl $RUN/results --job rollout-learn --standalone workstation/0=X \
+    --standalone server/0=Y --standalone laptop/0=Z > $RUN/report.jsonl
+```
+
+X, Y and Z are the three `bench` figures, in tokens a second. An exit status of 0, and `holds` true
+in the `summary`, the file's last line, say only that nothing judged is broken. A condition may
+still be `"not judged"`, and `report` does not know what run was meant: that it had 100 steps and
+three machines is for the reader to see, in the table's `100 learner steps of 100` and its
+`throughput` line for each card. SIGTERM then ends each member, the CUDA machine's last.
 
 **Reading a run** ([`src/report.rs`](src/report.rs)). `report` says of the run whole, and of each
 of M-2's five conditions, whether it holds, does not hold, or is not judged, with the first line of
