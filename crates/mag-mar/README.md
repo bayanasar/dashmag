@@ -1003,14 +1003,19 @@ sending (2026-11-25, three runs).
 
 `tests/rollouts.rs` runs a loop on a pool of three over loopback, the learner's step 0.3 s, K = 2,
 a staleness of 2 and a version of 1 MiB, its lag of 0.108 s stood for by `MAG_MAR_VERSION_LAG`: a
-copy of 0.05 s and one at the device rule's bound, its rollout and lag 0.95 of a period. No result
-came stale, and the most a result waited in the coordinator's queue, from its step's line to the
-line that took it, was 0.92 periods, 0.52 on average: what `mag-mortar`'s `QUEUE_PERIODS`, 1, is
-set from. Holding a copy's pull only once K results were made, the rule first written, results
-waited up to 1.6 periods and came stale at the bound. A period past it, the slow copy's results
-came stale and its copy was taken off once its figure settled, recorded as late. A copy's member
-that left lost the item it ran, which ran again on the other copy (2026-12-21, an x86-64 desktop
-CPU under WSL2).
+copy of 0.05 s and one near the device rule's bound. Idle, its rollout and lag 0.95 of a period,
+no result came stale, and the most a result waited in the coordinator's queue, from its step's
+line to the line that took it, was 0.92 periods, 0.52 on average: what `mag-mortar`'s
+`QUEUE_PERIODS`, 1, is set from. In the CI runner's image a result made just after K others of
+its version waited for a second step, up to 1.49 periods, and came stale in 3 runs of 10; under
+load the pool's figure of the copy's item and lag rose past the bound and the copy was taken off.
+A quarter of a period inside the bound neither happened in 20 runs with no load; on two loaded
+CPUs results came stale in 5 runs of 20, where a member stood still for a quarter of a second.
+The test holds the copy there, and `QUEUE_PERIODS`'s doc keeps every figure. Holding a copy's
+pull only once K results were made, the rule first written, results waited up to 1.6 periods and
+came stale at the bound. A period past it, the slow copy's results came stale and its copy was
+taken off once its figure settled, recorded as late. A copy's member that left lost the item it
+ran, which ran again on the other copy (2026-12-21 and 22, an x86-64 desktop CPU under WSL2).
 
 ## Not built yet
 

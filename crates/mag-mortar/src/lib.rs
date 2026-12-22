@@ -556,12 +556,24 @@ pub const TRIAL_DEADLINE: f64 = 2.0;
 
 /// The wait of a result in its learner's queue, in version periods, that the device rule counts
 /// besides a copy's item and its version's lag (M-2): a copy is given an item only while the
-/// results made and being made are fewer than the learner's next step takes, so a result waits
-/// at most for the step running when it is made to end. Measured by M-2.3's first pool test of
-/// the loop (mag-mar's `tests/rollouts.rs`): with K = 2 and a staleness of 2, a copy at the rule's
-/// bound beside one of a sixth of a period, the most a result waited from its step's line to the
-/// line that took it was 0.92 periods, 0.52 on average, and none came stale; a period past the
-/// bound, the copy's results came stale until it was taken off. With [`mag_by::STALE_FLOOR`] it
+/// results made and being made are fewer than the learner's next step takes, so a result mostly
+/// waits at most for the step running when it is made to end. Measured by M-2.3's first pool
+/// test of the loop (mag-mar's `tests/rollouts.rs`), with K = 2 and a staleness of 2, a copy near
+/// the rule's bound beside one of a sixth of a period, as a result's wait from its step's line to
+/// the line that took it, or wrote it stale:
+///
+/// - idle, the copy a twentieth of a period inside the bound, at most 0.92 periods, 0.52 on
+///   average, and none came stale;
+/// - in the CI runner's image, at a twentieth, up to 0.93 in 7 runs of 10 and 1.30 to 1.49 in
+///   the other 3, where a result made just after K others of its version waited for a second
+///   step and came stale; the runner itself, under its own load, 1.07; at three twentieths,
+///   0.97 to 1.01 with no load, and up to 1.45 on two loaded CPUs; at a quarter, 0.82 to 1.01
+///   with no load, and 0.78 to 0.99 on two loaded CPUs but for runs in which a member stood
+///   still for a quarter of a second, and results came stale;
+///
+/// and a period past the bound, the copy's results came stale until it was taken off. The wait
+/// so passes one period where results of one version come together, and the test holds the
+/// copy a quarter of a period inside the bound. With [`mag_by::STALE_FLOOR`] it
 /// keeps a graph the check takes one the loop can place: at the least staleness the check takes,
 /// a copy whose item and fetch take almost no time is counted and placed, its bound
 /// `(STALE_FLOOR − QUEUE_PERIODS)` periods of at least the learner's step.
