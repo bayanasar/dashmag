@@ -334,12 +334,14 @@
 //! the learner stands still for the whole step, L over its item's seconds. The others stand still
 //! for the pacing: a coordinator gives a copy no item while the learner steps once the items out
 //! and the results not taken are K, so that a result is not old before it is taken
-//! ([`QUEUE_PERIODS`]). Each of the C copies has an item as the step begins; the first K − C to
-//! end theirs in it are given another, and in the step's last w = L − (K − C) / R' seconds, R' the
-//! rate of the copies not beside the learner, a copy that ends its item stands idle to the step's
-//! end: on average w² / 2T seconds a period, T its item's seconds, or w − T / 2 where T is less.
-//! One of them, each in its share r / R of the rate, made the batch whole and began its item with
-//! the step, so each loses 1 − r / R of that. Where the copies, none beside the learner, each
+//! ([`QUEUE_PERIODS`]). While the learner waits it gives none once they are s × K, s the edge's
+//! staleness: of (s − 1) × K copies or fewer that stops none, and the device rule below counts at
+//! most (s − 1) × (K + E). So each of the C copies has an item as the step begins; the first K − C
+//! to end theirs in it are given another, and in the step's last w = L − (K − C) / R' seconds, R'
+//! the rate of the copies not beside the learner, a copy that ends its item stands idle to the
+//! step's end: on average w² / 2T seconds a period, T its item's seconds, or w − T / 2 where T is
+//! less. One of them, each in its share r / R of the rate, made the batch whole and began its item
+//! with the step, so each loses 1 − r / R of that. Where the copies, none beside the learner, each
 //! beginning an item with the step, make K in it, no item of theirs longer than L, P is L.
 //!
 //! So a loop loses nothing to the pacing where K is at least its copies and the items they end in
@@ -1219,10 +1221,12 @@ impl Taking {
     /// the pacing, a coordinator's hold on what it gives out: while the learner steps, an idle
     /// copy is given an item only while the items out and the results made and not taken are
     /// fewer than K, the learner's take. Every copy has an item as the step begins, for each idle
-    /// one was given one while the learner waited, so in the step only K less the copies are
-    /// begun, by the first copies to end theirs. The rest of the step, L less those items over
-    /// the copies' rate, is held: a copy that ends its item in it stands idle to the step's end
-    /// ([`idle`]). None does where K is at least the copies and the items they end in a step.
+    /// one was given one while the learner waited: the hold then, the edge's staleness times K,
+    /// is more than the copies the device rule counts come to, but for a few that the items lost
+    /// here may add. So in the step only K less the copies are begun, by the first copies to end
+    /// theirs. The rest of the step, L less those items over the copies' rate, is held: a copy
+    /// that ends its item in it stands idle to the step's end ([`idle`]). None does where K is at
+    /// least the copies and the items they end in a step.
     ///
     /// The copy whose item makes a batch whole begins its next with the step and not at any
     /// moment, and is taken to end none in it: each is that copy in its share of their rate, and

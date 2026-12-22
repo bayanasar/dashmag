@@ -616,10 +616,11 @@ fn period(take: u32, learner: f64, beside: Option<f64>, rollouts: &[f64]) -> f64
 }
 
 /// The version period of the same loop run in virtual time, paced as a coordinator paces one
-/// (mag-mar's `cap`): while the learner waits every idle copy is given an item, and while it steps
-/// one is only while the items out and the results not taken are fewer than K. A copy's pull is
-/// heard before its result, and the copy beside the learner stands still while it steps. Each
-/// item's seconds are drawn within a fifth of the copy's, the same on every machine.
+/// (mag-mar's `cap`): while the learner waits every idle copy is given an item, for the hold then,
+/// the staleness times K, is past what these copies come to at one of 40; and while it steps one
+/// is only while the items out and the results not taken are fewer than K. A copy's pull is heard
+/// before its result, and the copy beside the learner stands still while it steps. Each item's
+/// seconds are drawn within a fifth of the copy's, the same on every machine.
 fn paced(take: usize, learner: f64, beside: Option<f64>, rollouts: &[f64]) -> f64 {
     const FIRST: usize = 100;
     const PERIODS: usize = 4000;
