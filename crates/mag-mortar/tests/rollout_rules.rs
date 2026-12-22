@@ -592,3 +592,82 @@ fn two_copies_past_the_bound_on_the_last_device_go_back_to_one() {
         assert_eq!(run.places("rl"), placed);
     }
 }
+
+fn leaves(name: &str) -> Change {
+    Change::Leave {
+        device: device(name, 0),
+    }
+}
+
+/// `run` with four jobs that wait, their need more than any device meets: with four devices each
+/// may go on, a run has more candidates than it lists one by one, and is greedy.
+fn crowd(mut run: Run) -> Run {
+    for k in 0..4 {
+        let mut waits = job(
+            &format!("waits{k}"),
+            1,
+            vec![input("y", Owner)],
+            vec![part("p", "u", Mark::Atomic, 1)],
+            vec![edge("y", Some("p")), edge("p", None)],
+        );
+        waits.job.need.rate_per_second = Some(1e9);
+        run.apply(submit_items(waits, 10), 1.0);
+    }
+    run
+}
+
+/// [`crowd`] of a pool of a device for each of `offers`: a member's name and its GiB, each with the
+/// costs `costs`.
+fn crowded(costs: &[(&str, f64)], offers: &[(&str, u64)]) -> Run {
+    let members = offers.iter().map(|o| member(o.0, Owner)).collect();
+    let offers = (offers.iter())
+        .map(|&(m, gib)| offer(device(m, 0), Backend::Cuda, gib, costs))
+        .collect();
+    crowd(Run::of(Pool::new(members, offers)))
+}
+
+/// In a greedy run too the learner stays where its state is: the loop's last copy lost, a device
+/// joins that `learn` would fit and run ten times as fast on. A copy goes there, and `learn` does
+/// not.
+#[test]
+fn a_greedy_run_places_a_loop_s_copies_again_around_its_learner() {
+    let costs = [("roll", 1.0), ("learn", 0.5), ("u", 0.01)];
+    let mut run = crowded(&costs, &[("l", 6), ("a", 2), ("s", 1), ("t", 1)]);
+    let record = run.apply(submit_items(rl(4, 2), 400), 1.0);
+    assert!(record.greedy);
+    assert_eq!(run.places("rl"), [copies(&["a"]), on("l")]);
+    run.apply(leaves("a"), 1.0);
+    assert_eq!(run.places("rl"), [Place::Waiting, on("l")]);
+    let record = run.apply(joins("c", 16, 1.0), 1.0);
+    assert!(record.greedy);
+    assert_eq!(run.places("rl"), [copies(&["c"]), on("l")]);
+}
+
+/// Nor does it take a learner placed already for one it places: `o`, which only `l` holds, goes
+/// there beside `learn`, and the loop's copies, lost, are placed again with `o` there.
+#[test]
+fn a_greedy_run_places_beside_a_learner_and_its_copies_again_after() {
+    let costs = [("roll", 1.0), ("learn", 0.05), ("u", 0.01)];
+    let mut offers = vec![offer(device("l", 0), Backend::Cuda, 16, &costs)];
+    for (m, gib) in [("a", 2), ("s", 1), ("t", 1)] {
+        offers.push(offer(device(m, 0), Backend::Cuda, gib, &costs));
+    }
+    let l = mag_by::Member {
+        units: Some(vec![unit("learn"), unit("u")]),
+        ..member("l", Owner)
+    };
+    let others = ["a", "s", "t"].map(|m| member(m, Owner));
+    let members = std::iter::once(l).chain(others).collect();
+    let mut run = crowd(Run::of(Pool::new(members, offers)));
+    run.apply(submit_items(rl(4, 2), 400), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["a"]), on("l")]);
+    let record = run.apply(other(1), 1.0);
+    assert!(record.greedy);
+    assert_eq!(run.places("o"), [on("l")]);
+    run.apply(leaves("a"), 1.0);
+    assert_eq!(run.places("rl"), [Place::Waiting, on("l")]);
+    let record = run.apply(joins("b", 2, 1.0), 1.0);
+    assert!(record.greedy);
+    assert_eq!(run.places("rl"), [copies(&["b"]), on("l")]);
+    assert_eq!(run.places("o"), [on("l")]);
+}

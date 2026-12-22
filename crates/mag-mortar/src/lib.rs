@@ -5858,6 +5858,12 @@ impl Pool {
                         && memory_used(&trial.jobs, &o.device)
                             + group
                                 .iter()
+                                // A part there already, as a learner whose job's copies wait, is
+                                // among what the device holds.
+                                .filter(|&&p| {
+                                    !devices_of(&trial.jobs[i].arrangement.places[p])
+                                        .contains(&&o.device)
+                                })
                                 .map(|&p| trial.jobs[i].graph.parts[p].memory_bytes)
                                 .sum::<u64>()
                             <= o.memory_bytes;
