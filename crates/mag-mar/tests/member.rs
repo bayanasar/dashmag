@@ -2310,7 +2310,10 @@ fn a_member_that_does_not_say_it_gave_a_device_back_is_answered_for_at_the_deadl
     assert_eq!(taken, device("laptop", 0));
     assert!(given_back, "{said}");
     assert!(took < Duration::from_secs(10), "{took:?}");
-    // Its other device's leave, and not the first's again.
+    // Its other device's leave, and not the first's again: read once the coordinator says the
+    // leave is recorded. The door's answer waits for the line of the device it took back alone,
+    // written before the laptop was told.
+    coordinating.says("`laptop` left, its 1 devices recorded");
     let (ledger, _) = read_ledger(&pool);
     assert_eq!(
         ledger
