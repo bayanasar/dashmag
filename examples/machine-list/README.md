@@ -5,21 +5,21 @@ pool. You write down which machines are in it, and you start the program on each
 over ssh, as `mpirun` runs from a hostfile. The target is one job's graph run across three
 unequal machines: one with a CUDA card, one with a ROCm card, and a Mac with MLX.
 
-What runs today is the first step, planning. You write the pool file, and `mag plan` shows where
-the pool would place a graph on it, and why. The program each machine runs (`mag-mar`) starts,
-joins the pool at the coordinator, which records the join in the pool's ledger, and gives its
-machine back on SIGTERM; and at the coordinator's door you submit a job to the running pool,
-which places it and writes it to the ledger, and take a device back by need, which the pool
-chooses and its member gives back. A coordinator killed and started again takes up its ledger,
-and the members join it again. The parts placed on each member run there, one item a step, and
-their results come back to the coordinator, which writes them out at the door. Three containers
-on CPU run three jobs so, one machine taken back while they run (below): two of the units built
-into `mag-mar`, `split` and `sum`, and a small MLP of `linear` and `relu`, the units over
-`dash-mag` a member built for a backend carries, here Flex. And three machines, one with a CUDA
-card, one with a ROCm card and a Mac with MLX, run a small MLP with each of its layers pinned to
-one of the three, the Mac taken back while it runs (below). M-1's inference job, ResNet-18 in a
-copy on each of the three machines, the copies sharing the job's images, runs in a program of its
-own over `mag-mar`'s library (below), at 96.7% of the sum of the three machines' own rates.
+What runs today: you write the pool file, and `mag plan` shows where the pool would place a graph on
+it, and why. The program each machine runs (`mag-mar`) starts, joins the pool at the coordinator,
+which records the join in the pool's ledger, and gives its machine back on SIGTERM; and at the
+coordinator's door you submit a job to the running pool, which places it and writes it to the
+ledger, and take a device back by need, which the pool chooses and its member gives back. A
+coordinator killed and started again takes up its ledger, and the members join it again. The parts
+placed on each member run there, one item a step, and their results come back to the coordinator,
+which writes them out at the door. Three containers on CPU run three jobs so, one machine taken back
+while they run (below): two of the units built into `mag-mar`, `split` and `sum`, and a small MLP of
+`linear` and `relu`, the units over `dash-mag` a member built for a backend carries, here Flex. And
+three machines, one with a CUDA card, one with a ROCm card and a Mac with MLX, run a small MLP with
+each of its layers pinned to one of the three, the Mac taken back while it runs (below). M-1's
+inference job, ResNet-18 in a copy on each of the three machines, the copies sharing the job's
+images, runs in a program of its own over `mag-mar`'s library (below), at 96.7% of the sum of the
+three machines' own rates.
 
 ## The files
 

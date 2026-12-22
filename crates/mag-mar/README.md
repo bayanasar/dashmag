@@ -1049,12 +1049,13 @@ That pacing is tested on the coordinator's own code on a virtual clock
 
 - A measured cost standing in place of a stated one in the loop (step 4c): measured costs decide
   a move's trial alone. The memory a part peaks at, which nothing measures.
-- Giving a device back with its parts' state at a step: parts hold no state between items yet,
-  so a part stopped runs again from the first item without a result.
+- Moving a part with its state, or giving a device back with it: a part that keeps state sends it
+  once, after its last item, so a job with one ends as failed when a place of it is taken. A part
+  that keeps none, stopped, runs again from the first item without a result.
 - The door's own take-back by name of a single device, which SIGTERM cannot say, since it ends
   the whole lease.
-- A member cut off from the coordinator writing its parts' state as it stops them: they hold
-  none between items yet, so a part placed again runs from its first item without a result.
+- A member cut off from the coordinator writing its parts' state as it stops them: a job with state
+  ends, and a part with none, placed again, runs from its first item without a result.
   On the machines (ResNet-18 in ten pieces as a service over the CUDA card, the CUDA machine's CPU
   and the Mac, grace 10 s, so a silence of 5 s), the Mac's member paused with SIGSTOP: for 2 s,
   nothing was cut and nothing stopped, the longest ask 2.8 s as the client timed it; for 30 s, the

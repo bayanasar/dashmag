@@ -37,13 +37,13 @@ feature is on.
 The `graph` feature, named for the first of them, now turns on all of the files, each read and
 written as JSON with serde, each refusing a key repeated in one object (JSON would keep its last
 value, and a schema cannot see it), an unknown field and a `null`, and each with its JSON Schema
-kept in [`schemas`](schemas) and held to the types by a test. The graph file, the pool file and
-the ledger are at version 2, where trust became a level; each still reads its version 1 to the
-same meaning (`local_only` and `remote` as levels, a `release` as a release to `outside`), as
-the files kept in [`tests/v1`](tests/v1) show:
+kept in [`schemas`](schemas) and held to the types by a test. The graph file is at version 4, the
+pool file at 2 and the ledger at 5. Trust became a level at version 2 of each, and each still reads
+its version 1 to the same meaning (`local_only` and `remote` as levels, a `release` as a release to
+`outside`), as the files kept in [`tests/v1`](tests/v1) show:
 
 - `Graph::from_json` and `Graph::to_json`: the graph file, a graph in
-  JSON, as an agent writes, reads back and edits it (`format` `"mag-graph"`, `version` 2).
+  JSON, as an agent writes, reads back and edits it (`format` `"mag-graph"`, `version` 4).
   [`graphs/example.json`](graphs/example.json) is one. `graph_schema` is the file's JSON
   Schema, kept at [`schemas/mag-graph.schema.json`](schemas/mag-graph.schema.json), and
   `Graph::to_dot` writes a graph as Graphviz DOT for a person to look at
@@ -58,24 +58,25 @@ the files kept in [`tests/v1`](tests/v1) show:
   hand leaves it out, and the member is taken to carry every unit. A file of this version that
   gives it is refused by one before it.
 - `Ledger::header_line`, `Ledger::line` and `Ledger::from_lines`: the ledger as JSON Lines
-  (`"mag-ledger"`, version 3), a header and then an entry a line, for the host of a pool to append
+  (`"mag-ledger"`, version 5), a header and then an entry a line, for the host of a pool to append
   and read back. Where the lines are kept is the host's. A last line cut short was never
   acknowledged, and is dropped and reported; a line cut short before it is refused. Every float
   reads back to its bits. Version 3 only adds to version 2: a submission's data, each input's items
   by hash; the end of a member's lease on a certificate, by its serial; and a device given up for a
   need (`Change::GiveUp`: the kind, the deadline and the coordinator), its record weighing every
-  device that met the need with its loss (`Event::GivenUp`); a member's report with no device,
-  or of the rate it fetches at while joined (`Change::Report`); each step a part ran, by job, part,
-  item, the device that ran it and the
-  arrangement its runner ran under, with its seconds (`Change::Step`); each result counted, once for each part and item, with its hash and the tensor
+  device that met the need with its loss (`Event::GivenUp`); a member's report with no device, or of
+  the rate it fetches at while joined (`Change::Report`); each step a part ran, by job, part, item,
+  the device that ran it and the arrangement its runner ran under, with its seconds
+  (`Change::Step`); each result counted, once for each part and item, with its hash and the tensor
   it is (`Change::Result`); a job that ended because every result was in (`Change::Done`); and a
   candidate that moves a running job on a join (`Move::Migrate`, `Candidate::moved`), with what the
   move costs and gains, each with its band (`Moved`), and the seconds of its trial where the bands
   overlap; a candidate removed for a trial too dear (`Removal::Trial`); and a record that ends a
   move's trial (`Record::trials`, `Trial`), each unit on each device predicted against measured
   (`Measured`), with going back weighed and the choice; what it adds is refused under an older
-  header. A ledger of version 1 or 2 is
-  written again whole before it is appended to.
+  header. Versions 4 and 5 only add to version 3, in the same way: what each adds is said where
+  `LEDGER_VERSION` is defined. A ledger of version 1 or 2 is written again whole before it is
+  appended to.
 - `Start::from_json` and `Start::to_json`: the start file (`"mag-start"`, version 1), which the
   environment variable `MAG_START` names: this member's name, where it answers other members
   (left out for a member that only dials), the pool's description, the pool's authority

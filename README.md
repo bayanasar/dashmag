@@ -111,8 +111,11 @@ no server of its own, and is the same code under every host.
 
 ### What runs today
 
-A pool of a few machines, listed by hand, runs jobs whose parts are the units built into
-`mag-mar`. With Docker, bash and python3, from the repository's root,
+A pool of a few machines, listed by hand or each a lease of Slurm's, runs jobs whose parts are the
+units built into `mag-mar`, or units of your own in a program over its library: copies of a part
+sharing a job's items, a chain divided between devices, as a job or as a service asked one item at a
+time, and a model trained in parts that keep their state. With Docker, bash and python3, from the
+repository's root,
 
     examples/machine-list/three-containers.sh
 
@@ -144,10 +147,17 @@ What has run, and how:
   (`crates/mag-mar/tests/backend.rs`).
 - **By hand, three containers on CPU** (recipe 1c, `three-containers.sh` above), last on
   2026-12-04.
-- **By hand, three machines, once** (recipe 1d, on 2026-12-03): one with a CUDA card, one with a
+- **By hand, three machines** (recipe 1d, on 2026-12-03): one with a CUDA card, one with a
   ROCm card and a Mac with MLX, a small MLP with each of its three layers pinned to one of them,
   the Mac taken back while it ran and started again. Each of the 2000 results was within a bound
   worked out for it of the same graph run on a CPU, and in the ledger once.
+- **By hand, since:** ResNet-18's inference in copies on the same kinds of machine, the copies
+  sharing the images; the same model as a chain of ten parts divided between two and three devices,
+  as a job and as a service; and its training divided between a Mac and a CUDA card. The [recipe's
+  README](examples/machine-list/README.md) and `PROGRESS.md` give each run, its figures and what it
+  did not show.
+- **In tests alone:** a loop of rollouts and a learner, the learner's new weights going back to the
+  copies (`mag-mar`'s `tests/rollouts.rs`), on CPU over loopback. It has not run across machines.
 
 ### What mag covers, and what it leaves to the host
 
@@ -163,13 +173,13 @@ this table "is to" marks what is not built.
 | which machines are in the pool | **the host's** | you write the pool file; the [list-of-machines recipe](examples/machine-list) has one for three machines, and says where each field comes from | the allocation, one Slurm job per member: the [Slurm recipe](examples/slurm) runs it in Docker on CPU, a job array of the members' leases on whichever nodes Slurm gives | that system's |
 | the pool's description: its members, the level each is trusted at (`outside`, `site` or `owner`), how soon it gives a device back, and each device's backend, memory, tolerance classes, dtypes and costs; a member built for a backend is one device of it, so each other device of a machine is a member of its own | the format is `mag-by`'s (`Description`, the pool file, [`schemas/mag-pool.schema.json`](crates/mag-by/schemas/mag-pool.schema.json)) | yours, by hand | you write it, as on a list of machines, naming the members; Slurm chooses the nodes, not the names, and each lease writes its member's start file from it as it starts (the Slurm recipe); taking it from the allocation is not built | is to come from that system; not built |
 | the costs in an offer: seconds per step of each part's unit on each device | the format is `mag-by`'s (`Cost`) | you time one step of each unit on each device yourself, at the batch its memory allows, after warm-up and on an idle device, and write it with a band, how far a later measurement may fall from it; a cost you leave out is taken as the slowest any other device measured for that unit, or 1 s if none did, flagged `estimate` with a band of 100% | you write them, as on a list of machines; measured by `mag-mar` is not built | is to be measured by `mag-mar`; not built |
-| the placement loop: list the arrangements, remove those that break a constraint, score, commit, record | `mag-mortar`'s `Pool`, public; a running job moves only on a join, onto the device that joined, when the seconds it would save on its items left are more than the seconds the move stops it (J6), the edges it makes cross between members counted, tried where the prediction cannot tell and going back if it loses; measured costs in the loop beyond a trial, the time of edges otherwise and dividing a chain are not built | `mag plan` shows its decision on your two files | the same library | the same library |
+| the placement loop: list the arrangements, remove those that break a constraint, score, commit, record | `mag-mortar`'s `Pool`, public; a running job moves only on a join, onto the device that joined, when the seconds it would save on its items left are more than the seconds the move stops it (J6), the edges it makes cross between members counted, tried where the prediction cannot tell and going back if it loses; a chain no device holds is divided between devices; measured costs in the loop beyond a trial are not built | `mag plan` shows its decision on your two files | the same library | the same library |
 | the queue of jobs and the priority between them | **the pool's**: `mag-mortar`'s, every job submitted to the pool placed against the others; a job is submitted to a running pool, and ended, at the coordinator's door (`mag-mar door`), and written to its ledger; its parts run on the members it places them on | the pool's: you submit and end each job at the door, on the coordinator's machine | the pool's; Slurm queues only the leases; the door's command is a step of the coordinator's job (`srun --jobid --overlap`), as the Slurm recipe runs it | the pool's; that system's agent is to ask at the door |
 | which machines a job may use | the host's, given to mag as data: the pool it is handed, a member's `trust`, the level an input or weights are kept at (`keep`), the devices and priority ceiling of a job's stamp, a part's `pin` | the pool file is your policy: list only the machines you allow, and trust a rented one at `outside` | Slurm's accounts and partitions decide the allocation | that system's own authorization decides the pool before mag sees it |
 | starting the program on each machine | **the host's**; the program is `mag-mar` | you, by hand or over ssh | `sbatch`, one job per member, each issuing its member a new certificate and running `mag-mar` in a job step (the Slurm recipe) | that system's |
-| taking a machine back | **the host's**: by name, it sends the member's program SIGTERM, and the member gives its devices back within its `give_back_seconds` and the coordinator writes their leave to the ledger; by need, at the coordinator's door (`mag-mar door take-back`), the pool chooses the device of the kind it loses least by, writes its leave, and its member gives it back; the member stops its parts at their next step, and the pool places their jobs again, each item without a result running again from its first part, since a part keeps no state between items | you, with `kill -TERM` or at the door | Slurm's preemption, a job of a partition of a higher tier taking a lease's node: the member, told with SIGTERM, gives its device back within its `give_back_seconds`, inside the partition's `GraceTime`, and the lease, queued again, joins again when the node is free (the Slurm recipe); by need, at the door, not tried | that system's |
+| taking a machine back | **the host's**: by name, it sends the member's program SIGTERM, and the member gives its devices back within its `give_back_seconds` and the coordinator writes their leave to the ledger; by need, at the coordinator's door (`mag-mar door take-back`), the pool chooses the device of the kind it loses least by, writes its leave, and its member gives it back; the member stops its parts at their next step, and the pool places their jobs again, each item without a result running again from its first part; a job whose parts keep state ends as failed, since a state is not moved | you, with `kill -TERM` or at the door | Slurm's preemption, a job of a partition of a higher tier taking a lease's node: the member, told with SIGTERM, gives its device back within its `give_back_seconds`, inside the partition's `GraceTime`, and the lease, queued again, joins again when the node is free (the Slurm recipe); by need, at the door, not tried | that system's |
 | coordinating: running the loop over time and keeping its ledger | one of the pool's machines, named by the host; `mag-mortar` does no I/O and hands its state over (`Pool::apply`, `Pool::ledger`, `Ledger::line`, `Pool::replay`, `Pool::follow`); `mag-mar`'s coordinator writes each entry before it acknowledges it, and one started on the ledger of one that stopped takes it up, its members joining again | the same | the same | the same |
-| carrying a placement out on the machines | `mag-mar`'s: each member runs the parts placed on its device, one item at a time, and sends what an edge carries to the member of the next part; the coordinator holds the data handed in at the door, counts each result once and writes the results out at the door. Copies of a part sharing a job's items are built for a part that reads the job's inputs and makes its results; a member other than the coordinator holding data for others is not built | the same | the same, in Docker on CPU (the Slurm recipe) | the same |
+| carrying a placement out on the machines | `mag-mar`'s: each member runs the parts placed on its device, one item at a time, and sends what an edge carries to the member of the next part; the coordinator holds the data handed in at the door, counts each result once and writes the results out at the door. Copies of a part sharing a job's items are built for a part that reads the job's inputs and makes its results, or gives them to a learner; a member other than the coordinator holding data for others is not built | the same | the same, in Docker on CPU (the Slurm recipe) | the same |
 | finding machines, waking a sleeping one, keeping it awake | **the host's** | yours: they must be on | the cluster's | that system's |
 
 It is designed for:
@@ -184,12 +194,14 @@ It is designed for:
   is computed from it is never placed on a machine trusted below that level, unless a part of the
   graph releases it to a lower one.
 
-Of these, what has run is jobs placed against each other, and placed again when the host takes
-a machine back (recipes 1c and 1d). The loop's tests hold it to the rest as it plans them, but
-none has run as a job: a part's copies are placed, and share the items only if the part reads the
-job's inputs and makes its results, else the first works through them all; dividing a chain is
-not built. When a job runs, the coordinator, which holds the data handed in
-at the door, gives it only to a member it named that data's reader, trusted at its level.
+Of these, what has run is copies of an inference job sharing its items on three machines, a chain
+divided over two and three devices, a service that gives a device up to another job and spreads
+back, jobs placed against each other, and jobs placed again when the host takes a machine back. A
+loop of rollouts and a learner has run in tests, on one machine. A teacher and a student have not
+run. A part's copies are placed, and share the items only if the part reads the job's inputs and
+makes its results, or a learner takes them; else the first works through them all. When a job runs,
+the coordinator, which holds the data handed in at the door, gives it only to a member it named that
+data's reader, trusted at its level.
 
 **Planning, before anything runs.** [`mag-by`](crates/mag-by) reads a graph file, refuses one
 that is wrong with a reason that names what is wrong, works out the level of trust each part's
@@ -262,9 +274,10 @@ Not built yet, as plainly as what is:
 - **Your own unit, at run time.** A unit of yours is compiled into a program of your own, so a
   new unit is a new build on each machine that is to run it; handing a running pool a unit's
   code is not built, nor decided.
-- **Placing.** Dividing a chain between devices; copies sharing the items of a part with an edge
-  from or to another part; moving a running job with its parts' state (a part keeps none between
-  items, so a job placed again runs its items without a result from their first part).
+- **Placing.** Copies sharing the items of a part with an edge from or to another part, a learner's
+  rollouts apart; moving a job whose parts keep state, which is never moved, and ends as failed if a
+  device it is on leaves (a job whose parts keep none is moved, and runs its items without a result
+  again).
 - **Data.** A member other than the coordinator holding a job's data for others; fetching a blob
   in pieces, so a weight larger than a member's memory cannot be; a tensor kept on its device from
   one part to the next (each unit over tensors moves its inputs to the device and its output back
@@ -274,8 +287,8 @@ Not built yet, as plainly as what is:
 
 [`mag-mar`'s README](crates/mag-mar/README.md#not-built-yet) lists the rest of the program's.
 
-The graph file is at version 2 (version 1 files still read) and will change. If your job cannot be
-said in it, that is what we most want to hear: please open an issue.
+The graph file is at version 4 (files of versions 1 to 3 still read) and will change. If your job
+cannot be said in it, that is what we most want to hear: please open an issue.
 
 ## License
 
