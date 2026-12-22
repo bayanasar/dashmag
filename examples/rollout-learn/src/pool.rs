@@ -1455,6 +1455,12 @@ mod tests {
             again.samples, rolled[0].samples,
             "version 1 samples as version 0 did"
         );
+        // From the item's seed still, which its row and the ledger say.
+        let policy = &mut rollout.policy;
+        let drawn = policy
+            .get_mut(&turn())
+            .rollouts(&again.prompt, 4, seed(0), 8);
+        assert_eq!(drawn.unwrap(), again.samples);
         let (rows, _) = step_on(&mut learn, std::slice::from_ref(&again)).unwrap();
         assert_eq!((rows[0].step, rows[0].under), (2, Under::Older));
         let gaps = [gaps[0], gaps[1], worst(&rows)];
