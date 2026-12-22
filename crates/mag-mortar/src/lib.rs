@@ -330,6 +330,16 @@
 //! copies' summed rate so lowered, which solves to (K + r × L) / (R + r) for that copy's rate r
 //! and the others' R. The job runs at the lesser of the copies' rate and the learner's, K / P.
 //!
+//! Where the edge states a staleness s ([`mag_by::Edge::stale`]), a copy on device d is counted
+//! and placed only while its item's seconds T_d and its version's lag F_d are within s less a
+//! result's wait in the queue ([`QUEUE_PERIODS`]) periods, the period worked with d counted:
+//! T_d + F_d ≤ (s − c) × P_d. A copy past it makes results too old to take, and adds nothing to
+//! the rate. The copies breaking it are left out slowest first, the period worked again each
+//! time, so that one device has one answer however the others go. A copy whose figure has not
+//! settled is placed, at the rate model's figure, to be measured; once its own figure breaks the
+//! rule it is taken off at the loop's next run and not placed again, the figure kept by the pool
+//! ([`Pool::late_due`]).
+//!
 //! A job every part of which is in a `with` pair, a back part ([`mag_by::Part::with`]) or the
 //! forward part one names (M-6.4), runs one item at a time, forward through every pair and back,
 //! so that its stages overlap nothing: its seconds an item are the sum of each device's time an
@@ -486,8 +496,9 @@ use mag_by::{
 /// moves it and ends it where a change takes a place of it (`Record::lost`), and records on the
 /// chosen candidate the rates it promised (`Candidate::rates`; M-6.4); loop 21 holds those rules
 /// for the parts that hold state, a learner's among them, places, spreads, raises and places
-/// again a job's parts with no state as any job's, and rates a learner and the copies it takes
-/// from in the items it takes, the copy beside it losing its share of the device (M-2.3).
+/// again a job's parts with no state as any job's, rates a learner and the copies it takes from
+/// in the items it takes, the copy beside it losing its share of the device, and counts, places
+/// and keeps a copy only while its results are young enough to take (M-2.3).
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.21");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
@@ -542,6 +553,15 @@ pub const TRIAL_SHARE: f64 = 0.05;
 /// at to begin, and is judged at a rate of at most `1 / (2 × seconds)`, under the rate before
 /// whenever more than 10 items are left: it goes back wherever going back pays its own stop.
 pub const TRIAL_DEADLINE: f64 = 2.0;
+
+/// The wait of a result in its learner's queue, in version periods, that the device rule counts
+/// besides a copy's item and its version's lag (M-2): a copy's pull is held while K results
+/// made are not yet taken, so a result waits about one period to be taken. Provisional, 1:
+/// M-2.3's first pool test of the loop sets it (its third stage). With [`mag_by::STALE_FLOOR`] it
+/// keeps a graph the check takes one the loop can place: at the least staleness the check takes,
+/// a copy whose item and fetch take almost no time is counted and placed, its bound
+/// `(STALE_FLOOR − QUEUE_PERIODS)` periods of at least the learner's step.
+pub const QUEUE_PERIODS: f64 = 1.0;
 
 /// The member of the device a trial of a wanted kind adds: no member's name, since a member is
 /// named in lower case. Where the device falls among the pool's is where the trial puts its offer,
@@ -1080,18 +1100,37 @@ fn traced_cost(
 
 /// A learner's take of a replicable part's results, as the job is placed, as the rate model weighs
 /// it (M-2, [`Pool::takings`]): the part `source` whose copies' results the atomic part `learner`
-/// takes, `k` a step ([`mag_by::Edge::take`]); the learner's device and the seconds of its step,
-/// its share of that device's time; and each device a copy of `source` is on, in its place's
-/// order, with the copies there and the seconds of an item of one, the learner's share of the
-/// device not among them.
+/// takes, `k` a step ([`mag_by::Edge::take`]), at most `stale` versions old where the edge says
+/// ([`mag_by::Edge::stale`]); the learner's device and the seconds of its step, its share of that
+/// device's time; and each device a copy of `source` is on, in its place's order.
 #[derive(Clone, Debug)]
 struct Taking {
     source: usize,
     learner: usize,
     k: f64,
+    stale: Option<f64>,
     device: DeviceId,
     learner_seconds: f64,
-    copies: Vec<(DeviceId, f64, f64)>,
+    copies: Vec<CopyOn>,
+}
+
+/// The copies of a learner's source part on one device ([`Taking`]).
+#[derive(Clone, Debug)]
+struct CopyOn {
+    device: DeviceId,
+    /// How many copies there (J11).
+    count: f64,
+    /// The seconds of an item of one copy, the learner's share of the device not among them: the
+    /// part's settled figure there where the device holds one copy and the pool has one
+    /// ([`Pool::settled`]), else the rate model's.
+    seconds: f64,
+    /// Whether `seconds` is a settled figure.
+    settled: bool,
+    /// The version's lag to the device's member, in seconds: the blob's bytes the learner gives
+    /// on its `version_of` edge over the member's fetch rate, and the same bytes over the
+    /// learner's member's from it to the coordinator, which holds and gives each version. 0
+    /// where no edge gives the part versions.
+    lag: f64,
 }
 
 impl Taking {
@@ -1102,11 +1141,11 @@ impl Taking {
     /// P = (K + r × L) / (R + r). With no copy counted it is never over: infinite.
     fn period(&self, counted: &dyn Fn(&DeviceId) -> bool) -> f64 {
         let (mut others, mut beside) = (0.0, 0.0);
-        for (d, n, seconds) in self.copies.iter().filter(|(d, ..)| counted(d)) {
-            if *seconds > 0.0 {
-                match *d == self.device {
-                    true => beside += n / seconds,
-                    false => others += n / seconds,
+        for c in self.copies.iter().filter(|c| counted(&c.device)) {
+            if c.seconds > 0.0 {
+                match c.device == self.device {
+                    true => beside += c.count / c.seconds,
+                    false => others += c.count / c.seconds,
                 }
             }
         }
@@ -1126,8 +1165,8 @@ impl Taking {
         }
         let left = 1.0 - (self.learner_seconds / period).min(1.0);
         (self.copies.iter())
-            .filter(|(d, _, seconds)| counted(d) && *seconds > 0.0)
-            .map(|(d, n, seconds)| n / seconds * if *d == self.device { left } else { 1.0 })
+            .filter(|c| counted(&c.device) && c.seconds > 0.0)
+            .map(|c| c.count / c.seconds * if c.device == self.device { left } else { 1.0 })
             .sum()
     }
 
@@ -1137,6 +1176,47 @@ impl Taking {
             true => self.k / self.learner_seconds,
             false => f64::INFINITY,
         }
+    }
+
+    /// The devices whose copies are counted, by the device rule (M-2): a copy on device d
+    /// is counted only while T_d + F_d ≤ (s − c) × P_d, its item's seconds T_d and its version's
+    /// lag F_d within the staleness s less the wait of [`QUEUE_PERIODS`] c, in periods P_d. A
+    /// result begun under a version is taken stale once s versions are given after it, and its
+    /// age when taken is the three: the lag of the version its copy held, its item, and its wait
+    /// in the queue. P_d is the period with d's copy counted ([`Taking::period`]): one device has
+    /// one answer, for placing and for taking off alike, and a copy taken off does not raise its
+    /// own bound. Of several that break it, the one whose item and lag are longest is left out
+    /// first, the period worked again without it, until every copy counted keeps the rule: what a
+    /// slow copy left out takes from the sum is not held against a faster one. Every copy counts
+    /// where the edge states no staleness.
+    fn counted(&self) -> BTreeSet<&DeviceId> {
+        let mut counted: BTreeSet<&DeviceId> = self.copies.iter().map(|c| &c.device).collect();
+        let Some(stale) = self.stale else {
+            return counted;
+        };
+        loop {
+            let period = self.period(&|d| counted.contains(d));
+            let bound = (stale - QUEUE_PERIODS) * period;
+            let worst = (self.copies.iter())
+                .filter(|c| counted.contains(&c.device) && c.seconds + c.lag > bound)
+                .max_by(|a, b| (a.seconds + a.lag).total_cmp(&(b.seconds + b.lag)));
+            match worst {
+                Some(c) => counted.remove(&c.device),
+                None => return counted,
+            };
+        }
+    }
+
+    /// The devices whose copies are late: settled there, and not counted ([`Taking::counted`]).
+    /// A copy with no settled figure is placed to be measured, as any copy is, though not counted
+    /// where the rate model's figure breaks the rule; once its own figure breaks it, it is taken
+    /// off and no longer placed.
+    fn late(&self) -> Vec<DeviceId> {
+        let counted = self.counted();
+        (self.copies.iter())
+            .filter(|c| c.settled && !counted.contains(&c.device))
+            .map(|c| c.device.clone())
+            .collect()
     }
 }
 
@@ -2946,6 +3026,7 @@ impl Pool {
     /// `joined`, the running jobs that may move onto it (J6); and on any run, the running jobs
     /// that may spread onto a device freed since they were last weighed for it.
     fn run(&mut self, event: Event, lowered: Vec<String>, joined: Option<DeviceId>) -> Record {
+        self.take_off_late();
         self.prune_ahead();
         let touched: Vec<usize> = (0..self.jobs.len())
             .filter(|&i| self.jobs[i].waiting())
@@ -3785,7 +3866,34 @@ impl Pool {
                 ways.push(places);
             }
         }
-        ways
+        self.without_late(i, ways)
+    }
+
+    /// `ways` of running job `i`, each with any copy it adds that the device rule would take off
+    /// ([`Taking::late`]) left out, and those then where the job is, or listed before, dropped:
+    /// a copy is placed only while it is counted, its device decided with it counted, as it is
+    /// for taking off. A copy already placed that a way would leave late stays, to be taken off
+    /// by the run it is late in ([`Pool::take_off_late`]).
+    fn without_late(&self, i: usize, ways: Vec<Vec<Place>>) -> Vec<Vec<Place>> {
+        let j = &self.jobs[i];
+        if !j.graph.edges.iter().any(|e| e.stale.is_some()) {
+            return ways;
+        }
+        let mut kept: Vec<Vec<Place>> = Vec::new();
+        for places in ways {
+            let mut jobs = self.jobs.clone();
+            jobs[i].arrangement.places = places;
+            for (p, d) in self.late_copies(&jobs, i) {
+                if !devices_of(&j.arrangement.places[p]).contains(&&d) {
+                    take_off(&mut jobs[i], p, &d);
+                }
+            }
+            let places = std::mem::take(&mut jobs[i].arrangement.places);
+            if places != j.arrangement.places && !kept.contains(&places) {
+                kept.push(places);
+            }
+        }
+        kept
     }
 
     /// Whether running job `i` may be moved onto a device that joins (J6): it is placed, has items
@@ -4287,7 +4395,7 @@ impl Pool {
             }
             keep(places, &mut ways);
         }
-        ways
+        self.without_late(i, ways)
     }
 
     /// The spreads back of running job `i` with no end, not on trial: each divided chain of it,
@@ -5268,6 +5376,19 @@ impl Pool {
                 }
             }
         }
+        // A copy of a learner's source whose settled figure breaks the device rule is not placed
+        // ([`Taking::late`]); a part it leaves no copy has none, as above.
+        for (p, d) in self.late_copies(&built.jobs, i) {
+            take_off(&mut built.jobs[i], p, &d);
+            if built.jobs[i].arrangement.places[p] == Place::Waiting && built.no_copy.is_none() {
+                built.no_copy = Some(Removal::NoDevice {
+                    device: DeviceId {
+                        member: String::new(),
+                        index: 0,
+                    },
+                });
+            }
+        }
     }
 
     /// Past the bound: each touched job in turn, highest priority first, each group on the
@@ -5688,7 +5809,9 @@ impl Pool {
                 // lesser is K over the version period ([`Taking::period`]).
                 if !serial {
                     for t in self.takings(jobs, k, (&load, over), (fresh, least)) {
-                        rates[t.source] = t.copies_rate(&|_| true);
+                        // A copy the device rule does not count adds nothing.
+                        let counted = t.counted();
+                        rates[t.source] = t.copies_rate(&|d| counted.contains(d));
                         rates[t.learner] = t.learner_rate();
                     }
                 }
@@ -5715,6 +5838,50 @@ impl Pool {
                 (name, (rate, band))
             })
             .collect()
+    }
+
+    /// The settled figure of unit `unit` on device `d`, if the pool has one: the mean of its
+    /// settled steps there, of one copy alone and of any job, once they number [`TRIAL_STEPS`].
+    /// The device rule judges a copy by it ([`Taking::counted`]), and the rate model rates a
+    /// learner and its copies at it; it is kept from the changes alone, wherever the part goes,
+    /// so that a copy taken off for it is not placed again to be measured.
+    fn settled(&self, d: &DeviceId, unit: &Unit) -> Option<f64> {
+        let key = (d.clone(), unit.name.clone(), unit.version);
+        (self.measured.get(&key))
+            .filter(|t| t.count >= TRIAL_STEPS)
+            .map(Tally::mean)
+    }
+
+    /// The copies of job `jobs[k]` the device rule takes off ([`Taking::late`]), each its part and
+    /// device, as the job is placed in `jobs`.
+    fn late_copies(&self, jobs: &[Live], k: usize) -> Vec<(usize, DeviceId)> {
+        if !jobs[k].graph.edges.iter().any(|e| e.stale.is_some()) {
+            return Vec::new();
+        }
+        let load = self.loads_by(jobs, None);
+        (self
+            .takings(jobs, k, (&load, None), (&[], SHARE_STEPS))
+            .iter())
+        .flat_map(|t| t.late().into_iter().map(|d| (t.source, d)))
+        .collect()
+    }
+
+    /// Whether a copy the device rule no longer counts is placed, settled figures having broken
+    /// it ([`Taking::late`]): the loop's next run takes it off, as a coordinator's timer may run
+    /// it for, as for a raise ([`Pool::raise_due`]).
+    pub fn late_due(&self) -> bool {
+        (0..self.jobs.len()).any(|k| !self.late_copies(&self.jobs, k).is_empty())
+    }
+
+    /// Takes off each running job's copies the device rule no longer counts, their figures
+    /// settled ([`Taking::late`]), each through [`take_off`], before the loop runs: a part left
+    /// with none waits, and is placed again around its learner.
+    fn take_off_late(&mut self) {
+        for k in 0..self.jobs.len() {
+            for (p, d) in self.late_copies(&self.jobs, k) {
+                take_off(&mut self.jobs[k], p, &d);
+            }
+        }
     }
 
     /// The seconds an item of job `jobs[k]` takes on device `d` as the rate model has it, with its
@@ -5745,10 +5912,11 @@ impl Pool {
 
     /// Each learner's take of job `jobs[k]` as it is placed (M-2): for each edge with a `take`
     /// ([`mag_by::Edge::take`]) whose learner is placed and whose source is in copies, the
-    /// learner's device and step, and each copy's item, from each device's seconds as the rate
-    /// model has them ([`Pool::device_seconds`]). A device runs a step of each part on it in
-    /// turn; the learner steps once a version, not every turn, so of its device's time it takes
-    /// its own cost's share, the rest the copies' and any other part's there.
+    /// learner's device and step, and each copy's item and its version's lag, from each device's
+    /// seconds as the rate model has them ([`Pool::device_seconds`]), or the part's settled
+    /// figure where the pool has one ([`Pool::settled`]). A device runs a step of each part on it
+    /// in turn; the learner steps once a version, not every turn, so of its device's time it
+    /// takes its own cost's share, the rest the copies' and any other part's there.
     fn takings(
         &self,
         jobs: &[Live],
@@ -5787,16 +5955,41 @@ impl Pool {
                 true => round * cost.min(whole) / whole,
                 false => round,
             };
+            let learner_seconds =
+                (self.settled(device, &g.parts[learner].unit)).unwrap_or(learner_seconds);
+            // The bytes of a version of the source's blob the learner gives, through the
+            // coordinator: the hop from the learner's member to it at that member's rate.
+            let bytes = (g.edges.iter())
+                .filter(|v| v.from == g.parts[learner].name)
+                .find_map(|v| v.version_of.as_ref().filter(|of| of.part == e.from))
+                .and_then(|of| g.parts[source].weights.get(of.blob))
+                .map_or(0, |b| b.bytes) as f64;
+            let hop = bytes / self.fetch_rate(&device.member).0;
             let copies = (on.iter())
                 .map(|d| {
-                    let item = seconds(d) - if d == device { learner_seconds } else { 0.0 };
-                    (d.clone(), f64::from(copies_on(j, source, d)), item)
+                    let count = copies_on(j, source, d);
+                    let settled = (count == 1)
+                        .then(|| self.settled(d, &g.parts[source].unit))
+                        .flatten();
+                    let model = seconds(d) - if d == device { learner_seconds } else { 0.0 };
+                    CopyOn {
+                        device: d.clone(),
+                        count: f64::from(count),
+                        seconds: settled.unwrap_or(model),
+                        settled: settled.is_some(),
+                        lag: if bytes > 0.0 {
+                            bytes / self.fetch_rate(&d.member).0 + hop
+                        } else {
+                            0.0
+                        },
+                    }
                 })
                 .collect();
             out.push(Taking {
                 source,
                 learner,
                 k: f64::from(take),
+                stale: e.stale.map(f64::from),
                 device: device.clone(),
                 learner_seconds,
                 copies,

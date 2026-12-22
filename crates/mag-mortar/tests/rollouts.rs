@@ -7,58 +7,8 @@
 mod common;
 
 use common::*;
-use mag_by::{Backend, Blob, Change, Dtype, Edge, Graph, Mark, Place, Record, Removal, VersionOf};
-use mag_mortar::{ChangeError, Pool, SHARE_STEPS, TRIAL_STEPS};
-
-/// The loop's graph: `rollout`, replicable, of the unit `roll` and `roll_gib` GiB, its items the
-/// problems of `x`, with an adapter of 1 MiB; `learn`, atomic, of the unit `learn` and
-/// `learn_gib` GiB, which takes `take` of `rollout`'s results a step, at most `stale` versions
-/// old, has its state edge, gives the next version of the adapter, and writes a result for each
-/// item it takes.
-fn rollout_and_learn(
-    name: &str,
-    (take, stale): (u32, u32),
-    (roll_gib, learn_gib): (u64, u64),
-) -> Graph {
-    let mut rollout = part("rollout", "roll", Mark::Replicable, roll_gib);
-    rollout.weights.push(Blob {
-        hash: "adapter-0".into(),
-        bytes: 1 << 20,
-        keep: Outside,
-    });
-    let whole = |from: &str| Edge {
-        dtype: Dtype::Bytes,
-        bytes: 0,
-        ..edge(from, None)
-    };
-    let mut g = job(
-        name,
-        1,
-        vec![input("x", Owner)],
-        vec![rollout, part("learn", "learn", Mark::Atomic, learn_gib)],
-        vec![
-            edge("x", Some("rollout")),
-            Edge {
-                take: Some(take),
-                stale: Some(stale),
-                ..edge("rollout", Some("learn"))
-            },
-            whole("learn"),
-            Edge {
-                version_of: Some(VersionOf {
-                    part: "rollout".into(),
-                    blob: 0,
-                }),
-                ..whole("learn")
-            },
-            edge("learn", None),
-        ],
-    );
-    g.job.seed = Some(7);
-    g.check().unwrap();
-    assert!(g.holds_state(1) && !g.holds_state(0));
-    g
-}
+use mag_by::{Backend, Change, Dtype, Graph, Mark, Place, Record, Removal};
+use mag_mortar::{ChangeError, Pool, QUEUE_PERIODS, SHARE_STEPS, TRIAL_STEPS};
 
 /// [`rollout_and_learn`] with K = 4, a staleness of 2, `rollout` of 2 GiB and `learn` of 6.
 fn looped(name: &str) -> Graph {
@@ -505,7 +455,8 @@ fn a_loop_runs_at_the_lesser_of_its_copies_sum_and_k_times_its_learner_s_steps()
 /// A copy on the learner's device loses the learner's share of the device's time: L of every
 /// period P. With the designer's figures, copies of 4.9 s, 4.9 s beside the learner and 9.8 s,
 /// a learner's step of 2.5 s and K = 4, P solves to (4 + 2.5 / 4.9) / (2 / 4.9 + 1 / 9.8), about
-/// 8.84 s, and the job runs at K / P.
+/// 8.84 s, and the job runs at K / P. A staleness of 3, as those figures need for the copy of
+/// 9.8 s to count by the device rule: 9.8 s and its fetch are within 2 periods, not within 1.
 #[test]
 fn the_copy_beside_the_learner_loses_the_learner_s_share_of_its_device() {
     let costs = |roll: f64| [("roll", roll), ("learn", 2.5)];
@@ -518,7 +469,11 @@ fn the_copy_beside_the_learner_loses_the_learner_s_share_of_its_device() {
             offer(device("b", 0), Backend::Cuda, 2, &costs(9.8)),
         ],
     );
-    pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+    pool.apply(
+        submit_items(rollout_and_learn("rl", (4, 3), (2, 6)), 400),
+        0.0,
+    )
+    .unwrap();
     assert_eq!(places(&pool, "rl"), [copies(&["a", "b", "l"]), on("l")]);
     let period: f64 = (4.0 + 2.5 / 4.9) / (2.0 / 4.9 + 1.0 / 9.8);
     assert!((period - 8.84).abs() < 0.005, "{period}");
@@ -527,4 +482,132 @@ fn the_copy_beside_the_learner_loses_the_learner_s_share_of_its_device() {
     // The copies' own rates summed, the one beside the learner losing 2.5 s of each period.
     let summed = 1.0 / 4.9 + 1.0 / 9.8 + (1.0 - 2.5 / period) / 4.9;
     assert!(close(rate, summed), "{rate} against {summed}");
+}
+
+/// Each of `devices` tells `TRIAL_STEPS` settled steps of `rollout`, each of the seconds given,
+/// then the loop runs on the coordinator's timer.
+fn settle(pool: &mut Pool, devices: &[(&str, f64)], at: &mut f64) {
+    for (n, &(m, seconds)) in devices.iter().enumerate() {
+        for i in 0..TRIAL_STEPS {
+            *at += 1.0;
+            step(
+                pool,
+                "rollout",
+                device(m, 0),
+                100 * n as u64 + i,
+                seconds,
+                *at,
+            );
+        }
+    }
+    *at += 1.0;
+    pool.apply(Change::Tick, *at).unwrap();
+}
+
+/// The seconds a version of the loop's 1 MiB blob takes to reach a copy: from the learner's
+/// member to the coordinator and from it to the copy's, each at the fetch rate a member states
+/// none of.
+fn lag() -> f64 {
+    2.0 * f64::from(1u32 << 20) / mag_mortar::FETCH_BYTES_PER_SECOND
+}
+
+/// At the least staleness the check takes, a copy whose items take almost no time is placed and
+/// counted, and stays once its figure settles: what the check takes, the loop can place. Below
+/// it the staleness less a result's wait in the queue leaves no time at all.
+#[test]
+fn at_the_least_staleness_the_check_takes_a_fast_copy_is_placed_and_stays() {
+    assert!(f64::from(mag_by::STALE_FLOOR) - QUEUE_PERIODS > 0.0);
+    assert!(f64::from(mag_by::STALE_FLOOR - 1) - QUEUE_PERIODS <= 0.0);
+    // The learner's step of 0.5 s is the period; the copy's item and lag are within one.
+    let mut pool = rated(0.5, &[("a", 0.001)]);
+    let graph = rollout_and_learn("rl", (4, mag_by::STALE_FLOOR), (2, 6));
+    pool.apply(submit_items(graph, 400), 0.0).unwrap();
+    assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
+    let (rate, _) = pool.rate("rl").unwrap();
+    assert!(close(rate, 4.0 / 0.5), "{rate}");
+    let mut at = 0.0;
+    settle(&mut pool, &[("a", 0.001)], &mut at);
+    assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
+    assert!(!pool.late_due());
+}
+
+/// A copy counts while its item and its version's lag are within the staleness less a result's
+/// wait, in periods worked with it counted: of copies of 1 s and 9 s under K = 4, the period is
+/// 3.6 s. At a staleness of 2 the copy of 9 s breaks it and is left out, the job rated at the
+/// other's 1 item a second: placed while its figure is the offer's, to be measured, and taken off
+/// once its own figure says the same. At 4 it keeps it, is counted, and stays.
+#[test]
+fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_past_it() {
+    for (stale, counted) in [(2, false), (4, true)] {
+        let mut pool = rated(0.5, &[("a", 1.0), ("b", 9.0)]);
+        let graph = rollout_and_learn("rl", (4, stale), (2, 6));
+        pool.apply(submit_items(graph, 400), 0.0).unwrap();
+        assert_eq!(places(&pool, "rl"), [copies(&["a", "b"]), on("l")]);
+        let period = 4.0 / (1.0 + 1.0 / 9.0);
+        assert_eq!(
+            9.0 + lag() <= (f64::from(stale) - QUEUE_PERIODS) * period,
+            counted
+        );
+        let (rate, _) = pool.rate("rl").unwrap();
+        let want = if counted { 1.0 + 1.0 / 9.0 } else { 1.0 };
+        assert!(close(rate, want), "stale {stale}: {rate} against {want}");
+        assert!(!pool.late_due(), "stale {stale}: no figure has settled");
+
+        let mut at = 0.0;
+        settle(&mut pool, &[("a", 1.0), ("b", 9.0)], &mut at);
+        let left = if counted {
+            copies(&["a", "b"])
+        } else {
+            copies(&["a"])
+        };
+        assert_eq!(
+            places(&pool, "rl"),
+            [left.clone(), on("l")],
+            "stale {stale}"
+        );
+        assert!(!pool.late_due(), "stale {stale}");
+        at += 1.0;
+        pool.apply(Change::Tick, at).unwrap();
+        assert_eq!(places(&pool, "rl"), [left, on("l")], "stale {stale}");
+    }
+}
+
+/// A device at the edge of the rule has one answer, either side of it. Copies on `e`, `f` and a
+/// slow `x` (20 s) under K = 4 at a staleness of 2, `f` of 1 s and `e` measured at 2.9 s or 3.1 s:
+/// worked with `x` counted the period is under 2.92 s either way, and `e` would break it; worked
+/// without `x`, which breaks it by far and is left out first, it is 2.97 s with `e` at 2.9 s and
+/// 3.02 s at 3.1 s, its item and lag 2.92 s and 3.12 s. So `e` at 2.9 s is placed and stays, and
+/// `x` taken off does not move it; at 3.1 s it is taken off with `x`, and the loop places neither
+/// again, not on a timer, not for a job of the same parts after.
+#[test]
+fn a_device_at_the_edge_is_placed_once_and_stays_or_is_not_placed_again() {
+    for (e, stays) in [(2.9, true), (3.1, false)] {
+        let mut pool = rated(0.5, &[("e", 1.0), ("f", 1.0), ("x", 1.0)]);
+        pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+        assert_eq!(places(&pool, "rl"), [copies(&["e", "f", "x"]), on("l")]);
+        // The figures as the test reads them.
+        let all = 4.0 / (1.0 / e + 1.0 + 1.0 / 20.0);
+        let without_x = 4.0 / (1.0 / e + 1.0);
+        assert!(e + lag() > all && 20.0 > without_x);
+        assert_eq!(e + lag() <= without_x, stays);
+
+        let mut at = 0.0;
+        settle(&mut pool, &[("e", e), ("f", 1.0), ("x", 20.0)], &mut at);
+        let left = if stays {
+            copies(&["e", "f"])
+        } else {
+            copies(&["f"])
+        };
+        assert_eq!(places(&pool, "rl"), [left.clone(), on("l")], "e at {e}");
+        for _ in 0..3 {
+            at += 1.0;
+            pool.apply(Change::Tick, at).unwrap();
+            assert_eq!(places(&pool, "rl"), [left.clone(), on("l")], "e at {e}");
+        }
+        // The job ended, one of the same parts is placed on the figures settled: as `rl` was.
+        at += 1.0;
+        pool.apply(Change::End { job: "rl".into() }, at).unwrap();
+        pool.apply(submit_items(looped("again"), 400), at).unwrap();
+        assert_eq!(places(&pool, "again"), [left, on("l")], "e at {e}");
+    }
 }

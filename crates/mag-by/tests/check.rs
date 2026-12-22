@@ -791,8 +791,8 @@ fn a_loop_s_refusals_say_what_is_wrong() {
     assert_eq!(
         take.to_string(),
         format!(
-            "edge 1: its `stale` is 0; it must be at least {STALE_FLOOR}, as a result taken only \
-             under the version its step began with is one no overlap of steps allows"
+            "edge 1: its `stale` is 0; it must be at least {STALE_FLOOR}, as below it a result's \
+             wait in its learner's queue leaves no copy time to run its item"
         )
     );
     let version = Refusal::BadVersionOf {

@@ -4,7 +4,7 @@
 
 use mag_by::{
     Backend, Blob, Chain, Change, Cost, DeviceId, Dtype, Edge, Graph, Input, Job, Mark, Member,
-    Need, Offer, Part, Pin, Place, Step, Tolerance, Unit,
+    Need, Offer, Part, Pin, Place, Step, Tolerance, Unit, VersionOf,
 };
 // The words most tests use, so that each test names a level as it reads.
 #[allow(unused_imports)]
@@ -273,4 +273,54 @@ pub fn tried_and_sent_back(
         }
     }
     panic!("no trial ended");
+}
+
+/// The loop's graph: `rollout`, replicable, of the unit `roll` and `roll_gib` GiB, its items the
+/// problems of `x`, with an adapter of 1 MiB; `learn`, atomic, of the unit `learn` and
+/// `learn_gib` GiB, which takes `take` of `rollout`'s results a step, at most `stale` versions
+/// old, has its state edge, gives the next version of the adapter, and writes a result for each
+/// item it takes.
+pub fn rollout_and_learn(
+    name: &str,
+    (take, stale): (u32, u32),
+    (roll_gib, learn_gib): (u64, u64),
+) -> Graph {
+    let mut rollout = part("rollout", "roll", Mark::Replicable, roll_gib);
+    rollout.weights.push(Blob {
+        hash: "adapter-0".into(),
+        bytes: 1 << 20,
+        keep: Outside,
+    });
+    let whole = |from: &str| Edge {
+        dtype: Dtype::Bytes,
+        bytes: 0,
+        ..edge(from, None)
+    };
+    let mut g = job(
+        name,
+        1,
+        vec![input("x", Owner)],
+        vec![rollout, part("learn", "learn", Mark::Atomic, learn_gib)],
+        vec![
+            edge("x", Some("rollout")),
+            Edge {
+                take: Some(take),
+                stale: Some(stale),
+                ..edge("rollout", Some("learn"))
+            },
+            whole("learn"),
+            Edge {
+                version_of: Some(VersionOf {
+                    part: "rollout".into(),
+                    blob: 0,
+                }),
+                ..whole("learn")
+            },
+            edge("learn", None),
+        ],
+    );
+    g.job.seed = Some(7);
+    g.check().unwrap();
+    assert!(g.holds_state(1) && !g.holds_state(0));
+    g
 }

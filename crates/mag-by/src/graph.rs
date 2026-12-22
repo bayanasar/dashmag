@@ -34,12 +34,15 @@ pub const GRAPH_FORMAT: &str = "mag-graph";
 /// a graph.
 pub const GRAPH_VERSION: u64 = 4;
 
-/// The least [`Edge::stale`] a graph may state. Provisional: M-2.3's first pool test of the loop
-/// sets it, as the least staleness under which a copy on a device whose items and fetches take
-/// almost no time is placed, so that a graph the check takes is one the loop can place. Until
-/// then the check refuses only 0, under which a result would have to be taken under the version
-/// its step began with, which no step of the taking part overlapping the copies allows.
-pub const STALE_FLOOR: u32 = 1;
+/// The least [`Edge::stale`] a graph may state: 2, so that a graph the check takes is one the loop
+/// can place. A result's age when its learner takes it is the lag of the version its copy held,
+/// its item's seconds and its wait in the queue, and the loop counts and places a copy only while
+/// the first two are within the staleness less that wait, which it counts as one version period
+/// (`mag-mortar`'s `QUEUE_PERIODS`). At a staleness of 1 that leaves no time at all, and no copy
+/// would ever be placed; at 2, a copy on a device whose items and fetches take almost no time is,
+/// as `mag-mortar`'s tests hold. Provisional with the wait: M-2.3's first pool test of the loop
+/// sets the wait, and the floor follows it.
+pub const STALE_FLOOR: u32 = 2;
 
 /// One submitted job.
 ///
@@ -605,8 +608,8 @@ impl fmt::Display for TakeFault {
             TakeFault::StaleWithoutTake => write!(f, "it has a `stale` and no `take`"),
             TakeFault::StaleFloor { stale } => write!(
                 f,
-                "its `stale` is {stale}; it must be at least {STALE_FLOOR}, as a result taken only \
-                 under the version its step began with is one no overlap of steps allows"
+                "its `stale` is {stale}; it must be at least {STALE_FLOOR}, as below it a result's \
+                 wait in its learner's queue leaves no copy time to run its item"
             ),
             TakeFault::StaleUnversioned { name } => write!(
                 f,
