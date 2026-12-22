@@ -1582,7 +1582,7 @@ struct OnTrial {
     /// The counts of its parts' copies then ([`Arrangement::counts`]).
     counts: Vec<CopyCount>,
     /// Whether it is a raise's trial: a count of a part's copies on a device raised, measured as
-    /// a share's trial of the part beside its own copies ([`Pool::raise`]).
+    /// a share's trial of the part beside its own copies ([`Pool::raises`]).
     raise: bool,
     /// The job's rate there, measured, and its band.
     rate_before: (f64, f64),
