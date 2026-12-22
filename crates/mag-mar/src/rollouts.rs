@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use mag_by::{Dtype, Graph};
+use mag_by::{Dtype, Graph, Mark};
 
 /// The part of index `part` takes results K at a time: an edge with a `take` enters it.
 pub(crate) fn takes(graph: &Graph, part: usize) -> bool {
@@ -143,23 +143,64 @@ impl Shape {
     }
 }
 
-/// Why the loop of `graph` is not run, if it is not: what this runtime does not build yet. The
-/// learner takes only from the source's `take` edge and sends nothing to another part; its
-/// result, if it has one, is not of opaque bytes, which its versions and its state are; and a
-/// part whose copies share items takes the versions.
+/// Why the loop of `graph` is not run, if it is not: what this runtime does not build yet of the
+/// loops the check takes ([`Graph::check`]). A job has one loop. Its source sends on its `take`
+/// edge alone; its learner takes from that edge alone, sends nothing to another part, and gives
+/// the versions of one weight, the source's; the learner's result, if it has one, is not of
+/// opaque bytes, which its versions and its state are. Beside the loop a job has only parts whose
+/// copies share the items, each run by its copies' own runners: the learner's member runs the
+/// learner in place of the parts it would run through every item, which would never run.
+///
+/// Of a graph with a learner, `None` says too that [`Shape::of`] gives its loop, which the
+/// learner's runner counts on.
 pub(crate) fn refused(graph: &Graph) -> Option<String> {
-    let shape = Shape::of(graph)?;
-    let learner = graph.parts[shape.learner].name.as_str();
-    if (graph.edges.iter().enumerate())
-        .any(|(k, e)| k != shape.take && e.to.as_deref() == Some(learner))
-    {
+    let learner = learner(graph)?;
+    let name = |p: usize| graph.parts[p].name.as_str();
+    let Some(shape) = Shape::of(graph) else {
+        return Some(format!(
+            "the learner `{}` has no state edge of its own, and is not run",
+            name(learner)
+        ));
+    };
+    let (source, learner) = (name(shape.source), name(learner));
+    // Every edge but the loop's `take`.
+    let others: Vec<_> = (graph.edges.iter().enumerate())
+        .filter(|&(k, _)| k != shape.take)
+        .map(|(_, e)| e)
+        .collect();
+    if others.iter().any(|e| e.take.is_some()) {
+        return Some("another edge has a `take` too, and one loop a job is what is built".into());
+    }
+    if others.iter().any(|e| e.from == source) {
+        return Some(format!(
+            "an edge other than its `take` leaves the source `{source}`, which is not built"
+        ));
+    }
+    if others.iter().any(|e| e.to.as_deref() == Some(learner)) {
         return Some(format!(
             "an edge other than its `take` enters the learner `{learner}`, which is not built"
         ));
     }
-    if (graph.edges.iter()).any(|e| e.from == learner && e.to.is_some()) {
+    if others.iter().any(|e| e.from == learner && e.to.is_some()) {
         return Some(format!(
             "the learner `{learner}` sends to a part, which is not built"
+        ));
+    }
+    let versions = others.iter().filter(|e| e.version_of.is_some()).count();
+    if versions != 1 {
+        return Some(format!(
+            "the learner `{learner}` gives versions of {versions} weights, and of one is what is \
+             built"
+        ));
+    }
+    let beside = (0..graph.parts.len()).find(|&p| {
+        let shared = graph.parts[p].mark == Mark::Replicable && graph.shares_items(p);
+        p != shape.source && p != shape.learner && !shared
+    });
+    if let Some(p) = beside {
+        return Some(format!(
+            "the part `{}` would run through every item beside the loop, which is not built",
+            name(p)
         ));
     }
     if shape
@@ -369,6 +410,8 @@ impl Loop {
 
 #[cfg(test)]
 mod tests {
+    use mag_by::{Edge, Part, VersionOf};
+
     use super::*;
 
     fn held() -> Held {
@@ -449,14 +492,17 @@ mod tests {
         assert_eq!(l.next(4, None, 10), Next::default());
     }
 
-    #[test]
-    fn a_learners_tensor_to_no_part_is_told_by_its_dtype_and_whether_it_is_its_state() {
+    /// The smallest loop with every edge of one: `r`, replicable, reads `x` and holds two weights;
+    /// `l` takes 2 of its results a step, at most 2 versions old (edge 1), writes its state (edge
+    /// 2), gives the versions of `r`'s first weight (edge 3) and has a result (edge 4).
+    fn looped() -> Graph {
         let text = r#"{"format":"mag-graph","version":4,"job":{"name":"j","priority":1,"seed":7},
           "inputs":[{"name":"x","bytes":4,"keep":"owner"}],
           "parts":[
             {"name":"r","unit":{"name":"r","version":1},"mark":"replicable","step":"item",
              "memory_bytes":1,"tolerance":"f32",
-             "weights":[{"hash":"a0","bytes":8,"keep":"owner"}]},
+             "weights":[{"hash":"a0","bytes":8,"keep":"owner"},
+                        {"hash":"b0","bytes":8,"keep":"owner"}]},
             {"name":"l","unit":{"name":"l","version":1},"mark":"atomic","step":"item",
              "memory_bytes":1,"tolerance":"f32","weights":[]}],
           "chains":[],
@@ -466,7 +512,12 @@ mod tests {
             {"from":"l","dtype":"bytes","bytes":0},
             {"from":"l","dtype":"bytes","bytes":0,"version_of":{"part":"r","blob":0}},
             {"from":"l","dtype":"f32","bytes":4}]}"#;
-        let graph = Graph::from_json(text).unwrap();
+        Graph::from_json(text).unwrap()
+    }
+
+    #[test]
+    fn a_learners_tensor_to_no_part_is_told_by_its_dtype_and_whether_it_is_its_state() {
+        let graph = looped();
         let shape = Shape::of(&graph).unwrap();
         assert_eq!(
             shape,
@@ -490,6 +541,298 @@ mod tests {
         );
         assert!(taken(&graph, "r", Some("l")) && !taken(&graph, "x", Some("r")));
         crate::work::order(&graph, None).unwrap();
+    }
+
+    /// The part of index `of` of [`looped`], named `name`.
+    fn part(of: usize, name: &str) -> Part {
+        Part {
+            name: name.into(),
+            ..looped().parts[of].clone()
+        }
+    }
+
+    /// The edge of index `of` of [`looped`], from `from` to `to`.
+    fn edge(of: usize, from: &str, to: Option<&str>) -> Edge {
+        Edge {
+            from: from.into(),
+            to: to.map(Into::into),
+            ..looped().edges[of].clone()
+        }
+    }
+
+    /// The edge on which `l` gives the versions of the blob `blob` of `part`.
+    fn version_of(part: &str, blob: usize) -> Edge {
+        Edge {
+            version_of: Some(VersionOf {
+                part: part.into(),
+                blob,
+            }),
+            ..edge(3, "l", None)
+        }
+    }
+
+    /// Adds a second learner, `l2`, that takes from `source`, with every edge of one but its
+    /// versions'.
+    fn second_learner(g: &mut Graph, source: &str) {
+        g.parts.push(part(1, "l2"));
+        g.edges.push(Edge {
+            stale: None,
+            ..edge(1, source, Some("l2"))
+        });
+        g.edges.extend([edge(2, "l2", None), edge(4, "l2", None)]);
+    }
+
+    /// What the check and the door take and no runner here runs is refused, each with its reason:
+    /// run, it would end no job, or drop a result, a version or a step without a word.
+    #[test]
+    fn a_loop_taken_by_the_check_and_not_built_is_refused_with_its_reason() {
+        type Change = fn(&mut Graph);
+        let cases: [(Change, &str); 12] = [
+            // Two loops, and one source of two learners.
+            (
+                |g| {
+                    g.parts.push(part(0, "r2"));
+                    g.edges.push(edge(0, "x", Some("r2")));
+                    second_learner(g, "r2");
+                },
+                "another edge has a `take` too, and one loop a job is what is built",
+            ),
+            (
+                |g| second_learner(g, "r"),
+                "another edge has a `take` too, and one loop a job is what is built",
+            ),
+            (
+                |g| g.edges.push(edge(4, "r", None)),
+                "an edge other than its `take` leaves the source `r`, which is not built",
+            ),
+            (
+                |g| g.edges.push(edge(0, "x", Some("l"))),
+                "an edge other than its `take` enters the learner `l`, which is not built",
+            ),
+            (
+                |g| {
+                    g.parts.push(part(1, "o"));
+                    g.edges
+                        .extend([edge(4, "l", Some("o")), edge(4, "o", None)]);
+                },
+                "the learner `l` sends to a part, which is not built",
+            ),
+            // No versions, as nothing it takes then grows old, and those of both of `r`'s weights.
+            (
+                |g| {
+                    g.edges[1].stale = None;
+                    g.edges.remove(3);
+                },
+                "the learner `l` gives versions of 0 weights, and of one is what is built",
+            ),
+            (
+                |g| g.edges.push(version_of("r", 1)),
+                "the learner `l` gives versions of 2 weights, and of one is what is built",
+            ),
+            // A part beside the loop that one member runs through every item: an atomic one, a
+            // `with` pair's, and a replicable one whose copies do not share the items.
+            (
+                |g| {
+                    g.parts.push(part(1, "o"));
+                    g.edges
+                        .extend([edge(0, "x", Some("o")), edge(4, "o", None)]);
+                },
+                "the part `o` would run through every item beside the loop, which is not built",
+            ),
+            (
+                |g| {
+                    let forward = part(1, "f");
+                    g.parts.push(Part {
+                        unit: forward.unit.back(),
+                        memory_bytes: 0,
+                        with: Some("f".into()),
+                        ..part(1, "f.back")
+                    });
+                    g.parts.push(forward);
+                    g.edges.extend([
+                        edge(0, "x", Some("f")),
+                        edge(4, "f", None),
+                        edge(2, "f.back", None),
+                    ]);
+                },
+                "the part `f.back` would run through every item beside the loop, which is not \
+                 built",
+            ),
+            (
+                |g| {
+                    g.parts.extend([part(1, "o"), part(0, "r2")]);
+                    g.edges.extend([
+                        edge(0, "x", Some("r2")),
+                        edge(4, "r2", Some("o")),
+                        edge(4, "o", None),
+                    ]);
+                },
+                "the part `o` would run through every item beside the loop, which is not built",
+            ),
+            (
+                |g| {
+                    g.parts.extend([part(0, "r2"), part(1, "o")]);
+                    g.edges.extend([
+                        edge(0, "x", Some("r2")),
+                        edge(4, "r2", Some("o")),
+                        edge(4, "o", None),
+                    ]);
+                },
+                "the part `r2` would run through every item beside the loop, which is not built",
+            ),
+            (
+                |g| g.edges[4].dtype = Dtype::Bytes,
+                "the learner `l`'s result is of opaque bytes, as its versions and its state are, \
+                 and would not be told from them",
+            ),
+        ];
+        for (change, why) in cases {
+            let mut g = looped();
+            change(&mut g);
+            g.check().unwrap();
+            crate::work::order(&g, None).unwrap();
+            assert_eq!(refused(&g).as_deref(), Some(why));
+        }
+        // Its copies share the items: run beside the loop by their own runners.
+        let mut g = looped();
+        g.parts.push(part(0, "r2"));
+        g.edges
+            .extend([edge(0, "x", Some("r2")), edge(4, "r2", None)]);
+        g.check().unwrap();
+        assert_eq!(refused(&g), None);
+        // No loop at all.
+        g.edges.retain(|e| e.take.is_none() && e.from != "l");
+        g.parts.remove(1);
+        assert_eq!((learner(&g), refused(&g)), (None, None));
+    }
+
+    /// The graphs one gets from [`looped`] by up to three changes, each an edge put in or taken out
+    /// or its `stale`, with a third part `o` where an edge names it. One with a learner that the
+    /// check and the door take is refused here, or is a loop as the runners and the coordinator
+    /// read one: so none comes to them that they would run wrongly without a word, nor one that
+    /// the learner's runner finds no [`Shape`] of.
+    #[test]
+    fn a_small_loop_is_refused_or_is_as_its_runners_read_it() {
+        let taken = |from, to| Edge {
+            stale: None,
+            ..edge(1, from, Some(to))
+        };
+        let bytes = |from| Edge {
+            dtype: Dtype::Bytes,
+            ..edge(4, from, None)
+        };
+        // The loop's own edges, then those put in.
+        let mut all = looped().edges;
+        let own = all.len();
+        all.extend([
+            edge(0, "x", Some("l")),
+            edge(0, "x", Some("o")),
+            edge(4, "r", Some("o")),
+            edge(4, "l", Some("o")),
+            edge(4, "o", Some("l")),
+            edge(4, "o", Some("r")),
+            taken("r", "o"),
+            taken("o", "l"),
+            edge(4, "r", None),
+            edge(4, "o", None),
+            bytes("r"),
+            bytes("l"),
+            edge(2, "r", None),
+            edge(2, "o", None),
+            version_of("r", 1),
+            version_of("o", 0),
+        ]);
+        let unstale = all.len();
+        let (mut run, mut reasons) = (0, BTreeSet::new());
+        let changes = (0..=unstale)
+            .flat_map(|a| (a..=unstale).flat_map(move |b| (b..=unstale).map(move |c| [a, b, c])));
+        for (changes, mark) in changes.flat_map(|c| [(c, Mark::Atomic), (c, Mark::Replicable)]) {
+            let mut g = looped();
+            g.edges = (0..all.len())
+                .filter(|k| (*k < own) != changes.contains(k))
+                .map(|k| all[k].clone())
+                .collect();
+            if changes.contains(&unstale) {
+                (g.edges.iter_mut()).for_each(|e| e.stale = None);
+            }
+            if (g.edges.iter()).any(|e| e.from == "o" || e.to.as_deref() == Some("o")) {
+                g.parts.push(Part {
+                    mark,
+                    ..part(0, "o")
+                });
+            }
+            if learner(&g).is_none() || g.check().is_err() || crate::work::order(&g, None).is_err()
+            {
+                continue;
+            }
+            if let Some(why) = refused(&g) {
+                reasons.insert(why);
+                continue;
+            }
+            run += 1;
+            let shape = Shape::of(&g).unwrap();
+            // The source's copies have a queue of its items, and the versions are of its weight.
+            assert!(g.shares_items(shape.source), "{g:?}");
+            assert_eq!(
+                shape.versioned(&g).map(|w| w.0),
+                Some(shape.source),
+                "{g:?}"
+            );
+            // Each tensor the learner sends is told from its others, and its state is let in, as a
+            // version is, by its dtype alone (`Placed::may_receive`).
+            let l = g.parts[shape.learner].name.as_str();
+            for k in (0..g.edges.len()).filter(|&k| g.edges[k].from == l) {
+                let e = &g.edges[k];
+                let told = edge_of(&g, (l, e.to.as_deref()), e.dtype, g.is_state(k));
+                assert_eq!((told, &e.to), (Some(k), &None), "{g:?}");
+            }
+            assert!(edge_of(&g, (l, None), Dtype::Bytes, false).is_some());
+            // The coordinator counts one result of a part for each item (`result_parts`).
+            let mut made: Vec<&str> = (0..g.edges.len())
+                .filter(|&k| {
+                    let e = &g.edges[k];
+                    let result = e.to.is_none() && e.version_of.is_none() && !g.is_state(k);
+                    result || e.take.is_some()
+                })
+                .map(|k| g.edges[k].from.as_str())
+                .collect();
+            made.sort_unstable();
+            assert!(made.windows(2).all(|w| w[0] != w[1]), "{g:?}");
+            // Every part but the learner is run by its copies' own runners.
+            for p in (0..g.parts.len()).filter(|&p| p != shape.learner) {
+                assert!(
+                    g.parts[p].mark == Mark::Replicable && g.shares_items(p),
+                    "{g:?}"
+                );
+            }
+        }
+        assert!(run > 0 && reasons.len() > 6, "{run} run, and {reasons:?}");
+    }
+
+    /// A learner [`Shape::of`] does not know, which the check refuses, is refused here too, so
+    /// that its runner is never left without its shape: with no state edge, and the forward part
+    /// of a `with` pair, as the check once took it.
+    #[test]
+    fn a_learner_with_no_shape_is_refused() {
+        let mut bare = looped();
+        bare.edges.remove(2);
+        let mut pair = looped();
+        pair.edges.remove(2);
+        pair.parts.push(Part {
+            unit: pair.parts[1].unit.back(),
+            memory_bytes: 0,
+            with: Some("l".into()),
+            ..part(1, "l.back")
+        });
+        pair.edges.push(edge(2, "l.back", None));
+        for g in [bare, pair] {
+            g.check().unwrap_err();
+            assert_eq!((learner(&g), Shape::of(&g)), (Some(1), None));
+            assert_eq!(
+                refused(&g).unwrap(),
+                "the learner `l` has no state edge of its own, and is not run"
+            );
+        }
     }
 
     #[test]
