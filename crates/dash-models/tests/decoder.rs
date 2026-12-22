@@ -25,8 +25,10 @@
 
 use std::path::{Path, PathBuf};
 
+use dash_mag::lora::{DEFAULT_ADAPTER, PeftAdapter, set_adapter};
+use dash_mag::ops::{LogprobOptions, chosen_logprob};
 use dash_mag::random::Rng;
-use dash_mag::{DType, Tensor};
+use dash_mag::{DType, Tensor, vjp};
 use dash_models::decoder::{Decoder, DecoderConfig};
 
 fn fixtures() -> PathBuf {
@@ -251,6 +253,101 @@ fn every_projection_is_named_as_peft_names_it() {
     assert_eq!(names[13], "model.layers.1.mlp.down_proj");
     let read: Vec<String> = model.linears().into_iter().map(|(n, _)| n).collect();
     assert_eq!(read, names);
+}
+
+/// The Qwen2-shaped model with PEFT's adapter on every projection, chosen.
+fn with_adapter(t: &Tiny) -> Decoder {
+    let mut model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    let adapter = PeftAdapter::read(fixtures().join("qwen2/adapter")).unwrap();
+    adapter.apply(model.linears_mut(), &()).unwrap();
+    set_adapter(
+        model.linears_mut().into_iter().map(|(_, l)| l),
+        Some(DEFAULT_ADAPTER),
+    )
+    .unwrap();
+    model
+}
+
+/// The mean negative log-likelihood of each next token: `-mean(log p(ids[:, 1:]))`.
+fn next_token_loss(model: &Decoder, rows: &[Vec<i32>]) -> dash_mag::Result<Tensor> {
+    let (b, t) = (rows.len(), rows[0].len());
+    let hidden = model.forward(&ids(rows))?.slice(1, 0..t - 1)?;
+    let hidden = hidden.reshape(&[(b * (t - 1)) as isize, -1])?;
+    let targets: Vec<i32> = rows.iter().flat_map(|r| r[1..].iter().copied()).collect();
+    let targets = Tensor::from_i32(&targets, &[targets.len()])?;
+    let options = LogprobOptions::default();
+    let chosen = chosen_logprob(&hidden, model.output_weight(), &targets, &[], options)?;
+    chosen.logprob.mean()?.neg()
+}
+
+#[test]
+fn an_adapter_gives_peft_logits_and_gradients() {
+    let t = tiny("qwen2");
+    let model = with_adapter(&t);
+    assert_eq!(model.factors().len(), 2 * 7 * t.config.layers);
+    let got = model
+        .logits(&model.forward(&ids(&t.ids)).unwrap())
+        .unwrap()
+        .to_f32()
+        .unwrap();
+    let want = f32s(&fixtures().join("qwen2/logits.lora.f32"));
+    let (diff, scale) = gap(&got, &want);
+    eprintln!("logits with the adapter: {diff:.3e} of {scale:.3}");
+    assert!(diff <= 1e-5 * scale.max(1.0), "{diff:e} of {scale}");
+
+    let mut held = model.clone();
+    let (out, grads) = vjp(
+        |p| {
+            held.set_factors(p)?;
+            Ok(vec![next_token_loss(&held, &t.ids)?])
+        },
+        &model.factors(),
+        &[Some(Tensor::scalar(1.0, DType::F32).unwrap())],
+    )
+    .unwrap();
+    let record: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixtures().join("qwen2/lora_loss.json")).unwrap(),
+    )
+    .unwrap();
+    let loss = out[0].item().unwrap() as f64;
+    let want = record["loss"].as_f64().unwrap();
+    eprintln!("loss {loss} against {want}");
+    assert!(
+        (loss - want).abs() <= 1e-6 * want.abs(),
+        "{loss} against {want}"
+    );
+
+    let file = std::fs::read(fixtures().join("qwen2/lora_grads.safetensors")).unwrap();
+    let file = safetensors::SafeTensors::deserialize(&file).unwrap();
+    let names: Vec<String> = model
+        .linears()
+        .into_iter()
+        .flat_map(|(path, _)| {
+            ["lora_A", "lora_B"].map(|f| format!("base_model.model.{path}.{f}.default.weight"))
+        })
+        .collect();
+    assert_eq!(names.len(), grads.len());
+    let mut worst = (0f32, 0f32, String::new());
+    for (name, grad) in names.iter().zip(&grads) {
+        let view = file.tensor(name).unwrap_or_else(|_| panic!("{name}"));
+        let want: Vec<f32> = view
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(grad.shape(), view.shape(), "{name}");
+        let (diff, scale) = gap(&grad.to_f32().unwrap(), &want);
+        if diff / scale.max(1e-30) > worst.0 / worst.1.max(1e-30) {
+            worst = (diff, scale, name.clone());
+        }
+    }
+    eprintln!(
+        "gradients: worst {:.3e} of {:.3e}, {}",
+        worst.0, worst.1, worst.2
+    );
+    assert!(worst.0 <= 1e-5 * worst.1, "{worst:?}");
 }
 
 fn checkpoint_dir() -> Option<PathBuf> {

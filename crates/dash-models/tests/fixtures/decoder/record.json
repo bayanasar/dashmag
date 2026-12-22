@@ -3,9 +3,11 @@
   "tiny": [
    "qwen2",
    "llama"
-  ]
+  ],
+  "lora": "qwen2"
  },
- "torch": "2.13.0+cpu",
+ "torch": "2.13.0+cu130",
  "transformers": "5.15.0",
+ "peft": "0.20.0",
  "threads": 1
 }

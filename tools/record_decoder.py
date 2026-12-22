@@ -22,6 +22,9 @@ For each `<kind>`: `<kind>/config.json` and `<kind>/model.safetensors` (f32), an
     <kind>/logits.bf16.f32    the same model cast to bf16, its logits widened to f32
     <kind>/greedy.json        12 tokens greedy from the f32 model after each row, with the cache
 
+and for `qwen2` a PEFT adapter on every projection and its gradients (see `lora` below). PEFT is
+needed for it (0.20 wrote the fixtures).
+
 `checkpoint`: a published checkpoint of the family (a transformers snapshot directory), on one
 prompt, `prompt.json` holding its ids: the last position's logits in f32 and in bf16
 (`<stem>.last.f32`, `<stem>.last.bf16.f32`, [vocab]), and up to 32 tokens greedy in each, to
@@ -31,6 +34,7 @@ them.
 
 torch runs on one thread, in eager attention, so the sums are in one order.
 """
+import copy
 import json
 import os
 import sys
@@ -98,7 +102,8 @@ def tiny(out):
         with torch.no_grad():
             write_f32(os.path.join(d, "logits.f32"), model(ids).logits)
             greedy_ids = greedy(model, ids, 12)
-            bf16 = model.to(torch.bfloat16)
+            # `to` converts a module in place: the bf16 run is on a copy.
+            bf16 = copy.deepcopy(model).to(torch.bfloat16)
             write_f32(os.path.join(d, "logits.bf16.f32"), bf16(ids).logits)
         for name in ("generation_config.json",):
             path = os.path.join(d, name)
@@ -106,7 +111,46 @@ def tiny(out):
                 os.remove(path)
         with open(os.path.join(d, "greedy.json"), "w") as f:
             json.dump({"ids": ids.tolist(), "greedy": greedy_ids}, f)
-    record(out, {"tiny": list(configs)})
+        if kind == "qwen2":
+            lora(model, ids, d)
+    record(out, {"tiny": list(configs), "lora": "qwen2"})
+
+
+def lora(model, ids, d):
+    """A PEFT adapter on every projection of the Qwen2-shaped model, both factors drawn (PEFT
+    starts lora_B at 0, which would check nothing), in `qwen2/adapter/`; the logits with it
+    (`logits.lora.f32`); and the gradient of the mean negative log-likelihood of each next token,
+    `-mean(log_softmax(logits[:, :-1])[ids[:, 1:]])`, with respect to every factor
+    (`lora_grads.safetensors`, PEFT's names, f32) and its value (`lora_loss.json`)."""
+    from peft import LoraConfig, get_peft_model
+    from safetensors.torch import save_file
+
+    torch.manual_seed(2)
+    config = LoraConfig(
+        r=4,
+        lora_alpha=8,
+        target_modules=[
+            "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"
+        ],
+        lora_dropout=0.0,
+        init_lora_weights=False,
+    )
+    peft = get_peft_model(model, config)
+    peft.save_pretrained(os.path.join(d, "adapter"))
+    os.remove(os.path.join(d, "adapter", "README.md"))
+    logits = peft(ids).logits
+    write_f32(os.path.join(d, "logits.lora.f32"), logits)
+    logp = torch.log_softmax(logits[:, :-1].float(), dim=-1)
+    loss = -logp.gather(-1, ids[:, 1:, None]).mean()
+    loss.backward()
+    grads = {
+        f"base_model.model.{n.removeprefix('base_model.model.')}": p.grad.detach().contiguous()
+        for n, p in peft.named_parameters()
+        if p.requires_grad
+    }
+    save_file(grads, os.path.join(d, "lora_grads.safetensors"))
+    with open(os.path.join(d, "lora_loss.json"), "w") as f:
+        json.dump({"loss": loss.item()}, f)
 
 
 def checkpoint(snapshot, out):
@@ -137,6 +181,15 @@ def checkpoint(snapshot, out):
     record(out, {"checkpoint": stem})
 
 
+def peft_version():
+    try:
+        import peft
+
+        return peft.__version__
+    except ImportError:
+        return None
+
+
 def record(out, what):
     with open(os.path.join(out, "record.json"), "w") as f:
         json.dump(
@@ -144,6 +197,7 @@ def record(out, what):
                 "what": what,
                 "torch": torch.__version__,
                 "transformers": transformers.__version__,
+                "peft": peft_version(),
                 "threads": torch.get_num_threads(),
             },
             f,

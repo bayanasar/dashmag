@@ -412,6 +412,51 @@ impl Decoder {
         out
     }
 
+    /// The factors of every projection's chosen adapter, `a` then `b` of each, in the order of
+    /// [`Decoder::linears`]; a projection running its base alone has none. For
+    /// [`dash_mag::vjp`]'s primals, put back with [`Decoder::set_factors`].
+    pub fn factors(&self) -> Vec<Tensor> {
+        self.linears()
+            .into_iter()
+            .filter_map(|(_, l)| l.lora())
+            .flat_map(|lora| [lora.a.clone(), lora.b.clone()])
+            .collect()
+    }
+
+    /// Puts `values`, in the order of [`Decoder::factors`], into the chosen adapters. Refuses
+    /// another number of tensors, or one of another shape, and then changes nothing.
+    pub fn set_factors(&mut self, values: &[Tensor]) -> Result<()> {
+        let mut layers: Vec<&mut LoraLinear> = self
+            .linears_mut()
+            .into_iter()
+            .map(|(_, l)| l)
+            .filter(|l| l.lora().is_some())
+            .collect();
+        if values.len() != 2 * layers.len() {
+            return Err(Error(format!(
+                "set_factors: {} tensors for {} adapters",
+                values.len(),
+                layers.len()
+            )));
+        }
+        for (layer, pair) in layers.iter().zip(values.as_chunks::<2>().0) {
+            let lora = layer.lora().expect("chosen");
+            if pair[0].shape() != lora.a.shape() || pair[1].shape() != lora.b.shape() {
+                return Err(Error(format!(
+                    "set_factors: {:?} and {:?} for factors {:?} and {:?}",
+                    pair[0].shape(),
+                    pair[1].shape(),
+                    lora.a.shape(),
+                    lora.b.shape()
+                )));
+            }
+        }
+        for (layer, pair) in layers.iter_mut().zip(values.as_chunks::<2>().0) {
+            layer.set_factors(pair[0].clone(), pair[1].clone())?;
+        }
+        Ok(())
+    }
+
     /// RMSNorm as transformers' Llama and Qwen2 compute it: normalised in f32, rounded to the
     /// input's dtype, then times the weight.
     fn rms_norm(&self, x: &Tensor, weight: &Tensor) -> Result<Tensor> {
