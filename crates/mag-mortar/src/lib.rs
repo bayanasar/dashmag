@@ -572,6 +572,30 @@ pub const ESTIMATE_BAND: f64 = 1.0;
 /// more than five times.
 pub const FETCH_BYTES_PER_SECOND: f64 = 125_000_000.0;
 
+/// The least rate a member's fetches are priced at, in bytes a second, however low the rate it
+/// states ([`rate_taken`]).
+///
+/// It and [`MOST_SECONDS`] bound the figures a member says, so that every figure the loop works
+/// from them is finite: one that is not is written to the ledger as `null`, which its reader
+/// refuses, and the whole ledger with it. Both are far past what any member measures.
+pub const LEAST_FETCH_BYTES_PER_SECOND: f64 = 1.0;
+
+/// The most seconds a step is taken to last, said by a member that ran it ([`seconds_taken`]) or
+/// stated by its offer: over thirty years ([`LEAST_FETCH_BYTES_PER_SECOND`] says why).
+pub const MOST_SECONDS: f64 = 1e9;
+
+/// The rate a member's fetches are priced at where it states `said`: none, as if it stated none,
+/// where that is not above 0 or not finite, and else at least [`LEAST_FETCH_BYTES_PER_SECOND`].
+pub fn rate_taken(said: f64) -> Option<f64> {
+    (said.is_finite() && said > 0.0).then(|| said.max(LEAST_FETCH_BYTES_PER_SECOND))
+}
+
+/// The seconds a step is taken to have lasted where a member says `said`: from 0 to
+/// [`MOST_SECONDS`].
+pub fn seconds_taken(said: f64) -> f64 {
+    said.clamp(0.0, MOST_SECONDS)
+}
+
 /// The seconds an item of a running job spends on an edge between two of its parts that a move
 /// makes cross from one member to another, beside its bytes at the rate of the member that takes
 /// them (proposed: 1 ms). It stands in for a link's measured latency, which no member states yet,
@@ -2434,6 +2458,7 @@ impl Pool {
                 ..
             } => {
                 self.advance(at);
+                let seconds = seconds_taken(*seconds);
                 if let Some(i) = self.jobs.iter().position(|j| &j.graph.job.name == job) {
                     // A step said under an arrangement before, by a runner its change stopped, is
                     // not this arrangement's, even where it leaves the part on the device, as a
@@ -2441,7 +2466,7 @@ impl Pool {
                     // counted in flight, its output dropped with its runner.
                     let current = *arrangement == self.jobs[i].arranged;
                     if current {
-                        self.jobs[i].step(part, *item, *seconds);
+                        self.jobs[i].step(part, *item, seconds);
                     }
                     let sharing: Sharing = match current {
                         true => (self.turns.entry(device.clone()).or_default())
@@ -2465,19 +2490,19 @@ impl Pool {
                             let unit = j.graph.parts[p].unit.clone();
                             let own = own_on(j, device);
                             let copies = copies_on(j, p, device);
-                            let alone = j.own_seconds(p, device, *seconds, at);
+                            let alone = j.own_seconds(p, device, seconds, at);
                             let traced = j.trace.entry((p, device.clone())).or_default();
                             if traced.past(copies) {
                                 let key = (device.clone(), job.clone(), part.clone(), own);
                                 let by = self.beside.entry(key).or_default();
-                                by.entry(sharing).or_default().add(*seconds);
+                                by.entry(sharing).or_default().add(seconds);
                             }
-                            if traced.add(*seconds, *settled, (*copy, copies)) && copies == 1 {
+                            if traced.add(seconds, *settled, (*copy, copies)) && copies == 1 {
                                 let key = (device.clone(), unit.name.clone(), unit.version);
                                 if !shared {
                                     self.alone.entry(key.clone()).or_default().add(alone);
                                 }
-                                self.measured.entry(key).or_default().add(*seconds);
+                                self.measured.entry(key).or_default().add(seconds);
                             }
                         }
                     }
@@ -5466,14 +5491,15 @@ impl Pool {
 
     /// The rate `member` fetches at, in bytes a second, and whether it stated it: the rate it
     /// said when it joined ([`Member::fetch_bytes_per_second`]), or [`FETCH_BYTES_PER_SECOND`]
-    /// where it said none, or one not above 0 or not finite.
+    /// where it said none, or one not above 0 or not finite ([`rate_taken`]).
     fn fetch_rate(&self, member: &str) -> (f64, bool) {
         let stated = (self.members.iter())
             .find(|m| m.name == member)
-            .and_then(|m| m.fetch_bytes_per_second);
+            .and_then(|m| m.fetch_bytes_per_second)
+            .and_then(rate_taken);
         match stated {
-            Some(rate) if rate.is_finite() && rate > 0.0 => (rate, true),
-            _ => (FETCH_BYTES_PER_SECOND, false),
+            Some(rate) => (rate, true),
+            None => (FETCH_BYTES_PER_SECOND, false),
         }
     }
 
@@ -5913,17 +5939,22 @@ impl Pool {
     }
 
     /// A part kind's cost on a device: measured, or else estimated as the slowest any other
-    /// device measured, or else one second, marked as an estimate either way.
+    /// device measured, or else one second, marked as an estimate either way. One an offer states
+    /// is at most [`MOST_SECONDS`], and its band at most that many times it.
     fn cost(&self, offer: &Offer, unit: &Unit) -> Cost {
         if let Some(c) = offer.costs.iter().find(|c| &c.unit == unit) {
-            return c.clone();
+            return Cost {
+                seconds_per_step: c.seconds_per_step.min(MOST_SECONDS),
+                band: c.band.min(MOST_SECONDS),
+                ..c.clone()
+            };
         }
         let elsewhere = self
             .offers
             .iter()
             .flat_map(|o| o.costs.iter())
             .filter(|c| &c.unit == unit && !c.estimate)
-            .map(|c| c.seconds_per_step)
+            .map(|c| c.seconds_per_step.min(MOST_SECONDS))
             .fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))));
         Cost {
             unit: unit.clone(),

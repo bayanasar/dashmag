@@ -8,7 +8,10 @@ use common::*;
 use mag_by::{
     Backend, Blob, Change, Cost, Dtype, Graph, InputItems, Mark, Move, Moved, Pin, Place, Record,
 };
-use mag_mortar::{CROSSING_SECONDS, ESTIMATE_BAND, FETCH_BYTES_PER_SECOND, Pool};
+use mag_mortar::{
+    CROSSING_SECONDS, ESTIMATE_BAND, FETCH_BYTES_PER_SECOND, LEAST_FETCH_BYTES_PER_SECOND,
+    MOST_SECONDS, Pool,
+};
 
 /// One item a second at the slow device, the time a test's changes are told at.
 struct Run {
@@ -861,6 +864,59 @@ fn a_move_is_priced_at_the_fetch_rate_its_member_states() {
         assert_eq!(m.fetch_rates, [rate("b", FETCH_BYTES_PER_SECOND, false)]);
         assert_eq!(run.places("map"), [on("b")]);
     }
+}
+
+/// A figure a member says that is finite, and that a sum or a quotient of it is not, is held to
+/// its bound: the move weighed by it is priced in finite figures, and the ledger is read back.
+/// One figure not finite is written as `null`, and its reader refuses every line for it.
+#[test]
+fn a_figure_a_member_says_past_its_bound_leaves_the_ledger_readable() {
+    // Nine steps of `seconds` on `a`; then `b` joins, its member stating `rate`, its offer `cost`.
+    let joined = |seconds: f64, rate: Option<f64>, cost: (f64, f64)| {
+        let mut run = Run::new();
+        run.submit(map(Some(fetched_in(4.0))), Some(1000));
+        run.steps("map", "f", "a", 0..9, seconds);
+        let mut offer = offer(device("b", 0), Backend::Cuda, 16, &[("u", cost.0)]);
+        offer.costs[0].band = cost.1;
+        let r = run.apply(Change::Join {
+            member: Some(mag_by::Member {
+                fetch_bytes_per_second: rate,
+                ..member("b", Owner)
+            }),
+            offer,
+        });
+        let lines = run.pool.ledger().to_lines();
+        let read = mag_by::Ledger::from_lines(&lines);
+        let said = format!("{seconds:e} s, {rate:?}, {cost:?}");
+        match read {
+            Ok(read) => assert_eq!(&read.ledger, run.pool.ledger(), "{said}"),
+            Err(e) => panic!("{said}: the ledger is not read back: {e}"),
+        }
+        placing(&r, "map", &[on("b")]).clone()
+    };
+    let usual = (0.01, 0.05);
+    let m = joined(1e308, None, usual);
+    assert!(close(m.rerun_seconds, 9.0 * MOST_SECONDS), "{m:?}");
+    assert_eq!(joined(-1e308, None, usual).rerun_seconds, 0.0);
+    let m = joined(0.1, Some(1e-303), usual);
+    assert_eq!(
+        m.fetch_rates[0].bytes_per_second,
+        LEAST_FETCH_BYTES_PER_SECOND
+    );
+    assert!(m.fetch_rates[0].stated, "{m:?}");
+    assert!(close(m.fetch_seconds, fetched_in(4.0) as f64), "{m:?}");
+    joined(0.1, None, (1e308, 0.05));
+    joined(0.1, None, (0.01, 1e308));
+    joined(1e308, Some(1e-303), (1e308, 1e308));
+    // `b` states no cost of the unit: estimated as the slowest another device states, `c`'s.
+    let mut run = Run::new();
+    run.submit(map(None), Some(1000));
+    run.steps("map", "f", "a", 0..1, 0.1);
+    run.join("c", &[("u", 1e308)]);
+    let r = run.join("b", &[]);
+    placing(&r, "map", &[on("b")]);
+    let read = mag_by::Ledger::from_lines(&run.pool.ledger().to_lines()).unwrap();
+    assert_eq!(&read.ledger, run.pool.ledger());
 }
 
 #[test]

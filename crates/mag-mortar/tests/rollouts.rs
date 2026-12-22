@@ -886,6 +886,30 @@ fn lag() -> f64 {
     2.0 * f64::from(1u32 << 20) / mag_mortar::FETCH_BYTES_PER_SECOND
 }
 
+/// A copy whose member says a rate so low, or steps so long, that its lag or its steps' mean would
+/// not be finite is taken off as late at finite figures, and the ledger is read back.
+#[test]
+fn a_late_copy_s_figures_are_finite_whatever_its_member_says() {
+    for (rate, seconds, least) in [(1e-303, 1.0, 1e6), (1e9, 1e308, 1e9)] {
+        let mut pool = rated(0.1, &[("a", 1.0), ("b", 1.0)]);
+        pool.apply(submit_items(looped("rl"), 1_000_000), 0.0)
+            .unwrap();
+        let member = mag_by::Member {
+            fetch_bytes_per_second: Some(rate),
+            ..member("a", Owner)
+        };
+        pool.apply(Change::Report { member }, 0.0).unwrap();
+        let r = settle(&mut pool, 0.1, &[("a", seconds), ("b", 1.0)], &mut 0.0);
+        let late = late(&r);
+        assert_eq!((late.len(), late[0].0.as_str()), (1, "a"), "{late:?}");
+        let (seconds, bound) = (late[0].1, late[0].2);
+        assert!(seconds.is_finite() && seconds >= least, "{late:?}");
+        assert!(bound.is_finite(), "{late:?}");
+        let read = mag_by::Ledger::from_lines(&pool.ledger().to_lines()).unwrap();
+        assert_eq!(&read.ledger, pool.ledger());
+    }
+}
+
 /// At the least staleness the check takes, a copy whose items take almost no time is placed and
 /// counted, and stays once its figure settles: what the check takes, the loop can place. Below
 /// it the staleness less a result's wait in the queue leaves no time at all.

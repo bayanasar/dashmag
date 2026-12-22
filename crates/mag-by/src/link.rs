@@ -232,7 +232,8 @@ pub enum Control {
     /// The member's word: a part placed on its device `device` ran one step, on the item `item`
     /// (counted from 0), under the arrangement `arrangement` its runner runs under
     /// ([`Work::arrangement`]), in `seconds`, from its inputs being there to its outputs being
-    /// made. What the pool measures a part's rate by, on the device that ran it.
+    /// made. What the pool measures a part's rate by, on the device that ran it. The coordinator
+    /// takes `seconds` under 0 as 0, and over 1e9 as that.
     ///
     /// `settled`: whether `seconds` are the part's own. A step's work may be left queued on the
     /// device for a part after it on the member, which then pays for it; a settled step began with

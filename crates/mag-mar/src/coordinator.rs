@@ -198,7 +198,8 @@ use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsLink, Tl
 /// or, for a member the coordinator's start file does not list, the member as it says it is, but
 /// trusted at [`Trust::Outside`], whatever it says. The units are the member's own word either
 /// way: its program is what carries them, and a member that says less than it carries only has
-/// less placed on it.
+/// less placed on it. So is its fetch rate, held to what the pool works with
+/// ([`mag_mortar::rate_taken`]).
 ///
 /// Not settled: how far a member that joins after the coordinator began is to be trusted. A
 /// member the coordinator does not list is known only by its own join, and a machine holding a
@@ -209,20 +210,21 @@ use crate::{ChannelEnd, Identity, Link, LinkError, Receiver, Sender, TlsLink, Tl
 /// second, the one that can place nothing kept above `outside` where it should not go. Either
 /// answer changes this function alone.
 pub fn recorded_member(listed: &[Member], said: &Member) -> Member {
+    let rate = said.fetch_bytes_per_second.and_then(mag_mortar::rate_taken);
     match listed.iter().find(|m| m.name == said.name) {
         Some(known) => Member {
             name: said.name.clone(),
             trust: known.trust.min(said.trust),
             give_back_seconds: known.give_back_seconds.min(said.give_back_seconds),
             units: said.units.clone(),
-            fetch_bytes_per_second: said.fetch_bytes_per_second,
+            fetch_bytes_per_second: rate,
         },
         None => Member {
             name: said.name.clone(),
             trust: Trust::Outside,
             give_back_seconds: said.give_back_seconds,
             units: said.units.clone(),
-            fetch_bytes_per_second: said.fetch_bytes_per_second,
+            fetch_bytes_per_second: rate,
         },
     }
 }
@@ -3557,6 +3559,8 @@ impl Keeper {
             return Ok(());
         };
         let (job, part) = (job.as_str(), part.as_str());
+        // Held to what the pool measures by, for the coordinator's own means and the ledger too.
+        let seconds = mag_mortar::seconds_taken(seconds);
         if device.member != who {
             say(
                 &self.name,
@@ -3810,9 +3814,10 @@ impl Keeper {
     /// ([`Control::FetchRate`]): written, as `Change::Report` of the member as the pool holds it
     /// with that rate, and synced, unless the pool holds that rate already. A report weighs no
     /// move of a running job, as a join would: the rate prices the moves weighed after it. A rate
-    /// not above 0, or not finite, or of a member the pool does not know, changes nothing.
+    /// not above 0, or not finite, or of a member the pool does not know, changes nothing; one
+    /// under the least the pool works with is written as that ([`mag_mortar::rate_taken`]).
     fn fetch_rate(&mut self, who: &str, bytes_per_second: f64) -> Result<(), MemberError> {
-        if !(bytes_per_second.is_finite() && bytes_per_second > 0.0) {
+        let Some(rate) = mag_mortar::rate_taken(bytes_per_second) else {
             say(
                 &self.name,
                 format_args!(
@@ -3820,7 +3825,8 @@ impl Keeper {
                 ),
             );
             return Ok(());
-        }
+        };
+        let bytes_per_second = rate;
         let Some(known) = (self.pool.describe().members)
             .into_iter()
             .find(|m| m.name == who)
@@ -6993,6 +6999,31 @@ mod tests {
         keeper.record(vec![]).unwrap();
         let (runs, _) = runs_of(keeper.pool.ledger());
         assert_eq!(runs["tally"].recorded.len(), 6);
+        // Seconds no step takes are held to what the pool measures by, in the ledger and in the
+        // coordinator's own sums, so that none of them is without end; so is a member's rate.
+        for (said, taken) in [(1e308, mag_mortar::MOST_SECONDS), (-1e308, 0.0)] {
+            keeper.stepped("phone", step("phone", 0, 7, said)).unwrap();
+            let last = &keeper.pool.ledger().entries.last().unwrap().change;
+            assert!(matches!(last, Change::Step { seconds, .. } if *seconds == taken));
+        }
+        keeper
+            .take(Change::Report {
+                member: Member {
+                    name: "phone".into(),
+                    trust: Trust::Site,
+                    give_back_seconds: 5.0,
+                    units: None,
+                    fetch_bytes_per_second: None,
+                },
+            })
+            .unwrap()
+            .unwrap();
+        keeper.fetch_rate("phone", 1e-303).unwrap();
+        let last = &keeper.pool.ledger().entries.last().unwrap().change;
+        let least = Some(mag_mortar::LEAST_FETCH_BYTES_PER_SECOND);
+        assert!(
+            matches!(last, Change::Report { member } if member.fetch_bytes_per_second == least)
+        );
     }
 
     #[test]
@@ -8636,6 +8667,18 @@ mod tests {
             recorded_member(&[], &fast).fetch_bytes_per_second,
             Some(16e6)
         );
+        // Held to what the pool works with: at least its least, and none where it is no rate.
+        let least = mag_mortar::LEAST_FETCH_BYTES_PER_SECOND;
+        for (said, taken) in [(1e-303, Some(least)), (0.0, None), (-1.0, None)] {
+            let slow = Member {
+                fetch_bytes_per_second: Some(said),
+                ..other.clone()
+            };
+            for listed in [&pool.members[..], &[]] {
+                let recorded = recorded_member(listed, &slow);
+                assert_eq!(recorded.fetch_bytes_per_second, taken, "{said:e}");
+            }
+        }
     }
 
     #[test]

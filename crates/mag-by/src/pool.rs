@@ -126,7 +126,7 @@ pub struct Member {
     /// and by every ledger before it, when the loop takes an estimate
     /// (`mag_mortar::FETCH_BYTES_PER_SECOND`). Of two reports for one
     /// member, the later's stands where it states one. The loop takes a rate not above 0, or not
-    /// finite, as none stated.
+    /// finite, as none stated, and one under a byte a second as a byte a second.
     #[cfg_attr(
         feature = "graph",
         serde(
