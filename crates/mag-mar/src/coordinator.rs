@@ -1565,7 +1565,6 @@ fn give(members: &mut BTreeMap<u64, Attached>, holding: &mut Holding, keeper: &m
 /// that places the job's submission there ([`tell`]), at which the member forgets the versions of
 /// a job of that name before: so called after each such word is.
 fn tell_versions(members: &mut BTreeMap<u64, Attached>, keeper: &Keeper) {
-    let described = keeper.pool.describe();
     for (job, run) in &keeper.runs {
         let current = run.rollouts.current();
         let submission = keeper.submissions.get(job).copied();
@@ -1578,10 +1577,7 @@ fn tell_versions(members: &mut BTreeMap<u64, Attached>, keeper: &Keeper) {
         let Some((q, blob)) = Shape::of(graph).and_then(|s| s.versioned(graph)) else {
             continue;
         };
-        let Some(place) = (described.jobs.iter())
-            .find(|h| h.arrangement.job == *job)
-            .and_then(|h| h.arrangement.places.get(q))
-        else {
+        let Some(place) = (keeper.pool.arrangement(job)).and_then(|a| a.places.get(q)) else {
             continue;
         };
         for m in members.values_mut().filter(|m| m.joined.is_some()) {
@@ -4159,13 +4155,7 @@ impl Keeper {
         let Some(index) = graph.parts.iter().position(|p| p.name == part) else {
             return false;
         };
-        let described = self.pool.describe();
-        let Some(place) = described
-            .jobs
-            .iter()
-            .find(|h| h.arrangement.job == job)
-            .and_then(|h| h.arrangement.places.get(index))
-        else {
+        let Some(place) = (self.pool.arrangement(job)).and_then(|a| a.places.get(index)) else {
             return false;
         };
         if graph.shares(index, place) {
