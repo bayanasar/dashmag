@@ -79,5 +79,13 @@ On the CUDA machine's RTX 5070 Ti, in bf16, the decoding step replayed:
 - **Standalone rollout throughput**, `bench --prompts 16 --group 8 --max-new 384`: 499 and 529
   sampled tokens a second in two runs of the same 37,953 tokens (1.68 and 1.78 rollouts a
   second). The card also drew the desktop, at 14% before the runs.
-- **The replayed step** decodes 17 to 24 ms a step from 4 to 64 samples, against 29 to 32 ms
-  run as written, which the host's launches set: one sample's step takes 45 ms run as written.
+- **The decoding step** at the fixed capacity, measured again on the card with nothing else on
+  it but the desktop, by `bench --max-new 128`: the time of 5 prompts less that of 1, over the 4
+  × 128 steps between. Replayed it takes 11.8, 12.4 and 13.6 ms a step at 1, 4 and 16 samples
+  and 19.6 ms at 64; run as written, 25.8, 25.1, 25.4 and 36.5 ms, which the host's launches
+  set. The mean over one prompt's 128 steps alone, its prefill and the step's recording among
+  them, is 20 to 30 ms replayed and 32 to 45 ms run as written, from 1 to 64 samples. The
+  figures this README gave before, 17 to 24 ms replayed and 29 to 32 ms run as written from 4
+  to 64 samples, are near that second way's, and these replace them. The 45 ms at one sample
+  and 50 at 64 given with the fixed-capacity step were the step against the growing cache,
+  before it: a step whose shapes changed every position, and so could not be replayed.
