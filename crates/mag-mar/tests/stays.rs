@@ -60,6 +60,10 @@ fn main() -> std::process::ExitCode {
                 test::a_learner_s_batch_and_a_copy_s_item_wait_for_neither_s_bytes_nor_a_version_s,
             ),
             (
+                "a_copy_whose_version_is_too_old_waits_for_a_later_one",
+                test::a_copy_whose_version_is_too_old_waits_for_a_later_one,
+            ),
+            (
                 "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
                 test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
             ),
@@ -933,6 +937,33 @@ mod test {
         stand.pulls();
         stand.lets_go(&second);
         assert_eq!(stand.runs_under(), (1, 1));
+    }
+
+    /// A copy begun late in the loop, as one is once its member's program began again, holds the
+    /// weight the job was submitted with, and is told the version now. Two versions older, the
+    /// most the learner takes, it runs its item at once; three, it runs it once it holds a later
+    /// one, since the learner would take no result of it.
+    pub fn a_copy_whose_version_is_too_old_waits_for_a_later_one() {
+        for (now, under) in [(2, 0), (3, 3)] {
+            let mut stand = Stand::new(&format!("late-{now}"), graph(true), &[1.0]);
+            let on = [copies(&["laptop"]), Place::On(device("phone"))];
+            let [zero, newest] = [0, now].map(|v| stand.holds(version_bytes(v)));
+            stand.keeps_back(&newest);
+            stand.placed(1, &on, [0, 1], (1, &[zero, newest.clone()]));
+            stand.version(now, &newest);
+            stand.pulls();
+            stand.asked_for(&newest);
+            stand.gives("pick", 1, [0, 1], None);
+            if under == 0 {
+                assert_eq!(stand.runs_under(), (0, 0));
+            } else {
+                stand.laptop.says("waits with item 0 for a later version");
+            }
+            stand.lets_go(&newest);
+            if under > 0 {
+                assert_eq!(stand.runs_under(), (0, under));
+            }
+        }
     }
 
     /// `member`'s program in the pool of [`pool`], coordinated by `workstation` at `at`, each step

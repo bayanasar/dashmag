@@ -2034,9 +2034,7 @@ fn run_copy(
         .and_then(|shape| shape.versioned(graph))
         .filter(|&(q, _)| q == p)
         .map(|(_, blob)| (job.to_string(), part.name.clone(), blob));
-    let stale = (crate::rollouts::Shape::of(graph))
-        .and_then(|shape| shape.take(graph).1)
-        .unwrap_or(0);
+    let stale = crate::rollouts::Shape::of(graph).and_then(|shape| shape.take(graph).1);
     let mut version: u64 = 0;
     let mut unit = match make_unit(context, &part, stop) {
         Some(Ok(unit)) => unit,
@@ -2218,14 +2216,37 @@ fn run_copy(
             let Some(inputs) = taken(&reads, stop, item) else {
                 return;
             };
-            // At the item's boundary, the latest version of its weight held here, if later: once its
-            // inputs are here, as one may have come whole while they were waited for.
-            if let Some(weight) = &versioned
-                && let Some((v, hash)) = (context.versions).latest(weight, version, |h| {
-                    let path = context.store.path(h)?;
-                    std::fs::metadata(path).and_then(|m| m.modified()).ok()
-                })
-            {
+            // At the item's boundary, the latest version of its weight held here, if later: once
+            // its inputs are here, as one may have come whole while they were waited for. With
+            // none under which its result may still be taken, it waits for one.
+            let mut latest = None;
+            if let Some(weight) = &versioned {
+                let versions = &context.versions;
+                let mut said = false;
+                let found = wait_for(stop, || {
+                    let held = versions.latest(weight, version, |h| {
+                        let path = context.store.path(h)?;
+                        std::fs::metadata(path).and_then(|m| m.modified()).ok()
+                    });
+                    let under = held.as_ref().map_or(version, |(v, _)| *v);
+                    let may = versions.may_take(weight, under, stale);
+                    if !may && !std::mem::replace(&mut said, true) {
+                        say(
+                            me,
+                            format_args!(
+                                "copy {copy} of `{}` of `{job}` waits with item {item} for a later \
+                                 version of its weight {}: no result made under version {under} \
+                                 would be taken now",
+                                part.name, weight.2
+                            ),
+                        );
+                    }
+                    may.then_some(held)
+                });
+                let Some(held) = found else { return };
+                latest = held.map(|(v, hash)| (weight, v, hash));
+            }
+            if let Some((weight, v, hash)) = latest {
                 match take_version(context, (&part, unit.as_mut()), weight.2, &hash, stop) {
                     Some(Ok(remade)) => {
                         say(
@@ -2249,7 +2270,7 @@ fn run_copy(
                         if *me != *context.coordinator {
                             for hash in context
                                 .versions
-                                .forget_before(weight, v.saturating_sub(stale))
+                                .forget_before(weight, v.saturating_sub(stale.unwrap_or(0)))
                             {
                                 if hash != graph.parts[p].weights[weight.2].hash {
                                     let _ = context.store.remove(&hash);

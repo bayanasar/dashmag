@@ -36,7 +36,9 @@
 //!   and tells it the version's hash (`mag_by::Control::Weights`). A copy runs under the version
 //!   it holds until its member holds every byte of a later one, and takes the latest so at an
 //!   item's boundary (`Versions`): its items are fetched beside the version, and wait for none
-//!   of its bytes. Each time the coordinator gives a member every byte of a version it writes
+//!   of its bytes. Only a copy whose version is too old already for the learner to take what it
+//!   makes, as one begun late in the loop on the weight it was submitted with, waits for a later
+//!   one. Each time the coordinator gives a member every byte of a version it writes
 //!   `mag_by::Change::WeightsGiven`: a member fetches each version it changes to once, and one it
 //!   had to be given again, as when a channel was cut under the first, is seen to be.
 //! - The learner's pull waits until the version its last step made is written: its next step
@@ -339,6 +341,18 @@ impl Versions {
                 held(&told.hash).is_some_and(|at| now.duration_since(at).unwrap_or_default() >= lag)
             })
             .map(|(&v, told)| (v, told.hash.clone()))
+    }
+
+    /// Whether a result made from now on under the version `version` of `weight` may be taken by a
+    /// learner that takes none more than `stale` versions old: the newest this member was told,
+    /// held or not, is no later than that.
+    pub(crate) fn may_take(&self, weight: &Weighed, version: u64, stale: Option<u64>) -> bool {
+        let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let newest = (all.get(weight)).and_then(|versions| versions.keys().next_back());
+        match (stale, newest) {
+            (Some(stale), Some(&newest)) => newest <= version + stale,
+            _ => true,
+        }
     }
 
     /// Forgets the versions of `weight` before `before`, and says their blobs, those no version
@@ -1392,6 +1406,21 @@ pub(crate) mod tests {
         assert_eq!(v.latest(&w, 0, |_| then), Some((2, "a2".into())));
         assert_eq!(v.latest(&w, 2, |_| then), None);
         assert_eq!(v.forget_before(&w, 2), vec!["a1".to_string()]);
+    }
+
+    /// Told the version 5, held or not, a learner that takes results two versions old takes one
+    /// made under 3, and none under 2; one with no bound takes any, and so does one told of no
+    /// version.
+    #[test]
+    fn a_result_may_be_taken_while_the_newest_version_told_is_within_the_bound() {
+        let v = Versions::default();
+        let w: Weighed = ("j".into(), "r".into(), 0);
+        assert!(v.may_take(&w, 0, Some(0)));
+        v.told(w.clone(), 4, "a4".into());
+        v.told(w.clone(), 5, "a5".into());
+        let taken = |version, stale| v.may_take(&w, version, stale);
+        assert_eq!([2, 3, 5].map(|v| taken(v, Some(2))), [false, true, true]);
+        assert!(taken(0, None));
     }
 
     /// The versions a member keeps are of the submission they were told for, however its job is

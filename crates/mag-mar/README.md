@@ -365,11 +365,12 @@ Each step the learner sends the next version, which the coordinator keeps and wr
 next batch waits until that version is written, as its next step runs under it. A member fetches the
 latest, one at a time and none superseded meanwhile, keeps its copies running under the version it
 holds, and changes at an item's boundary: the items' bytes and the learner's batches are fetched
-beside a version's, and wait for none of them. Each step says the version it began under and its
-item's seed, and the learner's step the items it took (`Change::Step`), one heard after the job's
-end too. Each time the coordinator gives a member every byte of a version it writes
-`Change::WeightsGiven`: a version given a member twice, as when a channel is cut under the first, is
-seen to be.
+beside a version's, and wait for none of them. Only a copy whose version is too old already for its
+result to be taken, as one begun late in the loop on the weight the job was submitted with, waits
+for a later one. Each step says the version it began under and its item's seed, and the learner's
+step the items it took (`Change::Step`), one heard after the job's end too. Each time the
+coordinator gives a member every byte of a version it writes `Change::WeightsGiven`: a version given
+a member twice, as when a channel is cut under the first, is seen to be.
 
 A copy's member that leaves loses the item it runs, which runs again on another copy, and the
 learner runs on where it is. A learner whose member's channel is cut pulls again once it has joined
