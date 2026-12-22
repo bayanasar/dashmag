@@ -3832,7 +3832,9 @@ impl Keeper {
                     queue.again(item);
                 }
                 let why = match outcome {
-                    Outcome::Again => "it is as one not held before, sent again",
+                    Outcome::Again => {
+                        "it is as one of another channel, and may be that one sent again"
+                    }
                     _ => "the version its step names is not written",
                 };
                 say(
@@ -4197,6 +4199,7 @@ impl Keeper {
             job,
             submission,
             peer,
+            channel,
             tensor,
             bytes,
             ..
@@ -4229,7 +4232,7 @@ impl Keeper {
         if let Some((g, shape)) = graph.and_then(|g| Some((g, Shape::of(g)?))) {
             let learner = g.parts[shape.learner].name.as_str();
             if from == g.parts[shape.source].name && tensor.to.as_deref() == Some(learner) {
-                return self.hold(&job, &peer, tensor, bytes);
+                return self.hold(&job, (&peer, channel), tensor, bytes);
             }
             let all = self.data.get(&job).map_or(0, item_count);
             let last = item == run.rollouts.batches.len() as u64 && run.rollouts.given == all;
@@ -4359,13 +4362,14 @@ impl Keeper {
         self.done_if_all_in(&job)
     }
 
-    /// Takes the result `tensor`, of `bytes`, that `peer` sent of a loop's source for its learner
-    /// ([`crate::rollouts`]): kept by hash in the store, held once the step that made it is heard
-    /// ([`Keeper::outcome`]), its line written when it is taken, and counted once, by its item.
+    /// Takes the result `tensor`, of `bytes`, that `peer` sent on `channel` of a loop's source for
+    /// its learner ([`crate::rollouts`]): kept by hash in the store, held once the step that made
+    /// it is heard ([`Keeper::outcome`]), its line written when it is taken, and counted once, by
+    /// its item.
     fn hold(
         &mut self,
         job: &str,
-        peer: &str,
+        (peer, channel): (&str, u64),
         tensor: mag_by::Tensor,
         bytes: Vec<u8>,
     ) -> Result<(), MemberError> {
@@ -4403,7 +4407,7 @@ impl Keeper {
             member: peer.into(),
             arrangement: tensor.arrangement,
         };
-        let outcome = run.rollouts.made(item, made);
+        let outcome = run.rollouts.made(item, made, channel);
         self.outcome(job, &from, item, peer, outcome)
     }
 
@@ -7666,6 +7670,7 @@ mod tests {
             arrangement: 0,
             first_pending: 0,
             peer: "laptop".into(),
+            channel: 1,
             tensor: mag_by::Tensor {
                 from: "sum".into(),
                 to: None,
@@ -7745,6 +7750,7 @@ mod tests {
             arrangement: 0,
             first_pending: 0,
             peer: "laptop".into(),
+            channel: 1,
             tensor: mag_by::Tensor {
                 from: "sum".into(),
                 to: None,
@@ -8547,6 +8553,7 @@ mod tests {
             arrangement: 0,
             first_pending: 0,
             peer: "server".into(),
+            channel: 1,
             tensor: mag_by::Tensor {
                 from: from.into(),
                 to: None,
@@ -9268,6 +9275,7 @@ mod tests {
                 arrangement: self.arrangement(),
                 first_pending: 0,
                 peer: member.into(),
+                channel: 1,
                 tensor,
                 bytes,
             };
@@ -9459,6 +9467,28 @@ mod tests {
         assert_eq!(l.counts(), (0, 1));
         l.made("phone", 0, 2.0);
         assert_eq!(l.batches(), [vec![0]]);
+    }
+
+    /// So too where the result comes before its step, and has the bytes of one let go, as another
+    /// run under the same version makes: the phone, slow to have version 3, runs the item under 0
+    /// three times, and then under 3. Each result is its own step's, and no run is one too many.
+    #[test]
+    fn a_result_before_its_step_waits_for_it_whatever_its_bytes() {
+        let mut l = Looped::new("alike", 1, 2, true);
+        assert_eq!(l.learner_pulls(), Vec::<Vec<u64>>::new());
+        assert_eq!(l.pull(PHONE, &[]), [("phone/0".into(), 0)]);
+        l.at_version(3);
+        for run in 1..=3 {
+            l.made("phone", 0, 1.0);
+            l.ran(PHONE, 0, 0);
+            assert_eq!(l.judged(), (vec![(0, 0, 3); run], vec![]));
+            assert_eq!(l.pull(PHONE, &[0]), [("phone/0".into(), 0)], "{run}");
+        }
+        l.made("phone", 0, 1.0);
+        assert_eq!(l.batches(), Vec::<Vec<u64>>::new());
+        l.ran(PHONE, 0, 3);
+        assert_eq!(l.batches(), [vec![0]]);
+        assert_eq!(l.blob(), (vec![1.0], vec![3]));
     }
 
     /// A batch is lost with the channel it was said on, its step then never heard: the learner,

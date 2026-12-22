@@ -28,7 +28,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -890,8 +890,17 @@ pub(crate) struct Arrived {
     /// taken ([`Placed::first_pending`]): where the job's runner here is, while it has none.
     pub first_pending: u64,
     pub peer: String,
+    /// The channel it came on ([`numbered`]), or 0 for what a runner of this member made, which
+    /// comes on none. A sender sends a tensor once on a channel, and again only on another.
+    pub channel: u64,
     pub tensor: Tensor,
     pub bytes: Vec<u8>,
+}
+
+/// A number for a channel this program serves, which no other has: from 1.
+fn numbered() -> u64 {
+    static SERVED: AtomicU64 = AtomicU64::new(0);
+    SERVED.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// What a member does with a tensor taken on a job's channel, as what is placed on it says when it
@@ -1128,6 +1137,7 @@ fn serve_channel(
     let (sending, mut receiving) = channel.split();
     let sending = Arc::new(Mutex::new(sending));
     let counter = Counter::start(sending.clone(), LOOK);
+    let number = numbered();
     // How many tensors it has taken on the channel, counted or not: a refusal says it.
     let mut taken: u64 = 0;
     loop {
@@ -1256,6 +1266,7 @@ fn serve_channel(
                                 arrangement: taking.arrangement,
                                 first_pending: taking.first_pending,
                                 peer: peer.member.clone(),
+                                channel: number,
                                 tensor,
                                 bytes,
                             });
@@ -1780,6 +1791,12 @@ mod tests {
 
     fn names(placed: &Placed) -> Vec<&str> {
         placed.peers.iter().map(|p| p.member.as_str()).collect()
+    }
+
+    #[test]
+    fn each_channel_served_has_a_number_of_its_own() {
+        let first = numbered();
+        assert!(first > 0 && numbered() != first);
     }
 
     #[test]

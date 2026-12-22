@@ -431,12 +431,19 @@ struct Runs {
     steps: VecDeque<Option<u64>>,
     /// The results whose steps are not heard, in order.
     made: VecDeque<Made>,
-    /// The results come and not held, or let go as too old. Each may come once more: one whose
-    /// count was lost with its channel is sent again.
-    dropped: Vec<Made>,
-    /// The last result was taken for one sent again. If a later run made the same bytes, it was
-    /// that one's: the step first here, or the next heard, then has no result to come.
-    doubt: bool,
+    /// Every result that came, and the channels it came on. One whose count was lost with its
+    /// channel is sent again, on another. So the same bytes on a channel they came on already are
+    /// a later run's.
+    seen: Vec<(Made, BTreeSet<u64>)>,
+    /// How many results came that had come before, on another channel, and were not held: each
+    /// that one, sent again, or a later run's that made the same bytes, and nothing says which. If
+    /// a later run's, a step here, or one not heard yet, has no result to come. A step heard while
+    /// another waits here tells that it is the one that waited. Until then a result goes with the
+    /// first step here all the same: its own, or that of a run before it, begun under no later
+    /// version. So none is judged as newer than it is. One may be let go that need not be; and
+    /// where two versions made the same bytes, one may be given to the learner as made under the
+    /// version of the run before its own.
+    doubts: usize,
 }
 
 /// What a step heard, or a result come, makes of its item ([`Loop::ran`], [`Loop::made`]).
@@ -451,8 +458,9 @@ pub(crate) enum Outcome {
     /// Both are here, and the step's word was not taken: nothing says the version the result was
     /// made under. It is not held, and its item is to run again.
     Unjudged,
-    /// Its bytes are those of one dropped before: it is taken for that one, sent again, and not
-    /// held. Its item is to run again, as a later run may have made the same bytes.
+    /// Its bytes are those of one not held, or let go, that came on another channel: it is taken
+    /// for that one, sent again, and not held. Its item is to run again, as a later run may have
+    /// made the same bytes.
     Again,
 }
 
@@ -473,9 +481,10 @@ pub(crate) struct Batch {
 /// step that made it and by no other of its item. The step's word and the result come on channels
 /// of their own, and either may be first. Both name their member and its arrangement, a copy says
 /// its step before it sends the result, and an item is out to one copy of a member at a time
-/// ([`crate::queue`]): so of one member's runs of an item the first step is the first result's. A
-/// result is held once its step is heard. Until then its item stays in the queue, so that a word
-/// that never comes, its member gone, holds nothing up.
+/// ([`crate::queue`]): so of one member's runs of an item the first step is the first result's,
+/// whatever its bytes, and a result that comes before its step waits for it. A result is held once
+/// its step is heard. Until then its item stays in the queue, so that a word that never comes, its
+/// member gone, holds nothing up.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Loop {
     /// The results held and not given, by item, and the items in the order they were held.
@@ -549,61 +558,51 @@ impl Loop {
     ) -> Outcome {
         let runs = self.runs_of(item, member, arrangement);
         if let Some(made) = runs.made.pop_front() {
-            runs.doubt = false;
             return self.hold(item, made, version);
         }
-        if runs.doubt && runs.steps.pop_front().is_some() {
-            runs.doubt = false;
+        if runs.doubts > 0 && runs.steps.pop_front().is_some() {
+            runs.doubts -= 1;
         }
         runs.steps.push_back(version);
         Outcome::Waits
     }
 
-    /// Takes the result `made` of `item`, which no batch was given.
-    pub(crate) fn made(&mut self, item: u64, made: Made) -> Outcome {
+    /// Takes the result `made` of `item`, which no batch was given, come on `channel`.
+    pub(crate) fn made(&mut self, item: u64, made: Made, channel: u64) -> Outcome {
         let held = (self.held.get(&item)).is_some_and(|held| held.made == made);
         let runs = self.runs_of(item, &made.member, made.arrangement);
-        if held {
-            runs.doubt = true;
-            return Outcome::Twice;
+        let at = runs.seen.iter().position(|(seen, _)| *seen == made);
+        let elsewhere = at.is_some_and(|at| runs.seen[at].1.insert(channel));
+        // Come before, on other channels only.
+        if elsewhere {
+            if runs.made.contains(&made) {
+                return Outcome::Waits;
+            }
+            runs.doubts += 1;
+            return if held { Outcome::Twice } else { Outcome::Again };
         }
-        if let Some(at) = runs.dropped.iter().position(|dropped| *dropped == made) {
-            runs.dropped.remove(at);
-            runs.doubt = true;
-            return Outcome::Again;
-        }
-        if runs.made.contains(&made) {
-            return Outcome::Waits;
+        if at.is_none() {
+            runs.seen.push((made.clone(), [channel].into()));
         }
         let Some(version) = runs.steps.pop_front() else {
             runs.made.push_back(made);
             return Outcome::Waits;
         };
-        runs.doubt = false;
         self.hold(item, made, version)
     }
 
     /// Holds the result `made` of `item`, its step begun under `version`, unless one is held or
     /// the version is not known.
     fn hold(&mut self, item: u64, made: Made, version: Option<u64>) -> Outcome {
-        let outcome = match version {
+        match version {
             _ if self.held.contains_key(&item) => Outcome::Twice,
             None => Outcome::Unjudged,
             Some(version) => {
                 self.held.insert(item, Held { made, version });
                 self.came.push_back(item);
-                return Outcome::Held;
+                Outcome::Held
             }
-        };
-        self.drop_result(item, made);
-        outcome
-    }
-
-    /// Keeps the result `made` of `item`, not held any more or never, to know it by if it is sent
-    /// again.
-    fn drop_result(&mut self, item: u64, made: Made) {
-        let runs = self.runs_of(item, &made.member, made.arrangement);
-        runs.dropped.push(made);
+        }
     }
 
     /// Whether the last run heard of `item` by `member` is over: its step is heard and its result
@@ -612,7 +611,7 @@ impl Loop {
         // The last by the arrangement it ran under: of one before, a result may never come.
         let last =
             (self.runs.get(&item)).and_then(|runs| runs.iter().rfind(|((by, _), _)| by == member));
-        last.is_some_and(|(_, runs)| runs.steps.len() <= usize::from(runs.doubt))
+        last.is_some_and(|(_, runs)| runs.steps.len() <= runs.doubts)
     }
 
     fn runs_of(&mut self, item: u64, member: &str, arrangement: u64) -> &mut Runs {
@@ -647,9 +646,7 @@ impl Loop {
         for item in std::mem::take(&mut self.came) {
             match self.held.get(&item).map(|h| h.version) {
                 Some(v) if too_old(v) => {
-                    if let Some(held) = self.held.remove(&item) {
-                        self.drop_result(item, held.made);
-                    }
+                    self.held.remove(&item);
                     next.stale.push((item, v));
                 }
                 _ => keep.push_back(item),
@@ -745,7 +742,7 @@ pub(crate) mod tests {
         };
         for &(item, version) in items {
             assert_eq!(l.ran(item, "m", 4, Some(version)), Outcome::Waits);
-            assert_eq!(l.made(item, made("m", "h")), Outcome::Held);
+            assert_eq!(l.made(item, made("m", "h"), 1), Outcome::Held);
         }
         l
     }
@@ -777,7 +774,7 @@ pub(crate) mod tests {
         // Two of three: not whole.
         assert_eq!(l.next(3, Some(2), 10), Next::default());
         // Its step not heard yet: not given.
-        assert_eq!(l.made(7, made("m", "h")), Outcome::Waits);
+        assert_eq!(l.made(7, made("m", "h"), 1), Outcome::Waits);
         assert_eq!(l.next(3, Some(2), 10), Next::default());
         assert_eq!(l.ran(7, "m", 4, Some(0)), Outcome::Held);
         assert_eq!(
@@ -825,39 +822,39 @@ pub(crate) mod tests {
         // The phone's, made under version 0, is held when the laptop's step, under 3, is heard.
         let mut l = with(&[]);
         assert_eq!(l.ran(0, "phone", 4, Some(0)), Outcome::Waits);
-        assert_eq!(l.made(0, made("phone", "p")), Outcome::Held);
+        assert_eq!(l.made(0, made("phone", "p"), 1), Outcome::Held);
         assert_eq!(l.ran(0, "laptop", 4, Some(3)), Outcome::Waits);
         assert_eq!(at(&mut l, 3), stale(0, 0));
         // Its item is free again, and the laptop's result comes: its own step's.
-        assert_eq!(l.made(0, made("laptop", "l")), Outcome::Held);
+        assert_eq!(l.made(0, made("laptop", "l"), 1), Outcome::Held);
         assert_eq!((l.held[&0].version, l.untaken()), (3, 1));
         assert_eq!(at(&mut l, 3), given(&[0]));
         // The laptop's step is heard before the phone's result, whose own is not yet: it waits
         // for its own, and is not held till then.
         let mut l = with(&[]);
         assert_eq!(l.ran(0, "laptop", 4, Some(3)), Outcome::Waits);
-        assert_eq!(l.made(0, made("phone", "p")), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "p"), 1), Outcome::Waits);
         assert_eq!((at(&mut l, 3), l.untaken()), (Next::default(), 0));
         assert_eq!(l.ran(0, "phone", 4, Some(0)), Outcome::Held);
         assert_eq!(at(&mut l, 3), stale(0, 0));
         // A step under another arrangement is of another run of the same member.
         let mut l = with(&[]);
         assert_eq!(l.ran(0, "phone", 3, Some(0)), Outcome::Waits);
-        assert_eq!(l.made(0, made("phone", "p")), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "p"), 1), Outcome::Waits);
         assert_eq!(l.ran(0, "phone", 4, Some(2)), Outcome::Held);
         assert_eq!(l.held[&0].version, 2);
         // The one that comes second is not held, and its step goes with it: run again by that
         // member, once the first is too old, the item's result is the later step's.
         let mut l = with(&[(0, 0)]);
         assert_eq!(l.ran(0, "laptop", 4, Some(1)), Outcome::Waits);
-        assert_eq!(l.made(0, made("laptop", "l")), Outcome::Twice);
-        assert_eq!(l.made(0, made("phone", "p")), Outcome::Waits);
+        assert_eq!(l.made(0, made("laptop", "l"), 1), Outcome::Twice);
+        assert_eq!(l.made(0, made("phone", "p"), 1), Outcome::Waits);
         assert_eq!(l.ran(0, "phone", 4, Some(1)), Outcome::Twice);
         assert_eq!(at(&mut l, 3), stale(0, 0));
         for member in ["laptop", "phone"] {
             let mut l = l.clone();
             assert_eq!(l.ran(0, member, 4, Some(3)), Outcome::Waits);
-            assert_eq!(l.made(0, made(member, "again")), Outcome::Held);
+            assert_eq!(l.made(0, made(member, "again"), 1), Outcome::Held);
             assert_eq!(l.held[&0].version, 3);
         }
     }
@@ -869,9 +866,9 @@ pub(crate) mod tests {
         let mut l = with(&[]);
         assert_eq!(l.ran(0, "phone", 4, Some(0)), Outcome::Waits);
         assert_eq!(l.ran(0, "phone", 4, Some(3)), Outcome::Waits);
-        assert_eq!(l.made(0, made("phone", "first")), Outcome::Held);
+        assert_eq!(l.made(0, made("phone", "first"), 1), Outcome::Held);
         assert_eq!(at(&mut l, 3), stale(0, 0));
-        assert_eq!(l.made(0, made("phone", "second")), Outcome::Held);
+        assert_eq!(l.made(0, made("phone", "second"), 1), Outcome::Held);
         assert_eq!(at(&mut l, 3), given(&[0]));
         // Given, nothing of the item is kept.
         assert!(l.runs.is_empty(), "{:?}", l.runs);
@@ -883,9 +880,9 @@ pub(crate) mod tests {
     fn a_result_sent_again_is_no_later_runs() {
         // Held, and waiting for its step.
         let mut l = with(&[(0, 0)]);
-        assert_eq!(l.made(0, made("m", "h")), Outcome::Twice);
-        assert_eq!(l.made(1, made("m", "h")), Outcome::Waits);
-        assert_eq!(l.made(1, made("m", "h")), Outcome::Waits);
+        assert_eq!(l.made(0, made("m", "h"), 2), Outcome::Twice);
+        assert_eq!(l.made(1, made("m", "h"), 1), Outcome::Waits);
+        assert_eq!(l.made(1, made("m", "h"), 2), Outcome::Waits);
         assert_eq!(l.ran(1, "m", 4, Some(1)), Outcome::Held);
         assert_eq!((l.untaken(), l.came.len()), (2, 2));
         // Let go: its item runs again on that member, and the old one comes, before the word of
@@ -896,43 +893,104 @@ pub(crate) mod tests {
             if after {
                 assert_eq!(l.ran(0, "m", 4, Some(3)), Outcome::Waits);
             }
-            assert_eq!(l.made(0, made("m", "h")), Outcome::Again);
+            assert_eq!(l.made(0, made("m", "h"), 2), Outcome::Again);
             if !after {
                 assert_eq!(l.ran(0, "m", 4, Some(3)), Outcome::Waits);
             }
             assert_eq!(at(&mut l, 3), Next::default());
-            assert_eq!(l.made(0, made("m", "new")), Outcome::Held);
+            assert_eq!(l.made(0, made("m", "new"), 2), Outcome::Held);
             assert_eq!((&*l.held[&0].made.hash, l.held[&0].version), ("new", 3));
         }
         // So too one never held, another's being held.
         let mut l = with(&[(0, 0)]);
         assert_eq!(l.ran(0, "phone", 4, Some(1)), Outcome::Waits);
-        assert_eq!(l.made(0, made("phone", "p")), Outcome::Twice);
+        assert_eq!(l.made(0, made("phone", "p"), 1), Outcome::Twice);
         assert_eq!(at(&mut l, 3), stale(0, 0));
-        assert_eq!(l.made(0, made("phone", "p")), Outcome::Again);
+        assert_eq!(l.made(0, made("phone", "p"), 2), Outcome::Again);
         assert_eq!(l.ran(0, "phone", 4, Some(3)), Outcome::Waits);
-        assert_eq!(l.made(0, made("phone", "new")), Outcome::Held);
+        assert_eq!(l.made(0, made("phone", "new"), 2), Outcome::Held);
         assert_eq!((&*l.held[&0].made.hash, l.held[&0].version), ("new", 3));
     }
 
-    /// A later run of an item may make the bytes of the one before. Taken once for that one sent
-    /// again, its item runs once more, and the result then is its own step's, not the step's
-    /// whose result was not held.
+    /// A later run of an item may make the bytes of the one before. On the channel that one came
+    /// on it is the later run's for certain, and its own step's whichever of the two comes first,
+    /// run after run.
     #[test]
-    fn a_later_run_that_makes_the_same_result_is_held_the_second_time() {
+    fn a_later_run_that_makes_the_same_result_is_its_own_step_s() {
+        for step_first in [false, true] {
+            let mut l = with(&[(0, 0)]);
+            for version in 1..5 {
+                assert_eq!(at(&mut l, version + 2), stale(0, version - 1));
+                if step_first {
+                    assert_eq!(l.ran(0, "m", 4, Some(version)), Outcome::Waits);
+                    assert!(!l.over(0, "m"));
+                    assert_eq!(l.made(0, made("m", "h"), 1), Outcome::Held);
+                } else {
+                    assert_eq!(l.made(0, made("m", "h"), 1), Outcome::Waits);
+                    assert_eq!(l.ran(0, "m", 4, Some(version)), Outcome::Held);
+                }
+                assert_eq!(l.held[&0].version, version);
+                assert!(l.over(0, "m"));
+            }
+        }
+    }
+
+    /// On another channel, as a second copy's of the member are or one's whose channel was cut, it
+    /// is taken once for the one before, sent again. Its item runs once more, and the result then
+    /// is its own step's, not the step's whose result was not held.
+    #[test]
+    fn a_later_run_s_same_result_on_another_channel_is_held_the_second_time() {
         for step_first in [false, true] {
             let mut l = with(&[(0, 0)]);
             assert_eq!(at(&mut l, 3), stale(0, 0));
             if step_first {
                 assert_eq!(l.ran(0, "m", 4, Some(1)), Outcome::Waits);
             }
-            assert_eq!(l.made(0, made("m", "h")), Outcome::Again);
+            assert_eq!(l.made(0, made("m", "h"), 2), Outcome::Again);
             if !step_first {
                 assert_eq!(l.ran(0, "m", 4, Some(1)), Outcome::Waits);
             }
             assert_eq!(l.ran(0, "m", 4, Some(3)), Outcome::Waits);
-            assert_eq!(l.made(0, made("m", "h")), Outcome::Held);
+            assert_eq!(l.made(0, made("m", "h"), 2), Outcome::Held);
             assert_eq!(l.held[&0].version, 3);
+        }
+    }
+
+    /// The run after that one may have its result here before its step. Nothing says then whether
+    /// the step before is its own, and it goes with that one, begun under no later version. When
+    /// its own is heard, which has no result to come, the run is over all the same; and the next
+    /// step heard puts them right.
+    #[test]
+    fn a_result_judged_by_the_run_before_its_own_leaves_no_run_that_is_not_over() {
+        for step_first in [false, true] {
+            let mut l = with(&[(0, 0)]);
+            assert_eq!(at(&mut l, 3), stale(0, 0));
+            if step_first {
+                assert_eq!(l.ran(0, "m", 4, Some(0)), Outcome::Waits);
+                assert_eq!(l.made(0, made("m", "h"), 2), Outcome::Again);
+                assert_eq!(l.made(0, made("m", "new"), 2), Outcome::Held);
+            } else {
+                assert_eq!(l.made(0, made("m", "h"), 2), Outcome::Again);
+                assert_eq!(l.made(0, made("m", "new"), 2), Outcome::Waits);
+                assert_eq!(l.ran(0, "m", 4, Some(0)), Outcome::Held);
+            }
+            assert_eq!(at(&mut l, 3), stale(0, 0));
+            assert_eq!(l.ran(0, "m", 4, Some(3)), Outcome::Waits);
+            assert!(l.over(0, "m"), "{step_first}");
+            assert_eq!(l.ran(0, "m", 4, Some(4)), Outcome::Waits);
+            assert!(!l.over(0, "m"), "{step_first}");
+            assert_eq!(l.made(0, made("m", "newer"), 2), Outcome::Held);
+            assert_eq!(l.held[&0].version, 4);
+        }
+        // Two such results, on two channels more: two steps may have none to come.
+        let mut l = with(&[(0, 0)]);
+        assert_eq!(at(&mut l, 3), stale(0, 0));
+        for channel in [2, 3] {
+            assert_eq!(l.made(0, made("m", "h"), channel), Outcome::Again);
+        }
+        for _ in 0..2 {
+            assert_eq!(l.ran(0, "m", 4, Some(0)), Outcome::Waits);
+            assert!(l.over(0, "m"));
         }
     }
 
@@ -972,14 +1030,14 @@ pub(crate) mod tests {
         assert!(!l.over(0, "m"));
         l.ran(0, "m", 4, Some(0));
         assert!(!l.over(0, "m"));
-        assert_eq!(l.made(0, made("m", "h")), Outcome::Held);
+        assert_eq!(l.made(0, made("m", "h"), 1), Outcome::Held);
         assert!(l.over(0, "m") && !l.over(0, "phone") && !l.over(1, "m"));
         assert_eq!(at(&mut l, 3), stale(0, 0));
         assert!(l.over(0, "m"));
         // Its next run, its step heard; and one whose result was taken for the first sent again.
         l.ran(0, "m", 4, Some(1));
         assert!(!l.over(0, "m"));
-        assert_eq!(l.made(0, made("m", "h")), Outcome::Again);
+        assert_eq!(l.made(0, made("m", "h"), 2), Outcome::Again);
         assert!(l.over(0, "m"));
         // Its result was lost with the arrangement 4, and the item run again under 5.
         let mut l = with(&[]);
@@ -990,7 +1048,7 @@ pub(crate) mod tests {
             arrangement: 5,
             ..made("m", "h")
         };
-        assert_eq!(l.made(0, made), Outcome::Held);
+        assert_eq!(l.made(0, made, 1), Outcome::Held);
         assert!(l.over(0, "m"));
     }
 
@@ -1000,14 +1058,14 @@ pub(crate) mod tests {
     fn a_result_whose_step_was_not_taken_is_not_held() {
         let mut l = with(&[]);
         assert_eq!(l.ran(0, "phone", 4, None), Outcome::Waits);
-        assert_eq!(l.made(0, made("phone", "p")), Outcome::Unjudged);
-        assert_eq!(l.made(0, made("phone", "q")), Outcome::Waits);
+        assert_eq!(l.made(0, made("phone", "p"), 1), Outcome::Unjudged);
+        assert_eq!(l.made(0, made("phone", "q"), 1), Outcome::Waits);
         assert_eq!(l.ran(0, "phone", 4, None), Outcome::Unjudged);
         assert_eq!((l.untaken(), l.came.len()), (0, 0));
         assert_eq!(l.ran(0, "laptop", 4, Some(0)), Outcome::Waits);
-        assert_eq!(l.made(0, made("laptop", "l")), Outcome::Held);
+        assert_eq!(l.made(0, made("laptop", "l"), 1), Outcome::Held);
         assert_eq!(l.ran(0, "phone", 4, None), Outcome::Waits);
-        assert_eq!(l.made(0, made("phone", "r")), Outcome::Twice);
+        assert_eq!(l.made(0, made("phone", "r"), 1), Outcome::Twice);
         assert_eq!(at(&mut l, 0), given(&[0]));
     }
 

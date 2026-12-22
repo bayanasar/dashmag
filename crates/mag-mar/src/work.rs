@@ -3032,6 +3032,7 @@ fn send(
                     arrangement,
                     first_pending,
                     peer: me.into(),
+                    channel: 0,
                     tensor,
                     bytes,
                 });
@@ -3297,6 +3298,7 @@ mod tests {
             arrangement,
             first_pending: 0,
             peer: "laptop".into(),
+            channel: 1,
             tensor: Tensor {
                 from: "a".into(),
                 to: Some("b".into()),

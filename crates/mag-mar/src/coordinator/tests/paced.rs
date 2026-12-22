@@ -258,8 +258,9 @@ fn pull((device, copy): CopyAt, holds: Vec<[u64; 2]>) -> Control {
 /// What `peer` sent of `item` from the part `from` to `to`, heard whole. Its bytes are the version
 /// `version`'s: that which made the result, or the one that it is. An item runs again only when its
 /// result was let go as too old, so under a later version, and its bytes are not then those of the
-/// first run, as a sampled rollout's are not. A result with the bytes of one let go may be that one
-/// sent again, and need not be taken; what is counted here is what the ages let go.
+/// first run, as a sampled rollout's are not. A result with the bytes of one let go that comes on
+/// another channel may be that one sent again, and need not be taken; what is counted here is what
+/// the ages let go.
 fn sent(
     peer: &str,
     from: &str,
@@ -274,6 +275,7 @@ fn sent(
         arrangement: 0,
         first_pending: 0,
         peer: peer.into(),
+        channel: 1,
         tensor: mag_by::Tensor {
             from: from.into(),
             to: to.map(Into::into),
