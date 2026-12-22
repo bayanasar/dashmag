@@ -2484,6 +2484,11 @@ fn a_learner_s_step_takes_each_result_written_before_it_once() {
         refused(vec![rolled(3), taking("learn", 2, &[3])]),
         (15, 3, "which was taken already")
     );
+    // So is one written as too old after it was taken, and then written again.
+    assert_eq!(
+        refused(vec![too_old(3), rolled(3), taking("learn", 2, &[3])]),
+        (16, 3, "which was taken already")
+    );
     // The step before its results.
     assert_eq!(
         refused(vec![taking("learn", 2, &[8]), rolled(8)]),
