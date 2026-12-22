@@ -146,16 +146,14 @@ fn copies_left_off_a_device_spread_onto_it_when_the_job_holding_it_is_done_ends_
     ] {
         let mut pool = m1_after_the_leave();
         let r = pool.apply(end, 1.0).unwrap().clone();
-        // Staying: 129.1 / 428.8 = 0.30107. The spread: half a step in flight on the workstation,
-        // 0.5 / 129.1 = 0.00387 s, stopped; then 3925 items at 428.8 a second: 3925 / (0.00387 +
-        // 3925 / 428.8) = 428.62, over 428.8 alone: 0.99958. The bands do not overlap: no trial.
+        // Staying: 129.1 / 428.8 = 0.30107. The spread: the workstation's copy stays, so nothing
+        // stops; 3925 items at 428.8 a second, over 428.8 alone: 1. The bands do not overlap: no
+        // trial.
         assert!((r.candidates[0].score.unwrap() - 129.1 / 428.8).abs() < 1e-9);
         let c = chosen(&r);
         assert_eq!(c.moves, [Move::Spread]);
-        let stop = 0.5 / 129.1;
-        let rate = 3925.0 / (stop + 3925.0 / 428.8);
-        assert!((c.score.unwrap() - rate / 428.8).abs() < 1e-9, "{c:#?}");
-        assert!((c.moved[0].stop_seconds - stop).abs() < 1e-9);
+        assert!((c.score.unwrap() - 1.0).abs() < 1e-9, "{c:#?}");
+        assert_eq!(c.moved[0].stop_seconds, 0.0);
         assert!(c.moved[0].trial_seconds.is_none());
         assert_eq!(places(&pool, "infer"), [copies(&["laptop", "workstation"])]);
         replays(&pool, tick("t"), 2.0);
@@ -774,25 +772,23 @@ fn a_job_whose_sets_pass_the_bound_has_one_way_a_device_and_stops_no_other() {
     // `wide`, of nine, kept to `a`, `c` and `d`, on `d`. `pair` done frees `a` and `c`. `wide`'s
     // sets would be 2 × (2⁹ − 1) + 1 = 1023, past the bound, so it has one way a device, all nine
     // parts there, and the one onto both: 3, as `infer` has. (3 + 1) × (3 + 1) = 16 candidates,
-    // every one listed: `wide`'s one way a device stops none of `infer`'s. Each copy of `wide`
-    // loses its step in flight, nine on `d`: 9 × 0.005 = 0.045 s, where `infer` loses 0.005.
-    // So each job taking one device wins: `wide` onto `c`, its nine parts on two devices, 0.09 s
-    // a step on each, run 22.2 a second, 1000 / (0.045 + 1000 / 22.2) / 33.3 = 0.6660, and
-    // `infer` onto `a`, 200 a second against its best 300, 1000 / (0.005 + 1000 / 200) / 300 =
-    // 0.6660: 1.3320, against 0.6667 staying, 1.3318 for `wide` onto both (0.9985 and `infer`'s
-    // 0.3333) and 1.3318 for `infer` onto both. Before each copy was charged its step, `wide` onto
-    // both won at 1.3332. Nothing is left to weigh after.
-    let costs = [("u", 0.01)];
+    // every one listed: `wide`'s one way a device stops none of `infer`'s. The copies there stay
+    // as more begin, so no way stops anything, and the scores are of rates alone. A step of
+    // `infer`'s takes twice as long on `c` as elsewhere, and one of `wide`'s on `a`: so each job
+    // taking the device it is fast on wins, 200 of its best 250 each, 0.8 + 0.8 = 1.6, against
+    // 0.4 + 0.4 staying, 1.5 where one of them takes both and shares one, and 1.4 where one takes
+    // both alone. Nothing is left to weigh after.
+    let costs = |u: f64, v: f64| [("u", u), ("v", v)];
     let mut pool = Pool::new(
         ["a", "b", "c", "d"]
             .iter()
             .map(|m| member(m, Owner))
             .collect(),
         vec![
-            offer(device("a", 0), Backend::Mlx, 16, &costs),
-            offer(device("b", 0), Backend::Cuda, 16, &costs),
-            offer(device("c", 0), Backend::Rocm, 16, &costs),
-            offer(device("d", 0), Backend::Cuda, 16, &costs),
+            offer(device("a", 0), Backend::Mlx, 16, &costs(0.01, 0.02)),
+            offer(device("b", 0), Backend::Cuda, 16, &costs(0.01, 0.01)),
+            offer(device("c", 0), Backend::Rocm, 16, &costs(0.02, 0.01)),
+            offer(device("d", 0), Backend::Cuda, 16, &costs(0.01, 0.01)),
         ],
     );
     let pair = job(
@@ -801,13 +797,20 @@ fn a_job_whose_sets_pass_the_bound_has_one_way_a_device_and_stops_no_other() {
         vec![input("items", Owner)],
         vec![
             pinned(part("p", "u", Mark::Atomic, 1), Pin::Backend(Backend::Mlx)),
-            pinned(part("q", "u", Mark::Atomic, 1), Pin::Backend(Backend::Rocm)),
+            pinned(part("q", "v", Mark::Atomic, 1), Pin::Backend(Backend::Rocm)),
         ],
         vec![edge("items", Some("p")), edge("p", Some("q"))],
     );
     pool.apply(submit_items(pair, 1000), 0.0).unwrap();
     for (name, parts, to) in [("infer", 1, ["a", "b", "c"]), ("wide", 9, ["a", "c", "d"])] {
-        let mut change = submit_items(replicable(name, parts), 1000);
+        let mut graph = replicable(name, parts);
+        if name == "wide" {
+            graph
+                .parts
+                .iter_mut()
+                .for_each(|p| p.unit.name = "v".into());
+        }
+        let mut change = submit_items(graph, 1000);
         if let Change::Submit { stamp, .. } = &mut change {
             stamp.devices = Some(to.iter().map(|m| device(m, 0)).collect());
         }
@@ -821,9 +824,9 @@ fn a_job_whose_sets_pass_the_bound_has_one_way_a_device_and_stops_no_other() {
         .unwrap()
         .clone();
     assert_eq!(r.candidates.len(), 16, "{r:#?}");
-    assert!((chosen(&r).score.unwrap() - 1.3320).abs() < 1e-4, "{r:#?}");
-    let moved = (chosen(&r).moved.iter()).find(|m| m.job == "wide").unwrap();
-    assert!((moved.in_flight_seconds - 0.045).abs() < 1e-12);
+    assert!((chosen(&r).score.unwrap() - 1.6).abs() < 1e-9, "{r:#?}");
+    assert_eq!(chosen(&r).moved.len(), 2, "{r:#?}");
+    assert!(chosen(&r).moved.iter().all(|m| m.stop_seconds == 0.0));
     assert_eq!(places(&pool, "infer"), [copies(&["a", "b"])]);
     assert!(
         places(&pool, "wide")

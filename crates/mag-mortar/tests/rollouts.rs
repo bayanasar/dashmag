@@ -354,10 +354,10 @@ fn on_a_join_the_learner_stays_and_a_rollout_copy_is_added() {
     assert_eq!(places(&pool, "rl"), [copies(&["a", "c"]), on("l")]);
 }
 
-/// A learner's step is numbered by its step, not by an item: what a move would run again is the
-/// rollouts' steps on items without a result, 0.5 s on item 3 and 0.25 s on item 4, and `learn`'s
-/// step 3, of 2 s, is no part of item 3's. Counted by its number, it was, and a move of the copies
-/// onto a device that joins was priced at 2.75 s of steps to run again.
+/// A learner's step is numbered by its step, not by an item: `learn`'s step 3, of 2 s, is no part
+/// of item 3's, which no move runs again. Nor does a move of the copies onto a device that joins
+/// run again the rollouts' steps on items without a result, 0.5 s on item 3 and 0.25 s on item 4:
+/// their copy stays. Counted by its number, the learner's step was priced to run again.
 #[test]
 fn a_learner_s_step_is_not_counted_as_the_item_of_its_number() {
     let mut pool = pool(&["a"]);
@@ -378,7 +378,7 @@ fn a_learner_s_step_is_not_counted_as_the_item_of_its_number() {
         .flat_map(|c| c.moved.iter().map(|m| m.rerun_seconds))
         .collect();
     assert!(
-        !seconds.is_empty() && seconds.iter().all(|&s| close(s, 0.75)),
+        !seconds.is_empty() && seconds.iter().all(|&s| s == 0.0),
         "{seconds:?}"
     );
 }

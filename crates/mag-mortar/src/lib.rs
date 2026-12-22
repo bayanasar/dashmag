@@ -182,14 +182,18 @@
 //!
 //!    A running job a candidate moves is scored at its rate over what it has left: `items_left
 //!    / (stop + items_left / rate)`, its rate under the candidate. A move is a new arrangement,
-//!    so every runner of the job begins again, and its progress stops for the time to fetch to
-//!    the members it moves to the weights they do not hold, at the rate each states, or
-//!    [`FETCH_BYTES_PER_SECOND`] where it states none (`Moved::fetch_rates`); for
-//!    the steps already run on its items without a result, which run again: the seconds the
-//!    ledger's steps say they took; and for the steps in flight, which run again too: for each
-//!    member that runs parts of the job, half a step of the costliest of them there, and for each
-//!    copy of a part whose copies share the items, which runs on its own, half a step on its
-//!    device, with a band of the same half. The rate under the candidate counts the edges
+//!    so the job's runners begin again, but for one: a runner whose part, device and copy number
+//!    are the same in both arrangements runs on, where the part's copies share the job's items
+//!    ([`Graph::shares`]), and what it ran and runs is not run again (M-2.3). The job's progress
+//!    stops for the time to fetch to the members it moves to the weights they do not hold, at the
+//!    rate each states, or [`FETCH_BYTES_PER_SECOND`] where it states none (`Moved::fetch_rates`);
+//!    for the steps already run on its items without a result, by the runners that begin again:
+//!    the seconds the ledger's steps say they took; and for the steps those have in flight, which
+//!    run again too: for each member that runs parts of the job, half a step of the costliest of
+//!    them there, and for each copy of a part whose copies share the items that does not stay,
+//!    which runs on its own, half a step on its device, with a band of the same half. The fetch is
+//!    charged as a stop of the whole job though the copies that stay run on through it: such a
+//!    move is priced above what it costs. The rate under the candidate counts the edges
 //!    between the job's parts that change: each edge is timed on the side where it crosses, its
 //!    bytes at the slowest rate of the members that take them, as a fetch's, and
 //!    [`CROSSING_SECONDS`], estimates both, and the rate is the model's rate now times the
@@ -283,12 +287,12 @@
 //!    score and whatever its score, as a share is, the part beside its own copies, for a share's
 //!    seconds, so that both its counts are measured where it is judged: one copy is priced at its
 //!    stated cost and a count raised that ran before at what it measured, which no bar between the
-//!    two scores could weigh. A raise costs a restart of the job's runners, about 0.43 s with no
-//!    step on one CUDA card; a part on a device is raised to 2 and then 4, each count tried until
-//!    it is judged. It is judged by a share's rule, on what the copies raised run there alone:
-//!    their items a second at the top of their mean's band against what they ran at the count
-//!    before, measured. It goes back to the count before where that is less, or the job's need
-//!    breaks, and its steps at the count raised go with it. Where another job's part comes beside
+//!    two scores could weigh. A raise begins the copies it adds, and those already there run on; a
+//!    part on a device is raised to 2 and then 4, each count tried until it is judged. It is
+//!    judged by a share's rule, on what the copies raised run there alone: their items a second at
+//!    the top of their mean's band against what they ran at the count before, measured. It goes
+//!    back to the count before where that is less, or the job's need breaks, and its steps at the
+//!    count raised go with it. Where another job's part comes beside
 //!    them, or they tell fewer than two steps each by its deadline, it is not judged and the count
 //!    stays. A count judged is not raised to again. A count's figure, as its trial, takes
 //!    [`SHARE_STEPS`] of each copy: on one CUDA card, four copies judged on 32 steps of all four
@@ -545,7 +549,8 @@ use mag_by::{
 /// in the items it takes, the copy beside it losing its share of the device and the others what
 /// the pacing holds back while it steps, raises those copies only where, and as long as, their
 /// loop runs faster so, and counts, places and keeps a copy only while its results are young
-/// enough to take (M-2.3).
+/// enough to take (M-2.3). It keeps the trace of a copy that stays through an arrangement, and
+/// charges a move nothing for it.
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.21");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
@@ -920,12 +925,13 @@ struct Live {
     results: BTreeSet<(String, u64)>,
     /// The items every part with an edge out of the job has a result for.
     done: u64,
-    /// For each item without a result, the seconds the steps run on it took since the job's
-    /// runners last began: what a move would run again. A learner's steps are not among them
-    /// ([`Live::step`]).
-    steps: BTreeMap<u64, f64>,
+    /// For each item without a result, the seconds the steps run on it took, by the runner that
+    /// ran them, since that runner began: what a move that begins the runner again would run again
+    /// ([`copy_stays`]). A learner's steps are not among them ([`Live::step`]).
+    steps: BTreeMap<u64, BTreeMap<Runner, f64>>,
     /// The steps of each part on each device since the job's parts were last placed where they
-    /// are: its runners' live trace, kept when they begin again in place.
+    /// are: its runners' live trace, kept when they begin again in place, and that of copies that
+    /// stay, as many there as before, through any arrangement.
     trace: BTreeMap<(usize, DeviceId), Traced>,
     /// The learner's steps told on a device since the copy beside it there last told one, by that
     /// copy's part (M-2), each from when to when: the copy's next step may hold them
@@ -947,6 +953,27 @@ struct Live {
     /// out each time the loop runs while the job waits, from the pool as it is, so the same
     /// changes give the same; kept while it runs, as its places hold it.
     cuts: BTreeMap<usize, Vec<usize>>,
+}
+
+/// A runner of a job: its part, by its index in the graph, its device, and which copy of the part
+/// there it runs, 0 where the part is not in copies.
+type Runner = (usize, DeviceId, u32);
+
+/// Whether the runner of copy `copy` of `graph`'s part `p` on `d` runs on as its job's arrangement
+/// `was` becomes `now`. A runner whose part, device and copy number are the same in both
+/// arrangements runs on, where the part's copies share the job's items ([`Graph::shares`]): its
+/// member does not begin it again (`mag-mar`), so what it ran is not run again, and what it runs
+/// is said under `now`. A part with an edge from or to another begins again wherever it is, but
+/// for one that holds state, such as a learner.
+fn copy_stays(
+    graph: &Graph,
+    (was, now): (&Arrangement, &Arrangement),
+    (p, d, copy): (usize, &DeviceId, u32),
+) -> bool {
+    [was, now].iter().all(|a| {
+        let shares = (a.places.get(p)).is_some_and(|place| graph.shares(p, place));
+        shares && copy < a.copies(p, d)
+    })
 }
 
 /// The steps told of a part or a unit on a device: how many, and their seconds summed and
@@ -1012,8 +1039,8 @@ impl Tally {
 struct Traced {
     settled: Tally,
     after: Tally,
-    /// The settled steps of each copy since its runner last began: its window is past at
-    /// [`TRIAL_STEPS`].
+    /// The settled steps of each copy since its runner last began, or, one that stays, was last
+    /// told a new arrangement: its window is past at [`TRIAL_STEPS`].
     since: BTreeMap<u32, u64>,
 }
 
@@ -1038,7 +1065,8 @@ impl Traced {
 
     /// The part's runners begin again on the device, kept: each one's first item makes the
     /// kernels again, and its settled window is again before its steps are told as the member
-    /// runs.
+    /// runs. A copy that runs on through a new arrangement makes no kernels, and settles a window
+    /// again all the same: it is told the arrangement, not whether the figures of it were kept.
     fn begin_again(&mut self) {
         self.since.clear();
     }
@@ -1579,16 +1607,28 @@ impl Live {
             .collect()
     }
 
-    /// Takes a step `part` ran on `item` in `seconds`: counted for an item without a result. A
+    /// Takes a step `ran` ran on `item` in `seconds`: counted for an item without a result. A
     /// learner's step (M-2, [`mag_by::Edge::take`]) is numbered by its step, not by an item, and
     /// takes K items' results at once: its step k is no item k's, and is not counted. No move
     /// runs it again, as its place, which holds its state, is kept.
-    fn step(&mut self, part: &str, item: u64, seconds: f64) {
+    fn step(&mut self, ran: Runner, item: u64, seconds: f64) {
+        let part = Some(self.graph.parts[ran.0].name.as_str());
         let learner =
-            (self.graph.edges.iter()).any(|e| e.take.is_some() && e.to.as_deref() == Some(part));
+            (self.graph.edges.iter()).any(|e| e.take.is_some() && e.to.as_deref() == part);
         if !learner && self.items.is_some_and(|n| item < n) && !self.has_results(item) {
-            *self.steps.entry(item).or_insert(0.0) += seconds;
+            let by = self.steps.entry(item).or_default();
+            *by.entry(ran).or_insert(0.0) += seconds;
         }
+    }
+
+    /// Keeps of the steps on items without a result those of the runners `stays` says run on: the
+    /// others' are lost, and run again.
+    fn keep_steps(&mut self, stays: impl Fn(&Graph, &Runner) -> bool) {
+        let graph = &self.graph;
+        self.steps.retain(|_, by| {
+            by.retain(|ran, _| stays(graph, ran));
+            !by.is_empty()
+        });
     }
 
     /// Counts the result of `part` for `item`, once.
@@ -1989,8 +2029,9 @@ impl Pool {
     /// change that places the job where it was does not. A [`Change::Differs`] changes it, no
     /// part moving, for each job it begins the runners of again ([`Event::Differs`]): a member
     /// whose runners of the job are gone, as when its program was started again, lost what they
-    /// held, so every runner of the job begins again, and each item without a result runs again
-    /// from its first part.
+    /// held, so the job's runners begin again, and each item without a result runs again from its
+    /// first part, but for what a copy that shares the items holds on another member: it runs on,
+    /// and says this number from then on.
     pub fn arranged(&self, job: &str) -> Option<u64> {
         self.jobs
             .iter()
@@ -2479,13 +2520,16 @@ impl Pool {
                 self.advance(at);
                 let seconds = seconds_taken(*seconds);
                 if let Some(i) = self.jobs.iter().position(|j| &j.graph.job.name == job) {
-                    // A step said under an arrangement before, by a runner its change stopped, is
-                    // not this arrangement's, even where it leaves the part on the device, as a
-                    // count of copies raised or gone back does (J11): it is measured nowhere, nor
-                    // counted in flight, its output dropped with its runner.
+                    // A step said under an arrangement before is not this arrangement's, even
+                    // where it leaves the part on the device, as a count of copies raised or gone
+                    // back does (J11): it is measured nowhere, nor counted in flight. A runner the
+                    // change stopped said it, its output dropped with it, or a copy that stays,
+                    // before it was told the change: every step it ends after that it says under
+                    // this one.
                     let current = *arrangement == self.jobs[i].arranged;
-                    if current {
-                        self.jobs[i].step(part, *item, seconds);
+                    let named = |p: &mag_by::Part| &p.name == part;
+                    if current && let Some(p) = self.jobs[i].graph.parts.iter().position(named) {
+                        self.jobs[i].step((p, device.clone(), *copy), *item, seconds);
                     }
                     let sharing: Sharing = match current {
                         true => (self.turns.entry(device.clone()).or_default())
@@ -2724,28 +2768,49 @@ impl Pool {
                 // Its runners begin again: the steps they ran are what was lost, and their trace
                 // begins again. A trial ends with any move but its own. A part that holds state
                 // and stays where it was runs on, as a learner does through what moves only its
-                // job's copies: its trace is kept.
-                job.steps.clear();
-                let (graph, now) = (&job.graph, &job.arrangement.places);
-                let stays = |p: usize| {
-                    graph.holds_state(p)
-                        && was.is_some_and(|w| {
-                            w.places.get(p).is_some_and(|at| now.get(p) == Some(at))
-                        })
-                };
-                job.trace.retain(|(p, _), _| stays(*p));
+                // job's copies: its trace is kept. So does each copy that stays, of a part whose
+                // copies share the items ([`copy_stays`]): its steps are kept, and its trace, the
+                // copies' of its part there together, where they are as many as before. It settles
+                // a window again under the arrangement now, which is not the member as it runs.
+                let now = job.arrangement.clone();
+                job.keep_steps(|graph, (p, d, copy)| {
+                    was.is_some_and(|w| copy_stays(graph, (w, &now), (*p, d, *copy)))
+                });
+                let graph = &job.graph;
+                job.trace.retain(|(p, d), traced| {
+                    let Some(was) = was else { return false };
+                    if graph.holds_state(*p) {
+                        return was
+                            .places
+                            .get(*p)
+                            .is_some_and(|at| now.places.get(*p) == Some(at));
+                    }
+                    traced.begin_again();
+                    copy_stays(graph, (was, &now), (*p, d, 0))
+                        && was.copies(*p, d) == now.copies(*p, d)
+                });
                 if job.trial.as_ref().is_some_and(|t| t.entry != entry) {
                     job.trial = None;
                 }
-            } else if let Event::Differs { began, .. } = &record.event
+            } else if let Event::Differs { member, began } = &record.event
                 && began.contains(&job.graph.job.name)
             {
                 // Its runners begin again where they are: the steps they ran are lost, but its
                 // parts are where its trace measured them, and a trial goes on. Every runner
-                // makes its kernels again.
+                // makes its kernels again. A copy that shares the items, on another member, runs
+                // on: its steps are kept, and it settles a window again as the rest do. A part
+                // that holds state is on another member too, or its job was lost: it runs on, and
+                // settles no window again.
                 job.arranged = entry;
-                job.steps.clear();
-                job.trace.values_mut().for_each(Traced::begin_again);
+                let now = job.arrangement.clone();
+                job.keep_steps(|graph, (p, d, copy)| {
+                    &d.member != member && copy_stays(graph, (&now, &now), (*p, d, *copy))
+                });
+                let graph = &job.graph;
+                (job.trace
+                    .iter_mut()
+                    .filter(|((p, _), _)| !graph.holds_state(*p)))
+                .for_each(|(_, traced)| traced.begin_again());
             }
         }
         record.lost = std::mem::take(&mut self.losing);
@@ -4825,23 +4890,24 @@ impl Pool {
         let name = j.graph.job.name.as_str();
         let now = rates_now[name];
         let then = self.rates(jobs)[name];
-        let in_flight = self.in_flight_by(j, &|_, _, c| c);
-        let places = &jobs[i].arrangement.places;
-        (self.weigh(j, places, now, then, in_flight), then.1)
+        let to = &jobs[i].arrangement;
+        let in_flight = self.in_flight_by(j, to, &|_, _, c| c);
+        (self.weigh(j, to, now, then, in_flight), then.1)
     }
 
-    /// What moving job `j` to `places` costs and gains, from its rate and band where it runs,
-    /// its rate and band there as the rate model gives it, and the seconds of its steps in
-    /// flight.
+    /// What moving job `j` to the arrangement `to` costs and gains, from its rate and band where it
+    /// runs, its rate and band there as the rate model gives it, and the seconds of its steps in
+    /// flight that the move loses.
     fn weigh(
         &self,
         j: &Live,
-        places: &[Place],
+        to: &Arrangement,
         (rate_now, band_now): (f64, f64),
         (rate, band): (f64, f64),
         in_flight_seconds: f64,
     ) -> Moved {
         let name = j.graph.job.name.as_str();
+        let places = to.places.as_slice();
         let left = j.items_left().unwrap_or(0);
         // Each member's fetches and the edges it would take from another member, at its rate.
         let fetches = self.fetch_bytes(j, places);
@@ -4850,8 +4916,12 @@ impl Pool {
             .iter()
             .map(|(m, bytes)| *bytes as f64 / self.fetch_rate(m).0)
             .fold(0.0, |a, b| a + b);
-        // Folded from 0.0 too: with no step to run again the sum is of none.
-        let rerun_seconds = j.steps.values().fold(0.0, |a, b| a + b);
+        // Folded from 0.0 too: with no step to run again the sum is of none. What a copy that
+        // stays ran is not run again.
+        let from = &j.arrangement;
+        let rerun_seconds = (j.steps.values().flatten())
+            .filter(|((p, d, copy), _)| !copy_stays(&j.graph, (from, to), (*p, d, *copy)))
+            .fold(0.0, |a, (_, seconds)| a + seconds);
         let rate_of = |m: &str| self.fetch_rate(m).0;
         let (begins, stops, takers) = crossings(j, places, &rate_of);
         // The edges within a chain that cross, now and under the candidate, are in both rates
@@ -5018,6 +5088,7 @@ impl Pool {
         let mut jobs = self.jobs.clone();
         jobs[i].arrangement.places = t.back.clone();
         jobs[i].arrangement.counts = t.counts.clone();
+        let to = &jobs[i].arrangement;
         let present = t
             .back
             .iter()
@@ -5025,8 +5096,8 @@ impl Pool {
             .all(|d| self.offer(d).is_some());
         let back = (present && self.removal(&jobs).is_none() && measured.0 > 0.0)
             .then(|| {
-                let in_flight = self.in_flight_by(j, &cost);
-                self.weigh(j, &t.back, measured, t.rate_before, in_flight)
+                let in_flight = self.in_flight_by(j, to, &cost);
+                self.weigh(j, to, measured, t.rate_before, in_flight)
             })
             .filter(|m| m.rate > 0.0);
         let went_back = back
@@ -5393,15 +5464,16 @@ impl Pool {
         })
     }
 
-    /// The seconds of the steps a move loses in flight, at the cost the rate model takes, `cost`
-    /// giving it for a part and device from the cost stated or estimated. A member runs a job's
-    /// parts with one runner, which steps one part at a time, and each copy of a part whose copies
-    /// share the items ([`Graph::shares`]) with a runner of its own; a move replaces them all, so
-    /// each loses its step in flight: half a step of the costliest part a member's runner runs,
-    /// and half a step of each such copy on its device. Copies on one device step in turn, so at
-    /// most one is running and the rest have at most begun: half a step each is an upper estimate
-    /// of what runs again, careful for a price that restrains.
-    fn in_flight_by(&self, j: &Live, cost: &CostBy<'_>) -> f64 {
+    /// The seconds of the steps that a move of `j` to the arrangement `to` loses in flight, at the
+    /// cost the rate model takes, `cost` giving it for a part and device from the cost stated or
+    /// estimated. A member runs a job's parts with one runner, which steps one part at a time, and
+    /// each copy of a part whose copies share the items ([`Graph::shares`]) with a runner of its
+    /// own; a move replaces them all but the copies that stay ([`copy_stays`]), so each other loses
+    /// its step in flight: half a step of the costliest part a member's runner runs, and half a
+    /// step of each such copy on its device. Copies on one device step in turn, so at most one is
+    /// running and the rest have at most begun: half a step each is an upper estimate of what runs
+    /// again, careful for a price that restrains.
+    fn in_flight_by(&self, j: &Live, to: &Arrangement, cost: &CostBy<'_>) -> f64 {
         let mut costliest: BTreeMap<&str, f64> = BTreeMap::new();
         let mut copies = 0.0;
         for (p, place) in j.arrangement.places.iter().enumerate() {
@@ -5416,7 +5488,10 @@ impl Pool {
                 let stated = self.cost(o, &j.graph.parts[p].unit);
                 let seconds = cost(p, d, stated).seconds_per_step;
                 if shares {
-                    copies += f64::from(copies_on(j, p, d)) * seconds / 2.0;
+                    let lost = (0..copies_on(j, p, d))
+                        .filter(|&c| !copy_stays(&j.graph, (&j.arrangement, to), (p, d, c)))
+                        .count();
+                    copies += lost as f64 * seconds / 2.0;
                 } else {
                     let most = costliest.entry(d.member.as_str()).or_insert(0.0);
                     *most = most.max(seconds);
@@ -7453,5 +7528,239 @@ mod tests {
         .unwrap();
         assert_eq!(pool.held, BTreeMap::from([("a".to_string(), 7.0)]));
         assert!(pool.holders().is_empty());
+    }
+
+    /// The devices of [`three_copies`]: two of the member `a`, one of `b`.
+    const A0: (&str, u32) = ("a", 0);
+    const A1: (&str, u32) = ("a", 1);
+    const B0: (&str, u32) = ("b", 0);
+
+    fn at((member, index): (&str, u32)) -> DeviceId {
+        DeviceId {
+            member: member.into(),
+            index,
+        }
+    }
+
+    /// A pool of [`A0`], [`A1`] and [`B0`], where an item takes 0.1, 0.2 and 0.4 s, and of `map`,
+    /// whose one part shares its 1000 items between a copy on each.
+    fn three_copies() -> Pool {
+        let members = ["a", "b"].map(|name| Member {
+            name: name.into(),
+            trust: Trust::Owner,
+            give_back_seconds: 5.0,
+            units: None,
+            fetch_bytes_per_second: None,
+        });
+        let offers = [(A0, 0.1), (A1, 0.2), (B0, 0.4)].map(|(device, seconds)| Offer {
+            device: at(device),
+            backend: Backend::Cuda,
+            memory_bytes: 8 << 30,
+            tolerances: vec![Tolerance::F32],
+            dtypes: vec![Dtype::F32],
+            costs: vec![Cost {
+                unit: Unit {
+                    name: "u".into(),
+                    version: 1,
+                },
+                seconds_per_step: seconds,
+                band: 0.05,
+                estimate: false,
+            }],
+        });
+        let graph = Graph::from_json(
+            r#"{
+                "format": "mag-graph",
+                "version": 4,
+                "job": { "name": "map", "priority": 1 },
+                "inputs": [{ "name": "x", "bytes": 4, "keep": "owner" }],
+                "parts": [{
+                    "name": "f",
+                    "unit": { "name": "u", "version": 1 },
+                    "mark": "replicable",
+                    "step": "item",
+                    "memory_bytes": 1073741824,
+                    "weights": [],
+                    "tolerance": "f32"
+                }],
+                "chains": [],
+                "edges": [
+                    { "from": "x", "to": "f", "dtype": "f32", "bytes": 4 },
+                    { "from": "f", "dtype": "f32", "bytes": 4 }
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut pool = Pool::new(members.into(), offers.into());
+        let submit = Change::Submit {
+            service: false,
+            graph,
+            stamp: Stamp::default(),
+            items: vec![InputItems {
+                input: "x".into(),
+                dtype: Dtype::F32,
+                shape: vec![1],
+                items: (0..1000).map(|k| format!("sha256:{k:05}")).collect(),
+            }],
+        };
+        pool.apply(submit, 1.0).unwrap();
+        let all = Place::Copies(vec![at(A0), at(A1), at(B0)]);
+        assert_eq!(pool.jobs[0].arrangement.places, [all]);
+        pool
+    }
+
+    /// The step of copy `copy` on `device` on item `item` in `seconds`, said under the arrangement
+    /// `pool` has.
+    fn said((device, copy): ((&str, u32), u32), item: u64, seconds: f64, pool: &Pool) -> Change {
+        Change::Step {
+            job: "map".into(),
+            part: "f".into(),
+            item,
+            device: at(device),
+            arrangement: pool.jobs[0].arranged,
+            seconds,
+            settled: true,
+            copy,
+            sent: 0,
+            version: 0,
+            seed: None,
+            took: vec![],
+        }
+    }
+
+    /// Copy `copy` on `device` ran item `item` in `seconds`, its result not in.
+    fn ran(pool: &mut Pool, of: ((&str, u32), u32), item: u64, seconds: f64) {
+        let step = said(of, item, seconds, pool);
+        pool.apply(step, pool.now + 0.001).unwrap();
+    }
+
+    /// The seconds a move of `map` to a copy on each of `devices`, `on_a0` of them on [`A0`], is
+    /// charged for steps that ran and for steps in flight.
+    fn charged(pool: &Pool, devices: &[(&str, u32)], on_a0: u32) -> (f64, f64) {
+        let mut jobs = pool.jobs.clone();
+        let to = &mut jobs[0].arrangement;
+        to.places = vec![Place::Copies(devices.iter().copied().map(at).collect())];
+        set_count(to, 0, &at(A0), on_a0);
+        let (moved, _) = pool.moved(0, &jobs, &pool.rates(&pool.jobs));
+        assert_eq!(
+            moved.stop_seconds,
+            moved.rerun_seconds + moved.in_flight_seconds
+        );
+        (moved.rerun_seconds, moved.in_flight_seconds)
+    }
+
+    fn is(got: (f64, f64), want: (f64, f64)) {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(
+            close(got.0, want.0) && close(got.1, want.1),
+            "{got:?}, {want:?}"
+        );
+    }
+
+    /// A move is charged what the copies that do not stay through it ran and run, each its own,
+    /// those of one member too, and nothing for those that do: a copy is told by its device and
+    /// its number there.
+    #[test]
+    fn a_move_is_charged_for_the_copies_that_do_not_stay_alone() {
+        let mut pool = three_copies();
+        ran(&mut pool, (A0, 0), 0, 0.5);
+        ran(&mut pool, (A1, 0), 1, 0.25);
+        ran(&mut pool, (B0, 0), 2, 0.125);
+        is(charged(&pool, &[A0, A1, B0], 2), (0.0, 0.0));
+        is(charged(&pool, &[A1, B0], 1), (0.5, 0.05));
+        is(charged(&pool, &[B0], 1), (0.75, 0.15));
+        is(charged(&pool, &[A0], 1), (0.375, 0.3));
+        // Two copies on one device: a count gone back stops the second.
+        set_count(&mut pool.jobs[0].arrangement, 0, &at(A0), 2);
+        ran(&mut pool, (A0, 1), 3, 1.0);
+        is(charged(&pool, &[A0, A1, B0], 2), (0.0, 0.0));
+        is(charged(&pool, &[A0, A1, B0], 1), (1.0, 0.05));
+        is(charged(&pool, &[A1, B0], 1), (1.5, 0.1));
+    }
+
+    /// The steps of the copies that stay are kept through an arrangement: one of them taken off
+    /// later loses what it ran before too. Those of one that went are lost already, and are
+    /// charged no more, though its device comes back.
+    #[test]
+    fn the_steps_of_copies_that_stay_are_kept_through_an_arrangement() {
+        let mut pool = three_copies();
+        ran(&mut pool, (A0, 0), 0, 0.5);
+        ran(&mut pool, (A1, 0), 1, 0.25);
+        ran(&mut pool, (B0, 0), 2, 0.125);
+        let offer = pool.offer(&at(B0)).unwrap().clone();
+        let leave = Change::Leave { device: at(B0) };
+        pool.apply(leave, pool.now + 1.0).unwrap();
+        is(charged(&pool, &[A1], 1), (0.5, 0.05));
+        is(charged(&pool, &[A0], 1), (0.25, 0.1));
+        let back = Change::Join {
+            member: None,
+            offer,
+        };
+        pool.apply(back, pool.now + 1.0).unwrap();
+        assert_eq!(devices_of(&pool.jobs[0].arrangement.places[0]).len(), 3);
+        is(charged(&pool, &[A1, B0], 1), (0.5, 0.05));
+        is(charged(&pool, &[A0, A1], 1), (0.0, 0.2));
+    }
+
+    /// The settled figure of a copy that stays is kept through an arrangement in both of the pool's
+    /// tallies of its unit there: of every settled step, and of those with no other job's part
+    /// beside it, by which its device is judged late. Its settled steps after it are added to both,
+    /// and one it said under the arrangement before to neither.
+    #[test]
+    fn a_copy_that_stays_keeps_its_settled_figure_in_both_tallies() {
+        let mut pool = three_copies();
+        let unit = pool.jobs[0].graph.parts[0].unit.clone();
+        let key = (at(A0), unit.name.clone(), unit.version);
+        let both =
+            |pool: &Pool| [&pool.measured, &pool.alone].map(|by| (by[&key].count, by[&key].mean()));
+        for item in 0..TRIAL_STEPS {
+            ran(&mut pool, (A0, 0), item, 0.5);
+        }
+        assert_eq!(both(&pool), [(TRIAL_STEPS, 0.5); 2]);
+        let mut late = said((A0, 0), TRIAL_STEPS, 4.0, &pool);
+        let before = pool.jobs[0].arranged;
+        let leave = Change::Leave { device: at(B0) };
+        pool.apply(leave, pool.now + 1.0).unwrap();
+        let now = pool.jobs[0].arranged;
+        assert_ne!(now, before);
+        assert_eq!(both(&pool), [(TRIAL_STEPS, 0.5); 2]);
+        assert_eq!(pool.settled(&at(A0), &unit), Some(0.5));
+        // Said before it was told the change, and heard after.
+        pool.apply(late.clone(), pool.now + 0.001).unwrap();
+        assert_eq!(both(&pool), [(TRIAL_STEPS, 0.5); 2]);
+        if let Change::Step { arrangement, .. } = &mut late {
+            *arrangement = now;
+        }
+        pool.apply(late, pool.now + 0.001).unwrap();
+        let n = TRIAL_STEPS as f64;
+        assert_eq!(
+            both(&pool),
+            [(TRIAL_STEPS + 1, (n * 0.5 + 4.0) / (n + 1.0)); 2]
+        );
+    }
+
+    /// `a`'s program was started again, and its copies with it, no part moving: what those ran is
+    /// lost, and what `b`'s ran is not.
+    #[test]
+    fn a_member_begun_again_loses_the_steps_of_its_own_copies_alone() {
+        let mut pool = three_copies();
+        ran(&mut pool, (A0, 0), 0, 0.5);
+        ran(&mut pool, (A1, 0), 1, 0.25);
+        ran(&mut pool, (B0, 0), 2, 0.125);
+        let arrangement = pool.jobs[0].arranged;
+        let differs = Change::Differs {
+            member: "a".into(),
+            placed: vec![mag_by::Runs {
+                job: "map".into(),
+                submission: 1,
+                arrangement,
+                parts: vec!["f".into()],
+            }],
+            said: vec![],
+        };
+        pool.apply(differs, pool.now + 1.0).unwrap();
+        assert_ne!(pool.jobs[0].arranged, arrangement);
+        is(charged(&pool, &[B0], 1), (0.0, 0.15));
+        is(charged(&pool, &[A0, A1], 1), (0.125, 0.2));
     }
 }

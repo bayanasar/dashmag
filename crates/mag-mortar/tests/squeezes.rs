@@ -79,16 +79,16 @@ fn behind_a_holder_with_no_end() -> (Pool, Record) {
 
 #[test]
 fn a_squeeze_is_taken_once_the_waiting_job_s_aged_priority_pays_its_charge() {
-    // The charge, by hand. Taking copies off restarts every runner of the job, so a step is lost
-    // in flight on each member it runs on now: half a step of `r` on b (0.015 s) and on c
-    // (0.030 s), 0.0225 s. Nothing is fetched and no step had run, so that is its stop.
-    let stop = 0.015 / 2.0 + 0.030 / 2.0;
+    // The charge, by hand. Taking a copy off stops its runner alone, the other staying, so a step
+    // is lost in flight on the device taken: half a step of `r`, on b (0.015 s) or on c (0.030 s).
+    // Nothing is fetched and no step had run, so that is its stop.
+    let (stop, stop_c) = (0.015 / 2.0, 0.030 / 2.0);
     // `blocker` alone runs at 1 / 0.015 + 1 / 0.030 = 100 items a second, its best alone. Taking
     // b leaves it c's 33.3, charged its stop as a share of the aging time, and gives `low` b's
     // 66.7; taking c, the other way round.
-    let charged = 1.0 - stop / AGING_SECONDS;
-    let take_b = |p: f64| (100.0 / 3.0) / 100.0 * charged + p * (200.0 / 3.0) / 100.0;
-    let take_c = |p: f64| (200.0 / 3.0) / 100.0 * charged + p * (100.0 / 3.0) / 100.0;
+    let charged = |stop: f64| 1.0 - stop / AGING_SECONDS;
+    let take_b = |p: f64| (100.0 / 3.0) / 100.0 * charged(stop) + p * (200.0 / 3.0) / 100.0;
+    let take_c = |p: f64| (200.0 / 3.0) / 100.0 * charged(stop_c) + p * (100.0 / 3.0) / 100.0;
 
     // At its arrival `low` has waited nothing: both squeezes are listed, and neither beats
     // leaving things as they are, `blocker` at its best: 1.
@@ -119,7 +119,7 @@ fn a_squeeze_is_taken_once_the_waiting_job_s_aged_priority_pays_its_charge() {
     );
     assert!((c.score.unwrap() - take_b(p)).abs() < 1e-12);
     assert!(take_b(p) > take_c(p) && take_b(p) > 1.0);
-    // Its record: the stop is the steps in flight, and nothing else.
+    // Its record: the stop is the step in flight on b, and nothing else.
     let m = &c.moved[0];
     assert_eq!(m.job, "blocker");
     assert_eq!(m.fetch_seconds, 0.0);
@@ -468,10 +468,9 @@ fn squeezed_for_a_job_with_an_end() -> Pool {
 
 #[test]
 fn a_job_with_no_end_squeezed_for_one_with_an_end_spreads_back_when_it_ends() {
-    // The squeeze's price, b and c each losing half a step: 0.0225 s. When `low` ends, b is
-    // freed, no job holds it and none waits: `blocker` spreads back, priced as any move: half a
-    // step lost on c, where it runs, 0.015 s, nothing fetched. It scores its rate of 100 a
-    // second, its best alone, times 1 − 0.015 / 60, against 1 / 3 for staying on c.
+    // When `low` ends, b is freed, no job holds it and none waits: `blocker` spreads back, priced
+    // as any move: its copy on c stays, so no step is lost, and nothing is fetched. It scores its
+    // rate of 100 a second, its best alone, against 1 / 3 for staying on c.
     let mut pool = squeezed_for_a_job_with_an_end();
     let r = pool.end("low", 10.0).unwrap().clone();
     let c = &r.candidates[r.chosen.expect("a spread is chosen")];
@@ -482,9 +481,9 @@ fn a_job_with_no_end_squeezed_for_one_with_an_end_spreads_back_when_it_ends() {
     assert_eq!(m.fetch_seconds, 0.0);
     // A part in copies has no edge to or from another part (loop 9): a copy begins no crossing.
     assert_eq!(m.crossing_begins_seconds, 0.0);
-    assert!((m.stop_seconds - 0.015).abs() < 1e-15);
+    assert_eq!(m.stop_seconds, 0.0);
     assert_eq!(m.trial_seconds, None);
-    assert!((c.score.unwrap() - (1.0 - 0.015 / AGING_SECONDS)).abs() < 1e-12);
+    assert!((c.score.unwrap() - 1.0).abs() < 1e-12);
     assert_eq!(
         pool.arrangement("blocker").unwrap().places,
         copies(&[("b", 0), ("c", 0)])
@@ -1039,7 +1038,8 @@ fn a_waiting_job_in_copies_is_given_one_device_at_any_priority() {
         assert_eq!(squeezes(&r).len(), 4, "each card alone");
         let c = &r.candidates[r.chosen.expect("a squeeze is chosen")];
         if priority == 4 {
-            let stop = 4.0 * 0.01 / 2.0;
+            // The copy taken off alone loses its step in flight.
+            let stop = 0.01 / 2.0;
             let want = 0.75 * (1.0 - stop / AGING_SECONDS) + 4.0 * 0.25;
             assert!((c.score.unwrap() - want).abs() < 1e-12, "{:?}", c.score);
         }

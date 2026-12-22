@@ -21,7 +21,9 @@ devices, to be placed again in the same run: a part never stays where it may no 
 A device that joins may also take a running job (J6). On a join, and only then, each running job
 whose end the pool knows (its submission handed in its items) may move one or more of its parts onto
 the device that joined, its other parts where they are, or add a copy of a replicable part there. A
-move begins every runner of the job again, so a candidate that makes one scores the job at its rate
+move begins the job's runners again, but the copies that stay, of a part whose copies share the
+items: a runner whose part, device and copy number are the same in both arrangements runs on. So a
+candidate that makes a move scores the job at its rate
 over what it has left: its items without a result, over the seconds its progress stops plus the
 seconds those items take at its rate there. The seconds stopped are the fetch, to the member it
 moves to, of the weights that member does not hold, at the rate that member said it fetched at when
@@ -29,12 +31,14 @@ it joined or last reported it (`Member::fetch_bytes_per_second`; a report weighs
 at 125 MB a second, proposed, where it said none; an estimate either way, with a band of 100%,
 since a member's rate is one figure for every link it fetches on. The rate each member was priced
 at is in the record (`Moved::fetch_rates`). The seconds stopped are also the steps already run on
-the items without a result since the job last moved, as the ledger's steps give their seconds; they
-run again; and the steps in flight, which run again too: for each member that runs parts of the
-job, half a step of the costliest of them there, and for each copy of a part whose copies share the
-items, which runs on its own, half a step on its device, with a band of the same half. The job's
-rate there counts the edges between its parts that the move changes,
-each timed on the side where it crosses from one member to another: its bytes at the slowest rate of
+the items without a result by the runners that begin again, as the ledger's steps give their
+seconds; they run again; and the steps those have in flight, which run again too: for each member
+that runs parts of the job, half a step of the costliest of them there, and for each copy of a part
+whose copies share the items that does not stay, which runs on its own, half a step on its device,
+with a band of the same half. The fetch is charged as a stop of the whole job, though the copies
+that stay run on through it, so such a move is priced above what it costs. The job's rate there
+counts the edges between its parts that the move changes, each timed on the side where it crosses
+from one member to another: its bytes at the slowest rate of
 the members that take its tensors, as a fetch's, and 1 ms (proposed, standing in for a link's
 measured latency, which no member states), an estimate. The rate is the model's rate now times the
 seconds an item now, with the edges that would stop crossing, over the model's seconds there, with
@@ -186,14 +190,16 @@ no faster goes back to the count before and is not tried again; one not judged b
 its count. Every raise listed is tried, the best by score first, with no bar against leaving things
 as they are, even to a count measured there before and not judged: one copy is priced at its stated
 cost and a count that ran before at what it measured, so the raise is judged on what its trial
-measures of both, never on a figure measured beside one stated. A raise costs a restart of the job's
-runners, about 0.43 s with no step on one CUDA card; a part on a device is raised to 2 and then 4,
-each count tried until it is judged. The copies of a part on a device are kept beside each other as
+measures of both, never on a figure measured beside one stated. A raise begins the copies it adds,
+and those already there run on; a part on a device is raised to 2 and then 4, each count tried until
+it is judged. The copies of a part on a device are kept beside each other as
 another job's parts are (`Pool::shared`), and a part beside k copies of another's is named with its
 count (`f×2`), so that a figure beside one copy is not taken for one beside two. Each copy has a
 window of its own, and a step is kept once every copy there is past its window, so that the steps of
 k copies are k copies running. A step said under an arrangement before, by a runner its change
-stopped, is measured nowhere, as a raise or its going back leaves the part where it was. From the
+stopped or a copy that stays and was not told of it yet, is measured nowhere, as a raise or its
+going back leaves the part where it was. A copy that stays keeps its trace through a change that
+leaves as many copies on its device, and settles a window again under it. From the
 trace, each of k copies' steps costs the device a k-th of its time, and the pool's own tally of a
 unit takes the steps of one copy alone. Four copies are priced at what two measured until they are
 measured. Since only a tick weighs a raise, the pool asks for ticks while one may be weighed
@@ -269,7 +275,8 @@ ledger places a part of on the member under an arrangement the member runs no ru
 its program was started again, begins its runners again: `Pool::arranged` is the place of the
 entry that last changed where the job's parts are, or that began its runners again, so its number
 becomes this entry's, and the steps run since its runners last began, lost now, are no longer what
-a move would run again. Its parts are where they were, so their measured trace and a trial go on.
+a move would run again, but for those of a copy that shares the items on another member, which runs
+on. Its parts are where they were, so their measured trace and a trial go on.
 The record names the jobs begun again (`Event::Differs`), and the number is kept from the changes
 alone, so a replay gives the same. Any other difference changes nothing: a member that missed a
 word is told the ledger's arrangement again by its host.

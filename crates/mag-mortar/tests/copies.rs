@@ -439,8 +439,8 @@ fn two_copies_that_run_twice_the_items_are_raised_to_four_at_what_they_measured(
     // Four, unmeasured, are priced at what two measured: no gain predicted over them.
     let m = &r.candidates[1].moved[0];
     assert!(close(m.rate_now, 2.0 / 0.009) && close(m.rate, 2.0 / 0.009));
-    // Each of its two copies has half a step in flight, at the cost stated.
-    assert!(close(m.in_flight_seconds, 2.0 * 0.01 / 2.0));
+    // Its two copies stay as two more begin: neither loses a step, in flight or run.
+    assert_eq!((m.in_flight_seconds, m.rerun_seconds), (0.0, 0.0));
     assert_eq!(run.counts("one"), count(4));
 }
 
