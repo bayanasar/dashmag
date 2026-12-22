@@ -297,6 +297,33 @@ fn a_raise_whose_copies_run_fewer_items_a_second_goes_back_and_is_not_tried_agai
     assert!(no_raise(&r));
 }
 
+/// What was measured and tried on a device is of the card it was. `a/0`, on which two copies went
+/// back, leaves and joins again: with the offer it had it is that card, and two are not tried
+/// again; with another offer it is another, and they are, once one copy is measured on it, not by
+/// what the card before measured.
+#[test]
+fn a_count_that_went_back_is_tried_anew_on_another_card_joined_as_the_same_device() {
+    for (now, another) in [(0.010, false), (0.002, true)] {
+        let mut run = measured_alone();
+        run.tick();
+        run.steps("one", 100, 2 * (TRIAL_STEPS + SHARE_STEPS), 0.025);
+        run.steps("one", 200, TRIAL_STEPS + SHARE_STEPS, 0.010);
+        assert!(no_raise(&run.tick()), "tried there");
+        run.apply(Change::Leave {
+            device: device("a", 0),
+        });
+        run.apply(Change::Join {
+            member: None,
+            offer: offer(device("a", 0), Backend::Cuda, 16, &[("u", now)]),
+        });
+        run.steps("one", 300, TRIAL_STEPS + SHARE_STEPS - 1, now);
+        assert!(no_raise(&run.tick()), "one step short of its own figure");
+        run.step("one", 400, now);
+        assert_eq!(!no_raise(&run.tick()), another, "at {now} s");
+        assert_eq!(run.counts("one"), if another { count(2) } else { vec![] });
+    }
+}
+
 #[test]
 fn a_device_another_job_runs_on_is_not_raised_on() {
     let mut run = measured_alone();

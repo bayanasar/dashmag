@@ -294,7 +294,8 @@
 //!    back to the count before where that is less, or the job's need breaks, and its steps at the
 //!    count raised go with it. Where another job's part comes beside
 //!    them, or they tell fewer than two steps each by its deadline, it is not judged and the count
-//!    stays. A count judged is not raised to again. A count's figure, as its trial, takes
+//!    stays. A count judged is not raised to again, until its device joins with another offer, as
+//!    another card. A count's figure, as its trial, takes
 //!    [`SHARE_STEPS`] of each copy: on one CUDA card, four copies judged on 32 steps of all four
 //!    went back in three runs of five from a count that ran 22% faster; on 32 of each, in one; with
 //!    the rules after, in none of five. A copy's step is measured only under the arrangement that
@@ -1738,7 +1739,8 @@ pub struct Pool {
     /// ([`Live::own_seconds`]): what the device takes for the unit alone ([`Pool::settled`]).
     alone: BTreeMap<(DeviceId, String, u32), Tally>,
     /// What each device last joined with, though it has left since: one that joins with another
-    /// offer is measured anew, `measured` and `alone` emptied of it. Kept from the changes alone.
+    /// offer is measured and tried anew, `measured`, `alone`, `beside` and `tried` emptied of it.
+    /// Kept from the changes alone.
     offered: BTreeMap<DeviceId, Offer>,
     /// The order of the steps told on each device, of the jobs the pool holds, whether placed
     /// there or not: a step said from a device its part has left still ran on it. Kept from the
@@ -3153,12 +3155,15 @@ impl Pool {
         self.advance(at);
         let lowered = member.map(|m| self.add_member(m)).unwrap_or_default();
         let device = offer.device.clone();
-        // Another card, or its units' costs measured again: the steps told of the units there are
-        // of the device it was, and by them a copy could be kept off it for good.
+        // Another card, or its units' costs measured again: the steps told there are of the device
+        // it was, and so is what was judged by them. By those a copy could be kept off it for good,
+        // or never be joined there by a second one.
         let was = self.offered.insert(device.clone(), offer.clone());
         if was.is_some_and(|was| was != offer) {
             self.measured.retain(|(on, ..), _| on != &device);
             self.alone.retain(|(on, ..), _| on != &device);
+            self.beside.retain(|(on, ..), _| on != &device);
+            self.tried.retain(|(on, ..), _| on != &device);
         }
         self.offers.retain(|o| o.device != device);
         self.offers.push(offer);
