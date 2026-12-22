@@ -1514,3 +1514,141 @@ fn a_device_idle_for_a_loop_bound_by_its_learner_gets_a_copy_once_one_is_lost() 
     assert_eq!(late(&run.tick())[0].0, "d");
     assert_eq!(run.places("rl")[0], copies(&["a", "b", "c", "e"]));
 }
+
+/// A figure is settled at [`TRIAL_STEPS`] settled steps and none before, a copy's and a learner's
+/// alike: until the last of them the loop is rated at the costs stated, and from it on at the mean
+/// of them all.
+#[test]
+fn a_loop_is_rated_at_the_costs_stated_until_the_eighth_step_settles_a_figure() {
+    let mut run = Run::new(0.5, &[("a", 2, 1.0), ("b", 2, 1.0)]);
+    run.apply(submit_items(rl(4, 2), 4000), 1.0);
+    let stated = run.rate();
+    assert!(close(stated, 2.0), "{stated}");
+    for part in [("rollout", "a", 2.0, 1.5), ("learn", "l", 8.0, 0.5)] {
+        let (part, member, seconds, settled) = part;
+        let before = run.rate();
+        run.steps(part, member, TRIAL_STEPS - 1, seconds);
+        assert!(close(run.rate(), before), "{part}: {}", run.rate());
+        run.steps(part, member, 1, seconds);
+        assert!(close(run.rate(), settled), "{part}: {}", run.rate());
+    }
+}
+
+/// Whether a raise could run a loop faster is asked of the loop as the device rule counts its
+/// copies. `a` alone is counted, 1 s an item, and makes K = 2 in 2 s, where the learner steps in
+/// 1.2 s: a second copy there pays. With the six copies of 4 s in the sum, each past the rule and
+/// placed to be measured, the learner's step would seem the period already, and a raise no use.
+#[test]
+fn a_raise_is_weighed_against_the_loop_without_the_copies_the_rule_does_not_count() {
+    let slow = ["w0", "w1", "w2", "w3", "w4", "w5"];
+    let mut rollouts = vec![("a", 5, 1.0)];
+    rollouts.extend(slow.map(|w| (w, 2, 4.0)));
+    let mut run = Run::new(1.2, &rollouts);
+    run.apply(submit_items(rl(2, 2), 4000), 1.0);
+    let mut placed = vec!["a"];
+    placed.extend(slow);
+    assert_eq!(run.places("rl"), [copies(&placed), on("l")]);
+    run.steps("learn", "l", TRIAL_STEPS, 1.2);
+    run.items("a", MEASURED, 1.0);
+    assert!(close(run.rate(), 1.0), "`a` alone: {}", run.rate());
+    assert!(run.pool.raise_due());
+    run.tick();
+    assert_eq!(run.count("a"), 2);
+}
+
+/// A count gone back as late leaves the rule to be judged again at once, in the same run: two
+/// copies on `d` are past the bound once `a`, `b` and `c` have joined and settled, and so is the
+/// one they go back to, whose figure the pool has from before the raise. It is taken off then, and
+/// not in a run of its own once it has settled a window more.
+#[test]
+fn a_copy_left_of_a_count_gone_back_is_taken_off_in_the_same_run_where_it_is_late_too() {
+    let mut run = Run::new(0.5, &[("d", 5, 10.0)]);
+    run.apply(submit_items(rl(16, 2), 4000), 1.0);
+    run.steps("learn", "l", TRIAL_STEPS, 0.5);
+    run.items("d", MEASURED, 10.0);
+    run.tick();
+    run.items("d", 2 * MEASURED, 19.5);
+    run.tick();
+    assert_eq!(run.count("d"), 2, "the raise pays, and stays");
+    for m in ["a", "b", "c"] {
+        run.apply(joins(m, 2, 1.0), 1.0);
+    }
+    assert_eq!(run.places("rl"), [copies(&["a", "b", "c", "d"]), on("l")]);
+    run.items("d", 2 * TRIAL_STEPS, 19.5);
+    for m in ["a", "b", "c"] {
+        run.items(m, TRIAL_STEPS, 1.0);
+    }
+    let record = run.tick();
+    assert_eq!(run.places("rl"), [copies(&["a", "b", "c"]), on("l")]);
+    // At two copies first, then at one, each with its own seconds against the bound.
+    let lag = 2.0 * VERSION / FETCH_BYTES_PER_SECOND;
+    let said = late(&record);
+    let seconds: Vec<(&str, f64)> = said.iter().map(|(m, s, _)| (m.as_str(), *s)).collect();
+    assert_eq!(seconds, [("d", 19.5 + lag), ("d", 10.0 + lag)]);
+    assert!(!run.pool.late_due());
+}
+
+/// The items a second [`beside_another`]'s loop is rated at with `o` gone, its one copy on `x` at
+/// the cost stated.
+const STATED: f64 = 1.0 / 0.2;
+
+/// A step told just after another job's part has left the device was partly run beside it, and is
+/// no step of the copy alone: `o` moves to `c` as that joins, and the copy's next step, of 9 s,
+/// does not count. Seven more of 1 s settle no figure, and the eighth settles it at 1 s.
+#[test]
+fn a_step_told_just_after_another_job_left_the_device_is_not_the_copy_s_alone() {
+    let mut run = beside_another(0.01, 1, 10);
+    assert_eq!(run.places("rl"), [copies(&["x"]), on("l")]);
+    for _ in 0..3 {
+        run.step("rl", "rollout", "x", 1.0);
+        run.step("o", "p", "x", 1.0);
+    }
+    let c = mag_by::Member {
+        units: Some(vec![unit("u")]),
+        ..member("c", Owner)
+    };
+    let join = Change::Join {
+        member: Some(c),
+        offer: offer(device("c", 0), Backend::Cuda, 8, &[("u", 0.01)]),
+    };
+    run.apply(join, 1.0);
+    assert_eq!(run.places("o"), [on("c")]);
+    assert_eq!(run.places("rl"), [copies(&["x"]), on("l")]);
+    run.step("rl", "rollout", "x", 9.0);
+    run.steps("rollout", "x", TRIAL_STEPS - 1, 1.0);
+    assert!(close(run.rate(), STATED), "{}", run.rate());
+    run.steps("rollout", "x", 1, 1.0);
+    assert!(close(run.rate(), 1.0), "{}", run.rate());
+}
+
+/// Nor is a step beside a part that has told none yet, whether it waits for its input or is at its
+/// first item: what the copy took meanwhile is not its own, and once `o` has ended the pool has no
+/// figure of it. The next steps, with nothing beside it, settle one.
+#[test]
+fn a_step_beside_a_job_that_has_told_none_is_not_the_copy_s_alone() {
+    let mut run = beside_another(0.01, 1, 10);
+    assert_eq!(run.places("rl"), [copies(&["x"]), on("l")]);
+    run.steps("rollout", "x", MEASURED, 9.0);
+    run.apply(Change::End { job: "o".into() }, 1.0);
+    assert_eq!(run.places("rl"), [copies(&["x"]), on("l")]);
+    assert!(close(run.rate(), STATED), "{}", run.rate());
+    run.steps("rollout", "x", TRIAL_STEPS, 1.0);
+    assert!(close(run.rate(), 1.0), "{}", run.rate());
+}
+
+/// A learner that a move takes along does lose its step. The pool lists the move of `learn` to a
+/// faster device that joins, removed for `learn`'s state, with half its step of 8 s charged.
+#[test]
+fn a_move_that_takes_the_learner_along_is_charged_half_its_step() {
+    let mut run = Run::new(8.0, &[("a", 2, 0.2)]);
+    run.apply(submit_items(rl(4, 3), 400), 1.0);
+    let record = run.apply(joins("c", 16, 0.1), 1.0);
+    let moving: Vec<_> = (record.candidates.iter())
+        .filter(|c| (c.arrangements.last()).is_some_and(|a| a.places[1] == on("c")))
+        .collect();
+    assert!(!moving.is_empty(), "{:#?}", record.candidates);
+    for c in moving {
+        let moved = &c.moved[0];
+        assert!(moved.in_flight_seconds >= 4.0, "{moved:#?}");
+    }
+}
