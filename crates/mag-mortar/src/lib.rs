@@ -2418,9 +2418,18 @@ impl Pool {
             if was != Some(&job.arrangement) {
                 job.arranged = entry;
                 // Its runners begin again: the steps they ran are what was lost, and their trace
-                // begins again. A trial ends with any move but its own.
+                // begins again. A trial ends with any move but its own. A part that holds state
+                // and stays where it was runs on, as a learner does through what moves only its
+                // job's copies: its trace is kept.
                 job.steps.clear();
-                job.trace.clear();
+                let (graph, now) = (&job.graph, &job.arrangement.places);
+                let stays = |p: usize| {
+                    graph.holds_state(p)
+                        && was.is_some_and(|w| {
+                            w.places.get(p).is_some_and(|at| now.get(p) == Some(at))
+                        })
+                };
+                job.trace.retain(|(p, _), _| stays(*p));
                 if job.trial.as_ref().is_some_and(|t| t.entry != entry) {
                     job.trial = None;
                 }
