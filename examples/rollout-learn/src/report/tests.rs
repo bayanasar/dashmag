@@ -1109,30 +1109,42 @@ fn a_row_that_says_another_run_is_told() {
 
 #[test]
 fn a_version_given_twice_is_told() {
-    let mut m = made();
-    let (give, _) = m.of("weights_given", |b| b["member"] == "laptop")[20];
-    let line = m.entries[give].clone();
-    m.insert(give + 1, vec![line]);
-    let lines = m.breaks(&[(Check::Given, give + 1, "again in one membership")]);
-    let over: Vec<&Value> = (of(&lines, "weights_given").into_iter())
-        .filter(|g| g["over"] == true)
-        .collect();
-    assert_eq!((over.len(), &over[0]["count"]), (1, &json!(2)));
+    // The coordinator's own member too.
+    for whose in ["laptop", "workstation"] {
+        let mut m = made();
+        let (give, _) = m.of("weights_given", |b| b["member"] == whose)[20];
+        let line = m.entries[give].clone();
+        m.insert(give + 1, vec![line]);
+        let lines = m.breaks(&[(Check::Given, give + 1, "again in one membership")]);
+        let over: Vec<&Value> = (of(&lines, "weights_given").into_iter())
+            .filter(|g| g["over"] == true)
+            .collect();
+        assert_eq!((over.len(), &over[0]["count"]), (1, &json!(2)));
+    }
 }
 
 #[test]
 fn a_version_run_and_never_given_is_told() {
-    for whose in [None, Some("laptop")] {
+    for whose in [None, Some("laptop"), Some("workstation")] {
         let mut m = made();
         let its = |b: &Value| whose.is_none_or(|w| b["member"] == w);
         let gone: Vec<usize> = m.of("weights_given", its).iter().map(|g| g.0).collect();
+        assert!(!gone.is_empty());
         m.remove(&gone);
+        // The coordinator's own member keeps each version as it is written.
         let ran = |b: &Value| {
-            let member = whose.is_none_or(|w| b["device"]["member"] == w);
-            b["part"] == "rollout" && b["version"].is_u64() && member
+            let member = &b["device"]["member"];
+            let given = member != "workstation" && whose.is_none_or(|w| member == w);
+            b["part"] == "rollout" && b["version"].is_u64() && given
         };
-        let step = m.of("step", ran)[0].0;
-        m.breaks(&[(Check::Given, step, "which it had not been given")]);
+        match m.of("step", ran).first() {
+            Some(step) => {
+                let why = "which it had not been given";
+                let step = step.0;
+                m.breaks(&[(Check::Given, step, why)]);
+            }
+            None => _ = m.breaks(&[]),
+        }
     }
 }
 

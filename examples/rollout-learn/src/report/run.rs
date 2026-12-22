@@ -121,6 +121,8 @@ pub enum Fate {
 pub struct Run<'a> {
     pub graph: &'a Graph,
     pub entries: &'a [Entry],
+    /// The coordinator's own member, the first its ledger names.
+    pub coordinator: Option<&'a str>,
     /// The submission's entry.
     pub submitted: usize,
     /// The part that rolls out and the one that learns.
@@ -167,6 +169,7 @@ impl<'a> Run<'a> {
         let mut run = Run {
             graph,
             entries,
+            coordinator: ledger.members.first().map(|m| m.name.as_str()),
             submitted,
             source: &edge.from,
             learner: edge.to.as_deref().unwrap_or_default(),

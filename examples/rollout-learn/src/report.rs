@@ -17,7 +17,8 @@
 //!    learner's batch was made after the version its step began under was written, so that it was
 //!    judged by that one; and the rows of an item say the seed and version its step does.
 //! 2. **Each version once**: no member was given a version twice in one membership, and none ran
-//!    under one it was not given before. A member that left and joined again may be given one
+//!    under one it did not have: one it was given before, or, on the coordinator's own member, any,
+//!    each being kept there as it is written. A member that left and joined again may be given one
 //!    again, which its line says. Version 0 is the submitted blob: it goes with the job's weights,
 //!    and the ledger has no line of its giving.
 //! 3. **The gaps**: the learner's row of every rollout taken is the result the ledger counts, has a
@@ -659,9 +660,14 @@ fn given(run: &Run<'_>, judged: &mut Judged, out: &mut Vec<Value>) {
         }}));
     }
     for r in run.rolls.iter().filter(|r| r.version > 0) {
+        // The coordinator's own member is given none: each version is kept there as it is written,
+        // and its copies read it where it is. A line says it had one only where it has a copy at
+        // that time, and none is written as a copy is put there after.
+        let its = run.coordinator == Some(r.device.member.as_str());
+        let kept = its && run.written(r.version, r.index);
         let had = (run.given.iter())
             .any(|g| g.member == r.device.member && g.version == r.version && g.index < r.index);
-        if !had {
+        if !kept && !had {
             let why = format!(
                 "{} ran item {} under version {}, which it had not been given",
                 r.device.member, r.item, r.version

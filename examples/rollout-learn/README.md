@@ -434,11 +434,12 @@ one run or two.
   batch was made after the version its step began under, so that its results' ages were judged by
   that one. An item that ran more than once has a line, `again`, with each of its steps and what
   became of it.
-- **2, each version once**: counted a membership. A member that left and joined again may be given
-  a version it had before, and its `weights_given` line says `before`. A member started again
-  within its grace has not left: with its state directory lost it is given its version again, and
-  the condition does not hold. Version 0 is the submitted adapter, and the ledger has no line of
-  its giving.
+- **2, each version once**: counted a membership, and no member runs under a version it was not
+  given; the coordinator's own has each as it is written, given or not. A member that left and
+  joined again may be given a version it had before, and its `weights_given` line says `before`. A
+  member started again within its grace has not left: with its state directory lost it is given its
+  version again, and the condition does not hold. Version 0 is the submitted adapter, and the ledger
+  has no line of its giving.
 - **3, the gaps**: one line a pair of devices, with the share of tokens the learner's clip acted
   on. The pair of a device with itself is the baseline: the decoding step against the whole
   sequence's forward, with no other device's arithmetic in it. A gap that is no number, one worked
