@@ -3207,8 +3207,8 @@ impl Keeper {
                     ),
                 );
             }
-            // Its member says its steps before it pulls: one that ran fewer than are known of
-            // began again, and what it had learned is gone.
+            // Its member says its steps before it pulls, on the same channel: one that ran fewer
+            // than were heard began again, and what it had learned is gone.
             let run = self.runs.get_mut(&job).expect("found above");
             let ran = holds.iter().map(|&[_, end]| end).max().unwrap_or(0);
             let known = run.rollouts.learned();
@@ -4447,9 +4447,10 @@ impl Keeper {
     /// written ([`Change::Weights`]). Each member running a copy of the part is named a reader of
     /// it in place of the version before, and told its hash; the coordinator's own copies hold
     /// it at once, given it once ([`Change::WeightsGiven`]). The learner's pull may have waited for
-    /// it, and is then given its batch. A version it has, or one not next, is not taken; one it
-    /// cannot keep fails the job, as its learner sends it no more and no batch would be given
-    /// after it.
+    /// it, and is then given its batch. A version it has, or one not next, is not taken; and one it
+    /// has that comes with other bytes is of a learner begun again, whose state is not the one the
+    /// loop runs on, and fails the job. So does one it cannot keep, as its learner sends it no more
+    /// and no batch would be given after it.
     fn take_version(
         &mut self,
         job: &str,
@@ -4471,6 +4472,19 @@ impl Keeper {
         };
         let version = step + 1;
         let current = run.rollouts.current();
+        let kept = run.rollouts.versions.get(version as usize);
+        if kept.is_some_and(|kept| *kept != crate::store::hash_of(&bytes)) {
+            let failure = Failure {
+                part: graph.parts[shape.learner].name.clone(),
+                item: Some(step),
+                member: peer.into(),
+                reason: format!(
+                    "it began again, its state gone: it gives version {version} of its weight \
+                     again, with other bytes"
+                ),
+            };
+            return self.end_failed(job, failure);
+        }
         if version != current + 1 {
             say(
                 &self.name,
@@ -9305,7 +9319,7 @@ mod tests {
             self.keeper.runs["loop"].queues["rollout"].counts()
         }
 
-        /// The learner pulls, having run every step known of: the batches it is given for it.
+        /// The learner pulls, having run every step heard: the batches it is given for it.
         fn learner_pulls(&mut self) -> Vec<Vec<u64>> {
             let ran = self.keeper.runs["loop"].rollouts.learned();
             self.pulls("learn", ("server", 0), &Vec::from_iter(0..ran));
@@ -9671,12 +9685,12 @@ mod tests {
         assert_eq!(Vec::from_iter(took), [[1, 0], [2, 3]]);
     }
 
-    /// A learner that says it ran no step, after one was heard, or after the version one made came
-    /// and its word did not, is a new one: its state is gone, and the job ends as failed. One of
-    /// which no step is known is given its batch again, having lost nothing.
+    /// A learner that says it ran no step after one was heard is a new one: its state is gone, and
+    /// the job ends as failed. One of which no step was heard is given its batch again, though the
+    /// version its step made came: that may have overtaken a pull said before the step.
     #[test]
-    fn a_learner_that_pulls_having_run_fewer_steps_than_are_known_ends_the_job_as_failed() {
-        for known in ["nothing", "its step", "its version"] {
+    fn a_learner_that_pulls_having_run_fewer_steps_than_were_heard_ends_the_job_as_failed() {
+        for known in ["nothing", "its version", "its step"] {
             let mut l = Looped::new("learner-again", 4, 1, true);
             l.runs(PHONE, 0, 0);
             assert_eq!(l.learner_pulls(), [[0]]);
@@ -9687,15 +9701,43 @@ mod tests {
             }
             l.pulls("learn", ("server", 0), &[]);
             let Some(ended) = l.keeper.done.get("loop") else {
-                assert_eq!((known, l.batches()), ("nothing", vec![vec![0]]));
+                assert_ne!(known, "its step");
+                assert_eq!(l.batches(), [[0]], "{known}");
+                // The step, heard after, is the one the version is of, and the loop goes on.
+                l.at_version(1);
+                l.learned(0);
+                l.runs(PHONE, 1, 1);
+                assert_eq!(l.learner_pulls(), [[1]], "{known}");
                 continue;
             };
-            assert_ne!(known, "nothing");
+            assert_eq!(known, "its step");
             let failure = ended.failed.as_ref().expect("failed");
             assert_eq!((&*failure.part, &*failure.member), ("learn", "server"));
             assert!(failure.reason.contains("began again"), "{failure}");
             assert_eq!(l.batches(), Vec::<Vec<u64>>::new());
         }
+    }
+
+    /// The version the first step made came, and the step's word did not. A version said again as
+    /// it was changes nothing: its member sends it until it is told that it came. With other bytes
+    /// it is of a learner that began again and took the batch again, and the job ends as failed.
+    #[test]
+    fn a_version_given_again_with_other_bytes_ends_the_job_as_failed() {
+        let mut l = Looped::new("version-again", 4, 1, true);
+        l.runs(PHONE, 0, 0);
+        assert_eq!(l.learner_pulls(), [[0]]);
+        l.at_version(1);
+        let entries = l.keeper.len();
+        let mut give = |bytes: u64| {
+            let bytes = bytes.to_le_bytes().to_vec();
+            (l.keeper.take_version("loop", "server", 0, bytes)).unwrap();
+            (l.keeper.len(), l.keeper.done.contains_key("loop"))
+        };
+        assert_eq!(give(1), (entries, false));
+        assert_eq!(give(7), (entries + 1, true));
+        let failure = l.keeper.done["loop"].failed.as_ref().expect("failed");
+        assert_eq!((&*failure.part, failure.item), ("learn", Some(0)));
+        assert!(failure.reason.contains("began again"), "{failure}");
     }
 
     /// The phone, which runs a copy and not the learner, says a pull and a step of the learner's

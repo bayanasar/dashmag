@@ -35,9 +35,13 @@
 //!   batch while its step is not heard. Its member says the steps it ran before it pulls, so that
 //!   a batch it took is not given again; one that comes twice all the same, the learner drops by
 //!   its items.
-//! - Its pull says how many steps its runner has run. Fewer than the coordinator knows of
+//! - Its pull says how many steps its runner has run. Fewer than the coordinator heard of
 //!   (`Loop::learned`), and the runner is a new one, the learner's state gone with the one
-//!   before: the job ends as failed.
+//!   before: the job ends as failed. The steps heard and not the versions that came: a version
+//!   comes on another channel than the pulls, and may overtake one said before its step. So a
+//!   new runner is not told by its pull where the word of the first step was lost and its
+//!   version came: it takes that step's batch again, and gives the version again. With the same
+//!   bytes nothing was lost; with others the job ends as failed.
 //! - Each step of the learner sends the next version of the weight to the coordinator, which
 //!   keeps it, writes `mag_by::Change::Weights`, names each member running a copy a reader of it,
 //!   and tells it the version's hash (`mag_by::Control::Weights`). A copy runs under the version
@@ -542,11 +546,10 @@ impl Loop {
         (self.batches.last()).filter(|_| !self.steps.contains(&(last as u64)))
     }
 
-    /// How many steps the learner is known to have run: those heard, or whose versions came, the
-    /// word of a step being on another channel than its version.
+    /// How many steps the learner was heard to have run. A version that came says one more at
+    /// most, and is not counted: it may overtake a pull said before its step.
     pub(crate) fn learned(&self) -> u64 {
-        let heard = self.steps.last().map_or(0, |&step| step + 1);
-        heard.max(self.current())
+        self.steps.last().map_or(0, |&step| step + 1)
     }
 
     /// The version current: the latest given.
