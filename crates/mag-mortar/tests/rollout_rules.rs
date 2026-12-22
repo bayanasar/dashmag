@@ -759,3 +759,107 @@ fn copies_that_leave_no_room_for_a_part_lost_give_up_their_device_and_its_count(
     assert_eq!(run.places("rl"), [copies(&["a"]), on("l"), on("d")]);
     assert!(run.pool.arrangement("rl").unwrap().counts.is_empty());
 }
+
+/// The service `serve`, copies of 4 GiB of the unit `u`.
+fn serve() -> Change {
+    Change::Submit {
+        graph: job(
+            "serve",
+            1,
+            vec![input("q", Owner)],
+            vec![part("s", "u", Mark::Replicable, 4)],
+            vec![edge("q", Some("s")), edge("s", None)],
+        ),
+        stamp: Stamp::default(),
+        items: vec![],
+        service: true,
+    }
+}
+
+/// A squeeze frees a device for what a job has yet to place, not for what it has there: a service
+/// has copies beside `learn` on `l` and on `x` and `y`, and the loop, its one copy lost, needs a
+/// device for another. The service gives up `x` or `y`, and keeps its copy on `l`.
+#[test]
+fn a_squeeze_for_a_loop_s_copy_leaves_its_learner_s_device_alone() {
+    let only = |name: &str, units: &[&str]| mag_by::Member {
+        units: Some(units.iter().map(|u| unit(u)).collect()),
+        ..member(name, Owner)
+    };
+    // The learner bounds the loop at one copy, so that it takes no device it does not need.
+    let costs = [("roll", 1.0), ("learn", 4.0), ("u", 0.01), ("h", 0.01)];
+    let holds = |m: &str, gib: u64| offer(device(m, 0), Backend::Cuda, gib, &costs);
+    let mut run = Run::of(Pool::new(
+        vec![
+            only("l", &["learn", "u"]),
+            only("a", &["roll"]),
+            only("x", &["roll", "u", "h"]),
+            only("y", &["roll", "u", "h"]),
+        ],
+        vec![holds("l", 11), holds("a", 2), holds("x", 4), holds("y", 4)],
+    ));
+    // `x` and `y` held while the loop is placed, and freed for the service after.
+    for k in 0..2 {
+        let held = job(
+            &format!("h{k}"),
+            1,
+            vec![input("y", Owner)],
+            vec![part("p", "h", Mark::Atomic, 4)],
+            vec![edge("y", Some("p")), edge("p", None)],
+        );
+        run.apply(submit_items(held, 100), 1.0);
+    }
+    run.apply(submit_items(rl(4, 2), 400), 1.0);
+    assert_eq!(run.places("rl"), [copies(&["a"]), on("l")]);
+    run.apply(serve(), 1.0);
+    // Past the deadline of the service's trial beside the learner, which is not judged.
+    run.apply(Change::End { job: "h0".into() }, 1000.0);
+    run.apply(Change::End { job: "h1".into() }, 1.0);
+    assert_eq!(run.places("serve"), [copies(&["l", "x", "y"])]);
+
+    run.apply(leaves("a"), 1.0);
+    let Place::Copies(serve) = &run.places("serve")[0] else {
+        panic!("{:?}", run.places("serve"))
+    };
+    assert_eq!(serve.len(), 2, "one device given up: {serve:?}");
+    assert!(serve.contains(&device("l", 0)), "{serve:?}");
+    let [Place::Copies(rollouts), learner] = &run.places("rl")[..] else {
+        panic!("{:?}", run.places("rl"))
+    };
+    assert_eq!((rollouts.len(), learner), (1, &on("l")));
+}
+
+/// Nor for the copies it has: `score` lost, and `x`, the one device for it, full. The service gives
+/// up its copy there, and keeps the one on `a` beside `rollout`, which stays.
+#[test]
+fn a_squeeze_for_a_part_lost_leaves_the_devices_of_the_copies_alone() {
+    let only = |name: &str, units: &[&str]| mag_by::Member {
+        units: Some(units.iter().map(|u| unit(u)).collect()),
+        ..member(name, Owner)
+    };
+    let costs = [("roll", 1.0), ("learn", 4.0), ("score", 0.01), ("u", 0.01)];
+    let holds = |m: &str, gib: u64| offer(device(m, 0), Backend::Cuda, gib, &costs);
+    let mut run = Run::of(Pool::new(
+        vec![
+            only("l", &["learn"]),
+            only("a", &["roll", "u"]),
+            only("s", &["score"]),
+            only("x", &["score", "u"]),
+            only("y", &["u"]),
+        ],
+        vec![
+            holds("l", 6),
+            holds("a", 6),
+            holds("s", 2),
+            holds("x", 4),
+            holds("y", 4),
+        ],
+    ));
+    run.apply(serve(), 1.0);
+    run.apply(submit_items(scoring(4, 1), 400), 1.0);
+    assert_eq!(run.places("serve"), [copies(&["a", "x", "y"])]);
+    assert_eq!(run.places("rl"), [copies(&["a"]), on("l"), on("s")]);
+
+    run.apply(leaves("s"), 1000.0);
+    assert_eq!(run.places("rl"), [copies(&["a"]), on("l"), on("x")]);
+    assert_eq!(run.places("serve"), [copies(&["a", "y"])]);
+}

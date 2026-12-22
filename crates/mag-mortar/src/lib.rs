@@ -4423,8 +4423,10 @@ impl Pool {
         // it, one device a copy of it may take. One copy places such a part; more would add rate,
         // which a squeeze does not take for. Every choice of one device a part, within the bound;
         // past it, each device alone.
+        // A part of it placed already, as a loop's learner is while its copies wait, needs nothing
+        // freed: it is among what its device holds, and a part with a copy needs no other.
         let copies: Vec<(usize, Vec<&DeviceId>)> = (0..j.graph.parts.len())
-            .filter(|&p| copied_part(p))
+            .filter(|&p| copied_part(p) && j.arrangement.places[p] == Place::Waiting)
             .map(|p| (p, copy_devices(p)))
             .collect();
         // A part no copy of which may go anywhere leaves the job waiting whatever is freed.
@@ -4445,6 +4447,9 @@ impl Pool {
             // Its groups where the candidate puts them, each placement once.
             let mut placed: BTreeMap<&DeviceId, u64> = BTreeMap::new();
             for (p, place) in places.iter().enumerate().filter(|(p, _)| !copied_part(*p)) {
+                if place == &j.arrangement.places[p] {
+                    continue;
+                }
                 for d in devices_of(place) {
                     let bytes = placed.entry(d).or_default();
                     *bytes = bytes.saturating_add(j.graph.parts[p].memory_bytes);
