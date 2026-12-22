@@ -626,33 +626,39 @@ pub const TRIAL_SHARE: f64 = 0.05;
 pub const TRIAL_DEADLINE: f64 = 2.0;
 
 /// The wait of a result in its learner's queue, in version periods, that the device rule counts
-/// besides a copy's item and its version's lag (M-2): a copy is given an item only while the
-/// results made and being made are fewer than the learner's next step takes, so a result mostly
-/// waits at most for the step running when it is made to end. Measured by M-2.3's first pool
-/// test of the loop (mag-mar's `tests/rollouts.rs`), with K = 2 and a staleness of 2, a copy near
-/// the rule's bound beside one of a sixth of a period, as a result's wait from its step's line to
-/// the line that took it, or wrote it stale:
+/// besides a copy's item and its version's lag (M-2).
 ///
-/// - with the learner's step at 0.3 s, idle, the copy a twentieth of a period inside the bound,
-///   at most 0.92 periods, 0.52 on average, and none came stale;
-/// - so in the CI runner's image, at a twentieth, up to 0.93 in 7 runs of 10 and 1.30 to 1.49 in
-///   the other 3, where a result made just after K others of its version waited for a second
-///   step and came stale; the runner itself, under its own load, 1.07; at three twentieths,
-///   0.97 to 1.01 with no load, and up to 1.45 on two loaded CPUs; at a quarter, 0.82 to 1.01
-///   with no load, and 0.78 to 0.99 on two loaded CPUs but for runs in which a member stood
-///   still for a quarter of a second, and results came stale;
-/// - with the step at 1.2 s, the copies' items and the lag in step with it, a quarter inside,
-///   in the runner's image on a machine whose load average was 55 to 69: up to 0.97, and 1.10
-///   once, in the 9 runs of 20 where no line of the ledger came more than 1.5 s after the one
-///   before; up to 1.82 in the other 11, where the coordinator stood still for 1.7 to 10 s, and
-///   one result came stale;
+/// What bounds the wait is how a coordinator paces the copies (`cap` in `mag-mar`'s coordinator). A
+/// copy is given an item only while the items out and the results held for the learner are together
+/// fewer than K, what it takes a step, while it steps, and fewer than s × K, s being the staleness,
+/// while its pull waits for results. So a batch leaves at most (s − 1) × K of them, however many
+/// copies there are, and a result waits for s − 1 batches at most: the learner's step, L, for each
+/// that passes it over, and one interval between two batches. In periods, P, that is 1 + (s − 2) ×
+/// L / P at most, and 1 at a staleness of 2, where every result is in the first batch given after
+/// it came. The interval is the one it falls in, not the mean: as the copies' items end unevenly, a
+/// result in the first batch after it came may have waited more than a mean period, up to 1.25 of
+/// one with three copies and K = 4 on a virtual clock. Results on their way as the pool arranges
+/// the copies anew come besides.
 ///
-/// and a period past the bound, the copy's results came stale until it was taken off. The wait
-/// so passes one period where results of one version come together, and the test holds the
-/// copy a quarter of a period inside the bound. With [`mag_by::STALE_FLOOR`] it
-/// keeps a graph the check takes one the loop can place: at the least staleness the check takes,
-/// a copy whose item and fetch take almost no time is counted and placed, its bound
-/// `(STALE_FLOOR − QUEUE_PERIODS)` periods of at least the learner's step.
+/// Above a staleness of 2 this is less than the bound, on purpose, as the two errors are not alike.
+/// Counted too short, some results come too old: each is written `mag_by::Change::Stale`, not
+/// taken, and its item runs again. Counted too long, every copy pays, always: it has that much less
+/// for its item and its version's lag, and devices that would have served are taken off. So the
+/// rule aims, and `Stale` is what holds: a copy inside the bound may still have a result come
+/// stale, as where batches come unevenly or a member stands still for a while, and none is taken
+/// over its staleness.
+///
+/// Measured in `mag-mar`'s pool test of the loop (`tests/rollouts.rs`), from the line of a result's
+/// step to the one that takes it, with K = 2, a staleness of 2, a step of 1.2 s and a copy a
+/// quarter of a period inside the rule's bound: with other work on the machine, up to 1.11 mean
+/// periods in 20 runs; on two CPUs with eight busy loops, up to 1.13 in 34 runs of 40, and 2.69 to
+/// 2.89 in the six in which no line came into the ledger for 4 s; and no result came stale in any.
+/// Before the copies were held as the learner waits too, it was up to 1.49 with nothing standing
+/// still, and that result came stale.
+///
+/// With [`mag_by::STALE_FLOOR`] it keeps a graph the check takes one the loop can place: at the
+/// least staleness the check takes, a copy whose item and fetch take almost no time is counted and
+/// placed, its bound `(STALE_FLOOR − QUEUE_PERIODS)` periods of at least the learner's step.
 pub const QUEUE_PERIODS: f64 = 1.0;
 
 /// The member of the device a trial of a wanted kind adds: no member's name, since a member is

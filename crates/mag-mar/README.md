@@ -1004,22 +1004,24 @@ desktop CPU under WSL2 that was not idle. The process held at most 104 KiB more 
 sending (2026-11-25, three runs).
 
 `tests/rollouts.rs` runs a loop on a pool of three over loopback, the learner's step 1.2 s, K = 2, a
-staleness of 2 and a version of 1 MiB, its lag of 0.408 s stood for by `MAG_MAR_VERSION_LAG`: a copy
-of 0.2 s and one near the device rule's bound. With the step at 0.3 s, its lag 0.108 s and the fast
-copy 0.05 s, idle, the slow copy's rollout and lag 0.95 of a period, no result came stale, and the
-most a result waited in the coordinator's queue, from its step's line to the line that took it, was
-0.92 periods, 0.52 on average: what `mag-mortar`'s `QUEUE_PERIODS`, 1, is set from. In the CI
-runner's image a result made just after K others of its version waited for a second step, up to 1.49
-periods, and came stale in 3 runs of 10; under load the pool's figure of the copy's item and lag
-rose past the bound and the copy was taken off. A quarter of a period inside the bound neither
-happened in 20 runs with no load; on two loaded CPUs results came stale in 5 runs of 20, where a
-member stood still for a quarter of a second, near a whole period. So the loop's times are four
-times as long, a quarter second a fifth of a period, and the test holds the copy a quarter of a
-period inside; `QUEUE_PERIODS`'s doc keeps every figure. Holding a copy's pull only once K results
-were made, the rule first written, results waited up to 1.6 periods and came stale at the bound. A
-period past it, the slow copy's results came stale and its copy was taken off once its figure
-settled, recorded as late. A copy's member that left lost the item it ran, which ran again on the
-other copy (2026-12-21 and 22, an x86-64 desktop CPU under WSL2).
+staleness of 2 and a version's lag of 0.4 s, stood for by `MAG_MAR_VERSION_LAG`: a copy of 0.2 s and
+one near the device rule's bound. It holds to what the rules give, however loaded the machine. No
+result taken is more than `stale` versions old by its own bytes; an older one is written stale, and
+its item runs again. Each result is in the first batch given after it came. A copy a period past the
+bound is taken off once its figure settles, recorded as late; one a quarter of a period inside it is
+not taken off for its true speed. A copy's member that leaves loses the item it runs, which runs
+again on the other copy, and no result it made before.
+
+How long a result waited in the coordinator's queue, from its step's line to the line that took it
+or wrote it stale, is printed in mean periods, not held to: `mag-mortar`'s `QUEUE_PERIODS`, 1,
+stands for it, and its doc says what bounds it. At its longest it was 0.84 to 1.11 mean periods in
+20 runs on a machine at other work. On two CPUs with eight busy loops it was 0.81 to 1.13 in 34 runs
+of 40, and 2.69 to 2.89 in the six in which no line came into the ledger for 4 s. Of the copy inside
+the bound no result came stale in any of the 60 (2026-12-22, the ROCm machine's CPU under WSL2).
+Before the copies were held as the learner waits too, not only as it steps, a result made just after
+K others waited for a second step, up to 1.49 periods with nothing standing still, and came stale.
+That pacing is tested on the coordinator's own code on a virtual clock
+(`coordinator/tests/paced.rs`), for its waits and for what it costs a loop of its rate.
 
 ## Not built yet
 

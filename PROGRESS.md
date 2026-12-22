@@ -2440,10 +2440,13 @@ On `main`, and re-runnable by anyone who checks it out.
   its item again under the same seed; the learner's versions go to the members from the
   coordinator alone, each once a member (`WeightsGiven`), kept at the learner's level. The pool
   takes a copy off when its item and its version's fetch exceed `stale` less the queue's wait in
-  learner periods (`QUEUE_PERIODS`, 1), recording why (`Removal::Late`, proposed). In
-  `mag-mar`'s first pool test of the loop, on CPU over loopback, a result waited at most 0.92 of a
-  period, 0.52 on average; at the bound no result was stale, one period past it the slow copy
-  was taken off, and a member leaving lost only its item in flight, run again elsewhere and
+  learner periods (`QUEUE_PERIODS`, 1), recording why (`Removal::Late`, proposed). Copies are given
+  items only while those out and the results held are fewer than K, and fewer than `stale` times K
+  while the learner waits, so that a result waits for `stale` less one batches at most, and at a
+  staleness of 2 for the first after it came. The rule aims and `Stale` holds: in `mag-mar`'s pool
+  test, on CPU over loopback, no result was taken over its staleness; in 60 runs under load none
+  came stale of a copy a quarter of a period inside the bound; one period past the bound the slow
+  copy was taken off; and a member leaving lost only its item in flight, run again elsewhere and
   counted once. Not measured: anything on a GPU, or across machines; M-2's run does both. Sealed
   with M-2.
 - After a member is cut off, a job's results may come from it and from the member its parts were
