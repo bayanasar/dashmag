@@ -363,15 +363,16 @@
 //! never waits and gives no idle copy an item; and up to 33% long with K copies alike, whose
 //! items come to end together between two of the learner's steps.
 //!
-//! Where the edge states a staleness s ([`mag_by::Edge::stale`]), a copy on device d is counted
-//! and placed only while its item's seconds T_d and its version's lag F_d are within s less a
-//! result's wait in the queue ([`QUEUE_PERIODS`]) periods, the period worked with d counted:
-//! T_d + F_d ≤ (s − c) × P_d. A copy past it makes results too old to take, and adds nothing to
-//! the rate. The copy beside the learner has the s periods less the learner's steps in them, its
-//! own seconds held to T_d + F_d ≤ s × (P_d − L): it runs in no other part of a period, and its
-//! result waits for no batch. The copies breaking the rule are left out slowest first, the period
-//! worked again each time, so that one device has one answer however the others go; the last is
-//! counted whatever its figure, as a loop with one copy waits for it and passes no version by.
+//! Where the edge states a staleness s ([`mag_by::Edge::stale`]), a copy on device d is counted and
+//! placed only while its item's seconds T_d and its version's lag F_d are within s less a result's
+//! wait in the queue ([`QUEUE_PERIODS`]) periods, the period worked with d counted:
+//! T_d + F_d ≤ (s − c) × P_d. A copy well past it makes results too old to take, and adds nothing
+//! to the rate; one just past it may still add a few percent, which the rule gives up. The copy
+//! beside the learner has the s periods less the learner's steps in them, its own seconds held to
+//! T_d + F_d ≤ s × (P_d − L): it runs in no other part of a period, and its result waits for no
+//! batch. The copies breaking the rule are left out slowest first, the period worked again each
+//! time, so that one device has one answer however the others go; the last is counted whatever its
+//! figure, as a loop with one copy waits for it and passes no version by.
 //!
 //! A copy is judged late against settled figures alone, its own, the learner's and those of the
 //! other copies that have one ([`Pool::late_due`]): one without is placed, at the rate model's

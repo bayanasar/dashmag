@@ -507,12 +507,13 @@ pub enum Removal {
     /// device and is not moved (version 4, M-6.4). Since graph version 4 the part's, not the
     /// job's: the job's parts that hold no state are moved as any are (M-2).
     Stateful { job: String },
-    /// The device's copy of a learner's source is late: its item and its version's lag,
-    /// `seconds`, the device's settled figure, are more than `bound`, the staleness less a
-    /// result's wait in version periods, the period worked with the copy counted, so that its
-    /// results would come too old to be taken (version 5, M-2). Written in the entry that takes
-    /// the copy off, or, of a device with more copies than one, sets their count back to the one
-    /// before, and as each later candidate leaves the device out.
+    /// The device's copy of a learner's source is late: its item and its version's lag, `seconds`,
+    /// the device's settled figure, are more than `bound`: the staleness less a result's wait in
+    /// version periods, the period worked with the copy counted, or, for the copy beside the
+    /// learner, the staleness times what the learner's step leaves of a period. Its results would
+    /// come too old to be taken (version 5, M-2). Written in the entry that takes the copy off, or,
+    /// of a device with more copies than one, sets their count back to the one before, and as each
+    /// later candidate leaves the device out.
     Late {
         part: String,
         device: DeviceId,
