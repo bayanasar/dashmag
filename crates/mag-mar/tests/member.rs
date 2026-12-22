@@ -846,13 +846,14 @@ fn device(member: &str, index: u32) -> DeviceId {
     }
 }
 
-/// The entries of a ledger but the ends of leases, which every member that leaves adds and which
-/// the tests of them count apart.
+/// The entries of a ledger but the ends of leases, which every member that leaves adds, and the
+/// ticks, one each ten seconds while a job waits, as many as a loaded machine makes the test last:
+/// the tests of them count each apart.
 fn counted(ledger: &Ledger) -> usize {
     ledger
         .entries
         .iter()
-        .filter(|e| !matches!(e.change, Change::Ended { .. }))
+        .filter(|e| !matches!(e.change, Change::Ended { .. } | Change::Tick))
         .count()
 }
 
@@ -1665,7 +1666,7 @@ fn the_door_refuses_what_the_pool_refuses_writes_nothing_for_it_and_says_when_a_
     assert_eq!(asked.code, Some(3), "{}", asked.said);
     assert!(asked.said.contains("`on-cuda` waits"), "{}", asked.said);
     assert_eq!(asked.answer.as_ref().unwrap().placed(), Some(false));
-    assert_eq!(read_ledger(&pool).0.entries.len(), 1);
+    assert_eq!(counted(&read_ledger(&pool).0), 1);
 
     let refused = |asked: Asked| match asked {
         Asked {
@@ -1696,7 +1697,7 @@ fn the_door_refuses_what_the_pool_refuses_writes_nothing_for_it_and_says_when_a_
         }
     );
     // None of them written.
-    assert_eq!(read_ledger(&pool).0.entries.len(), 1);
+    assert_eq!(counted(&read_ledger(&pool).0), 1);
 
     // A line that is no request, sent to the socket by hand.
     let mut stream = std::os::unix::net::UnixStream::connect(pool.dir.join("door.sock")).unwrap();
@@ -1742,7 +1743,7 @@ fn the_door_refuses_what_the_pool_refuses_writes_nothing_for_it_and_says_when_a_
     let asked = door(&start, &["stop"]);
     assert_eq!(asked.code, Some(2));
     assert!(asked.said.contains("usage"), "{}", asked.said);
-    assert_eq!(read_ledger(&pool).0.entries.len(), 1);
+    assert_eq!(counted(&read_ledger(&pool).0), 1);
 }
 
 #[test]
