@@ -486,7 +486,7 @@ fn the_copy_beside_the_learner_loses_the_learner_s_share_of_its_device() {
 
 /// Each of `devices` tells `TRIAL_STEPS` settled steps of `rollout`, each of the seconds given,
 /// then the loop runs on the coordinator's timer.
-fn settle(pool: &mut Pool, devices: &[(&str, f64)], at: &mut f64) {
+fn settle(pool: &mut Pool, devices: &[(&str, f64)], at: &mut f64) -> Record {
     for (n, &(m, seconds)) in devices.iter().enumerate() {
         for i in 0..TRIAL_STEPS {
             *at += 1.0;
@@ -501,7 +501,32 @@ fn settle(pool: &mut Pool, devices: &[(&str, f64)], at: &mut f64) {
         }
     }
     *at += 1.0;
-    pool.apply(Change::Tick, *at).unwrap();
+    pool.apply(Change::Tick, *at).unwrap().clone()
+}
+
+/// The copies that every candidate of `record` leaves out as late ([`Removal::Late`]): each
+/// device's member, its item and lag, and its bound.
+fn late(record: &Record) -> Vec<(String, f64, f64)> {
+    let of = |c: &mag_by::Candidate| -> Vec<(String, f64, f64)> {
+        (c.left_out.iter())
+            .filter_map(|(part, r)| match r {
+                Removal::Late {
+                    part: named,
+                    device,
+                    seconds,
+                    bound,
+                } => {
+                    assert_eq!(part, named);
+                    Some((device.member.clone(), *seconds, *bound))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let all: Vec<_> = record.candidates.iter().map(of).collect();
+    assert!(!all.is_empty(), "{record:#?}");
+    assert!(all.iter().all(|l| l == &all[0]), "{all:?}");
+    all[0].clone()
 }
 
 /// The seconds a version of the loop's 1 MiB blob takes to reach a copy: from the learner's
@@ -535,7 +560,8 @@ fn at_the_least_staleness_the_check_takes_a_fast_copy_is_placed_and_stays() {
 /// wait, in periods worked with it counted: of copies of 1 s and 9 s under K = 4, the period is
 /// 3.6 s. At a staleness of 2 the copy of 9 s breaks it and is left out, the job rated at the
 /// other's 1 item a second: placed while its figure is the offer's, to be measured, and taken off
-/// once its own figure says the same. At 4 it keeps it, is counted, and stays.
+/// once its own figure says the same, the record of the run that takes it off saying why, its
+/// item and lag against its bound. At 4 it keeps it, is counted, and stays.
 #[test]
 fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_past_it() {
     for (stale, counted) in [(2, false), (4, true)] {
@@ -554,7 +580,18 @@ fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_p
         assert!(!pool.late_due(), "stale {stale}: no figure has settled");
 
         let mut at = 0.0;
-        settle(&mut pool, &[("a", 1.0), ("b", 9.0)], &mut at);
+        let record = settle(&mut pool, &[("a", 1.0), ("b", 9.0)], &mut at);
+        let bound = (f64::from(stale) - QUEUE_PERIODS) * period;
+        match counted {
+            true => assert_eq!(late(&record), []),
+            false => {
+                let [(member, seconds, at_most)] = &late(&record)[..] else {
+                    panic!("{record:#?}");
+                };
+                assert_eq!(member, "b");
+                assert!(close(*seconds, 9.0 + lag()) && close(*at_most, bound));
+            }
+        }
         let left = if counted {
             copies(&["a", "b"])
         } else {
@@ -578,7 +615,8 @@ fn a_copy_counts_within_the_staleness_and_is_taken_off_once_its_figure_settles_p
 /// without `x`, which breaks it by far and is left out first, it is 2.97 s with `e` at 2.9 s and
 /// 3.02 s at 3.1 s, its item and lag 2.92 s and 3.12 s. So `e` at 2.9 s is placed and stays, and
 /// `x` taken off does not move it; at 3.1 s it is taken off with `x`, and the loop places neither
-/// again, not on a timer, not for a job of the same parts after.
+/// again, not on a timer, not for a job of the same parts after, whose candidates leave them out
+/// as late, as the record that took them off says, `x` first, each with its bound.
 #[test]
 fn a_device_at_the_edge_is_placed_once_and_stays_or_is_not_placed_again() {
     for (e, stays) in [(2.9, true), (3.1, false)] {
@@ -592,7 +630,17 @@ fn a_device_at_the_edge_is_placed_once_and_stays_or_is_not_placed_again() {
         assert_eq!(e + lag() <= without_x, stays);
 
         let mut at = 0.0;
-        settle(&mut pool, &[("e", e), ("f", 1.0), ("x", 20.0)], &mut at);
+        let record = settle(&mut pool, &[("e", e), ("f", 1.0), ("x", 20.0)], &mut at);
+        let mut said = vec![("x".to_string(), 20.0 + lag(), all)];
+        if !stays {
+            said.push(("e".to_string(), e + lag(), without_x));
+        }
+        let near = |got: &[(String, f64, f64)]| {
+            got.len() == said.len()
+                && (got.iter().zip(&said))
+                    .all(|(g, w)| g.0 == w.0 && close(g.1, w.1) && close(g.2, w.2))
+        };
+        assert!(near(&late(&record)), "e at {e}: {:?}", late(&record));
         let left = if stays {
             copies(&["e", "f"])
         } else {
@@ -607,7 +655,19 @@ fn a_device_at_the_edge_is_placed_once_and_stays_or_is_not_placed_again() {
         // The job ended, one of the same parts is placed on the figures settled: as `rl` was.
         at += 1.0;
         pool.apply(Change::End { job: "rl".into() }, at).unwrap();
-        pool.apply(submit_items(looped("again"), 400), at).unwrap();
+        let record = pool
+            .apply(submit_items(looped("again"), 400), at)
+            .unwrap()
+            .clone();
         assert_eq!(places(&pool, "again"), [left, on("l")], "e at {e}");
+        let chosen = &record.candidates[record.chosen.unwrap()];
+        let again: Vec<&str> = (chosen.left_out.iter())
+            .filter_map(|(_, r)| match r {
+                Removal::Late { device, .. } => Some(device.member.as_str()),
+                _ => None,
+            })
+            .collect();
+        let want: Vec<&str> = said.iter().map(|s| s.0.as_str()).collect();
+        assert_eq!(again, want, "e at {e}");
     }
 }

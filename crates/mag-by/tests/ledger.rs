@@ -2103,10 +2103,10 @@ fn loop_step(part: &str, item: u64) -> Entry {
 }
 
 /// A loop's words, version 5's: a step's version, seed and the items it took, a weight's next
-/// version, a version given to a member, a result too old to be taken, and each one's record, are
-/// written, read back and valid by the schema. Under a header of version 4 each is refused at its
-/// line, the record alone under a change of version 4 too; a step with none of them reads as it
-/// did.
+/// version, a version given to a member, a result too old to be taken, and each one's record, and
+/// a copy left out as late, are written, read back and valid by the schema. Under a header of
+/// version 4 each is refused at its line, the record alone under a change of version 4 too; a step
+/// with none of them reads as it did.
 #[test]
 fn a_loop_s_versions_seeds_takes_and_stale_results_are_written_and_are_version_5s() {
     let plain = loop_step("rollout", 9);
@@ -2189,6 +2189,39 @@ fn a_loop_s_versions_seeds_takes_and_stale_results_are_written_and_are_version_5
             None,
         ),
     };
+    // A copy taken off as late, in a run on the coordinator's timer: under a change and an event
+    // of version 4, so that its own guard is what refuses it.
+    let late = Entry {
+        at: 7.0,
+        change: Change::Leave {
+            device: device("b", 0),
+        },
+        record: record(
+            Event::Leave {
+                device: device("b", 0),
+            },
+            vec![Candidate {
+                arrangements: vec![],
+                moves: vec![],
+                removed: None,
+                left_out: vec![(
+                    "rollout".into(),
+                    Removal::Late {
+                        part: "rollout".into(),
+                        device: device("c", 0),
+                        seconds: 3.5,
+                        bound: 2.25,
+                    },
+                )],
+                score: Some(1.0),
+                band: Some(0.05),
+                moved: vec![],
+                shares: vec![],
+                rates: Vec::new(),
+            }],
+            Some(0),
+        ),
+    };
     // Each record alone, under a change of version 4, so that its own guard is what refuses it.
     let alone = |e: &Entry| Entry {
         change: Change::Leave {
@@ -2247,6 +2280,12 @@ fn a_loop_s_versions_seeds_takes_and_stale_results_are_written_and_are_version_5
             &alone(&stale),
             Some("a record of a result too old to be taken (`stale`)"),
             r#""event":{"stale":{"job":"loop","part":"rollout","item":9}}"#.to_string(),
+        ),
+        (
+            &late,
+            Some("a copy left out as late (`late`)"),
+            r#"{"late":{"part":"rollout","device":{"member":"c","index":0},"seconds":3.5,"bound":2.25}}"#
+                .to_string(),
         ),
     ];
     for (entry, what, text) in cases {

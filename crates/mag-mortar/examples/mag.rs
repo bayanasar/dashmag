@@ -193,7 +193,8 @@ fn kept_off(graph: &Graph, record: &Record) -> Vec<Removal> {
             | Removal::Dtype { part, device }
             | Removal::Pin { part, device }
             | Removal::Unit { part, device }
-            | Removal::Guard { part, device, .. } => (Some(part), Some(device)),
+            | Removal::Guard { part, device, .. }
+            | Removal::Late { part, device, .. } => (Some(part), Some(device)),
             Removal::Alone { parts, device } => (parts.first(), Some(device)),
             Removal::NoDevice { device }
             | Removal::Memory { device }

@@ -371,6 +371,12 @@ fn version_5(entry: &Entry) -> Option<&'static str> {
             return Some("the items whose results a step took (`took`)");
         }
     }
+    let late = |r: &crate::Removal| matches!(r, crate::Removal::Late { .. });
+    if (entry.record.candidates.iter())
+        .any(|c| c.removed.as_ref().is_some_and(late) || c.left_out.iter().any(|(_, r)| late(r)))
+    {
+        return Some("a copy left out as late (`late`)");
+    }
     match (&entry.change, &entry.record.event) {
         (crate::Change::Weights { .. }, _) => Some("a weight's next version (`weights`)"),
         (crate::Change::WeightsGiven { .. }, _) => {

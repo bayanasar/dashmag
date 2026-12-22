@@ -1190,9 +1190,16 @@ impl Taking {
     /// slow copy left out takes from the sum is not held against a faster one. Every copy counts
     /// where the edge states no staleness.
     fn counted(&self) -> BTreeSet<&DeviceId> {
+        self.judged().0
+    }
+
+    /// The devices counted, as [`Taking::counted`] has them, and each copy left out, in the order
+    /// the rule leaves them out: its item and lag, and its bound, worked with it counted.
+    fn judged(&self) -> (BTreeSet<&DeviceId>, Vec<(&CopyOn, f64)>) {
         let mut counted: BTreeSet<&DeviceId> = self.copies.iter().map(|c| &c.device).collect();
+        let mut left = Vec::new();
         let Some(stale) = self.stale else {
-            return counted;
+            return (counted, left);
         };
         loop {
             let period = self.period(&|d| counted.contains(d));
@@ -1201,21 +1208,31 @@ impl Taking {
                 .filter(|c| counted.contains(&c.device) && c.seconds + c.lag > bound)
                 .max_by(|a, b| (a.seconds + a.lag).total_cmp(&(b.seconds + b.lag)));
             match worst {
-                Some(c) => counted.remove(&c.device),
-                None => return counted,
+                Some(c) => {
+                    counted.remove(&c.device);
+                    left.push((c, bound));
+                }
+                None => return (counted, left),
             };
         }
     }
 
-    /// The devices whose copies are late: settled there, and not counted ([`Taking::counted`]).
-    /// A copy with no settled figure is placed to be measured, as any copy is, though not counted
-    /// where the rate model's figure breaks the rule; once its own figure breaks it, it is taken
-    /// off and no longer placed.
-    fn late(&self) -> Vec<DeviceId> {
-        let counted = self.counted();
-        (self.copies.iter())
-            .filter(|c| c.settled && !counted.contains(&c.device))
-            .map(|c| c.device.clone())
+    /// The devices whose copies are late: settled there, and not counted ([`Taking::counted`]),
+    /// each with why, of the part `part` ([`Removal::Late`]). A copy with no settled figure is
+    /// placed to be measured, as any copy is, though not counted where the rate model's figure
+    /// breaks the rule; once its own figure breaks it, it is taken off and no longer placed.
+    fn late(&self, part: &str) -> Vec<(DeviceId, Removal)> {
+        (self.judged().1.into_iter())
+            .filter(|(c, _)| c.settled)
+            .map(|(c, bound)| {
+                let removal = Removal::Late {
+                    part: part.to_string(),
+                    device: c.device.clone(),
+                    seconds: c.seconds + c.lag,
+                    bound,
+                };
+                (c.device.clone(), removal)
+            })
             .collect()
     }
 }
@@ -3035,7 +3052,7 @@ impl Pool {
     /// `joined`, the running jobs that may move onto it (J6); and on any run, the running jobs
     /// that may spread onto a device freed since they were last weighed for it.
     fn run(&mut self, event: Event, lowered: Vec<String>, joined: Option<DeviceId>) -> Record {
-        self.take_off_late();
+        let late = self.take_off_late();
         self.prune_ahead();
         let touched: Vec<usize> = (0..self.jobs.len())
             .filter(|&i| self.jobs[i].waiting())
@@ -3553,11 +3570,13 @@ impl Pool {
         }
         self.freed = pending;
         self.placed = after;
-        // What was promised is the chosen candidate's alone.
+        // What was promised is the chosen candidate's alone. A copy the run took off as late,
+        // before it listed them, every candidate leaves out, first.
         for (i, c) in candidates.iter_mut().enumerate() {
             if Some(i) != chosen {
                 c.rates.clear();
             }
+            c.left_out.splice(0..0, late.iter().cloned());
         }
         Record {
             event,
@@ -3892,7 +3911,7 @@ impl Pool {
         for places in ways {
             let mut jobs = self.jobs.clone();
             jobs[i].arrangement.places = places;
-            for (p, d) in self.late_copies(&jobs, i) {
+            for (p, d, _) in self.late_copies(&jobs, i) {
                 if !devices_of(&j.arrangement.places[p]).contains(&&d) {
                     take_off(&mut jobs[i], p, &d);
                 }
@@ -5386,9 +5405,13 @@ impl Pool {
             }
         }
         // A copy of a learner's source whose settled figure breaks the device rule is not placed
-        // ([`Taking::late`]); a part it leaves no copy has none, as above.
-        for (p, d) in self.late_copies(&built.jobs, i) {
+        // ([`Taking::late`]), and the candidate says why; a part it leaves no copy has none, as
+        // above.
+        for (p, d, removal) in self.late_copies(&built.jobs, i) {
             take_off(&mut built.jobs[i], p, &d);
+            built
+                .left_out
+                .push((built.jobs[i].graph.parts[p].name.clone(), removal));
             if built.jobs[i].arrangement.places[p] == Place::Waiting && built.no_copy.is_none() {
                 built.no_copy = Some(Removal::NoDevice {
                     device: DeviceId {
@@ -5863,7 +5886,7 @@ impl Pool {
 
     /// The copies of job `jobs[k]` the device rule takes off ([`Taking::late`]), each its part and
     /// device, as the job is placed in `jobs`.
-    fn late_copies(&self, jobs: &[Live], k: usize) -> Vec<(usize, DeviceId)> {
+    fn late_copies(&self, jobs: &[Live], k: usize) -> Vec<(usize, DeviceId, Removal)> {
         if !jobs[k].graph.edges.iter().any(|e| e.stale.is_some()) {
             return Vec::new();
         }
@@ -5871,7 +5894,10 @@ impl Pool {
         (self
             .takings(jobs, k, (&load, None), (&[], SHARE_STEPS))
             .iter())
-        .flat_map(|t| t.late().into_iter().map(|d| (t.source, d)))
+        .flat_map(|t| {
+            let part = &jobs[k].graph.parts[t.source].name;
+            (t.late(part).into_iter()).map(|(d, removal)| (t.source, d, removal))
+        })
         .collect()
     }
 
@@ -5884,13 +5910,17 @@ impl Pool {
 
     /// Takes off each running job's copies the device rule no longer counts, their figures
     /// settled ([`Taking::late`]), each through [`take_off`], before the loop runs: a part left
-    /// with none waits, and is placed again around its learner.
-    fn take_off_late(&mut self) {
+    /// with none waits, and is placed again around its learner. Each copy taken off, with why
+    /// ([`Removal::Late`]), for the run's record.
+    fn take_off_late(&mut self) -> Vec<(String, Removal)> {
+        let mut late = Vec::new();
         for k in 0..self.jobs.len() {
-            for (p, d) in self.late_copies(&self.jobs, k) {
+            for (p, d, removal) in self.late_copies(&self.jobs, k) {
                 take_off(&mut self.jobs[k], p, &d);
+                late.push((self.jobs[k].graph.parts[p].name.clone(), removal));
             }
         }
+        late
     }
 
     /// The seconds an item of job `jobs[k]` takes on device `d` as the rate model has it, with its
