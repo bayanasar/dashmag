@@ -1105,3 +1105,36 @@ fn a_loop_ended_with_its_learner_s_device_names_the_learner() {
         .collect();
     assert_eq!(failed, ["learn"]);
 }
+
+/// Two copies on a loop's last device whose item and version's lag come to the bound exactly are in
+/// time, as one is, and stay. The figures are sums of powers of two, so that both sides are exact:
+/// a version fetched in 1 s to the coordinator and in 1 s from it, a lag of 2 s; two copies of 2 s
+/// under K = 4, a period of 4 s, and at a staleness of 2 a bound of 4 s, against 2 + 2. At 1.5 s
+/// each the period is 3 s, and they are half a second past it: the count goes back.
+#[test]
+fn two_copies_exactly_at_the_bound_on_the_last_device_stay() {
+    for (one, two, count) in [(1.5, 2.0, 2), (1.0, 1.5, 1)] {
+        let members = ["l", "d"].map(|m| mag_by::Member {
+            fetch_bytes_per_second: Some(VERSION),
+            ..member(m, Owner)
+        });
+        let mut run = Run::of(Pool::new(
+            members.to_vec(),
+            vec![
+                offer(device("l", 0), Backend::Cuda, 6, &[("learn", 0.5)]),
+                offer(device("d", 0), Backend::Cuda, 5, &[("roll", one)]),
+            ],
+        ));
+        run.apply(submit_items(rl(4, 2), 4000), 1.0);
+        run.steps("learn", "l", TRIAL_STEPS, 0.5);
+        run.items("d", MEASURED, one);
+        run.tick();
+        assert_eq!(run.count("d"), 2, "raised, on trial");
+
+        run.items("d", 2 * MEASURED, two);
+        run.tick();
+        assert_eq!(run.count("d"), count, "two copies of {two} s");
+        assert!(!run.pool.late_due());
+        assert_eq!(run.places("rl"), [copies(&["d"]), on("l")]);
+    }
+}
