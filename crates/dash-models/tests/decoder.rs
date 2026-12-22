@@ -96,9 +96,12 @@ fn rms(a: &[f32], b: &[f32]) -> f64 {
     (sum / a.len() as f64).sqrt()
 }
 
-/// The largest difference, and the largest magnitude of the reference.
+/// The largest difference, and the largest magnitude of the reference. Every difference must be
+/// finite: `f32::max` passes over a NaN, so a NaN out would otherwise read as no difference.
 fn gap(got: &[f32], want: &[f32]) -> (f32, f32) {
     assert_eq!(got.len(), want.len());
+    let nonfinite = got.iter().zip(want).position(|(a, b)| !(a - b).is_finite());
+    assert_eq!(nonfinite, None, "a difference that is not finite");
     let diff = got
         .iter()
         .zip(want)
@@ -126,6 +129,8 @@ fn configurations_read_as_transformers_writes_them() {
     let p = DecoderConfig::from_transformers(published).unwrap();
     assert_eq!((p.head_dim, p.kv_heads, p.rope_theta), (64, 2, 1e6));
     for (from, to) in [
+        (r#""hidden_size": 896"#, r#""hidden_size": 900"#),
+        (r#""num_hidden_layers": 24"#, r#""num_hidden_layers": 0"#),
         (r#""qwen2""#, r#""gemma""#),
         (r#""silu""#, r#""gelu""#),
         (
@@ -202,14 +207,12 @@ fn greedy_through_the_cache_is_transformers() {
     }
 }
 
-#[test]
-fn the_cache_gives_the_whole_forward() {
-    let t = tiny("qwen2");
-    let model = Decoder::init(&t.config, &mut Rng::new(7), DType::F32).unwrap();
-    let rows = ids(&t.ids);
+/// The hidden states of `rows` through the cache, the first `split` positions prefilled and one
+/// at a time after, against those of the whole forward.
+fn cache_against_forward(model: &Decoder, rows: &[Vec<i32>], split: usize) -> (f32, f32) {
+    let (b, len, d) = (rows.len(), rows[0].len(), model.config().hidden);
+    let rows = ids(rows);
     let whole = model.forward(&rows).unwrap().to_f32().unwrap();
-    let (b, len, d) = (t.ids.len(), t.ids[0].len(), t.config.hidden);
-    let split = 3;
     let (first, mut cache) = model.prefill(&rows.slice(1, 0..split).unwrap()).unwrap();
     let mut got = vec![Vec::new(); b];
     for (r, row) in first.to_f32().unwrap().chunks(split * d).enumerate() {
@@ -224,8 +227,42 @@ fn the_cache_gives_the_whole_forward() {
     }
     assert_eq!(cache.len(), len);
     let got: Vec<f32> = got.into_iter().flatten().collect();
-    let (diff, scale) = gap(&got, &whole);
-    assert!(diff <= 1e-5 * scale.max(1.0), "{diff:e} of {scale}");
+    gap(&got, &whole)
+}
+
+#[test]
+fn the_cache_gives_the_whole_forward() {
+    let t = tiny("qwen2");
+    let drawn = Decoder::init(&t.config, &mut Rng::new(7), DType::F32).unwrap();
+    for (name, model) in [("drawn", drawn), ("with the adapter", with_adapter(&t))] {
+        let (diff, scale) = cache_against_forward(&model, &t.ids, 3);
+        assert!(diff <= 1e-5 * scale.max(1.0), "{name}: {diff:e} of {scale}");
+    }
+}
+
+#[test]
+fn a_step_that_errs_leaves_the_cache() {
+    let t = tiny("qwen2");
+    let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    let bf16 = Decoder::from_safetensors(&t.config, &t.weights, DType::BF16).unwrap();
+    let (_, mut cache) = model.prefill(&ids(&t.ids)).unwrap();
+    let token = Tensor::from_i32(&[1, 2], &[2]).unwrap();
+    // Another dtype's model, and a token count of another batch, are refused.
+    assert!(bf16.step(&token, &mut cache).is_err());
+    assert!(
+        model
+            .step(&Tensor::from_i32(&[1], &[1]).unwrap(), &mut cache)
+            .is_err()
+    );
+    assert_eq!(cache.len(), t.ids[0].len());
+    // The cache still steps on.
+    model.step(&token, &mut cache).unwrap();
+    assert_eq!(cache.len(), t.ids[0].len() + 1);
+    assert!(
+        model
+            .forward(&Tensor::from_i32(&[], &[0, 3]).unwrap())
+            .is_err()
+    );
 }
 
 #[test]

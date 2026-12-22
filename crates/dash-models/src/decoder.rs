@@ -143,7 +143,12 @@ impl DecoderConfig {
             Some(_) => count(&json, "num_key_value_heads")?,
         };
         let head_dim = match json.get("head_dim") {
-            None | Some(serde_json::Value::Null) => hidden / heads,
+            None | Some(serde_json::Value::Null) if hidden.is_multiple_of(heads) => hidden / heads,
+            None | Some(serde_json::Value::Null) => {
+                return Err(Error(format!(
+                    "config.json: no head_dim, and {hidden} features over {heads} heads"
+                )));
+            }
             Some(_) => count(&json, "head_dim")?,
         };
         let attention_bias = flag(&json, "attention_bias", false)?;
@@ -167,6 +172,19 @@ impl DecoderConfig {
     }
 
     fn check(&self) -> Result<()> {
+        let counts = [
+            ("vocab", self.vocab),
+            ("hidden", self.hidden),
+            ("layers", self.layers),
+            ("heads", self.heads),
+            ("kv_heads", self.kv_heads),
+            ("head_dim", self.head_dim),
+            ("intermediate", self.intermediate),
+            ("max_positions", self.max_positions),
+        ];
+        if let Some((name, _)) = counts.iter().find(|(_, n)| *n == 0) {
+            return Err(Error(format!("decoder: {name} is 0")));
+        }
         if !self.heads.is_multiple_of(self.kv_heads) || !self.head_dim.is_multiple_of(2) {
             return Err(Error(format!(
                 "decoder: {} heads over {} key-value heads, of {} features each: the heads must \
@@ -493,9 +511,13 @@ impl Decoder {
 
     fn run(&self, ids: &Tensor, keep: bool) -> Result<(Tensor, Option<Cache>)> {
         let shape = ids.shape();
-        if shape.len() != 2 || shape[1] == 0 || shape[1] > self.config.max_positions {
+        if shape.len() != 2
+            || shape[0] == 0
+            || shape[1] == 0
+            || shape[1] > self.config.max_positions
+        {
             return Err(Error(format!(
-                "decoder: token ids {shape:?}, [B, T] with T from 1 to {}",
+                "decoder: token ids {shape:?}, [B, T] with B at least 1 and T from 1 to {}",
                 self.config.max_positions
             )));
         }
@@ -527,14 +549,33 @@ impl Decoder {
     }
 
     /// One token a sequence, `tokens` `[B]` (integer), at the cache's next position: its hidden
-    /// state after the last norm, `[B, D]`, its keys and values added to the cache.
+    /// state after the last norm, `[B, D]`, its keys and values added to the cache. The cache is
+    /// changed only once the step has run: one that errs leaves it as it was.
     pub fn step(&self, tokens: &Tensor, cache: &mut Cache) -> Result<Tensor> {
         let shape = tokens.shape();
         let batch = cache.layers.first().map(|(k, _)| k.shape()[0]);
+        let c = &self.config;
+        let fits = |t: &Tensor| {
+            let s = t.shape();
+            t.dtype() == self.dtype
+                && s.len() == 4
+                && Some(s[0]) == batch
+                && s[1] == cache.len
+                && s[2] == c.kv_heads
+                && s[3] == c.head_dim
+        };
+        let held = cache.layers.iter().all(|(k, v)| fits(k) && fits(v));
         if shape.len() != 1 || Some(shape[0]) != batch || cache.layers.len() != self.blocks.len() {
             return Err(Error(format!(
                 "decoder: tokens {shape:?} against a cache of {batch:?} sequences and {} blocks",
                 cache.layers.len()
+            )));
+        }
+        if !held {
+            return Err(Error(format!(
+                "decoder: a cache not of this model's: {:?} of {} positions, for {:?} key-value \
+                 heads of {} features",
+                self.dtype, cache.len, c.kv_heads, c.head_dim
             )));
         }
         if cache.len >= self.config.max_positions {
@@ -544,11 +585,11 @@ impl Decoder {
             )));
         }
         let b = shape[0] as isize;
-        let c = &self.config;
         let (hq, hkv, hd) = (c.heads as isize, c.kv_heads as isize, c.head_dim as isize);
         let positions = Tensor::from_i32(&vec![cache.len as i32; shape[0]], &[shape[0]])?;
         let mut x = self.embed(tokens)?;
-        for (block, (keys, values)) in self.blocks.iter().zip(cache.layers.iter_mut()) {
+        let mut grown = Vec::with_capacity(self.blocks.len());
+        for (block, (keys, values)) in self.blocks.iter().zip(&cache.layers) {
             let h = self.rms_norm(&x, &block.input_norm)?;
             let q = block.q.forward(&h)?.reshape(&[b, hq, hd])?;
             let k = block.k.forward(&h)?.reshape(&[b, hkv, hd])?;
@@ -558,14 +599,17 @@ impl Decoder {
                 .rope
                 .apply_at(&k, &positions)?
                 .reshape(&[b, 1, hkv, hd])?;
-            *keys = Tensor::concat(&[keys, &k], 1)?;
-            *values = Tensor::concat(&[values, &v], 1)?;
-            let a = attention_decode(&q, keys, values, None, AttentionOptions::default())?;
+            let keys = Tensor::concat(&[keys, &k], 1)?;
+            let values = Tensor::concat(&[values, &v], 1)?;
+            let a = attention_decode(&q, &keys, &values, None, AttentionOptions::default())?;
             x = x.add(&block.o.forward(&a.reshape(&[b, hq * hd])?)?)?;
             x = self.feed_forward(block, &x)?;
+            grown.push((keys, values));
         }
+        let hidden = self.rms_norm(&x, &self.norm)?;
+        cache.layers = grown;
         cache.len += 1;
-        self.rms_norm(&x, &self.norm)
+        Ok(hidden)
     }
 
     /// The scores over the vocabulary of hidden states `[.., D]`: `[.., V]`, at the model's
