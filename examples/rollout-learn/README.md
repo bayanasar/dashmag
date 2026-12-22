@@ -150,10 +150,12 @@ groups so scored.
 
 **A run that diverges stops.** A token sampled at a log-probability that is not finite is the
 rollout's error, and one scored so, a group's loss or the gradient that is not finite the
-learner's, before its step is taken. The job ends as failed, with the learner's step or the
-adapter's version in the reason, which the door and the ledger give. A step whose groups all
-score alike has nothing to learn: that is no failure, and its rows say it (`learned`), with a
-loss of 0.
+learner's, before its step is taken. The last version has no step after it: before the learner
+gives its state, so once a run, it scores its last batch again under that version, less work than
+a step, and a log-probability that is not finite is its error too. The job ends as failed, with
+the learner's step or the adapter's version in the reason, which the door and the ledger give. A
+step whose groups all score alike has nothing to learn: that is no failure, and its rows say it
+(`learned`), with a loss of 0.
 
 **One device, its units in turn.** A member that runs the learner and a copy, or two copies, runs
 each in a runner of its own, on one device. A decoding step recorded for replay is recorded from

@@ -31,8 +31,10 @@
 //!
 //! A run that diverges stops: a token sampled at a log-probability that is not finite is the
 //! rollout's error, and one scored so, a loss or a gradient that is not finite the learner's,
-//! before the step is taken, so that no version is made of it. The job ends as failed, the reason
-//! naming the learner's step or the version sampled under.
+//! before the step is taken, so that no version is made of it. The last version has no step after
+//! it, and the learner scores its last batch once more under it before it gives its state, the same
+//! error if a token's is not finite. The job ends as failed, the reason naming the learner's step
+//! or the version sampled under.
 //!
 //! A version of the adapter is one file: PEFT's `adapter_model.safetensors`, with
 //! `adapter_config.json`'s text and the version's number in its metadata ([`adapter_blob`]).
@@ -740,6 +742,8 @@ pub struct Learn {
     kept: BTreeMap<u64, Vec<Tensor>>,
     /// The version each row of its next batch was made under, as it was told ([`Unit::versions`]).
     told: Option<Vec<u64>>,
+    /// The groups of its last step.
+    last: Vec<Rolled>,
 }
 
 impl Learn {
@@ -763,6 +767,7 @@ impl Learn {
             version,
             kept,
             told: None,
+            last: Vec::new(),
         })
     }
 
@@ -928,8 +933,29 @@ impl Learn {
         self.kept.insert(self.version, self.policy.factors());
         let first = self.version.saturating_sub(u64::from(self.run.stale));
         self.kept.retain(|&v, _| v >= first);
+        self.last = batch.to_vec();
         let blob = adapter_blob(&self.policy, self.version)?;
         Ok((rows, blob))
+    }
+
+    /// An error where the version held is no policy: a token of its last step's groups scored
+    /// under it at a log-probability that is not finite. The next step finds as much of any
+    /// version but the last.
+    fn sound(&self) -> Result<(), String> {
+        for r in &self.last {
+            let tokens: Vec<&[i32]> = r.samples.iter().map(|s| s.tokens.as_slice()).collect();
+            let scored = self.policy.score(&r.prompt, &tokens).map_err(|e| e.0)?;
+            if let Some(odd) = scored.iter().flatten().find(|l| !l.is_finite()) {
+                return Err(format!(
+                    "step {}: a token of problem {} is scored {odd} under version {}, which it \
+                     made: the run diverged",
+                    self.version - 1,
+                    r.problem,
+                    self.version
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The adapter's tensors by PEFT's names, the optimiser's moments of each factor
@@ -1027,7 +1053,7 @@ impl Unit for Learn {
 
     fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
         let _turn = turn();
-        self.tensors().map_err(device(LEARN))
+        (self.sound().and_then(|()| self.tensors())).map_err(device(LEARN))
     }
 }
 
@@ -1717,6 +1743,24 @@ mod tests {
             why.contains("problem 3 sampled under version 1 at a log-probability of NaN"),
             "{why}"
         );
+    }
+
+    /// The last step has none after it to find that its version is no policy: the learner then
+    /// gives no state, and says why. Of a run that is sound it gives it.
+    #[test]
+    fn a_last_version_that_is_no_policy_is_not_given() {
+        let state_after_a_step = |rate| {
+            let files = Files::new("last", &small(rate));
+            let (mut rollout, mut learn) = (files.rollout(), files.learner());
+            let mut group = rollout.roll(0, seed(0)).unwrap();
+            group.rewards = vec![1.0, 0.0, 0.0, 0.0];
+            step_on(&mut learn, std::slice::from_ref(&group)).unwrap();
+            learn.state().map(|_| ()).map_err(|e| e.to_string())
+        };
+        assert_eq!(state_after_a_step(1e-2), Ok(()));
+        let why = state_after_a_step(1e25).unwrap_err();
+        let says = "step 0: a token of problem 0 is scored NaN under version 1";
+        assert!(why.contains(says) && why.ends_with("diverged"), "{why}");
     }
 
     /// Another unit's turn, had now and held for a second on a thread of its own, which gives when

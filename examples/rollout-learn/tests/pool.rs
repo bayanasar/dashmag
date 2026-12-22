@@ -636,22 +636,38 @@ fn a_run_of_the_loop_holds_to_m2_s_checks() {
     assert_eq!(versions, (1..=STEPS as u64).collect::<Vec<_>>());
 }
 
-/// AdamW's rate so large that version 1 of the adapter is no policy: the job ends as failed, the
-/// reason the step or the version that diverged, and the door gives that reason for a result.
-#[test]
-fn a_run_that_diverges_ends_as_failed_and_says_so() {
-    let mut run = Loop::begin("diverges", &TWO, 2 * STEPS, "1e25", &[]);
+/// A run of `steps` learner steps at a rate of AdamW's so large that version 1 of the adapter is no
+/// policy: it ends as failed, and the door gives its reason for a result. The reason.
+fn a_run_that_diverges(test: &str, steps: usize) -> String {
+    let mut run = Loop::begin(test, &TWO, steps, "1e25", &[]);
     let failure = run.end().expect_err("done, its adapter not a number");
     let reason = failure["reason"].as_str().unwrap();
     println!("{failure}");
     assert!(reason.ends_with("the run diverged"), "{reason}");
+    let (code, said) = run.results(&run.files.dir.join("results"));
+    assert_ne!(code, Some(0), "{said}");
+    assert!(said.contains(reason), "{said}");
+    reason.into()
+}
+
+/// The reason is the step or the version that diverged.
+#[test]
+fn a_run_that_diverges_ends_as_failed_and_says_so() {
+    let reason = a_run_that_diverges("diverges", 2 * STEPS);
     assert!(
         reason.contains("step 1: ") || reason.contains("sampled under version "),
         "{reason}"
     );
-    let (code, said) = run.results(&run.files.dir.join("results"));
-    assert_ne!(code, Some(0), "{said}");
-    assert!(said.contains(reason), "{said}");
+}
+
+/// Version 1 is the last: nothing is sampled under it, and no step begins under it.
+#[test]
+fn a_run_that_diverges_at_its_last_step_ends_as_failed_too() {
+    let reason = a_run_that_diverges("diverges-last", 1);
+    assert!(
+        reason.contains("under version 1, which it made"),
+        "{reason}"
+    );
 }
 
 /// The phone's process killed as its copy holds an item, the laptop's copy holding a later one
