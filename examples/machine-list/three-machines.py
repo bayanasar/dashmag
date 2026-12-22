@@ -5,6 +5,11 @@ the README's commands cannot say in bash. It takes the helpers of `three-contain
     three-machines.py check DIR ITEMS MEMBER    the results, and the ledger, MEMBER taken back
     three-machines.py chain DIR ADDRESS CAP     start files for the chain's run (M-6): the
                                                 workstation and the server, each offer CAP bytes
+    three-machines.py loop DIR ADDRESS GRAPH workstation=T,L server=T laptop=T
+                                                start files and pool for a loop's run (M-2), GRAPH
+                                                its graph: a copy on each machine, the learner on
+                                                the workstation; T and L the seconds of a copy's
+                                                step and of the learner's, measured there
 
 `write` takes the address the coordinator, the workstation, answers at, as every other machine
 dials it, and the certificates `certs new DIR/certs workstation server laptop` made. It writes a
@@ -163,26 +168,47 @@ def certificate(dir, member, into):
     os.chmod(os.path.join(dir, into, "certs", f"{member}.key"), 0o600)
 
 
-def write(dir, items, address):
-    authority = open(os.path.join(dir, "certs", "authority.pem")).read()
-    pool = {
+def pool_of(offers, give_back=None):
+    """The pool of the members the `offers` are of, each giving its device back in `give_back`
+    seconds, or in its own of MEMBERS."""
+    offering = {o["device"]["member"] for o in offers}
+    return {
         "at": 0.0,
         "members": [
-            {"name": m, "trust": "owner", "give_back_seconds": s} for m, (_, s) in MEMBERS.items()
+            {"name": m, "trust": "owner", "give_back_seconds": give_back or s}
+            for m, (_, s) in MEMBERS.items()
+            if m in offering
         ],
-        "offers": [offer(m) for m in sorted(MEMBERS)],
+        "offers": offers,
         "jobs": [],
         "formats": [],
     }
-    for member in MEMBERS:
+
+
+def start_files(dir, pool, address):
+    """DIR/MEMBER for each member of `pool`: its start file and its certificate."""
+    with open(os.path.join(dir, "certs", "authority.pem")) as f:
+        authority = f.read()
+    for member in pool_members(pool):
         certificate(dir, member, member)
         with open(os.path.join(dir, member, "start.json"), "w") as f:
             json.dump(start(member, pool, authority, address), f, indent=2)
+
+
+def cost(unit, seconds, band):
+    """A unit's measured cost: its seconds a step, and how far a step may be from it, relative."""
+    return {"unit": unit, "seconds_per_step": seconds, "band": band, "estimate": False}
+
+
+def write(dir, items, address):
+    pool = pool_of([offer(m) for m in sorted(MEMBERS)])
+    start_files(dir, pool, address)
     # The Flex run: the workstation alone, its CPU the one device, on loopback.
     flex = dict(
         pool, members=[pool["members"][0]], offers=[dict(offer("workstation"), backend="flex")]
     )
     certificate(dir, "workstation", "flex")
+    authority = open(os.path.join(dir, "certs", "authority.pem")).read()
     with open(os.path.join(dir, "flex", "start.json"), "w") as f:
         json.dump(start("workstation", flex, authority, None, "127.0.0.1:7341"), f, indent=2)
 
@@ -336,34 +362,45 @@ def chain(dir, address, cap):
     The cap is what the loop is told a device holds, set to force a division; nothing limits what
     a member allocates. Each offer states the piece's cost, so that the fastest is filled first.
     """
-    authority = open(os.path.join(dir, "certs", "authority.pem")).read()
-    members = {m: MEMBERS[m] for m in CHAIN_RATES}
+    piece = {"name": "resnet18-piece", "version": 1}
     offers = []
-    for m in sorted(members):
-        o = offer(m)
-        o["memory_bytes"] = cap
-        o["costs"] = [
-            {
-                "unit": {"name": "resnet18-piece", "version": 1},
-                "seconds_per_step": 1.0 / CHAIN_RATES[m] / 10,
-                "band": 1.0,
-                "estimate": False,
-            }
-        ]
-        offers.append(o)
-    pool = {
-        "at": 0.0,
-        "members": [
-            {"name": m, "trust": "owner", "give_back_seconds": s} for m, (_, s) in members.items()
-        ],
-        "offers": offers,
-        "jobs": [],
-        "formats": [],
-    }
-    for member in members:
-        certificate(dir, member, member)
-        with open(os.path.join(dir, member, "start.json"), "w") as f:
-            json.dump(start(member, pool, authority, address), f, indent=2)
+    for m in sorted(CHAIN_RATES):
+        costs = [cost(piece, 1.0 / CHAIN_RATES[m] / 10, 1.0)]
+        offers.append(dict(offer(m), memory_bytes=cap, costs=costs))
+    start_files(dir, pool_of(offers), address)
+
+
+def loop(dir, address, graph, seconds):
+    """Start files for a loop's run on the three machines, and its pool as DIR/pool.json, for
+    `mag plan` before a member runs. `graph` is a loop's graph (M-2): the part whose copies make
+    the results, and the learner that takes them.
+
+    The offers' memory places the loop: one copy's on each machine, and on the workstation the
+    learner's too, so that the learner has room there alone and no machine has room for a second
+    copy. `seconds` has each machine's measured seconds a step, the copy's and then, on the
+    workstation, the learner's: by them the pool sets how much each copy does, and which would
+    make its results too old. A copy's step may take half as long again as stated, since samples
+    end early or late, and the learner's twice as long.
+
+    A member told to leave has 30 s, longer than any step of M-2's run, so that it ends the one
+    it is in.
+    """
+    with open(graph) as f:
+        parts = json.load(f)["parts"]
+    (copy,) = [p for p in parts if p["mark"] == "replicable"]
+    (learner,) = [p for p in parts if p["mark"] == "atomic"]
+    offers = []
+    for m in sorted(MEMBERS):
+        on = [copy, learner] if m == "workstation" else [copy]
+        if len(seconds.get(m, [])) != len(on):
+            sys.exit(f"{m}: wants the seconds of {' and '.join(p['name'] for p in on)}")
+        costs = [cost(p["unit"], s, band) for p, s, band in zip(on, seconds[m], (0.5, 1.0))]
+        memory = sum(p["memory_bytes"] for p in on)
+        offers.append(dict(offer(m), memory_bytes=memory, tolerances=["f32", "bf16"], costs=costs))
+    pool = pool_of(offers, give_back=30.0)
+    start_files(dir, pool, address)
+    with open(os.path.join(dir, "pool.json"), "w") as f:
+        json.dump({"format": "mag-pool", "version": 2, **pool}, f, indent=2)
 
 
 if __name__ == "__main__":
@@ -374,5 +411,8 @@ if __name__ == "__main__":
         check(args[0], int(args[1]), args[2])
     elif command == "chain":
         chain(args[0], args[1], int(args[2]))
+    elif command == "loop":
+        named = [arg.split("=") for arg in args[3:]]
+        loop(args[0], args[1], args[2], {m: [float(s) for s in v.split(",")] for m, v in named})
     else:
         sys.exit(__doc__)
