@@ -145,12 +145,12 @@ impl Shape {
 
 /// Why the loop of `graph` is not run, if it is not: what this runtime does not build yet of the
 /// loops the check takes ([`Graph::check`]). The door refuses a job for it
-/// ([`crate::work::order`]). A job has one loop. Its source sends on its `take`
-/// edge alone; its learner takes from that edge alone, sends nothing to another part, and gives
-/// the versions of one weight, the source's; the learner's result, if it has one, is not of
-/// opaque bytes, which its versions and its state are. Beside the loop a job has only parts whose
-/// copies share the items, each run by its copies' own runners: the learner's member runs the
-/// learner in place of the parts it would run through every item, which would never run.
+/// ([`crate::work::order`]). A job has one loop. Its source sends on its `take` edge alone; its
+/// learner takes from that edge alone, sends nothing to another part, and gives the versions of
+/// one weight, the source's; the learner's result, if it has one, is not of opaque bytes, which
+/// its versions and its state are. Beside the loop a job has only parts whose copies share the
+/// items, each run by its copies' own runners: the learner's member runs the learner in place of
+/// the parts it would run through every item, which would never run.
 ///
 /// Of a graph with a learner, `None` says too that [`Shape::of`] gives its loop, which the
 /// learner's runner counts on.
@@ -772,8 +772,9 @@ mod tests {
                 reasons.insert(why);
                 continue;
             }
-            // Two results of one part, or a cycle: refused at the door whether it is a loop's.
-            if crate::work::order(&g, None).is_err() {
+            // The door takes it, but where one part has two results, as in any job.
+            if let Err(why) = crate::work::order(&g, None) {
+                assert!(why.starts_with("two edges go from"), "{why}: {g:?}");
                 continue;
             }
             run += 1;
