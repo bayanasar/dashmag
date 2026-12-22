@@ -79,8 +79,10 @@ pub(crate) struct Queue {
     /// dropped is free and first again.
     urgent: BTreeSet<u64>,
     out: BTreeMap<u64, Out>,
-    /// The pulls held, by copy, each with the channel it came on.
-    held: BTreeMap<CopyAt, On>,
+    /// The pulls held, one a copy at most, each with the channel it came on: the one held longest
+    /// first, in which order they are answered. By another, as the copies' names, a copy late in it
+    /// would wait for as long as those before it can run all that `cap` lets out.
+    held: Vec<(CopyAt, On)>,
     /// How many gifts it has made: the order items were given out in.
     gifts: u64,
     /// The most items it has out at once, if set: for a part whose results another takes K at
@@ -102,7 +104,7 @@ impl Queue {
             free: items.into_iter().collect(),
             urgent: BTreeSet::new(),
             out: BTreeMap::new(),
-            held: BTreeMap::new(),
+            held: Vec::new(),
             gifts: 0,
             cap: None,
             one: false,
@@ -176,10 +178,16 @@ impl Queue {
         if taken {
             self.gifts += 1;
         }
-        self.held.remove(device);
         let given = self.give(device, step);
-        if given.is_none() {
-            self.held.insert(device.clone(), on);
+        let held = self.held.iter().position(|(copy, _)| copy == device);
+        match (held, given.is_some()) {
+            (Some(at), true) => {
+                self.held.remove(at);
+            }
+            // Said again, it keeps its place.
+            (Some(at), false) => self.held[at].1 = on,
+            (None, true) => {}
+            (None, false) => self.held.push((device.clone(), on)),
         }
         given
     }
@@ -267,18 +275,17 @@ impl Queue {
         self.free.insert(item);
     }
 
-    /// Answers each pull held that it now has something for, each copy's step time as `step`
-    /// gives it: the copy, the channel its pull came on, and its items.
+    /// Answers each pull held that it now has something for, the one held longest first, each
+    /// copy's step time as `step` gives it: the copy, the channel its pull came on, and its items.
     pub(crate) fn answer_held(
         &mut self,
         step: impl Fn(&CopyAt) -> Option<f64>,
     ) -> Vec<(CopyAt, On, Vec<u64>)> {
-        let held: Vec<(CopyAt, On)> = self.held.iter().map(|(d, o)| (d.clone(), *o)).collect();
         let mut answers = Vec::new();
-        for (device, on) in held {
-            if let Some(items) = self.give(&device, step(&device)) {
-                self.held.remove(&device);
-                answers.push((device, on, items));
+        for (device, on) in std::mem::take(&mut self.held) {
+            match self.give(&device, step(&device)) {
+                Some(items) => answers.push((device, on, items)),
+                None => self.held.push((device, on)),
             }
         }
         answers
@@ -312,6 +319,29 @@ mod tests {
             .collect();
         assert_eq!(given, [("a".into(), vec![0]), ("b".into(), vec![1])]);
         assert_eq!(queue.counts(), (0, 2));
+    }
+
+    /// Three copies, of whose items one may be out at a time: each has its turn, whatever its name;
+    /// and a pull said again, as after its member joined again, keeps its place.
+    #[test]
+    fn the_pull_held_longest_is_answered_first() {
+        let copies = ["c", "a", "b"].map(device);
+        let turn = |item: u64| &copies[item as usize % 3];
+        let mut queue = Queue::new(copies.to_vec(), 0..9).one_at_a_time();
+        queue.cap(Some(1));
+        assert_eq!(pull(&mut queue, turn(0), &[], None), Some(vec![0]));
+        assert_eq!(pull(&mut queue, turn(1), &[], None), None);
+        assert_eq!(pull(&mut queue, turn(2), &[], None), None);
+        for item in 1..9 {
+            // The copy that ran the last item pulls, its result not here yet; and the one whose
+            // turn it is says its pull again, on another channel.
+            assert_eq!(pull(&mut queue, turn(item - 1), &[item - 1], None), None);
+            let again = queue.pull(turn(item), Some(7), &BTreeSet::new(), None);
+            assert_eq!(again, None);
+            queue.result(item - 1);
+            let given = queue.answer_held(|_| None);
+            assert_eq!(given, [(turn(item).clone(), Some(7), vec![item])]);
+        }
     }
 
     #[test]

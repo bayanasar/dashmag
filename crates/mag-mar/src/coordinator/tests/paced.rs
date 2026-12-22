@@ -102,6 +102,10 @@ struct Shown {
     left: u64,
     /// Each time a copy's pull was held: from its coming to its answer.
     idle: Vec<(Micros, Micros)>,
+    /// How many items each copy was given; and the most that one was given while one pull of
+    /// another's was held.
+    gifts: Vec<u64>,
+    passed: u64,
 }
 
 impl Shown {
@@ -357,6 +361,8 @@ struct Clock<'a> {
     running: Vec<Option<(Ran, Micros, u64)>>,
     /// The results held, by item: what made each, when it came, and the batches given by then.
     held: BTreeMap<u64, (Ran, Micros, u64)>,
+    /// How many items each copy, second, was given since the pull held of each, first, came.
+    since: BTreeMap<(usize, usize), u64>,
     dice: Dice,
     shown: Shown,
 }
@@ -379,8 +385,12 @@ impl<'a> Clock<'a> {
             pulled: vec![Some(0); copies],
             running: vec![None; copies],
             held: BTreeMap::new(),
+            since: BTreeMap::new(),
             dice: Dice(7),
-            shown: Shown::default(),
+            shown: Shown {
+                gifts: vec![0; copies],
+                ..Shown::default()
+            },
         }
     }
 
@@ -507,6 +517,13 @@ impl<'a> Clock<'a> {
                 began,
             };
             let pulled = self.pulled[copy].take().unwrap();
+            self.shown.gifts[copy] += 1;
+            self.since.retain(|&(held, _), _| held != copy);
+            for held in (0..self.pulled.len()).filter(|&c| self.pulled[c].is_some()) {
+                let given = self.since.entry((held, copy)).or_default();
+                *given += 1;
+                self.shown.passed = self.shown.passed.max(*given);
+            }
             if pulled < self.now {
                 self.shown.idle.push((pulled, self.now));
             }
@@ -636,7 +653,8 @@ fn drawn(dice: &mut Dice, past: bool) -> Paced {
 ///   batches that ends with its own;
 /// - a result is as old when taken as the versions made since the one after its own was on its
 ///   way, one to a step of the learner at most, and those of the batches it waited for; and it is
-///   let go, not taken, when it is older than its staleness, and only then.
+///   let go, not taken, when it is older than its staleness, and only then;
+/// - no copy is given a second item while the pull of another is held.
 #[test]
 fn a_result_waits_for_no_more_batches_than_its_staleness_less_one() {
     let temp = Temp::new("paced-sweep");
@@ -652,6 +670,7 @@ fn a_result_waits_for_no_more_batches_than_its_staleness_less_one() {
         let why = || format!("{}: {paced:?}", shown.said());
         assert!(shown.most <= s * k, "{}", why());
         assert!(shown.left <= (s - 1) * k, "{}", why());
+        assert!(shown.passed <= 1, "{} passed: {}", shown.passed, why());
         let step = micros(paced.step);
         for r in &shown.results {
             assert!(r.batches < s, "{r:?}: {}", why());
@@ -784,6 +803,33 @@ fn a_copy_held_while_the_learner_steps_is_idle_to_the_step_s_end() {
         assert!(ends.contains(to), "idle from {from} to {to}");
     }
     assert!(shown.period() > 1.02 * paced.unheld(), "{}", shown.said());
+}
+
+/// Where the learner bounds the loop and the copies are more than it lets have an item at a time,
+/// each still has its turn: no copy is given a second item while another's pull is held. So each
+/// runs enough of them for its seconds to settle, by which the pool judges whether it is late.
+/// Answered in the order of the copies' names, the last was given nothing for as long as the loop
+/// ran.
+#[test]
+fn each_copy_has_its_turn_where_the_learner_bounds_the_loop() {
+    let temp = Temp::new("paced-turns");
+    let mut keeper = keeper(&temp);
+    for (take, item) in [(1, 0.2), (2, 0.2), (1, 0.492), (2, 0.492)] {
+        let paced = Paced {
+            take,
+            copies: [alike(0, 2, 0.2, 0.408), alike(2, 1, item, 0.408)].concat(),
+            ..pool_test(1, First::Pull(0.001))
+        };
+        let shown = Clock::new(&mut keeper, &paced).run();
+        let (gifts, passed) = (&shown.gifts, shown.passed);
+        println!(
+            "K {take}, the last of {item} s: given {gifts:?}, {passed} at most in another's wait"
+        );
+        assert!(shown.period() < 1.01 * paced.step, "the learner bounds it");
+        assert!(passed <= 1 && !shown.idle.is_empty(), "{gifts:?}, {passed}");
+        let share = take * paced.batches / 3;
+        assert!(gifts.iter().all(|&g| g >= share / 2), "{gifts:?}");
+    }
 }
 
 /// How many items may be out, by the results held: K less those while the learner steps; s × K less
