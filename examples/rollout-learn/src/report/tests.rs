@@ -563,6 +563,9 @@ fn a_run_as_it_should_be_holds() {
     ] {
         assert_eq!(verdict(&lines, check)["holds"], true, "{check:?}");
     }
+    let leaving = verdict(&lines, Check::Leaving);
+    assert_eq!(leaving["holds"], "not judged");
+    assert!(leaving["why"].as_str().unwrap().contains("no member left"));
     // The stale result is the laptop's, and its item's two steps are told apart.
     let stale: Vec<u64> = (of(&lines, "stale").iter())
         .map(|s| s["stale"].as_u64().unwrap())
@@ -602,6 +605,29 @@ fn a_run_as_it_should_be_holds() {
     println!("{}", super::table(&lines));
 }
 
+#[test]
+fn a_run_with_a_member_that_left_and_joined_again_holds() {
+    let made = made_with_a_leave();
+    let lines = made.breaks(&[]);
+    println!("{}", super::table(&lines));
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
+    let (at, _) = made.of("leave", |_| true)[0];
+    let went = of(&lines, "went");
+    assert_eq!(went.len(), 1);
+    assert_eq!(
+        (&went[0]["line"], &went[0]["how"]),
+        (&json!(at + 2), &json!("left"))
+    );
+    // Its one item in flight ran again on another member and was counted.
+    let lost = went[0]["in_flight"].as_array().unwrap();
+    assert_eq!(lost.len(), 1);
+    let item = lost[0]["item"].as_u64().unwrap();
+    assert_eq!(lost[0]["counted_of_line"], made.step_of(item) + 2);
+    for none in ["result_on_its_way", "made_before", "of_the_others"] {
+        assert!(went[0][none].as_array().unwrap().is_empty(), "{none}");
+    }
+}
+
 /// An item both runs take, ran under the version before its learner's step's, and the entries of
 /// its step and of that step.
 fn one(made: &Made) -> (u64, usize, usize, u64) {
@@ -630,6 +656,46 @@ impl Made {
 
     fn rolled_row(&mut self, item: u64) -> &mut Vec<f32> {
         self.rolled[item as usize].as_mut().unwrap()
+    }
+
+    /// The run with the items `a` and `b` each in the other's place.
+    fn exchange(&mut self, a: u64, b: u64) {
+        let other = |i: &Value| match i.as_u64() {
+            Some(i) if i == a => json!(b),
+            Some(i) if i == b => json!(a),
+            _ => i.clone(),
+        };
+        for e in &mut self.entries {
+            for kind in ["step", "result", "stale"] {
+                let Some(body) = e["change"].get_mut(kind) else {
+                    continue;
+                };
+                if let Some(took) = body.get_mut("took") {
+                    let its: Vec<Value> = took.as_array().unwrap().iter().map(other).collect();
+                    *took = json!(its);
+                } else {
+                    body["item"] = other(&body["item"]);
+                    if kind == "step" {
+                        let item = body["item"].as_u64().unwrap();
+                        body["seed"] = json!(mag_by::item_seed(SEED, item));
+                    }
+                }
+            }
+        }
+        // The problem and the seed stay the item's.
+        for rows in [&mut self.rolled, &mut self.learned] {
+            rows.swap(a as usize, b as usize);
+            let head = |rows: &[Option<Vec<f32>>], i: u64| -> [f32; 6] {
+                let r = rows[i as usize].as_ref().unwrap();
+                [r[0], 0.0, r[2], r[3], r[4], r[5]]
+            };
+            let (of_b, of_a) = (head(rows, a), head(rows, b));
+            for (item, its) in [(a, of_a), (b, of_b)] {
+                let row = rows[item as usize].as_mut().unwrap();
+                row[0] = its[0];
+                row[2..6].copy_from_slice(&its[2..]);
+            }
+        }
     }
 
     /// The items whose counted step is `member`'s.
@@ -1210,7 +1276,81 @@ fn a_wait_behind_the_learner_is_told_apart() {
     );
 }
 
-// The run whole.
+// Condition 5: what a member that leaves loses.
+
+/// The server's last step before it left, and its leave.
+fn left(m: &Made) -> (usize, usize) {
+    let leave = m.of("leave", |_| true)[0].0;
+    let its = m.of("step", |b| b["device"]["member"] == "server");
+    let last = its.iter().rfind(|s| s.0 < leave).unwrap().0;
+    (last, leave)
+}
+
+#[test]
+fn items_lost_for_good_are_told() {
+    let mut m = made_with_a_leave();
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let in_flight = of(&lines, "went")[0]["in_flight"][0]["item"]
+        .as_u64()
+        .unwrap();
+    let lost = [in_flight, 100, 101];
+    let mut first = usize::MAX;
+    for item in lost {
+        let (taker, _) = m.taker(item);
+        first = first.min(taker);
+        let took = m.at(taker)["took"].as_array_mut().unwrap();
+        took.retain(|i| *i != item);
+        m.learned[item as usize] = None;
+        m.rolled[item as usize] = None;
+    }
+    let of_them = |b: &Value| lost.iter().any(|&i| b["item"] == i) && b["part"] != "learn";
+    let steps = m.of("step", of_them);
+    let results = m.of("result", |b| lost.iter().any(|&i| b["item"] == i));
+    let gone: Vec<usize> = steps.iter().chain(&results).map(|e| e.0).collect();
+    let left = m.at(first)["took"].as_array().unwrap().len();
+    let short = format!("names {left} items it took, of 4");
+    first -= gone.iter().filter(|&&g| g < first).count();
+    m.remove(&gone);
+    let missing = format!("item {in_flight} of the 144 has 0 results");
+    let lines = m.breaks(&[
+        (Check::Whole, first, &short),
+        (Check::Leaving, m.done(), &missing),
+    ]);
+    also(&lines, Check::Whole, m.done(), &missing);
+}
+
+#[test]
+fn results_a_leaving_member_had_made_and_lost_are_told() {
+    let mut m = made_with_a_leave();
+    let (last, leave) = left(&m);
+    let after = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "laptop";
+    let items: Vec<u64> = (m.of("step", after).iter())
+        .filter(|s| s.0 > leave)
+        .map(|s| s.1["item"].as_u64().unwrap())
+        .take(6)
+        .collect();
+    let made: Vec<Value> = (items.iter())
+        .map(|&item| {
+            let mut step = m.entries[last].clone();
+            step["change"]["step"]["item"] = json!(item);
+            step["change"]["step"]["seed"] = json!(mag_by::item_seed(SEED, item));
+            step
+        })
+        .collect();
+    // The last of them may have been on its way; the five before it were not.
+    m.insert(last + 1, made.clone());
+    let lines = m.breaks(&[(
+        Check::Leaving,
+        leave + 6,
+        "made before the last of its copy",
+    )]);
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["made_before"].as_array().unwrap().len(), 5);
+    assert_eq!(went["result_on_its_way"].as_array().unwrap().len(), 1);
+    let mut m = made_with_a_leave();
+    m.insert(last + 1, made[..1].to_vec());
+    m.breaks(&[]);
+}
 
 #[test]
 fn an_item_counted_twice_is_told() {
@@ -1218,13 +1358,218 @@ fn an_item_counted_twice_is_told() {
         let counted = m.count_of("rollout", 50);
         let line = m.entries[counted].clone();
         m.insert(counted + 1, vec![line]);
-        m.breaks(&[(
-            Check::Whole,
-            counted + 1,
-            "item 50 of the 144 has 2 results",
-        )]);
+        m.breaks(&[
+            (
+                Check::Whole,
+                counted + 1,
+                "item 50 of the 144 has 2 results",
+            ),
+            (
+                Check::Leaving,
+                counted + 1,
+                "item 50 of the 144 has 2 results",
+            ),
+        ]);
     }
 }
+
+#[test]
+fn a_rollout_of_a_member_that_stayed_lost_by_a_leave_is_told() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    let before = m.of("submit", |_| true)[0].0;
+    let after = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "laptop";
+    let step = m
+        .of("step", after)
+        .iter()
+        .find(|s| s.0 > leave + 6)
+        .unwrap()
+        .0;
+    // Under way when the server left, told after, and run again under the leave's arrangement.
+    let mut dropped = m.entries[step].clone();
+    dropped["at"] = json!(m.entries[leave]["at"].as_f64().unwrap() + 0.1);
+    dropped["change"]["step"]["arrangement"] = json!(before);
+    let version = m.of("weights_given", |b| b["member"] == "laptop");
+    let version = version.iter().rfind(|g| g.0 < leave).unwrap().1["version"].clone();
+    dropped["change"]["step"]["version"] = version;
+    m.insert(leave + 1, vec![dropped]);
+    let lines = m.breaks(&[(Check::Leaving, leave, "of a member that stayed")]);
+    let others = &of(&lines, "went")[0]["of_the_others"];
+    assert_eq!(
+        (&others[0]["member"], &others[0]["line"]),
+        (&json!("laptop"), &json!(leave + 3))
+    );
+}
+
+/// The rollouts under way at the leave `leave`, by item: each one's step, and its member's next.
+fn under_way(m: &Made, leave: usize) -> BTreeMap<u64, (usize, usize)> {
+    let at = m.entries[leave]["at"].as_f64().unwrap();
+    let steps = m.steps("rollout");
+    (steps.iter().filter(|s| s.0 > leave))
+        .filter(|s| {
+            let end = m.entries[s.0]["at"].as_f64().unwrap();
+            end - s.1["seconds"].as_f64().unwrap() < at
+        })
+        .map(|(step, body)| {
+            let next = |s: &&(usize, &Value)| s.0 > *step && s.1["device"] == body["device"];
+            let next = steps.iter().find(next).unwrap().0;
+            (body["item"].as_u64().unwrap(), (*step, next))
+        })
+        .collect()
+}
+
+#[test]
+fn more_items_out_than_a_member_ran_at_a_time_are_told() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    // The one given last of those under way: since the server ended its last step.
+    let (item, (_, next)) = under_way(&m, leave).pop_last().unwrap();
+    let later = m.entries[next]["change"]["step"]["item"].as_u64().unwrap();
+    // The member ran its next item at the leave, and the one it ran then only after it.
+    m.exchange(item, later);
+    let why = "which had been given out, and it ran 1 at a time";
+    m.breaks(&[(Check::Leaving, leave, why)]);
+}
+
+#[test]
+fn an_item_a_staying_member_had_not_begun_is_not_held_against_the_one_that_left() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    let (item, (step, _)) = under_way(&m, leave).pop_first().unwrap();
+    // Given to a member that stayed before the leave, and begun after it.
+    m.at(step)["seconds"] = json!(1e-3);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    let in_flight = went["in_flight"].as_array().unwrap();
+    assert_eq!(in_flight.len(), 2);
+    for i in in_flight {
+        assert_eq!(i["or_another_s"], i["item"] == item);
+    }
+}
+
+#[test]
+fn an_item_placed_again_before_the_leave_is_written_was_in_flight() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let item = &of(&lines, "went")[0]["in_flight"][0]["item"];
+    // The pool placed the job again on its timer, and the item began again before the line; on a
+    // copy that was there, or on one the pool then added.
+    let again = m.step_of(item.as_u64().unwrap());
+    let end = m.entries[again]["at"].as_f64().unwrap();
+    let line = m.entries[leave]["change"].clone();
+    m.entries[leave]["change"] = json!("tick");
+    m.insert(again, vec![entry(end, line)]);
+    for copy in [0, 1] {
+        m.at(again + 1)["copy"] = json!(copy);
+        let lines = m.breaks(&[]);
+        assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
+        let went = of(&lines, "went")[0];
+        assert_eq!(went["line"], again + 2);
+        let lost = json!([{ "item": item, "counted_of_line": again + 3, "or_another_s": false }]);
+        assert_eq!(went["in_flight"], lost);
+    }
+}
+
+#[test]
+fn an_item_out_before_a_member_s_last_step_ended_is_not_that_member_s() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    // The laptop's line of leaving comes first; it had told a step since the server's last item
+    // was given out.
+    let line = json!({ "leave": { "device": { "member": "laptop", "index": 0 } } });
+    let at = m.entries[leave]["at"].as_f64().unwrap();
+    m.insert(leave, vec![entry(at, line)]);
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let went = of(&lines, "went");
+    assert_eq!(
+        (&went[0]["member"], &went[0]["in_flight"]),
+        (&json!("laptop"), &json!([]))
+    );
+    assert_eq!(went[1]["member"], "server");
+    assert_eq!(went[1]["in_flight"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn an_item_thrown_away_as_too_old_and_then_lost_was_in_flight() {
+    let mut m = made_with_a_leave();
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let item = of(&lines, "went")[0]["in_flight"][0]["item"]
+        .as_u64()
+        .unwrap();
+    let (last, leave) = left(&m);
+    // The laptop had run it before the server was given it, under a version too old.
+    let current = m
+        .of("weights", |_| true)
+        .iter()
+        .filter(|w| w.0 < last)
+        .count();
+    let mut old = m.entries[last].clone();
+    old["change"]["step"]["item"] = json!(item);
+    old["change"]["step"]["seed"] = json!(mag_by::item_seed(SEED, item));
+    old["change"]["step"]["version"] = json!(current - 3);
+    old["change"]["step"]["device"]["member"] = json!("laptop");
+    let thrown = json!({ "stale": {
+        "job": "loop", "part": "rollout", "item": item, "version": current - 3, "current": current
+    }});
+    let thrown = entry(m.entries[last]["at"].as_f64().unwrap(), thrown);
+    m.insert(last, vec![old, thrown]);
+    let lines = m.breaks(&[]);
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
+    let went = of(&lines, "went")[0];
+    assert_eq!(
+        (&went["line"], &went["in_flight"][0]["item"]),
+        (&json!(leave + 2 + 2), &json!(item))
+    );
+}
+
+#[test]
+fn a_leave_that_loses_nothing_does_not_try_the_condition() {
+    let mut m = made();
+    let done = m.done();
+    let at = m.entries[done]["at"].as_f64().unwrap();
+    let leave = json!({ "leave": { "device": { "member": "server", "index": 0 } } });
+    m.insert(done, vec![entry(at, leave)]);
+    let lines = m.breaks(&[]);
+    let verdict = verdict(&lines, Check::Leaving);
+    assert_eq!(verdict["holds"], "not judged");
+    let why = verdict["why"].as_str().unwrap();
+    let said = format!(
+        "as far as the ledger shows: nothing was in flight at server's leaving at line {}",
+        done + 2
+    );
+    assert!(why.contains(&said), "{why}");
+}
+
+#[test]
+fn a_member_back_within_its_grace_has_not_left() {
+    let mut m = Made::run(Plan {
+        killed: Some(20.3),
+        back: Some(20.8),
+    });
+    let lines = m.breaks(&[]);
+    let verdict = verdict(&lines, Check::Leaving);
+    assert_eq!(verdict["holds"], "not judged");
+    assert!(
+        verdict["why"]
+            .as_str()
+            .unwrap()
+            .contains("no member left for good")
+    );
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["how"], "came back");
+    assert_eq!(went["in_flight"].as_array().unwrap().len(), 1);
+    // Given what it had again, it is given it twice in the one membership.
+    let back = m.of("differs", |_| true)[0].0;
+    let its = m.of("weights_given", |b| b["member"] == "server");
+    let had = its.iter().rfind(|g| g.0 < back).unwrap().0;
+    let line = m.entries[had].clone();
+    m.insert(back + 1, vec![line]);
+    let why = format!("having come back at line {}", back + 2);
+    m.breaks(&[(Check::Given, back + 1, &why)]);
+}
+
+// The run whole.
 
 #[test]
 fn a_run_with_steps_missing_is_told() {
@@ -1244,7 +1589,8 @@ fn a_run_with_steps_missing_is_told() {
     let results = m.of("result", extra);
     let gone: Vec<usize> = steps.iter().chain(&results).map(|e| e.0).collect();
     m.remove(&gone);
-    m.breaks(&[(Check::Whole, m.done(), "16 of the 36 learner's steps")]);
+    let lines = m.breaks(&[(Check::Whole, m.done(), "16 of the 36 learner's steps")]);
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], "not judged");
 }
 
 #[test]

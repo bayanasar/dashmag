@@ -26,7 +26,10 @@
 //!    alone in the time each was in the pool ([`rate`]). Not judged without a standalone figure of
 //!    every device. Below it, M-2 takes a gap whose mechanism is named: the report says where the
 //!    rest went, and whether that names it is the reader's to judge.
-//! 5. **A member's leaving**: not judged here yet.
+//! 5. **A member's leaving**: it lost at most the rollout each of its copies was running and the
+//!    result on its way, no other member's rollout ran again for it, and each item was counted
+//!    once ([`leaves`], which also says what the ledger cannot show). Not judged where none left
+//!    with a rollout in flight.
 //!
 //! One JSON line a finding, on standard output, each an object of one key, its kind; a `line` in
 //! it is a line of the ledger's file:
@@ -47,6 +50,7 @@
 //! - `throughput`, each device in the pool and `total`, and `nothing_ran`, each second or more in
 //!   which no device ran anything: see [`rate`].
 //! - `stale`, each device that rolled out: its steps, and those whose results were too old.
+//! - `went`, each member that left, was taken back or came back while the job ran: see [`leaves`].
 //! - `learner`, each step of the learner: its device, the items it took, its seconds, those it
 //!   waited for its device and worked, its loss, or none where no group had an advantage, its
 //!   share of tokens clipped and its reward, and its seconds and groups scored under older versions.
@@ -59,6 +63,7 @@
 //! A short table of the same follows on standard error.
 
 mod files;
+mod leaves;
 mod rate;
 mod run;
 #[cfg(test)]
@@ -120,14 +125,16 @@ enum Check {
     Given,
     Gaps,
     Throughput,
+    Leaving,
 }
 
-const CHECKS: [Check; 5] = [
+const CHECKS: [Check; 6] = [
     Check::Whole,
     Check::Versions,
     Check::Given,
     Check::Gaps,
     Check::Throughput,
+    Check::Leaving,
 ];
 
 impl Check {
@@ -138,6 +145,7 @@ impl Check {
             Check::Given => "each version given once a membership",
             Check::Gaps => "the gaps a device pair",
             Check::Throughput => "throughput against standalone",
+            Check::Leaving => "a leaving loses its own in flight alone",
         }
     }
 }
@@ -251,6 +259,7 @@ pub fn report(ledger: &Path, results: &Path, asked: &Asked) -> Result<(Vec<Value
     given(&run, &mut judged, &mut out);
     gaps(&run, &taken, &rolled, &learned, &mut judged, &mut out);
     throughput(&run, &fates, &taken, asked, &mut judged, &mut out);
+    leaving(&run, &fates, &mut judged, &mut out);
     learner(&run, &learned, &mut out);
     if run.rolls.is_empty() {
         for check in &CHECKS[1..] {
@@ -415,6 +424,7 @@ fn whole(run: &Run<'_>, learned: &BTreeMap<u64, files::Row<Learned>>, judged: &m
     for item in run.steps.iter().flat_map(|s| &s.took) {
         *takes.entry(*item).or_default() += 1;
     }
+    let went = !run.went.is_empty();
     let highest = run.rolled.keys().chain(run.learned.keys()).max();
     for item in 0..run.items.max(highest.map_or(0, |h| h + 1)) {
         let of = [&run.rolled, &run.learned].map(|r| r.get(&item).map_or(&[][..], |r| r));
@@ -429,7 +439,11 @@ fn whole(run: &Run<'_>, learned: &BTreeMap<u64, files::Row<Learned>>, judged: &m
              each is once",
             run.items, n[0], run.source, n[1], run.learner
         );
-        judged.breaks(Check::Whole, second.unwrap_or(end), why);
+        judged.breaks(Check::Whole, second.unwrap_or(end), why.clone());
+        // Counted twice, or lost for good in a run with a going that says it is done.
+        if second.is_some() || (went && run.is_done()) {
+            judged.breaks(Check::Leaving, second.unwrap_or(end), why);
+        }
     }
 }
 
@@ -828,6 +842,61 @@ fn throughput(
     out.extend(rate.lines);
 }
 
+/// Condition 5, and the lines `went`.
+fn leaving(run: &Run<'_>, fates: &[Fate], judged: &mut Judged, out: &mut Vec<Value>) {
+    let check = Check::Leaving;
+    let costs = leaves::costs(run, fates);
+    for c in &costs {
+        out.push(leaves::finding(c, run, fates));
+        for (of, why) in [
+            (&c.others, "of a member that stayed"),
+            (
+                &c.made,
+                "made before the last of its copy, and so not in flight",
+            ),
+        ] {
+            for r in of.iter().map(|&i| &run.rolls[i]) {
+                let why = format!(
+                    "{} lost item {}'s rollout of line {}, {}'s, {why}",
+                    c.words(),
+                    r.item,
+                    line(r.index),
+                    r.device.member
+                );
+                judged.breaks(check, c.index, why);
+            }
+        }
+        // It held one item a copy; one that another may have held is not held against it.
+        if c.in_flight.len() - c.or_another_s.len() > c.copies {
+            let why = format!(
+                "{} lost the items {:?}, which had been given out, and it ran {} at a time",
+                c.words(),
+                c.in_flight,
+                c.copies
+            );
+            judged.breaks(check, c.index, why);
+        }
+    }
+    let tried =
+        |c: &leaves::Cost<'_>| c.is_going() && !(c.in_flight.is_empty() && c.on_the_way.is_empty());
+    if !costs.iter().any(tried) {
+        let left: Vec<String> = (costs.iter())
+            .map(|c| format!("{} at line {}", c.words(), line(c.index)))
+            .collect();
+        judged.not_judged(
+            check,
+            match (left.is_empty(), costs.iter().any(|c| c.is_going())) {
+                (true, _) => "not tried: no member left while the job ran".into(),
+                (_, true) => format!(
+                    "not tried, as far as the ledger shows: nothing was in flight at {}",
+                    left.join(", ")
+                ),
+                _ => format!("not tried: no member left for good, {}", left.join(", ")),
+            },
+        );
+    }
+}
+
 /// The lines `learner`.
 fn learner(run: &Run<'_>, learned: &BTreeMap<u64, files::Row<Learned>>, out: &mut Vec<Value>) {
     for s in &run.steps {
@@ -872,6 +941,7 @@ pub fn table(lines: &[Value]) -> String {
         v.as_f64()
             .map_or("not known".into(), |x| format!("{:.1}%", 100.0 * x))
     };
+    let count = |v: &Value| v.as_array().map_or(0, Vec::len);
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     for l in lines {
         if let Some(g) = l.get("gaps") {
@@ -913,6 +983,19 @@ pub fn table(lines: &[Value]) -> String {
                 text(&s["device"]),
                 s["stale"],
                 s["steps"]
+            );
+        }
+        if let Some(w) = l.get("went") {
+            t += &format!(
+                "line {}: {} {}; in flight {}, results on their way {}, made before {}, of the \
+                 others {}\n",
+                w["line"],
+                text(&w["member"]),
+                text(&w["how"]),
+                count(&w["in_flight"]),
+                count(&w["result_on_its_way"]),
+                count(&w["made_before"]),
+                count(&w["of_the_others"]),
             );
         }
         if let Some(s) = l.get("summary") {

@@ -83,6 +83,7 @@ pub enum How {
 
 pub struct Went {
     pub index: usize,
+    pub at: f64,
     pub member: String,
     pub how: How,
 }
@@ -192,6 +193,7 @@ impl<'a> Run<'a> {
                 if index > submitted && run.ended.is_none() {
                     run.went.push(Went {
                         index,
+                        at: e.at,
                         member: member.clone(),
                         how,
                     });
