@@ -438,11 +438,14 @@ struct Runs {
     /// How many results came that had come before, on another channel, and were not held: each
     /// that one, sent again, or a later run's that made the same bytes, and nothing says which. If
     /// a later run's, a step here, or one not heard yet, has no result to come. A step heard while
-    /// another waits here tells that it is the one that waited. Until then a result goes with the
-    /// first step here all the same: its own, or that of a run before it, begun under no later
-    /// version. So none is judged as newer than it is. One may be let go that need not be; and
-    /// where two versions made the same bytes, one may be given to the learner as made under the
-    /// version of the run before its own.
+    /// another waits here is taken to say that it is the one that waited. Until then a result goes
+    /// with the first step here all the same: its own, or that of a run before it, begun under no
+    /// later version, so that it is judged no newer than it is. One may be let go that need not be;
+    /// and where two versions made the same bytes, one may be given to the learner as made under
+    /// the version of the run before its own.
+    ///
+    /// That leaves one case open. Of an item in this doubt, a result slower to come than the whole
+    /// run of it after its own is judged by that run's step, so as newer than it is.
     doubts: usize,
 }
 
