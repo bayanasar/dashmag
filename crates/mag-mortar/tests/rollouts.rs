@@ -63,6 +63,58 @@ fn the_learner_goes_on_one_device_and_the_rollouts_on_every_other_that_holds_one
     assert_eq!(places(&pool, "rl"), [copies(&["a", "b"]), on("l")]);
 }
 
+/// [`looped`] with its problems kept at outside, and a reward kept at owner that only `learn`
+/// reads: the versions it makes of `rollout`'s adapter are kept at owner.
+fn rewarded(name: &str) -> Graph {
+    let mut g = looped(name);
+    g.inputs[0].keep = Outside;
+    g.inputs.push(input("reward", Owner));
+    g.edges.push(edge("reward", Some("learn")));
+    g.check().unwrap();
+    g
+}
+
+/// A pool of the member `l`, of 6 GiB, which carries only `learn`'s unit, and of `copies`, each
+/// of 2 GiB and trusted as it says.
+fn trusted(copies: &[(&str, mag_by::Trust)]) -> Pool {
+    let l = mag_by::Member {
+        units: Some(vec![unit("learn")]),
+        ..member("l", Owner)
+    };
+    let mut members = vec![l];
+    let mut offers = vec![offer(device("l", 0), Backend::Cuda, 6, &COSTS)];
+    for &(m, trust) in copies {
+        members.push(member(m, trust));
+        offers.push(offer(device(m, 0), Backend::Cuda, 2, &COSTS));
+    }
+    Pool::new(members, offers)
+}
+
+/// The versions a learner makes from a reward kept at owner are kept at owner, though `rollout`
+/// reads nothing above outside: a device trusted below it is cut from `rollout`'s at submit,
+/// and a pool that leaves `rollout` no device refuses the job.
+#[test]
+fn a_learner_s_local_only_input_keeps_rollout_copies_off_a_device_not_trusted_with_it() {
+    let mut pool = trusted(&[("a", Owner), ("b", Outside)]);
+    pool.apply(submit_items(rewarded("rl"), 400), 0.0).unwrap();
+    assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
+    // The same loop with the reward at outside goes on both.
+    let mut graph = rewarded("open");
+    graph.inputs[1].keep = Outside;
+    let mut pool = trusted(&[("a", Owner), ("b", Outside)]);
+    pool.apply(submit_items(graph, 400), 0.0).unwrap();
+    assert_eq!(places(&pool, "open"), [copies(&["a", "b"]), on("l")]);
+    // Only `b` left for `rollout`: refused, and nothing is written.
+    let mut pool = trusted(&[("b", Outside)]);
+    let refused = pool.apply(submit_items(rewarded("rl"), 400), 0.0);
+    let Err(ChangeError::VersionsUntrusted { job, part, keep }) = refused else {
+        panic!("{refused:#?}")
+    };
+    assert_eq!((&job[..], &part[..], keep), ("rl", "rollout", Owner));
+    assert!(pool.arrangement("rl").is_none());
+    assert!(pool.ledger().entries.is_empty());
+}
+
 /// A job with a learner has an end, where its state is written: submitted with no items, or as a
 /// service, it is refused, as a training job is.
 #[test]

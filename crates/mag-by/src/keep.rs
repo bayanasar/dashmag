@@ -13,6 +13,11 @@
 //! weights the back part updates from what it reads included, so each is kept at the higher of
 //! the two. Loops make the graph cyclic, so levels are raised to a fixed point rather than set in
 //! one pass.
+//!
+//! A weight's versions ([`crate::Edge::version_of`]) are kept at the level of the part that makes
+//! them, the highest among what it read, local-only included: a release on their edge does not
+//! lower them. The part they are versions of holds them as weights, so it is kept at least as
+//! high, and so is what it computes; a device not trusted that far is not eligible for it.
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -67,7 +72,9 @@ pub struct Keeps {
 impl Graph {
     /// The level each part and edge is kept at: the highest among what it reads, unless
     /// released; a back part and its forward part ([`crate::Part::with`]) each at the higher of
-    /// the two, since they share their state.
+    /// the two, since they share their state; and a part a weight's versions are of
+    /// ([`crate::Edge::version_of`]) at least at the level of the part that makes them, which no
+    /// release lowers.
     ///
     /// The graph is checked first, and a graph [`Graph::check`] refuses gets its refusal, not
     /// levels: on a malformed graph the levels would say less than the author meant, and a level
@@ -114,9 +121,11 @@ impl Graph {
                     parts.get(edge.from.as_str()),
                 ) {
                     (Some(&keep), _) => keep,
+                    // A weight's versions carry what made them, local-only included: a release
+                    // on their edge does not lower them.
                     (None, Some(&p)) => match edge.release {
-                        Some(to) => keeps.parts[p].min(to),
-                        None => keeps.parts[p],
+                        Some(to) if edge.version_of.is_none() => keeps.parts[p].min(to),
+                        _ => keeps.parts[p],
                     },
                     (None, None) => Trust::Owner,
                 };
@@ -124,7 +133,13 @@ impl Graph {
                     keeps.edges[i] = from;
                     changed = true;
                 }
-                if let Some(&p) = edge.to.as_deref().and_then(|to| parts.get(to))
+                // The part a weight's versions are of holds them, as it holds its weights; one
+                // that names nothing known holds nothing.
+                let holder = edge
+                    .to
+                    .as_deref()
+                    .or(edge.version_of.as_ref().map(|v| &*v.part));
+                if let Some(&p) = holder.and_then(|to| parts.get(to))
                     && keeps.edges[i] > keeps.parts[p]
                 {
                     keeps.parts[p] = keeps.edges[i];

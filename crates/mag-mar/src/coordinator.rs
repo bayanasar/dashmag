@@ -2404,6 +2404,20 @@ fn result_level(graph: &Graph, part: &str) -> Option<Trust> {
         .map(|(_, &keep)| keep)
 }
 
+/// The level the versions of the blob `blob` of the part `part`'s weights are kept at
+/// ([`mag_by::Edge::version_of`]): their edge's, the highest among what their learner reads, which
+/// no release lowers ([`Graph::keeps`]).
+fn version_level(graph: &Graph, part: &str, blob: usize) -> Option<Trust> {
+    let keeps = graph.keeps().ok()?;
+    (graph.edges.iter().zip(&keeps.edges))
+        .find(|(e, _)| {
+            e.version_of
+                .as_ref()
+                .is_some_and(|v| v.part == part && v.blob == blob)
+        })
+        .map(|(_, &keep)| keep)
+}
+
 /// Why a submission of `graph` with `items` is refused for a blob it gives a level below the one
 /// `levels` holds it at, or below another this submission gives it: the first such blob.
 ///
@@ -2435,7 +2449,8 @@ fn below_known(
 }
 
 /// The highest level each blob `ledger` names was kept at: each submission's weights and items at
-/// theirs, and each result at its edge's in its job's graph as last submitted.
+/// theirs, each result at its edge's in its job's graph as last submitted, and each version of a
+/// weight ([`Change::Weights`]) at its versions' ([`version_level`]).
 fn levels_of(ledger: &Ledger) -> BTreeMap<String, Trust> {
     let mut levels = BTreeMap::new();
     let mut graphs: BTreeMap<&str, &Graph> = BTreeMap::new();
@@ -2460,6 +2475,18 @@ fn levels_of(ledger: &Ledger) -> BTreeMap<String, Trust> {
             }
             | Change::State { job, part, hash } => {
                 if let Some(keep) = graphs.get(job.as_str()).and_then(|g| result_level(g, part)) {
+                    raise(&mut levels, hash, keep);
+                }
+            }
+            Change::Weights {
+                job,
+                part,
+                blob,
+                hash,
+                ..
+            } => {
+                let level = graphs.get(job.as_str());
+                if let Some(keep) = level.and_then(|g| version_level(g, part, *blob)) {
                     raise(&mut levels, hash, keep);
                 }
             }
@@ -4283,7 +4310,10 @@ impl Keeper {
                 member: self.name.clone(),
             });
         }
-        let keep = graph.parts[q].weights[blob].keep;
+        // Kept at its versions' level from now on, as the ledger says ([`levels_of`]), and served
+        // as any blob is.
+        let keep = version_level(&graph, &part, blob).unwrap_or(Trust::Owner);
+        raise(&mut self.levels, &hash, keep);
         let first = graph.parts[q].weights[blob].hash.clone();
         if let Some(reads) = self.data.get_mut(job).and_then(|d| d.reads.get_mut(q)) {
             reads.retain(|b| Some(&b.hash) != before.as_ref() || b.hash == first);
@@ -7855,6 +7885,85 @@ mod tests {
         let levels = levels_of(&ledger_of(vec![submit(released), counted]));
         assert_eq!(levels[&result], Trust::Outside);
         assert_eq!(below_known(&levels, &|_| false, &as_weight, &[]), None);
+    }
+
+    /// A loop whose learner reads a reward kept at `owner`: each version of `rollout`'s adapter is
+    /// kept at `owner`, though the adapter was submitted at `outside` and the version's edge
+    /// releases it, and a later submission naming it lower is refused.
+    #[test]
+    fn a_weight_s_version_is_kept_at_its_learner_s_level() {
+        let part = |name: &str, mark: &str, weights: serde_json::Value| {
+            serde_json::json!({
+                "name": name, "unit": { "name": name, "version": 1 }, "mark": mark,
+                "step": "item", "memory_bytes": 1024, "weights": weights, "tolerance": "exact"
+            })
+        };
+        let adapter = serde_json::json!([{
+            "hash": crate::store::hash_of(b"v0"), "bytes": 2, "keep": "outside"
+        }]);
+        let whole = |extra: serde_json::Value| {
+            let mut e = serde_json::json!({ "from": "learn", "dtype": "bytes", "bytes": 0 });
+            e.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            e
+        };
+        let graph_of = graph;
+        let graph = Graph::from_json(
+            &serde_json::json!({
+                "format": "mag-graph", "version": 4,
+                "job": { "name": "loop", "priority": 1, "seed": 7 },
+                "inputs": [
+                    { "name": "prompts", "bytes": 8, "keep": "outside" },
+                    { "name": "reward", "bytes": 8, "keep": "owner" }
+                ],
+                "parts": [
+                    part("rollout", "replicable", adapter),
+                    part("learn", "atomic", serde_json::json!([]))
+                ],
+                "chains": [],
+                "edges": [
+                    { "from": "prompts", "to": "rollout", "dtype": "f32", "bytes": 8 },
+                    { "from": "rollout", "to": "learn", "dtype": "f32", "bytes": 8,
+                      "take": 2, "stale": 2 },
+                    { "from": "reward", "to": "learn", "dtype": "f32", "bytes": 8 },
+                    whole(serde_json::json!({})),
+                    whole(serde_json::json!({
+                        "version_of": { "part": "rollout", "blob": 0 }, "release": "outside"
+                    })),
+                    { "from": "learn", "dtype": "f32", "bytes": 4 }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(version_level(&graph, "rollout", 0), Some(Trust::Owner));
+        let v1 = crate::store::hash_of(b"v1");
+        let submit = Change::Submit {
+            service: false,
+            graph: graph.clone(),
+            stamp: Default::default(),
+            items: vec![],
+        };
+        let weights = Change::Weights {
+            job: "loop".into(),
+            part: "rollout".into(),
+            blob: 0,
+            version: 1,
+            hash: v1.clone(),
+        };
+        let levels = levels_of(&ledger_of(vec![submit, weights]));
+        assert_eq!(levels[&v1], Trust::Owner);
+        assert_eq!(levels[&crate::store::hash_of(b"v0")], Trust::Outside);
+        let as_weight = graph_of(Trust::Outside, Some((b"v1", 2, Trust::Outside)), None);
+        assert_eq!(
+            below_known(&levels, &|_| false, &as_weight, &[]),
+            Some(DoorRefusal::BelowKnown {
+                hash: v1,
+                known: Trust::Owner,
+                asked: Trust::Outside,
+            })
+        );
     }
 
     #[test]

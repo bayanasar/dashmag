@@ -599,6 +599,16 @@ pub enum ChangeError {
     /// ([`mag_by::Graph::holds_state`]), a `with` pair's (M-6.4) or a learner's (M-2), which is
     /// written at the job's end, so the job has one.
     StatefulWithoutEnd { job: String },
+    /// A loop's versions of a weight ([`mag_by::Edge::version_of`]) are kept at `keep`, the
+    /// highest level among what their learner reads, and the part `part` they are versions of is
+    /// kept at least as high ([`mag_by::Graph::keeps`]). The devices of the pool not trusted that
+    /// far are cut from those the part may go on, and this job left it none, where it had some
+    /// at the level of what it reads itself.
+    VersionsUntrusted {
+        job: String,
+        part: String,
+        keep: Trust,
+    },
 }
 
 impl fmt::Display for ChangeError {
@@ -631,6 +641,11 @@ impl fmt::Display for ChangeError {
                 f,
                 "the job `{job}` has state and no end: a job with a part that holds state is \
                  submitted with its items, not as a service"
+            ),
+            ChangeError::VersionsUntrusted { job, part, keep } => write!(
+                f,
+                "the job `{job}`'s versions of `{part}`'s weight are kept at `{keep}`, and no \
+                 device of the pool that `{part}` may go on is trusted that far"
             ),
         }
     }
@@ -2593,11 +2608,44 @@ impl Pool {
             floor_end: None,
             cuts: BTreeMap::new(),
         };
+        self.versions_trusted(&live)?;
         live.cuts = self.division(&live);
         live.best_alone = self.best_alone(&live);
         self.advance(at);
         self.jobs.push(live);
         Ok(self.run(Event::Arrival { job: name }, Vec::new(), None))
+    }
+
+    /// Refuses a loop whose versions of a weight leave the part they are versions of no device
+    /// of the pool. Kept at their level ([`mag_by::Graph::keeps`]), the part loses the devices not
+    /// trusted that far, as [`Pool::eligibility`] says; refused only when it had a device at the
+    /// level of what it reads itself, its weights and the edges into it, and has none left. One
+    /// with no device either way waits for one, as any part does.
+    fn versions_trusted(&self, j: &Live) -> Result<(), ChangeError> {
+        let g = &j.graph;
+        let index = |name: &str| g.parts.iter().position(|p| p.name == name);
+        for of in g.edges.iter().filter_map(|e| e.version_of.as_ref()) {
+            let Some(q) = index(&of.part) else { continue };
+            let keep = j.keeps.parts[q];
+            let own = (g.parts[q].weights.iter().map(|w| w.keep))
+                .chain(
+                    (g.edges.iter().zip(&j.keeps.edges))
+                        .filter(|(e, _)| e.to.as_deref() == Some(of.part.as_str()))
+                        .map(|(_, &k)| k),
+                )
+                .fold(Trust::Outside, Ord::max);
+            let some = |level: Trust| {
+                (self.offers.iter()).any(|o| self.eligibility_at(j, q, &o.device, level).is_none())
+            };
+            if keep > own && some(own) && !some(keep) {
+                return Err(ChangeError::VersionsUntrusted {
+                    job: g.job.name.clone(),
+                    part: of.part.clone(),
+                    keep,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Items asked of the service `job` under `key`: numbered on from its items, kept by key.
@@ -5625,6 +5673,11 @@ impl Pool {
     /// Why a part of a job may not go on a device, if it may not: no such device, the guard, the
     /// job's stamp, a pin, its tolerance class, or a dtype its edges carry.
     fn eligibility(&self, j: &Live, i: usize, d: &DeviceId) -> Option<Removal> {
+        self.eligibility_at(j, i, d, j.keeps.parts[i])
+    }
+
+    /// [`Pool::eligibility`], the part taken as kept at `keep`.
+    fn eligibility_at(&self, j: &Live, i: usize, d: &DeviceId, keep: Trust) -> Option<Removal> {
         let g = &j.graph;
         let part = &g.parts[i];
         let (name, device) = (part.name.clone(), d.clone());
@@ -5633,7 +5686,6 @@ impl Pool {
         };
         // A device whose member the pool does not know is trusted at the lowest level.
         let trust = self.trust(d);
-        let keep = j.keeps.parts[i];
         if keep > trust {
             return Some(Removal::Guard {
                 part: name,

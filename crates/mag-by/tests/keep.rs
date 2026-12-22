@@ -408,3 +408,52 @@ fn a_back_part_s_level_is_its_forward_part_s_and_back() {
     assert_eq!(k.parts, [Owner, Owner]);
     assert_eq!(k.edges, [Owner, Owner, Owner]);
 }
+
+/// A loop whose learner reads a reward kept at owner: the versions it makes of the rollouts'
+/// adapter are kept at owner, a release on their edge included, and so the rollouts that hold
+/// them are too, though nothing they read is kept above outside.
+#[test]
+fn a_weight_s_versions_carry_their_learner_s_level_to_the_part_that_holds_them() {
+    let mut g = graph(
+        &[("prompts", Outside), ("reward", Owner)],
+        &["rollout", "learn"],
+        &[
+            ("prompts", "rollout", None),
+            ("rollout", "learn", None),
+            ("reward", "learn", None),
+            ("learn", "", None),
+            ("learn", "", None),
+            ("learn", "", None),
+        ],
+    );
+    g.job.seed = Some(7);
+    g.parts[0].mark = Mark::Replicable;
+    g.parts[0].weights.push(mag_by::Blob {
+        hash: "adapter-0".into(),
+        bytes: 1 << 20,
+        keep: Outside,
+    });
+    g.edges[1].take = Some(4);
+    g.edges[1].stale = Some(2);
+    for e in &mut g.edges[3..5] {
+        e.dtype = Dtype::Bytes;
+        e.bytes = 0;
+    }
+    g.edges[4].version_of = Some(mag_by::VersionOf {
+        part: "rollout".into(),
+        blob: 0,
+    });
+    g.check().unwrap();
+    let k = g.keeps().unwrap();
+    assert_eq!(k.parts, [Owner, Owner]);
+    assert_eq!(k.edges, [Outside, Owner, Owner, Owner, Owner, Owner]);
+    // Released to outside, the versions are still kept at owner.
+    g.edges[4].release = Some(Outside);
+    assert_eq!(g.keeps().unwrap().parts, [Owner, Owner]);
+    assert_eq!(g.keeps().unwrap().edges[4], Owner);
+    // With the reward at outside nothing is kept above it.
+    g.inputs[1].keep = Outside;
+    let k = g.keeps().unwrap();
+    assert_eq!(k.parts, [Outside, Outside]);
+    assert!(k.edges.iter().all(|&e| e == Outside));
+}
