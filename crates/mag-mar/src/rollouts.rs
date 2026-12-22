@@ -9,7 +9,7 @@
 //!   came; each taken result's line is written as it is given (`mag_by::Change::Result`), once.
 //!   The K results' bytes, one after another in the order given, are one blob in the
 //!   coordinator's store, which the learner's member is named a reader of, and which the `Given`
-//!   names by its hash (`batch`): the member fetches it as it fetches an item ([`Batch`]), and a
+//!   names by its hash (`batch`): the member fetches it as it fetches an item (`Batch`), and a
 //!   batch given before the last is fetched is told from it by its word alone.
 //! - A result is too old to be taken when more versions were given since its step began than the
 //!   edge's `stale` allows: it is not given, `mag_by::Change::Stale` is written, and its item is
@@ -22,7 +22,7 @@
 //!   keeps it, writes `mag_by::Change::Weights`, names each member running a copy a reader of it,
 //!   and tells it the version's hash (`mag_by::Control::Weights`). A copy runs under the version
 //!   it holds until its member holds every byte of a later one, and takes the latest so at an
-//!   item's boundary ([`Versions`]).
+//!   item's boundary (`Versions`).
 //!
 //! The learner's step is its item: its steps are counted from 0, and the step's line says the
 //! items it took (`mag_by::Change::Step`'s `took`). Its version `v` is the one its step `v`

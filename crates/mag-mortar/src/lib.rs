@@ -5964,8 +5964,8 @@ impl Pool {
     }
 
     /// Whether a copy the device rule no longer counts is placed, settled figures having broken
-    /// it ([`Taking::late`]): the loop's next run takes it off, as a coordinator's timer may run
-    /// it for, as for a raise ([`Pool::raise_due`]).
+    /// it: the loop's next run takes it off, recorded as late ([`mag_by::Removal::Late`]), as a
+    /// coordinator's timer may run it for, as for a raise ([`Pool::raise_due`]).
     pub fn late_due(&self) -> bool {
         (0..self.jobs.len()).any(|k| !self.late_copies(&self.jobs, k).is_empty())
     }
