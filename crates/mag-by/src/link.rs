@@ -299,6 +299,9 @@ pub enum Control {
     /// the copy holds: the items given it that it has not finished, as runs `[first, end)`. An
     /// item the coordinator gave the copy that `holds` does not name, and that has no result, is
     /// given again; one it names is the copy's, the coordinator having given it or not.
+    /// A learner ([`crate::Edge::take`]) pulls its next batch with the same word, and `holds` is
+    /// then the steps its runner has run, `[0, n)`, none before its first: fewer than the
+    /// coordinator knows of, and the learner has lost its state, for which its job ends as failed.
     ///
     /// `copy`: which of the part's copies on `device` pulls, counted from 0, where the
     /// arrangement counts more than one there ([`crate::Arrangement::counts`]). Written only when

@@ -3167,9 +3167,28 @@ impl Keeper {
                     ),
                 );
             }
+            // Its member says its steps before it pulls: one that ran fewer than are known of
+            // began again, and what it had learned is gone.
+            let run = self.runs.get_mut(&job).expect("found above");
+            let ran = holds.iter().map(|&[_, end]| end).max().unwrap_or(0);
+            let known = run.rollouts.learned();
+            if ran < known {
+                let failure = Failure {
+                    part,
+                    item: None,
+                    member: who.into(),
+                    reason: format!(
+                        "it began again, its state gone: it says it ran {ran} steps, and ran \
+                         {known}"
+                    ),
+                };
+                if let Err(e) = self.end_failed(&job, failure) {
+                    say(&self.name, format_args!("did not end `{job}` ({e})"));
+                }
+                return;
+            }
             // The batch it was given last, its step not heard: lost on the way, with the channel
             // it was said on, or on its way still. The learner takes it once, by its items.
-            let run = self.runs.get_mut(&job).expect("found above");
             let pull = (on, at.0.clone(), at.1);
             if let Some(batch) = run.rollouts.unheard().cloned() {
                 let step = run.rollouts.batches.len() - 1;
@@ -9127,9 +9146,10 @@ mod tests {
             self.keeper.runs["loop"].queues["rollout"].counts()
         }
 
-        /// The learner pulls: the batches it is given for it.
+        /// The learner pulls, having run every step known of: the batches it is given for it.
         fn learner_pulls(&mut self) -> Vec<Vec<u64>> {
-            self.pulls("learn", ("server", 0), &[]);
+            let ran = self.keeper.runs["loop"].rollouts.learned();
+            self.pulls("learn", ("server", 0), &Vec::from_iter(0..ran));
             self.batches()
         }
 
@@ -9418,6 +9438,33 @@ mod tests {
             _ => None,
         });
         assert_eq!(Vec::from_iter(took), [[1, 0], [2, 3]]);
+    }
+
+    /// A learner that says it ran no step, after one was heard, or after the version one made came
+    /// and its word did not, is a new one: its state is gone, and the job ends as failed. One of
+    /// which no step is known is given its batch again, having lost nothing.
+    #[test]
+    fn a_learner_that_pulls_having_run_fewer_steps_than_are_known_ends_the_job_as_failed() {
+        for known in ["nothing", "its step", "its version"] {
+            let mut l = Looped::new("learner-again", 4, 1, true);
+            l.runs(PHONE, 0, 0);
+            assert_eq!(l.learner_pulls(), [[0]]);
+            match known {
+                "its step" => l.learned(0),
+                "its version" => l.at_version(1),
+                _ => {}
+            }
+            l.pulls("learn", ("server", 0), &[]);
+            let Some(ended) = l.keeper.done.get("loop") else {
+                assert_eq!((known, l.batches()), ("nothing", vec![vec![0]]));
+                continue;
+            };
+            assert_ne!(known, "nothing");
+            let failure = ended.failed.as_ref().expect("failed");
+            assert_eq!((&*failure.part, &*failure.member), ("learn", "server"));
+            assert!(failure.reason.contains("began again"), "{failure}");
+            assert_eq!(l.batches(), Vec::<Vec<u64>>::new());
+        }
     }
 
     /// The phone, which runs a copy and not the learner, says a pull and a step of the learner's

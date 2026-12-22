@@ -1771,14 +1771,15 @@ fn run_learner(
             bytes,
         )
     };
-    let pull = || {
+    // Says the steps it has run, by which the coordinator tells a runner begun again.
+    let pull = |step: u64| {
         (context.tell)(Control::Pull {
             job: job.into(),
             submission: work.submission,
             arrangement: under.arrangement(),
             part: part.name.clone(),
             device: device.clone(),
-            holds: Vec::new(),
+            holds: (step > 0).then_some([0, step]).into_iter().collect(),
             copy: 0,
         });
     };
@@ -1790,14 +1791,14 @@ fn run_learner(
             return;
         }
         if !asked {
-            pull();
+            pull(step);
             asked = true;
         }
         let (items, hash) = match inbox.recv_timeout(LOOK) {
             Ok(Told::Batch(items, _)) if items == last => continue,
             Ok(Told::Batch(items, hash)) => (items, hash),
             Ok(Told::Joined) => {
-                pull();
+                pull(step);
                 continue;
             }
             Ok(Told::Given(_) | Told::Arranged) | Err(mpsc::RecvTimeoutError::Timeout) => {

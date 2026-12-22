@@ -806,7 +806,7 @@ mod test {
         stand.release();
         assert_eq!(stand.steps(), (0, 2, false));
         assert_eq!(stand.sends_batch(), [(0, 2, 0.0), (0, 2, 1.0), (1, 2, 1.0)]);
-        assert_eq!(stand.pulls(), (2, vec![]));
+        assert_eq!(stand.pulls(), (2, vec![0]));
     }
 
     /// A learner refused its second batch, an arrangement of its job's copies having come while it
@@ -824,7 +824,7 @@ mod test {
         stand.gives("learn", 1, [0, 2], Some(first));
         assert_eq!(stand.steps(), (0, 1, false));
         assert_eq!(stand.sends_batch(), [(0, 1, 0.0), (0, 1, 1.0), (1, 1, 1.0)]);
-        assert_eq!(stand.pulls(), (1, vec![]));
+        assert_eq!(stand.pulls(), (1, vec![0]));
         stand.hold();
         stand.gives("learn", 1, [2, 4], Some(second));
         stand.in_step();

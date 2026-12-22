@@ -377,10 +377,12 @@ a member twice, as when a channel is cut under the first, is seen to be.
 A copy's member that leaves loses the item it runs, which runs again on another copy, and the
 learner runs on where it is. A learner whose member's channel is cut pulls again once it has joined
 again, and is given the same batch if the one before was lost. If its member leaves, or its program
-begins again, its state is gone with it, and the job ends as failed. A copy whose items and
-version's lag, measured, break the device rule is taken off, and the record says so
-(`Removal::Late`). `MAG_MAR_VERSION_LAG`, in seconds, makes a member wait that long once it holds a
-version before its copies run under it, for a test to stand for a fetch over a slower network.
+begins again, its state is gone with it, and the job ends as failed; and each pull says how many
+steps the learner's runner has run, so that one begun again for any other cause is known for one,
+and ends the job too. A copy whose items and version's lag, measured, break the device rule is taken
+off, and the record says so (`Removal::Late`). `MAG_MAR_VERSION_LAG`, in seconds, makes a member
+wait that long once it holds a version before its copies run under it, for a test to stand for a
+fetch over a slower network.
 
 ## The member program
 
