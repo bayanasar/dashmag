@@ -16,6 +16,13 @@ use mag_by::{Backend, Description, DeviceId, Dtype, Member, Offer, Peer, Start, 
 use mag_mar::issue::Authority;
 use mag_mar::unit::Registry;
 
+/// How long a test waits for what must come before it says that it never did. It is no claim
+/// about time: the machine the tests run on may hold a program still for seconds, on the CPU or
+/// in a sync, so a test that says when something comes asks the ledger or the programs' own
+/// words, or holds the step before it. It is longer than every limit the programs keep
+/// themselves, the longest the door's 60 s, so that one that gives up says so first.
+pub const HUNG: Duration = Duration::from_secs(120);
+
 /// Set in the environment of a test's binary started as a member's program.
 pub const AS_MEMBER: &str = "MAG_MAR_TEST_PROGRAM";
 
@@ -253,9 +260,9 @@ impl Files {
     /// The ledger's entries, after its header, every line whole. A read may land while the
     /// coordinator writes a line, between its bytes and its newline, as the tests that poll the
     /// ledger read it: a last line cut short is read again until it is whole, and the test fails
-    /// only if it is still cut short after 2 s, as a line the coordinator left so would be.
+    /// only if it never is, as a line the coordinator left so would be.
     pub fn ledger(&self) -> Vec<serde_json::Value> {
-        let limit = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let limit = Instant::now() + HUNG;
         loop {
             let text = std::fs::read_to_string(self.dir.join("ledger.jsonl")).unwrap();
             let lines: Vec<&str> = text.lines().skip(1).collect();
@@ -265,12 +272,12 @@ impl Files {
                 Ok(entries) => return entries,
                 // Only the last line may be cut short, and only while no newline ends it.
                 Err(e) if !text.ends_with('\n') => assert!(
-                    std::time::Instant::now() < limit,
-                    "a last line cut short for 2 s ({e}): {text}"
+                    Instant::now() < limit,
+                    "a last line left cut short ({e}): {text}"
                 ),
                 Err(e) => panic!("a ledger line is not JSON ({e}): {text}"),
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -413,7 +420,7 @@ impl Program {
         if let Some(line) = self.said.iter().find(|l| l.contains(what)) {
             return line.clone();
         }
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         loop {
             let left = limit.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
@@ -424,6 +431,18 @@ impl Program {
                     }
                 }
                 Err(_) => panic!("no line with `{what}`; it said {:#?}", self.said),
+            }
+        }
+    }
+
+    /// Waits until it has said `times` lines that hold `what`.
+    pub fn says_times(&mut self, what: &str, times: usize) {
+        let limit = Instant::now() + HUNG;
+        while self.said.iter().filter(|l| l.contains(what)).count() < times {
+            let left = limit.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.said.push(line),
+                Err(_) => panic!("not {times} lines with `{what}`; it said {:#?}", self.said),
             }
         }
     }
@@ -443,7 +462,7 @@ impl Program {
             unsafe { libc::kill(self.child.id() as libc::pid_t, libc::SIGTERM) },
             0
         );
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
@@ -557,14 +576,14 @@ pub fn submit(
 /// item's sum, in item order.
 pub fn results(files: &Files, start: &Path, job: &str, items: usize) -> Vec<f32> {
     let dir = files.dir.join(format!("results-{job}"));
-    let limit = Instant::now() + Duration::from_secs(120);
+    let limit = Instant::now() + HUNG;
     loop {
         let (code, said, _) = door(start, &["result", job, &path(&dir)]);
         if code == Some(0) {
             break;
         }
         assert!(matches!(code, Some(4) | Some(5)), "{said}");
-        assert!(Instant::now() < limit, "not done after two minutes: {said}");
+        assert!(Instant::now() < limit, "not done after {HUNG:?}: {said}");
         thread::sleep(Duration::from_millis(50));
     }
     (0..items)
