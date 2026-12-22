@@ -3,13 +3,18 @@
 //! breaks one thing in them and holds the report to say which of M-2's conditions it breaks, at
 //! which line; the runs that are as they should be pass.
 
+mod driven;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mag_by::{Change, Place};
 use serde_json::{Value, json};
 
-use super::{Asked, Check, report};
+use super::places::{Placed, Places};
+use super::run::Run;
+use super::{Asked, Check, judge};
 use crate::policy::Sampled;
 use crate::pool::{Layout, Learned, Rolled, Under};
 
@@ -102,6 +107,7 @@ fn submit(at: f64) -> Value {
                 "from": "rollout", "to": "learn", "dtype": "f32", "bytes": 4,
                 "take": K, "stale": STALE
             },
+            { "from": "learn", "dtype": "bytes", "bytes": 0 },
             {
                 "from": "learn", "dtype": "bytes", "bytes": 0,
                 "version_of": { "part": "rollout", "blob": 0 }
@@ -145,6 +151,31 @@ fn placing(mut e: Value, copies: [(&str, u32); 3]) -> Value {
     }]);
     e["record"]["chosen"] = json!(0);
     e
+}
+
+/// Where a played run's copies are: as [`placing`] says in its records, and on no device that left.
+/// The records are not a pool's, so none can be asked ([`Places::of`]).
+fn by_hand(run: &Run<'_>) -> Places {
+    let mut places = Places::default();
+    let mut copies = BTreeMap::new();
+    for (index, e) in run.entries.iter().enumerate().skip(run.submitted) {
+        if let Some(chosen) = e.record.chosen {
+            let a = &e.record.candidates[chosen].arrangements[0];
+            let Place::Copies(on) = &a.places[0] else {
+                panic!("a rollout's place is its copies'")
+            };
+            copies = (on.iter().map(|d| (d.clone(), a.copies(0, d)))).collect();
+        }
+        if let Change::Leave { device } = &e.change {
+            copies.remove(device);
+        }
+        places.change(Placed {
+            index,
+            at: e.at,
+            copies: copies.clone(),
+        });
+    }
+    places
 }
 
 /// A copy on each member.
@@ -475,15 +506,9 @@ impl Made {
         }
     }
 
-    /// The run written out and read by the report: its lines, and whether it holds.
-    fn reported(&self, asked: &Asked) -> Result<(Vec<Value>, bool), String> {
-        static RUNS: AtomicU64 = AtomicU64::new(0);
-        let dir = Dir(std::env::temp_dir().join(format!(
-            "rollout-learn-report-{}-{}",
-            std::process::id(),
-            RUNS.fetch_add(1, Ordering::Relaxed)
-        )));
-        std::fs::create_dir_all(&dir.0).unwrap();
+    /// The run's result files, written to a directory, and its ledger's text.
+    fn written(&self) -> (Dir, String) {
+        let dir = Dir::new();
         let mut hashes = BTreeMap::new();
         for (part, rows) in [("rollout", &self.rolled), ("learn", &self.learned)] {
             for (item, row) in rows.iter().enumerate() {
@@ -509,9 +534,16 @@ impl Made {
         let lines: Vec<String> = (std::iter::once(&header).chain(&entries))
             .map(|l| format!("{l}\n"))
             .collect();
-        let ledger = dir.0.join("ledger.jsonl");
-        std::fs::write(&ledger, lines.concat()).unwrap();
-        report(&ledger, &dir.0, asked)
+        (dir, lines.concat())
+    }
+
+    /// The run written out and read by the report: its lines, and whether it holds.
+    fn reported(&self, asked: &Asked) -> Result<(Vec<Value>, bool), String> {
+        let (dir, text) = self.written();
+        let read = mag_by::Ledger::from_lines(&text).map_err(|e| e.to_string())?;
+        let mut run = Run::of(&read.ledger, asked.job.as_deref())?;
+        run.places = by_hand(&run);
+        judge(&run, &dir.0, asked)
     }
 
     /// Holds the report to say that the run breaks `broken`, each at the line of its entry's index
@@ -536,7 +568,21 @@ impl Made {
     }
 }
 
+/// A directory of its own, gone with it.
 struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Dir {
+        static RUNS: AtomicU64 = AtomicU64::new(0);
+        let dir = Dir(std::env::temp_dir().join(format!(
+            "rollout-learn-report-{}-{}",
+            std::process::id(),
+            RUNS.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        dir
+    }
+}
 
 impl Drop for Dir {
     fn drop(&mut self) {
@@ -1446,6 +1492,16 @@ fn results_a_leaving_member_had_made_and_lost_are_told() {
     let went = of(&lines, "went")[0];
     assert_eq!(went["made_before"].as_array().unwrap().len(), 5);
     assert_eq!(went["result_on_its_way"].as_array().unwrap().len(), 1);
+    // The lines show it by themselves: so too where the ledger does not replay, as this one, of
+    // records no pool wrote, does not.
+    let (dir, text) = m.written();
+    let ledger = dir.0.join("ledger.jsonl");
+    std::fs::write(&ledger, text).unwrap();
+    let (lines, _) = super::report(&ledger, &dir.0, &alone()).unwrap();
+    assert_eq!(of(&lines, "went")[0]["in_flight"], Value::Null);
+    let leaving = verdict(&lines, Check::Leaving);
+    assert_eq!(leaving["holds"], false, "{leaving}");
+    assert_eq!(leaving["line"], leave + 8);
     let mut m = made_with_a_leave();
     m.insert(last + 1, made[..1].to_vec());
     m.breaks(&[]);
@@ -1494,28 +1550,41 @@ fn a_rollout_of_a_member_that_stayed_lost_by_a_leave_is_told() {
     let (_, leave) = left(&m);
     let join = m.of("join", |_| true).last().unwrap().0;
     assert!(join > leave);
-    // By the leave, and by the coming back: each is told of its own alone.
+    // By the leave, and by the coming back: each is told of its own alone. Its copy runs on, or the
+    // pool chose to take it off with that line, and puts it back.
     for (n, (before, change)) in [(submitted, leave), (leave, join)].into_iter().enumerate() {
-        let mut m = made_with_a_leave();
-        let after = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "laptop";
-        let steps = m.of("step", after);
-        let step = steps.iter().find(|s| s.0 > change + 6).unwrap().0;
-        // Under way at the change, told after, and run again under the change's arrangement.
-        let mut dropped = m.entries[step].clone();
-        dropped["at"] = json!(m.entries[change]["at"].as_f64().unwrap() + 0.1);
-        dropped["change"]["step"]["arrangement"] = json!(before);
-        let version = m.of("weights_given", |b| b["member"] == "laptop");
-        let version = version.iter().rfind(|g| g.0 < change).unwrap().1["version"].clone();
-        dropped["change"]["step"]["version"] = version;
-        m.insert(change + 1, vec![dropped]);
-        let lines = m.breaks(&[(Check::Leaving, change, "of a member that stayed")]);
-        let went = of(&lines, "went");
-        let others = &went[n]["of_the_others"];
-        assert_eq!(
-            (&others[0]["member"], &others[0]["line"]),
-            (&json!("laptop"), &json!(change + 3))
-        );
-        assert_eq!(went[1 - n]["of_the_others"], json!([]));
+        for moved in [false, true] {
+            let mut m = made_with_a_leave();
+            let after = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "laptop";
+            let steps = m.of("step", after);
+            let step = steps.iter().find(|s| s.0 > change + 6).unwrap().0;
+            // Under way at the change, told after, and run again under the change's arrangement.
+            let mut dropped = m.entries[step].clone();
+            let at = m.entries[change]["at"].as_f64().unwrap();
+            dropped["at"] = json!(at + 0.1);
+            dropped["change"]["step"]["arrangement"] = json!(before);
+            let version = m.of("weights_given", |b| b["member"] == "laptop");
+            let version = version.iter().rfind(|g| g.0 < change).unwrap().1["version"].clone();
+            dropped["change"]["step"]["version"] = version;
+            let mut line = change + 3;
+            m.insert(change + 1, vec![dropped]);
+            if moved {
+                let copies =
+                    |laptop| [("workstation", 1), ("server", n as u32), ("laptop", laptop)];
+                m.entries[change] = placing(m.entries[change].clone(), copies(0));
+                let back = placing(entry(at, json!("tick")), copies(1));
+                m.insert(change + 1, vec![back]);
+                line += 1;
+            }
+            let lines = m.breaks(&[(Check::Leaving, change, "of a member that stayed")]);
+            let went = of(&lines, "went");
+            let others = &went[n]["of_the_others"];
+            assert_eq!(
+                (&others[0]["member"], &others[0]["line"]),
+                (&json!("laptop"), &json!(line))
+            );
+            assert_eq!(went[1 - n]["of_the_others"], json!([]));
+        }
     }
 }
 
@@ -1632,11 +1701,58 @@ fn an_item_another_may_have_lost_does_not_try_the_condition() {
         let in_flight = went["in_flight"].as_array().unwrap();
         assert_eq!(in_flight.len(), 1);
         assert_eq!(in_flight[0]["or_another_s"], true);
-        let verdict = verdict(&lines, Check::Leaving);
-        assert_eq!(verdict["holds"], "not judged");
-        let why = verdict["why"].as_str().unwrap();
+        let leaving = verdict(&lines, Check::Leaving);
+        assert_eq!(leaving["holds"], "not judged");
+        let why = leaving["why"].as_str().unwrap();
         assert!(why.contains("nothing was surely in flight"), "{why}");
+        // Told by the server after its line, though begun only then, it was the server's.
+        let item = in_flight[0]["item"].clone();
+        let (last, leave) = left(&m);
+        let mut told = m.entries[last].clone();
+        told["at"] = json!(m.entries[leave]["at"].as_f64().unwrap() + 2e-3);
+        told["change"]["step"]["seconds"] = json!(1e-3);
+        told["change"]["step"]["item"] = item.clone();
+        told["change"]["step"]["seed"] = json!(mag_by::item_seed(SEED, item.as_u64().unwrap()));
+        m.insert(leave + 1, vec![told]);
+        let lines = m.breaks(&[]);
+        let went = of(&lines, "went");
+        let went = went.iter().find(|w| w["member"] == "server").unwrap();
+        let in_flight = went["in_flight"].as_array().unwrap();
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight[0]["item"], item);
+        assert_eq!(in_flight[0]["or_another_s"], false);
+        assert_eq!(verdict(&lines, Check::Leaving)["holds"], true);
     }
+}
+
+/// A copy of the laptop's that told nothing was taken off after another's was free and before that
+/// one began a later item. That item may have been given it before then, with the one the taken-off
+/// copy held still out: it is no sign that the item lost was not that one's.
+#[test]
+fn a_later_item_begun_since_a_copy_was_taken_off_may_have_been_given_before() {
+    let mut m = made_with_a_leave();
+    let (_, leave) = left(&m);
+    let submitted = m.of("submit", |_| true)[0].0;
+    let before = [("workstation", 1), ("server", 1), ("laptop", 2)];
+    m.entries[submitted] = placing(m.entries[submitted].clone(), before);
+    // The later item given last, and the end of its copy's step before.
+    let (_, (step, _)) = under_way(&m, leave).pop_last().unwrap();
+    let device = m.entries[step]["change"]["step"]["device"].clone();
+    let steps = m.of("step", |b| b["device"] == device && b["part"] == "rollout");
+    let told = steps.iter().rfind(|s| s.0 < step).unwrap().0;
+    let at = |i: usize| m.entries[i]["at"].as_f64().unwrap();
+    let (free, end) = (at(told), at(step));
+    let off = (told..).find(|&i| at(i) > free + 1e-3).unwrap();
+    m.at(step)["seconds"] = json!(end - free - 2e-3);
+    m.insert(
+        off,
+        vec![placing(entry(free + 1e-3, json!("tick")), ONE_EACH)],
+    );
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["in_flight"].as_array().unwrap().len(), 1);
+    assert_eq!(went["in_flight"][0]["or_another_s"], true);
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], "not judged");
 }
 
 #[test]
@@ -1939,6 +2055,32 @@ fn a_member_back_within_its_grace_has_not_left() {
     m.insert(back + 1, vec![line]);
     let why = format!("having come back at line {}", back + 2);
     m.breaks(&[(Check::Given, back + 1, &why)]);
+    // The server had ended the item, its result on its way: it is lost by the coming back, though
+    // the pool placed the job again before a step was told under it.
+    let mut m = Made::run(Plan {
+        killed: Some(20.3),
+        back: Some(20.8),
+        again: None,
+    });
+    let item = &in_flight[0]["item"];
+    let steps = m.of("step", |b| b["device"]["member"] == "server");
+    let last = steps.iter().rfind(|s| s.0 < back).unwrap().0;
+    let mut told = m.entries[last].clone();
+    told["change"]["step"]["item"] = item.clone();
+    told["change"]["step"]["seed"] = json!(mag_by::item_seed(SEED, item.as_u64().unwrap()));
+    m.insert(last + 1, vec![told]);
+    let (back, tick) = (back + 1, back + 2);
+    let at = m.entries[back]["at"].as_f64().unwrap();
+    m.insert(tick, vec![entry(at, json!("tick"))]);
+    let under = m.of("step", |b| b["arrangement"] == back);
+    for step in under.iter().map(|s| s.0).collect::<Vec<usize>>() {
+        m.at(step)["arrangement"] = json!(tick);
+    }
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["line"], back + 2);
+    assert_eq!(went["in_flight"], json!([]));
+    assert_eq!(went["result_on_its_way"][0]["item"], *item);
 }
 
 // The run whole.

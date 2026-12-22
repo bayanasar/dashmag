@@ -455,22 +455,28 @@ one run or two.
   `slower`, fewer tokens a second than alone while it worked, the decoding step's recording after
   each version among it. A member killed is in the pool until its `Leave` line, so its grace
   counts as idle.
-- **5, a member's leaving**: a line `went` for each member that left or came back, with the items
-  it had in flight, the results that were on their way, and whatever else was lost by it, its own
-  or another member's, which breaks the condition. Not judged where no member left with a rollout
-  that was surely in flight, and a member back within its grace has not left.
+- **5, a member's leaving**: a line `went` for each member that left or came back, with the items it
+  had in flight, the results that were on their way, and whatever else was lost by it, its own or
+  another member's, which breaks the condition. Not judged where no member left with a rollout that
+  was surely in flight, and a member back within its grace has not left. Nor where the ledger does
+  not replay, unless its lines alone show the condition broken. No line says whole where the copies
+  were: a late one the pool takes off with no choice, for one. So `report` tells a pool the
+  ledger's changes again, as a coordinator that begins again does, and asks it after each. A pool
+  of another version may answer one with another record than the ledger's; where the copies were is
+  then not known, and the reason names that line. Read a run with the program that ran it.
 
 What the ledger cannot show: it has no line of an item given out, only of a step ended. An item in
 flight on a member that died is told by a later item's having begun while it had not, since the
 lowest item free is given first, and by the copy that ran it next having run others meanwhile, a
-copy holding one at a time, or having been placed only after, by the ledger's arrangements. If
-nothing was given out after it, it cannot be told from one never given, and the report shows none;
-and if the copy that ran it next had stood idle since, or the pool took another copy off
-meanwhile, it may have been that copy's, which `or_another_s` says: such an item alone does not
-show a leaving. A result's line names its item and member and not its step. Of two steps of one
-item on one member, the report takes the first under one arrangement, as the coordinator does, and
-between two arrangements the one whose version the rollout's own row says. And a step that was not
-taken has no row in the results, so its wait for the device is counted with its work.
+copy holding one at a time, or having been placed only after. If nothing was given out after it, it
+cannot be told from one never given, and the report shows none; and if the copy that ran it next had
+stood idle since, or the pool took another copy off, that told no step after, once no later item is
+known to have been given, it may have been that copy's, which `or_another_s` says: such an item
+alone does not show a leaving. A result's line names its item and member and not its step. Of two
+steps of one item on one member, the report takes the first under one arrangement, as the
+coordinator does, and between two arrangements the one whose version the rollout's own row says. And
+a step that was not taken has no row in the results, so its wait for the device is counted with its
+work.
 
 **What is held, and where.** On Flex, in the workflow, over the small Qwen2-shaped decoder
 dash-models' tests hold to transformers' (f32) and a tokenizer of its ids word by word, so that

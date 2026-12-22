@@ -18,6 +18,8 @@ dash-mag = { path = "../../crates/dash-mag", version = "0.0.1", default-features
 # The member program the units of the pool's loop are carried in, and the ledger it writes.
 mag-mar = { workspace = true }
 mag-by = { workspace = true, features = ["graph"] }
+# Its pool, told a ledger's changes again: the report asks it where the copies were.
+mag-mortar = { workspace = true }
 # A version of the adapter is one file: PEFT's weights, its configuration in their metadata.
 safetensors = "0.8"
 serde_json = "1"

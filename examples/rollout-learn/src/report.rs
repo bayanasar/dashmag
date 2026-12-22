@@ -30,7 +30,9 @@
 //! 5. **A member's leaving**: it lost at most the rollout each of its copies was running and the
 //!    result on its way, no other member's rollout ran again for it or for its coming back, and
 //!    each item was counted once ([`leaves`], which also says what the ledger cannot show). Not
-//!    judged where none left with a rollout that was surely in flight.
+//!    judged where none left with a rollout that was surely in flight; nor, unless its lines alone
+//!    show the condition broken, where the ledger does not replay, so that it is not known where
+//!    the copies were ([`places`]).
 //!
 //! One JSON line a finding, on standard output, each an object of one key, its kind; a `line` in
 //! it is a line of the ledger's file:
@@ -66,6 +68,7 @@
 
 mod files;
 mod leaves;
+mod places;
 mod rate;
 mod run;
 #[cfg(test)]
@@ -229,7 +232,15 @@ fn mean(gaps: &[f32]) -> f64 {
 pub fn report(ledger: &Path, results: &Path, asked: &Asked) -> Result<(Vec<Value>, bool), String> {
     let text = std::fs::read_to_string(ledger).map_err(|e| format!("{ledger:?}: {e}"))?;
     let read = mag_by::Ledger::from_lines(&text).map_err(|e| format!("{ledger:?}: {e}"))?;
-    let run = Run::of(&read.ledger, asked.job.as_deref())?;
+    judge(
+        &Run::of(&read.ledger, asked.job.as_deref())?,
+        results,
+        asked,
+    )
+}
+
+/// The report of the run `run`: [`report`].
+fn judge(run: &Run<'_>, results: &Path, asked: &Asked) -> Result<(Vec<Value>, bool), String> {
     for device in asked.standalone.keys() {
         if !run.present.keys().any(|d| name(d) == *device) {
             let devices: Vec<String> = run.present.keys().map(name).collect();
@@ -255,14 +266,14 @@ pub fn report(ledger: &Path, results: &Path, asked: &Asked) -> Result<(Vec<Value
     });
     let mut judged = Judged::default();
     let mut out = Vec::new();
-    let taken = taken(&run, &fates, &rolled, &learned, &mut judged);
-    whole(&run, &learned, &mut judged);
-    versions(&run, &fates, &taken, &mut judged, &mut out);
-    given(&run, &mut judged, &mut out);
-    gaps(&run, &taken, &rolled, &learned, &mut judged, &mut out);
-    throughput(&run, &fates, &taken, asked, &mut judged, &mut out);
-    leaving(&run, &fates, &mut judged, &mut out);
-    learner(&run, &learned, &mut out);
+    let taken = taken(run, &fates, &rolled, &learned, &mut judged);
+    whole(run, &learned, &mut judged);
+    versions(run, &fates, &taken, &mut judged, &mut out);
+    given(run, &mut judged, &mut out);
+    gaps(run, &taken, &rolled, &learned, &mut judged, &mut out);
+    throughput(run, &fates, &taken, asked, &mut judged, &mut out);
+    leaving(run, &fates, &mut judged, &mut out);
+    learner(run, &learned, &mut out);
     if run.rolls.is_empty() {
         for check in &CHECKS[1..] {
             judged.not_judged(*check, "no rollout has a step in the ledger");
@@ -855,10 +866,15 @@ fn leaving(run: &Run<'_>, fates: &[Fate], judged: &mut Judged, out: &mut Vec<Val
     let costs = leaves::costs(run, fates);
     for c in &costs {
         out.push(leaves::finding(c, run, fates));
+        // Where the copies were not known, nor is what took another member's off.
+        let others = match c.held {
+            Some(_) => c.others.as_slice(),
+            None => &[],
+        };
         for (of, why) in [
-            (&c.others, "of a member that stayed"),
+            (others, "of a member that stayed"),
             (
-                &c.made,
+                c.made.as_slice(),
                 "made before the last of its copy, and so not in flight",
             ),
         ] {
@@ -874,27 +890,33 @@ fn leaving(run: &Run<'_>, fates: &[Fate], judged: &mut Judged, out: &mut Vec<Val
             }
         }
         // It held one item a copy; one that another may have held is not held against it.
-        if c.in_flight.len() - c.or_another_s.len() > c.copies {
+        if let Some(h) = c.held.as_ref().filter(|h| h.surely() > h.copies) {
             let why = format!(
                 "{} lost the items {:?}, which had been given out, and it ran {} at a time",
                 c.words(),
-                c.in_flight,
-                c.copies
+                h.in_flight,
+                h.copies
             );
             judged.breaks(check, c.index, why);
         }
     }
     let tried = |c: &leaves::Cost<'_>| {
-        let its = c.in_flight.len() > c.or_another_s.len() || !c.on_the_way.is_empty();
-        c.how.is_going() && its
+        let held = c.held.as_ref().is_some_and(|h| h.surely() > 0);
+        c.how.is_going() && (held || !c.on_the_way.is_empty())
     };
-    if !costs.iter().any(tried) {
+    let went = costs.iter().any(|c| c.how.is_going());
+    if let Some(why) = (run.places.unknown.as_ref()).filter(|_| went) {
+        judged.not_judged(
+            check,
+            format!("not known what a member that left held: {why}"),
+        );
+    } else if !costs.iter().any(tried) {
         let left: Vec<String> = (costs.iter())
             .map(|c| format!("{} at line {}", c.words(), line(c.index)))
             .collect();
         judged.not_judged(
             check,
-            match (left.is_empty(), costs.iter().any(|c| c.how.is_going())) {
+            match (left.is_empty(), went) {
                 (true, _) => "not tried: no member left while the job ran".into(),
                 (_, true) => format!(
                     "not tried, as far as the ledger shows: nothing was surely in flight at {}",
@@ -1001,7 +1023,10 @@ pub fn table(lines: &[Value]) -> String {
                 w["line"],
                 text(&w["member"]),
                 text(&w["how"]),
-                count(&w["in_flight"]),
+                match w["in_flight"].is_null() {
+                    true => "not known".into(),
+                    false => count(&w["in_flight"]).to_string(),
+                },
                 count(&w["result_on_its_way"]),
                 count(&w["made_before"]),
                 count(&w["of_the_others"]),

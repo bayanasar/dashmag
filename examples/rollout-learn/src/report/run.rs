@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mag_by::{Arrangement, Change, DeviceId, Entry, Graph, Ledger, Place};
+use mag_by::{Change, DeviceId, Entry, Graph, Ledger};
+
+use super::places::Places;
 
 /// The line in the ledger's file of the entry of index `index`: from 1, the header's.
 pub fn line(index: usize) -> usize {
@@ -70,13 +72,6 @@ pub struct Given {
     pub member: String,
     pub membership: usize,
     pub version: u64,
-}
-
-/// The copies of the rollouts' part a device, from the entry that changed them on.
-pub struct Placed {
-    pub index: usize,
-    pub at: f64,
-    pub copies: BTreeMap<DeviceId, u32>,
 }
 
 /// How a member went from the pool while the job ran, or came back to it: a member back within its
@@ -144,8 +139,7 @@ pub struct Run<'a> {
     pub versions: BTreeMap<u64, Vec<usize>>,
     pub given: Vec<Given>,
     pub went: Vec<Went>,
-    /// Where the copies were, change by change.
-    pub placed: Vec<Placed>,
+    pub places: Places,
     /// The seconds each device was in the pool, as the pool's clock has them.
     pub present: BTreeMap<DeviceId, Vec<(f64, f64)>>,
 }
@@ -185,7 +179,7 @@ impl<'a> Run<'a> {
             versions: BTreeMap::new(),
             given: Vec::new(),
             went: Vec::new(),
-            placed: Vec::new(),
+            places: Places::of(ledger, submitted, graph, &edge.from),
             present: BTreeMap::new(),
         };
         let mut memberships: BTreeMap<String, usize> = BTreeMap::new();
@@ -219,9 +213,6 @@ impl<'a> Run<'a> {
                     });
                 }
             }
-            if index >= submitted {
-                run.places(index, e);
-            }
             if index > submitted {
                 run.take_in(index, e, &memberships);
             }
@@ -250,63 +241,19 @@ impl<'a> Run<'a> {
         again
     }
 
-    /// The copies of the rollouts' part as the entry `e` leaves them: where its record places them,
-    /// if it chose to place the job, and not on a device it takes from the pool.
-    fn places(&mut self, index: usize, e: &Entry) {
-        let before = self.placed.last().map(|p| &p.copies);
-        let mut copies = before.cloned().unwrap_or_default();
-        let chosen = (e.record.chosen).and_then(|c| e.record.candidates.get(c));
-        let job = |a: &&Arrangement| a.job == self.graph.job.name;
-        if let Some(a) = chosen.and_then(|c| c.arrangements.iter().find(job)) {
-            let part = (self.graph.parts.iter()).position(|p| p.name == self.source);
-            let part = part.unwrap_or(usize::MAX);
-            let on = match a.places.get(part) {
-                Some(Place::Copies(on)) => on.as_slice(),
-                Some(Place::On(on)) => std::slice::from_ref(on),
-                _ => &[],
-            };
-            copies = (on.iter().map(|d| (d.clone(), a.copies(part, d)))).collect();
-        }
-        if let Change::Leave { device } | Change::GiveUp { device, .. } = &e.change {
-            copies.remove(device);
-        }
-        if before != Some(&copies) {
-            let at = e.at;
-            self.placed.push(Placed { index, at, copies });
-        }
-    }
-
-    /// The copies `member` had when the entry of index `before` was written.
-    pub fn copies_of(&self, member: &str, before: usize) -> Vec<(&DeviceId, u32)> {
-        let placed = self.placed.iter().rfind(|p| p.index < before);
-        (placed.iter().flat_map(|p| &p.copies))
-            .filter(|(d, _)| d.member == member)
-            .flat_map(|(d, &n)| (0..n).map(move |copy| (d, copy)))
-            .collect()
-    }
-
-    /// Since when the copy `copy` on `device` had been there under the entry of index `index`; none
-    /// if it was not placed there.
-    pub fn there_since(&self, device: &DeviceId, copy: u32, index: usize) -> Option<f64> {
-        (self.placed.iter().rev())
-            .skip_while(|p| p.index > index)
-            .take_while(|p| p.copies.get(device).is_some_and(|&n| n > copy))
-            .last()
-            .map(|p| p.at)
-    }
-
-    /// Whether something of another member than `member` may have been lost between the times
-    /// `from` and `to`: a copy of it was taken off, or it went, or came back within its grace.
+    /// Whether something of another member than `member`, no step says what, may have been lost
+    /// between the times `from` and `to`: a copy of it was taken off, or it came back within its
+    /// grace.
     pub fn lost_by_another(&self, member: &str, from: f64, to: f64) -> bool {
-        let between = |at: f64| from < at && at < to;
-        let took_off = self.placed.windows(2).any(|p| {
-            let fewer = |(d, n): (&DeviceId, &u32)| {
-                d.member != member && p[1].copies.get(d).unwrap_or(&0) < n
-            };
-            between(p[1].at) && p[0].copies.iter().any(fewer)
-        });
-        let back = |w: &Went| w.how == How::CameBack && w.member != member && between(w.at);
-        took_off || self.went.iter().any(back)
+        let back =
+            |w: &Went| w.how == How::CameBack && w.member != member && from < w.at && w.at < to;
+        // A copy that told a step after was in that one, and in no other.
+        let told = |&(by, device, copy): &(usize, &DeviceId, u32)| {
+            let its = |r: &Roll| (&r.device, r.copy) == (device, copy);
+            (self.rolls.iter()).any(|r| r.arrangement < by && r.index > by && its(r))
+        };
+        let off = self.places.others_off(member, from, to);
+        off.iter().any(|off| !told(off)) || self.went.iter().any(back)
     }
 
     /// The entry `e` of index `index`, written since the submission, if it is of this job.
@@ -462,8 +409,9 @@ impl<'a> Run<'a> {
     /// first step's of its version not told yet. The one counted is a step's of its member before
     /// it: under one arrangement the first's, as the coordinator puts a member's first result with
     /// its first step; of two arrangements, the one whose version the result says, or the later.
-    /// Any other whose item ran again under a later arrangement was dropped by its own member's
-    /// going or coming back, if that lies between the two, or by the first change between them.
+    /// Any other whose item ran again under a later arrangement was dropped as its copy was taken
+    /// off or its own member went or came back, if that lies between the two, or by the first
+    /// change between them.
     pub fn fates(&self, says: impl Fn(u64) -> Option<u64>) -> Vec<Fate> {
         let mut fates: Vec<Option<Fate>> = self.rolls.iter().map(|_| None).collect();
         let mut of: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
@@ -514,9 +462,12 @@ impl<'a> Run<'a> {
                     Some(again) => {
                         let between = r.arrangement + 1..=again;
                         let own = (self.went.iter())
-                            .find(|w| w.member == r.device.member && between.contains(&w.index));
-                        Fate::Dropped(match own {
-                            Some(w) => w.index,
+                            .filter(|w| w.member == r.device.member)
+                            .map(|w| w.index);
+                        let off = self.places.taken_off(&r.device, r.copy, r.arrangement);
+                        let by = (own.chain(off)).filter(|by| between.contains(by)).min();
+                        Fate::Dropped(match by {
+                            Some(by) => by,
                             None => *(arrangements.range(between).next()).expect("`again` is one"),
                         })
                     }

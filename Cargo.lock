@@ -5933,6 +5933,7 @@ dependencies = [
  "dash-models",
  "mag-by",
  "mag-mar",
+ "mag-mortar",
  "safetensors 0.8.0",
  "serde_json",
  "tokenizers",
