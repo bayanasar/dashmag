@@ -378,6 +378,12 @@
 //! and takes it off, and one placed is not taken off before its runner has told [`TRIAL_STEPS`]
 //! settled steps, so a copy at the edge does not go on and off with the loop's runs.
 //!
+//! Where a device holds more than one copy (J11), each takes its turn of it, so an item may be
+//! within the rule at one copy and past it at two, though the device runs no fewer items. The
+//! figure is then what a copy measured at that count, and past the rule there the device goes back
+//! to the count before at the loop's next run, the last device counted too, and is not raised to
+//! that count again. A device is taken off for its one copy, past the rule alone.
+//!
 //! A job every part of which is in a `with` pair, a back part ([`mag_by::Part::with`]) or the
 //! forward part one names (M-6.4), runs one item at a time, forward through every pair and back,
 //! so that its stages overlap nothing: its seconds an item are the sum of each device's time an
@@ -1210,8 +1216,9 @@ struct CopyOn {
     /// part's settled figure there where the device holds one copy, no part of another job, and
     /// the pool has one ([`Pool::settled`]), else the rate model's.
     seconds: f64,
-    /// Whether `seconds` is a settled figure: the pool's of one copy alone, or beside another
-    /// job's part what was measured there beside it ([`Pool::shared_seconds`]).
+    /// Whether `seconds` is a settled figure: the pool's of one copy alone; and beside another
+    /// job's part, or of more copies than one, what was measured there so
+    /// ([`Pool::shared_seconds`]), not a sum.
     settled: bool,
     /// The version's lag to the device's member, in seconds: the blob's bytes the learner gives
     /// on its `version_of` edge over the member's fetch rate, and the same bytes over the
@@ -1371,22 +1378,33 @@ impl Taking {
         let Some(stale) = self.stale else {
             return (counted, left);
         };
+        let bound = |c: &CopyOn, period: f64| match c.device == self.device {
+            true => stale * (period - self.learner_seconds),
+            false => (stale - QUEUE_PERIODS) * period,
+        };
         while counted.len() > 1 {
             let period = self.period(&|d| counted.contains(d));
-            let bound = |c: &CopyOn| match c.device == self.device {
-                true => stale * (period - self.learner_seconds),
-                false => (stale - QUEUE_PERIODS) * period,
-            };
             let worst = (self.copies.iter())
-                .filter(|c| counted.contains(&c.device) && c.seconds + c.lag > bound(c))
+                .filter(|c| counted.contains(&c.device) && c.seconds + c.lag > bound(c, period))
                 .max_by(|a, b| (a.seconds + a.lag).total_cmp(&(b.seconds + b.lag)));
             match worst {
                 Some(c) => {
                     counted.remove(&c.device);
-                    left.push((c, bound(c)));
+                    left.push((c, bound(c, period)));
                 }
                 None => break,
             };
+        }
+        // The last device is counted, and more than one copy on it past the rule are late all the
+        // same: they go back to the count before.
+        let last = |c: &&CopyOn| counted.contains(&c.device) && c.count > 1.0;
+        if counted.len() == 1
+            && let Some(c) = self.copies.iter().find(last)
+        {
+            let bound = bound(c, self.period(&|d| counted.contains(d)));
+            if c.seconds + c.lag > bound {
+                left.push((c, bound));
+            }
         }
         (counted, left)
     }
@@ -1394,7 +1412,8 @@ impl Taking {
     /// The devices whose copies are late: not counted ([`Taking::counted`]) among the copies with
     /// a settled figure, each with why, of the part `part` ([`Removal::Late`]). A copy with none is
     /// placed to be measured, as any copy is, though not counted where the rate model's figure
-    /// breaks the rule; once its own figure breaks it, it is taken off and no longer placed.
+    /// breaks the rule; once its own figure breaks it, it is taken off and no longer placed. More
+    /// than one copy on a device (J11) go back to the count before ([`Pool::take_off_late`]).
     ///
     /// A figure no step has settled, which may be a guess of a second an item where the offers
     /// state no cost, puts no other copy out: a copy without one is not in the period, which is
@@ -6280,16 +6299,38 @@ impl Pool {
 
     /// Takes off each running job's copies the device rule no longer counts, their figures
     /// settled ([`Taking::late`]), each through [`take_off`], before the loop runs. A part is left
-    /// one at least. Each copy taken off, with why ([`Removal::Late`]), for the run's record.
+    /// one at least. A device with more than one copy (J11) goes back to the count before instead
+    /// ([`Pool::count_back`]), its items shorter there, and the rule is judged again as the job
+    /// then is, until no copy is late. Each copy taken off, and each count gone back, with why
+    /// ([`Removal::Late`]), for the run's record.
     fn take_off_late(&mut self) -> Vec<(String, Removal)> {
         let mut late = Vec::new();
         for k in 0..self.jobs.len() {
-            for (p, d, removal) in self.late_now(k) {
-                take_off(&mut self.jobs[k], p, &d);
-                late.push((self.jobs[k].graph.parts[p].name.clone(), removal));
+            loop {
+                let found = self.late_now(k);
+                if found.is_empty() {
+                    break;
+                }
+                for (p, d, removal) in found {
+                    match copies_on(&self.jobs[k], p, &d) {
+                        0 | 1 => take_off(&mut self.jobs[k], p, &d),
+                        _ => self.count_back(k, p, &d),
+                    }
+                    late.push((self.jobs[k].graph.parts[p].name.clone(), removal));
+                }
             }
         }
         late
+    }
+
+    /// Sets the copies of part `p` of job `jobs[k]` on `d`, more than one, back to the count
+    /// before (J11). As where a raise's trial sends it back ([`Pool::end_raise_trial`]), the count
+    /// is tried there, measured as it is, and not raised to again.
+    fn count_back(&mut self, k: usize, p: usize, d: &DeviceId) {
+        self.judged_on(k, d);
+        let now = copies_on(&self.jobs[k], p, d);
+        let before = (RAISED.into_iter().rev()).find(|&n| n < now).unwrap_or(1);
+        set_count(&mut self.jobs[k].arrangement, p, d, before);
     }
 
     /// The seconds an item of job `jobs[k]` takes on device `d` as the rate model has it, with its
@@ -6395,9 +6436,11 @@ impl Pool {
             let copies = (on.iter())
                 .map(|d| {
                     let count = copies_on(j, source, d);
+                    // The pool's figure is of one copy; that of more there is the count's own, once
+                    // measured, which is then what the rate model has.
                     let settled = match count {
                         1 => alone(source, d),
-                        _ => Err(false),
+                        _ => Err(self.shared_seconds(jobs, k, d, SHARE_STEPS).is_some()),
                     };
                     let learnt = if d == device { learner_own } else { 0.0 };
                     CopyOn {
