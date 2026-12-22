@@ -9,9 +9,9 @@
 //! a new arrangement number, no part moving, and the job ends, each result counted once.
 //!
 //! The member is this test's binary as a program of one's own, carrying `slow`, a unit whose
-//! steps take long enough for the coordinator to be killed among them, and which writes down
-//! each step it runs. The test runs without libtest's harness, so that its binary is also that
-//! program (`programs::main`).
+//! steps the test holds, so that a program is killed among them however late the test comes to
+//! it, and which writes down each step it runs. The test runs without libtest's harness, so that
+//! its binary is also that program (`programs::main`).
 
 #[cfg(unix)]
 mod programs;
@@ -47,7 +47,10 @@ mod test {
 
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
 
-    use super::programs::{Files, Program, door, free_address, graph, pool, results, submit};
+    use super::programs::{
+        Files, HUNG, Program, TURNS, door, free_address, graph, patient, pool, results, step_ends,
+        submit,
+    };
 
     /// The graph of the job `job`, as [`graph`] makes it of `slow`, each of `split`, `slow` and
     /// `sum` pinned to the member `on` names for it, in that order. Written in the directory; its
@@ -68,14 +71,14 @@ mod test {
     /// The file each step of `slow` is written down in, a line each: its item's first element.
     const STEPS: &str = "MAG_MAR_TEST_STEPS";
 
-    /// How long each step of `slow` takes, beyond its arithmetic.
-    const SLOW: Duration = Duration::from_millis(40);
-
     const ELEMENTS: usize = 8;
     const ITEMS: usize = 40;
 
-    /// `slow`, version 1: `square`'s arithmetic, each step taking [`SLOW`] longer, and written
-    /// down in the file [`STEPS`] names.
+    /// The steps of `slow` a program is let end before it is killed, or its coordinator is.
+    const LET: usize = 10;
+
+    /// `slow`, version 1: `square`'s arithmetic, each step held at its end as the test says
+    /// ([`TURNS`]), and written down in the file [`STEPS`] names.
     struct Slow {
         steps: std::fs::File,
     }
@@ -96,7 +99,7 @@ mod test {
     impl Unit for Slow {
         fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
             let (x, _) = unit::one_f32("slow", inputs)?;
-            thread::sleep(SLOW);
+            step_ends();
             let values: Vec<f32> = x
                 .bytes
                 .as_chunks::<4>()
@@ -169,14 +172,14 @@ mod test {
         let files = Files::new("restart", "mid-run");
         // The workstation's device holds no part, so that every part runs on the laptop, whose
         // runners the kill does not touch.
-        let pool = pool(1 << 10);
+        let pool = patient(pool(1 << 10));
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
         let mut workstation = Program::start(&start, false, &[]);
         workstation.says("serves the door");
-        let steps_file = files.path("steps");
-        let mut laptop = Program::start(&laptop_start, true, &[(STEPS, &steps_file)]);
+        files.let_end("laptop", LET);
+        let mut laptop = member(&files, &laptop_start, "laptop");
         laptop.says("joined the pool");
 
         // A job no member can run, `cube` being no one's unit: it waits.
@@ -188,43 +191,46 @@ mod test {
         let (code, said, _) = submit(&files, &start, &slows, &items());
         assert_eq!(code, Some(0), "{said}");
 
-        // Killed once a few results are counted, and the laptop is among its steps.
-        let limit = Instant::now() + Duration::from_secs(60);
-        while counted(&files, "slows").len() < 5 {
-            assert!(
-                Instant::now() < limit,
-                "no results: {:#?}",
-                laptop.all_said()
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        // Killed once a few results are counted, the laptop among its steps, held there, and
+        // holding every item it is to run while no one gives it any.
+        counted_to(&files, "slows", LET / 2, &mut laptop);
+        laptop.says_times("fetched sha256:", ITEMS);
         let before = status(&start);
-        let waited = held(&before, "cubes")["waited_seconds"].as_f64().unwrap();
+        // When it began to wait, by the pool's clock.
+        let since = |status: &serde_json::Value| {
+            let waited = held(status, "cubes")["waited_seconds"].as_f64().unwrap();
+            status.pointer("/status/pool/at").unwrap().as_f64().unwrap() - waited
+        };
+        let began = since(&before);
         workstation.kill();
-        let at_kill = steps(&files).len();
-        assert!(
-            at_kill < ITEMS,
-            "every step ran before the kill: make `slow` slower"
-        );
 
         // While it is down the door answers no one, and the laptop's parts run on.
         let (code, said, _) = door(&start, &["status"]);
         assert_eq!(code, Some(5), "{said}");
         let (code, said, _) = submit(&files, &start, &cubes, &items()[..1]);
         assert_eq!(code, Some(5), "{said}");
-        let limit = Instant::now() + Duration::from_secs(10);
-        while steps(&files).len() <= at_kill {
+        files.let_end("laptop", LET);
+        let limit = Instant::now() + HUNG;
+        while steps(&files).len() < 2 * LET {
             assert!(
                 Instant::now() < limit,
-                "the laptop's parts stopped with the coordinator"
+                "the laptop's parts stopped with the coordinator: {:?}",
+                steps(&files)
             );
             thread::sleep(Duration::from_millis(10));
         }
 
-        // Started again on its ledger, at its address: the laptop joins again, and the job
-        // runs to its end.
+        // Started again on its ledger, at its address: the laptop joins again, among its steps
+        // still, and the job runs to its end.
+        let placed = "is told what is placed on it: 1 jobs";
+        let told = (laptop.all_said().iter())
+            .filter(|l| l.contains(placed))
+            .count();
         let mut again = Program::start(&start, false, &[]);
         again.says("serves the door");
+        again.says("`laptop` joined again with 1 devices, at trust owner: 1 held already");
+        laptop.says_times(placed, told + 1);
+        files.let_all_end("laptop");
         let results = results(&files, &start, "slows", ITEMS);
         for (i, (got, item)) in results.iter().zip(items()).enumerate() {
             let want: f32 = item.iter().map(|v| v * v).sum();
@@ -241,7 +247,7 @@ mod test {
         assert_eq!(ran, (0..ITEMS as u64).collect::<Vec<_>>());
         // Each step in the ledger once, those run while the coordinator was down among them. A
         // step is said on the control channel, its item's result on another: the last step can
-        // reach the ledger after the job is done, so it is waited for, within 10 s.
+        // reach the ledger after the job is done, so it is waited for.
         let recorded = || {
             let mut recorded: Vec<u64> = files
                 .ledger()
@@ -253,7 +259,7 @@ mod test {
             recorded.sort_unstable();
             recorded
         };
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + HUNG;
         while recorded().len() < ITEMS && Instant::now() < limit {
             thread::sleep(Duration::from_millis(10));
         }
@@ -299,7 +305,8 @@ mod test {
         );
         assert!(rates.iter().all(|r| *r == rates[0]), "{rates:?}");
 
-        // The job that waited waits still, its time waited kept.
+        // The job that waited waits still, since when it did: the time the coordinator was down
+        // is waited too.
         let after = status(&start);
         let cubes_now = held(&after, "cubes");
         assert!(
@@ -311,8 +318,9 @@ mod test {
             "{cubes_now:#}"
         );
         assert!(
-            cubes_now["waited_seconds"].as_f64().unwrap() >= waited,
-            "waited {waited} s before, {cubes_now:#} after"
+            (since(&after) - began).abs() < 0.001,
+            "waiting since {began} before, since {} after",
+            since(&after)
         );
 
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
@@ -344,9 +352,15 @@ mod test {
             .collect()
     }
 
-    /// Waits until the ledger counts `n` results of `job`, within 60 s.
+    /// `member`'s program, this binary carrying `slow`, its steps held as the test says.
+    fn member(files: &Files, start: &std::path::Path, member: &str) -> Program {
+        let (steps, turns) = (files.path("steps"), files.turns(member));
+        Program::start(start, true, &[(STEPS, &steps), (TURNS, &turns)])
+    }
+
+    /// Waits until the ledger counts `n` results of `job`.
     fn counted_to(files: &Files, job: &str, n: usize, who: &mut Program) {
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         while counted(files, job).len() < n {
             assert!(Instant::now() < limit, "no results: {:#?}", who.all_said());
             thread::sleep(Duration::from_millis(10));
@@ -357,31 +371,26 @@ mod test {
         let files = Files::new("restart", "member-again");
         // `split` on the workstation, which coordinates; `slow` and `sum` on the laptop, so that
         // the laptop's runner takes an edge from another member's part.
-        let pool = pool(1 << 30);
+        let pool = patient(pool(1 << 30));
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
         let mut workstation = Program::start(&start, false, &[]);
         workstation.says("serves the door");
-        let steps_file = files.path("steps");
-        let mut laptop = Program::start(&laptop_start, true, &[(STEPS, &steps_file)]);
+        files.let_end("laptop", LET);
+        let mut laptop = member(&files, &laptop_start, "laptop");
         laptop.says("joined the pool");
         let graph = pinned(&files, "member", ["workstation", "laptop", "laptop"]);
         let (code, said, _) = submit(&files, &start, &graph, &items());
         assert_eq!(code, Some(0), "{said}");
 
-        // Killed among its steps, a few results counted, and started again at once, within its
-        // grace: its device is held still, and nothing of its runners is. The new program states
-        // the rate of its own probe, which the pool does not hold: written as its report, its
-        // device held already.
-        counted_to(&files, "member", 5, &mut laptop);
+        // Killed among its steps, held there, a few results counted, and started again at once,
+        // within its grace: its device is held still, and nothing of its runners is. The new
+        // program states the rate of its own probe, which the pool does not hold: written as its
+        // report, its device held already.
+        counted_to(&files, "member", LET / 2, &mut laptop);
         laptop.kill();
-        let at_kill = steps(&files).len();
-        assert!(
-            at_kill < ITEMS,
-            "every step ran before the kill: make `slow` slower"
-        );
-        let mut again = Program::start(&laptop_start, true, &[(STEPS, &steps_file)]);
+        let mut again = member(&files, &laptop_start, "laptop");
         again.says("timed a probe");
         again.says("joined the pool");
         workstation.says(
@@ -391,6 +400,7 @@ mod test {
         workstation.says("`laptop` runs nothing of `member`");
 
         // The job's runners began again, on both members, and it ends.
+        files.let_all_end("laptop");
         each_result_once(&files, &start, "member");
         assert_eq!(began(&files, "laptop"), ["member"]);
         again.says("runs `slow`, `sum` of the job `member`");
@@ -401,12 +411,12 @@ mod test {
     pub fn a_coordinator_killed_while_its_own_part_takes_from_another_member_ends_its_job() {
         let files = Files::new("restart", "own-part");
         // `split` on the laptop; `slow` and `sum` on the workstation, which coordinates.
-        let pool = pool(1 << 30);
+        let pool = patient(pool(1 << 30));
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
-        let steps_file = files.path("steps");
-        let mut workstation = Program::start(&start, true, &[(STEPS, &steps_file)]);
+        files.let_end("workstation", LET);
+        let mut workstation = member(&files, &start, "workstation");
         workstation.says("serves the door");
         let mut laptop = Program::start(&laptop_start, false, &[]);
         laptop.says("joined the pool");
@@ -414,17 +424,14 @@ mod test {
         let (code, said, _) = submit(&files, &start, &graph, &items());
         assert_eq!(code, Some(0), "{said}");
 
-        // Killed among its own steps, a few results counted, and started again on its ledger at
-        // its address: its own runners are all new.
-        counted_to(&files, "own", 5, &mut workstation);
+        // Killed among its own steps, held there, a few results counted, and started again on
+        // its ledger at its address: its own runners are all new.
+        counted_to(&files, "own", LET / 2, &mut workstation);
         workstation.kill();
-        assert!(
-            steps(&files).len() < ITEMS,
-            "every step ran before the kill: make `slow` slower"
-        );
-        let mut again = Program::start(&start, true, &[(STEPS, &steps_file)]);
+        let mut again = member(&files, &start, "workstation");
         again.says("serves the door");
         again.says("`workstation` runs nothing of `own`");
+        files.let_all_end("workstation");
 
         // The job's runners began again, the laptop's too, and it ends.
         each_result_once(&files, &start, "own");

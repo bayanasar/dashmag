@@ -41,22 +41,25 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(unix)]
 mod test {
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
 
-    use super::programs::{Files, Program, door, free_address, path, pool, submit};
+    use super::programs::{
+        Files, HUNG, Program, TURNS, door, free_address, path, patient, pool, step_ends, submit,
+    };
 
     /// Items, each of so many elements.
     const ELEMENTS: usize = 4;
     const ITEMS: usize = 6;
     /// The learning rate: a power of two, so that its products round as the gradient's do.
     const RATE: f32 = 1.0 / 64.0;
-    /// Set in a member's environment: how long each forward step of `scale` sleeps, in ms, so
-    /// that a coordinator can be killed among them.
-    const STEP_MS: &str = "MAG_MAR_TRAIN_STEP_MS";
+    /// Set in a member's environment: the file each forward step that ended is written down in, a
+    /// line each.
+    const ENDED: &str = "MAG_MAR_TRAIN_ENDED";
 
     /// One weight `w`, from 1: its step `y = w x`, elementwise; its step back, from the
     /// cotangent `g` of `y` and the `x` it kept, `w g` to the part before (none for `first`) and
@@ -125,11 +128,15 @@ mod test {
 
     impl Unit for Scale {
         fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
-            if let Some(ms) = std::env::var(STEP_MS).ok().and_then(|v| v.parse().ok()) {
-                thread::sleep(Duration::from_millis(ms));
-            }
             let (x, _) = unit::one_f32("scale", inputs)?;
             let y = self.forward(f32s(x));
+            step_ends();
+            if let Some(ended) = std::env::var_os(ENDED) {
+                (std::fs::OpenOptions::new().create(true).append(true))
+                    .open(ended)
+                    .and_then(|mut file| file.write_all(b"step\n"))
+                    .unwrap();
+            }
             // `first`'s `y` goes to the part after; `scale`'s to its back part and as a result.
             Ok(match self.first {
                 true => vec![tensor(&y)],
@@ -281,14 +288,14 @@ mod test {
     /// applied once.
     fn trained_as_worked_out(files: &Files, start: &Path) {
         let dir = files.dir.join("results-train");
-        let limit = Instant::now() + Duration::from_secs(120);
+        let limit = Instant::now() + HUNG;
         let answer = loop {
             let (code, said, answer) = door(start, &["result", "train", &path(&dir)]);
             if code == Some(0) {
                 break answer;
             }
             assert!(matches!(code, Some(4) | Some(5)), "{said}");
-            assert!(Instant::now() < limit, "not done after two minutes: {said}");
+            assert!(Instant::now() < limit, "not done after {HUNG:?}: {said}");
             thread::sleep(Duration::from_millis(50));
         };
         let (results, w0, w1) = expected();
@@ -359,7 +366,7 @@ mod test {
     /// The steps, once the ledger holds `n`: a member says its steps on its control channel,
     /// apart from its results and states, so the last may be written after the job's `done`.
     fn steps_when(files: &Files, n: usize) -> Vec<(String, u64, u64, String)> {
-        let limit = Instant::now() + Duration::from_secs(20);
+        let limit = Instant::now() + HUNG;
         loop {
             let ran = steps(files);
             if ran.len() >= n || Instant::now() > limit {
@@ -435,19 +442,22 @@ mod test {
         let files = Files::new("train", "restart");
         // The workstation's device holds no part, so that the job runs on the laptop alone, whose
         // runners the kill does not touch.
-        let pool = pool(1 << 10);
+        let pool = patient(pool(1 << 10));
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
         let mut workstation = Program::start(&start, false, &[]);
         workstation.says("serves the door");
-        let mut laptop = Program::start(&laptop_start, true, &[(STEP_MS, "200")]);
+        // The two forward steps of its first item end, and no other until the test says so.
+        files.let_end("laptop", 2);
+        let turns = files.turns("laptop");
+        let mut laptop = Program::start(&laptop_start, true, &[(TURNS, &turns)]);
         laptop.says("joined the pool");
         let (code, said, _) = submit(&files, &start, &graph(&files, [None, None]), &items());
         assert_eq!(code, Some(0), "{said}");
 
-        // Killed once a result is counted, the laptop among its items.
-        let limit = Instant::now() + Duration::from_secs(60);
+        // Killed once a result is counted, the laptop among its items, held there.
+        let limit = Instant::now() + HUNG;
         let results = |files: &Files| {
             (files.ledger().iter())
                 .filter(|e| e.pointer("/change/result").is_some())
@@ -462,7 +472,7 @@ mod test {
             thread::sleep(Duration::from_millis(10));
         }
         workstation.kill();
-        assert!(results(&files) < ITEMS, "every item ran before the kill");
+        assert_eq!(results(&files), 1);
 
         // Begun again on its ledger: the job ends as failed, for the restart, and its results are
         // refused at the door with why.
@@ -479,6 +489,7 @@ mod test {
         let (code, said, _) = door(&start, &["result", "train", &path(&dir)]);
         assert_ne!(code, Some(0), "{said}");
         assert!(said.contains("began again"), "{said}");
+        files.let_all_end("laptop");
         assert!(again.terminate().success(), "{:#?}", again.said);
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
     }
@@ -498,40 +509,36 @@ mod test {
         let at = line.rsplit("answers at ").next().unwrap().to_string();
         workstation.says("serves the door");
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
-        let mut laptop = Program::start(&laptop_start, true, &[(STEP_MS, "200")]);
+        // The two forward steps of its first item end, and no other until the test says so.
+        files.let_end("laptop", 2);
+        let (turns, ended) = (files.turns("laptop"), files.path("ended"));
+        let mut laptop = Program::start(&laptop_start, true, &[(TURNS, &turns), (ENDED, &ended)]);
         laptop.says("joined the pool");
         let (code, said, _) = submit(&files, &start, &graph(&files, [None, None]), &items());
         assert_eq!(code, Some(0), "{said}");
         laptop.says("of the job `train` on");
-        // Among its items: one of its steps is written first.
-        let limit = Instant::now() + Duration::from_secs(60);
-        while steps(&files).is_empty() {
-            assert!(Instant::now() < limit, "no step: {:#?}", laptop.all_said());
-            thread::sleep(Duration::from_millis(10));
-        }
+        // Among its items, held at the next one's first step: the first one's four steps are
+        // written, and no more come. It is heard for a second after them, saying it is there.
+        let before = steps_when(&files, 4).len();
+        assert_eq!(before, 4, "{:#?}", laptop.all_said());
+        thread::sleep(Duration::from_secs(1));
 
         // Silent among its items: the coordinator says so once it has heard nothing for half
         // the grace, and lets it go a grace after that.
         laptop.signal(libc::SIGSTOP);
-        let silent = Instant::now();
-        workstation.says("`laptop` went without leaving (nothing came from the other end");
-        let said = Instant::now();
-        assert!(
-            silent.elapsed() >= Duration::from_secs(4),
-            "{:?}",
-            silent.elapsed()
-        );
-        let lost = |files: &Files| -> Vec<serde_json::Value> {
+        workstation
+            .says("`laptop` went without leaving (nothing came from the other end for 5.0 s");
+        // What the pool lost, each with when the ledger says so.
+        let lost = |files: &Files| -> Vec<(f64, serde_json::Value)> {
             (files.ledger().iter())
                 .filter_map(|e| {
-                    e.pointer("/record/lost")
-                        .and_then(|l| l.as_array())
-                        .cloned()
+                    let lost = e.pointer("/record/lost")?.as_array()?.clone();
+                    Some((e["at"].as_f64().unwrap(), lost))
                 })
-                .flatten()
+                .flat_map(|(at, lost)| lost.into_iter().map(move |l| (at, l)))
                 .collect()
         };
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         while lost(&files).is_empty() {
             assert!(
                 Instant::now() < limit,
@@ -542,15 +549,20 @@ mod test {
         }
         let lost = lost(&files);
         assert_eq!(lost.len(), 1, "{lost:#?}");
-        assert_eq!(lost[0]["job"], "train");
-        let reason = lost[0]["failure"]["reason"].as_str().unwrap();
+        let (let_go, lost) = &lost[0];
+        assert_eq!(lost["job"], "train");
+        let reason = lost["failure"]["reason"].as_str().unwrap();
         assert!(reason.contains("left the pool"), "{reason}");
-        // Let go no sooner than its grace (10 s) after the coordinator said why: a second is
-        // left for the line to come through the pipe.
+        // Let go no sooner than half its grace (5 s) and its grace (10 s) after it was last heard,
+        // by the ledger's own times: it was heard after its last step was written. A second is
+        // left for the coordinator to come to that step's word.
+        let heard = (files.ledger().iter())
+            .filter(|e| e.pointer("/change/step").is_some())
+            .map(|e| e["at"].as_f64().unwrap())
+            .fold(0.0, f64::max);
         assert!(
-            said.elapsed() >= Duration::from_secs(9),
-            "{:?}",
-            said.elapsed()
+            let_go - heard >= 14.0,
+            "heard at {heard}, let go at {let_go}"
         );
         workstation.says("`train` failed: the part `s0` failed on `laptop`");
         let dir = files.dir.join("results-train");
@@ -558,11 +570,9 @@ mod test {
         assert_ne!(code, Some(0), "{said}");
         assert!(said.contains("left the pool"), "{said}");
 
-        // Heard again, it joins again and is told the job is not placed on it, and nothing of
-        // the job runs after. A step it held across the silence, or ran before it was told, may
-        // be said late, as J5 has it: a step in flight when it is told ends within its 200 ms,
-        // and its runner then waits up to `FLUSH` (1 s) for its outboxes before the member's
-        // loop says the step, so three seconds are given it.
+        // Heard again, it joins again and is told the job is not placed on it. Its runners were
+        // told to stop before it joined, so the step it was held in across the silence ends, the
+        // third, and none begins after it, though each may end now.
         let told = |l: &mut Program| {
             (l.all_said().iter())
                 .filter(|l| l.contains("is told what is placed on it: 0 jobs"))
@@ -570,23 +580,21 @@ mod test {
         };
         let before = told(&mut laptop);
         laptop.signal(libc::SIGCONT);
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         while told(&mut laptop) <= before {
             assert!(Instant::now() < limit, "{:#?}", laptop.said);
             thread::sleep(Duration::from_millis(20));
         }
+        files.let_all_end("laptop");
         thread::sleep(Duration::from_secs(3));
-        let at_join = steps(&files).len();
-        thread::sleep(Duration::from_secs(1));
-        let (ledger, steps_after) = (files.ledger(), steps(&files).len());
-        assert_eq!(steps_after, at_join, "{ledger:#?}");
-        // Not all of them: else a member that ran on would pass.
-        assert!(at_join < 4 * ITEMS, "{ledger:#?}");
+        let ended = std::fs::read_to_string(&ended).unwrap().lines().count();
+        assert_eq!(ended, 3, "{:#?}", laptop.said);
+        assert!(laptop.terminate().success(), "{:#?}", laptop.said);
+        assert!(workstation.terminate().success(), "{:#?}", workstation.said);
+        let ledger = files.ledger();
         assert!(
             ledger.iter().all(|e| e.pointer("/change/state").is_none()),
             "{ledger:#?}"
         );
-        assert!(laptop.terminate().success(), "{:#?}", laptop.said);
-        assert!(workstation.terminate().success(), "{:#?}", workstation.said);
     }
 }

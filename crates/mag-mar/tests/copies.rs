@@ -56,13 +56,14 @@ mod test {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::Write;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
 
-    use super::programs::{Files, HUNG, Program, door, free_address, path, pool, submit};
+    use super::programs::{
+        Files, HUNG, Program, TURNS, door, free_address, path, patient, pool, step_ends, submit,
+    };
 
     /// The file each step of `slow` is written down in, a line each: its item's first element,
     /// and when the step began and ended, in seconds since the epoch.
@@ -71,10 +72,6 @@ mod test {
     /// How long each step of `slow` takes on its member, beyond its arithmetic, in milliseconds.
     const STEP_MS: &str = "MAG_MAR_TEST_STEP_MS";
 
-    /// A file that holds the steps of `slow` on its member: while it is there, as many of them
-    /// may end as it has bytes, those that ended before counted ([`let_end`]).
-    const TURNS: &str = "MAG_MAR_TEST_TURNS";
-
     const ELEMENTS: usize = 8;
 
     /// `slow`, version 1: each element squared, each step taking [`STEP_MS`] longer, and as long
@@ -82,11 +79,7 @@ mod test {
     struct Slow {
         steps: std::fs::File,
         wait: Duration,
-        turns: PathBuf,
     }
-
-    /// The steps of `slow` that have come to their end in this program, held there or not.
-    static CAME: AtomicU64 = AtomicU64::new(0);
 
     impl Slow {
         fn make(weights: &[Weight<'_>]) -> Result<Box<dyn Unit>, UnitError> {
@@ -101,11 +94,9 @@ mod test {
                 .append(true)
                 .open(path)
                 .unwrap();
-            let turns = std::env::var_os(TURNS).expect("the file that holds its steps");
             Ok(Box::new(Slow {
                 steps,
                 wait: Duration::from_millis(ms),
-                turns: turns.into(),
             }))
         }
     }
@@ -122,10 +113,7 @@ mod test {
             let (x, _) = unit::one_f32("slow", inputs)?;
             let began = now();
             thread::sleep(self.wait);
-            let step = CAME.fetch_add(1, Ordering::Relaxed) + 1;
-            while std::fs::metadata(&self.turns).is_ok_and(|held| held.len() < step) {
-                thread::sleep(Duration::from_millis(1));
-            }
+            step_ends();
             let values: Vec<f32> = x
                 .bytes
                 .as_chunks::<4>()
@@ -236,30 +224,13 @@ mod test {
     /// `member`'s program, this binary carrying `slow` at `ms` a step.
     fn member(files: &Files, start: &Path, member: &str, ms: u64) -> Program {
         let steps = files.path(&format!("steps-{member}"));
-        let turns = files.path(&format!("turns-{member}"));
+        let turns = files.turns(member);
         let ms = ms.to_string();
         Program::start(
             start,
             true,
             &[(STEPS, &steps), (STEP_MS, &ms), (TURNS, &turns)],
         )
-    }
-
-    /// Lets `more` steps of `slow` on `member` end, past those it let before: from the first
-    /// time on, no other does ([`TURNS`]).
-    fn let_end(files: &Files, member: &str, more: usize) {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(files.dir.join(format!("turns-{member}")))
-            .unwrap()
-            .write_all(&vec![b'.'; more])
-            .unwrap();
-    }
-
-    /// Lets every step of `slow` on `member` end from now on.
-    fn let_all_end(files: &Files, member: &str) {
-        std::fs::remove_file(files.dir.join(format!("turns-{member}"))).unwrap();
     }
 
     /// Runs the copies of `job` on the two members by turns until the results of its `n` items
@@ -282,16 +253,16 @@ mod test {
         let mut turns = 0;
         loop {
             turns += 1;
-            let_end(files, "laptop", fast);
-            let_end(files, "workstation", 1);
+            files.let_end("laptop", fast);
+            files.let_end("workstation", 1);
             let limit = Instant::now() + HUNG;
             loop {
                 let ran = ["laptop", "workstation"].map(|member| steps(files, member));
                 let counted: BTreeSet<u64> =
                     (counted(files, job).iter().map(|(item, _)| *item)).collect();
                 if counted.len() == n {
-                    let_all_end(files, "laptop");
-                    let_all_end(files, "workstation");
+                    files.let_all_end("laptop");
+                    files.let_all_end("workstation");
                     return turns;
                 }
                 if ran[0].len() == fast * turns
@@ -365,15 +336,11 @@ mod test {
         workstation_ms: u64,
         laptop_ms: u64,
     ) -> (Program, Program, PathBuf) {
-        let mut pool = pool(1 << 30);
+        let mut pool = patient(pool(1 << 30));
         // Each device holds the memory of one copy and not of two, so that no tick raises a
-        // second beside it; and no member is taken as gone, however long the machine holds it
-        // still.
+        // second beside it.
         for offer in &mut pool.offers {
             offer.memory_bytes = 3 << 19;
-        }
-        for member in &mut pool.members {
-            member.give_back_seconds = 60.0;
         }
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
@@ -392,7 +359,7 @@ mod test {
         let (slow_ms, fast_ms, n) = (120, 40, 60);
         let fast = (slow_ms / fast_ms) as usize;
         for member in ["workstation", "laptop"] {
-            let_end(&files, member, 0);
+            files.let_end(member, 0);
         }
         let (mut workstation, mut laptop, start) = two_copies(&files, slow_ms, fast_ms);
         let job = graph(&files, "squares");
@@ -460,7 +427,7 @@ mod test {
         // once it has run the rest, runs those two.
         let n = 40;
         for member in ["workstation", "laptop"] {
-            let_end(&files, member, 0);
+            files.let_end(member, 0);
         }
         let (mut workstation, mut laptop, start) = two_copies(&files, 0, 20);
         let job = graph(&files, "tail");
@@ -469,7 +436,7 @@ mod test {
         // The laptop's held too, until the workstation's has its two: the item it runs, and the
         // one it pulled as it began it.
         workstation.says_times("gives `slow` of `tail` on workstation/0 1 items", 2);
-        let_all_end(&files, "laptop");
+        files.let_all_end("laptop");
         let limit = Instant::now() + HUNG;
         while counted(&files, "tail").len() < n {
             assert!(
@@ -484,7 +451,7 @@ mod test {
         assert!(ended.is_empty(), "{ended:?}");
         // Let go before the door is asked: the coordinator, told to stop its own copy, waits for
         // the step it is on to end before it answers anyone.
-        let_all_end(&files, "workstation");
+        files.let_all_end("workstation");
         let by_item = done(&files, &start, "tail", n);
         assert!(by_item.values().all(|m| m == "laptop"), "{by_item:?}");
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
@@ -502,8 +469,11 @@ mod test {
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
-        // The workstation alone takes longer than the grace for what is left.
+        // The workstation alone takes longer than the grace for what is left. None of its steps
+        // ends before the laptop is killed, among its sixth.
         let (slow_ms, fast_ms, n) = (150, 50, 60);
+        files.let_end("workstation", 0);
+        files.let_end("laptop", 5);
         let mut workstation = member(&files, &start, "workstation", slow_ms);
         workstation.says("serves the door");
         let mut laptop = member(&files, &laptop_start, "laptop", fast_ms);
@@ -512,13 +482,14 @@ mod test {
         let (code, said, _) = submit(&files, &start, &job, &items(n));
         assert_eq!(code, Some(0), "{said}");
         // Killed mid-batch: once it has run a few steps.
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         while steps(&files, "laptop").len() < 5 {
             assert!(Instant::now() < limit, "{:#?}", laptop.all_said());
             thread::sleep(Duration::from_millis(5));
         }
         laptop.kill();
         let ran = steps(&files, "laptop").len();
+        files.let_all_end("workstation");
         workstation.says("`laptop` did not join again within its grace");
         let by_item = done(&files, &start, "gone", n);
         // The laptop's items that it ran and whose results it did not send before it was killed,
@@ -539,8 +510,10 @@ mod test {
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
         let mut workstation = Program::start(&start, false, &[]);
         workstation.says("serves the door");
-        // At 20 ms a step, alone, longer than a tick: the raise comes before the end.
+        // At 20 ms a step, alone, longer than a tick; and the last hundred wait for the second
+        // copy: the raise comes before the end.
         let (ms, n) = (20, 1000);
+        files.let_end("laptop", n - 100);
         let mut laptop = member(&files, &laptop_start, "laptop", ms);
         laptop.says("joined the pool");
         let job = graph(&files, "raised");
@@ -548,6 +521,7 @@ mod test {
         assert_eq!(code, Some(0), "{said}");
         workstation.says("on its timer: a count of a running job's copies on a device raised");
         laptop.says("runs copy 1 of `slow` of the job `raised` on laptop/0");
+        files.let_all_end("laptop");
         done(&files, &start, "raised", n);
         // The second copy's steps are written as its, and its batches given to it.
         let ledger = files.ledger();
@@ -576,8 +550,9 @@ mod test {
     pub fn a_coordinator_killed_while_a_copy_runs_makes_its_queue_again() {
         let files = Files::new("copies", "restart");
         // The workstation's device holds no part: the laptop's copy is the only one, and the kill
-        // does not touch it.
-        let pool = pool(1 << 10);
+        // does not touch it. It is patient: a coordinator slow to start again does not have it
+        // stop its copy as cut off.
+        let pool = patient(pool(1 << 10));
         let at = free_address();
         let start = files.start(&pool, "workstation", &at, None);
         let laptop_start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
@@ -593,7 +568,7 @@ mod test {
         assert_eq!(code, Some(0), "{said}");
 
         // Killed once a few results are counted.
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         while counted(&files, "again").len() < 3 {
             assert!(Instant::now() < limit, "{:#?}", laptop.all_said());
             thread::sleep(Duration::from_millis(5));
@@ -603,7 +578,7 @@ mod test {
         assert!(at_kill < n, "every step ran before the kill");
         // The copy finishes the batch it holds while the coordinator is down, and then waits,
         // holding nothing: its pull for the next batch is made on no channel.
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + HUNG;
         while steps(&files, "laptop").len() <= at_kill {
             assert!(
                 Instant::now() < limit,
@@ -629,20 +604,13 @@ mod test {
         again.says("serves the door");
         done(&files, &start, "again", n);
         again.says("gives `slow` of `again` on laptop/0");
-        // The same runner pulled again, unless the laptop heard nothing for half its grace
-        // first: then it stopped its copy at its step boundary, and began it again once it
-        // joined again.
+        // The same runner pulled again: the copy was begun once.
         let said = laptop.all_said();
         let started = said
             .iter()
             .filter(|l| l.contains("runs copy 0 of `slow` of the job `again`"))
             .count();
-        let cut = said
-            .iter()
-            .filter(|l| l.contains("has heard nothing from the coordinator"))
-            .count();
-        assert!(cut <= 1, "{said:#?}");
-        assert_eq!(started, 1 + cut, "{said:#?}");
+        assert_eq!(started, 1, "{said:#?}");
         assert!(laptop.terminate().success(), "{:#?}", laptop.said);
         assert!(again.terminate().success(), "{:#?}", again.said);
     }
@@ -650,7 +618,7 @@ mod test {
     /// Item `i`'s result, `slow` of it, as `door answer` writes it in `directory`, asked again
     /// while it is not in: its elements' bits.
     fn answered(start: &Path, job: &str, item: u64, directory: &Path) -> Vec<u32> {
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + HUNG;
         loop {
             let (code, said, _) =
                 door(start, &["answer", job, &item.to_string(), &path(directory)]);

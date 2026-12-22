@@ -5,9 +5,10 @@
 
 #![allow(dead_code)] // Each test binary uses its own share of these.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -25,6 +26,25 @@ pub const HUNG: Duration = Duration::from_secs(120);
 
 /// Set in the environment of a test's binary started as a member's program.
 pub const AS_MEMBER: &str = "MAG_MAR_TEST_PROGRAM";
+
+/// Set in the environment of a member's program: the file that holds its units' steps, those that
+/// call [`step_ends`]. While it is there, as many of them may end as it has bytes, those that
+/// ended before counted ([`Files::let_end`]); where it is not there, or not set, none is held. So
+/// a test acts among a member's steps without a race against them.
+pub const TURNS: &str = "MAG_MAR_TEST_TURNS";
+
+/// A unit's step come to its end: it waits here for as long as [`TURNS`] holds it.
+pub fn step_ends() {
+    /// The steps that have come here in this program, held or not.
+    static CAME: AtomicU64 = AtomicU64::new(0);
+    let step = CAME.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some(turns) = std::env::var_os(TURNS) else {
+        return;
+    };
+    while std::fs::metadata(&turns).is_ok_and(|held| held.len() < step) {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
 
 /// The backend this build's members run on, as `mag-mar` takes them: `cuda` over `rocm` over Flex,
 /// and MLX on macOS. A member built for a backend takes only a device of it, so the pool offers
@@ -164,6 +184,28 @@ impl Files {
 
     pub fn path(&self, name: &str) -> String {
         self.dir.join(name).to_str().unwrap().into()
+    }
+
+    /// The file that holds the steps of `member`'s program ([`TURNS`]).
+    pub fn turns(&self, member: &str) -> String {
+        self.path(&format!("turns-{member}"))
+    }
+
+    /// Lets `more` steps of `member`'s units end, past those it let before: from the first time
+    /// on, no other does ([`TURNS`]).
+    pub fn let_end(&self, member: &str, more: usize) {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.turns(member))
+            .unwrap()
+            .write_all(&vec![b'.'; more])
+            .unwrap();
+    }
+
+    /// Lets every step of `member`'s units end from now on.
+    pub fn let_all_end(&self, member: &str) {
+        std::fs::remove_file(self.turns(member)).unwrap();
     }
 
     /// `member`'s start file in the pool `pool`, which `workstation` coordinates and `laptop`
@@ -320,6 +362,16 @@ pub fn pool(workstation_memory: u64) -> Description {
         jobs: vec![],
         formats: vec![],
     }
+}
+
+/// `pool`, each of its members given so long to give a device back that none is taken as gone,
+/// nor cuts itself off, before a test that waits for it has failed ([`HUNG`]): half that time is
+/// the silence that cuts a member off.
+pub fn patient(mut pool: Description) -> Description {
+    for member in &mut pool.members {
+        member.give_back_seconds = 2.0 * HUNG.as_secs_f64();
+    }
+    pool
 }
 
 /// A loopback address whose port no one listened on a moment ago: one a coordinator started again
