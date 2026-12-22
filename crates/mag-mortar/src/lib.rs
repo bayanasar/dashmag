@@ -322,6 +322,14 @@
 //! the others holding its memory. A job runs at its slowest part's rate. Edges are not timed,
 //! so a part others wait on is placed for its own time, not for theirs.
 //!
+//! A learner that takes K results of a replicable part's copies a step ([`mag_by::Edge::take`],
+//! M-2) is rated in the items it takes: K times its steps a second, its step its own cost's share
+//! of its device's time, since it steps once a version and not on every turn of the device. The
+//! copies run at their summed rate as any copies do, but for the one beside the learner, which
+//! loses the learner's step L of every version period P: P is the greater of L and K over the
+//! copies' summed rate so lowered, which solves to (K + r × L) / (R + r) for that copy's rate r
+//! and the others' R. The job runs at the lesser of the copies' rate and the learner's, K / P.
+//!
 //! A job every part of which is in a `with` pair, a back part ([`mag_by::Part::with`]) or the
 //! forward part one names (M-6.4), runs one item at a time, forward through every pair and back,
 //! so that its stages overlap nothing: its seconds an item are the sum of each device's time an
@@ -477,8 +485,9 @@ use mag_by::{
 /// places a job with state, each back part with its forward part, prices it as serial, never
 /// moves it and ends it where a change takes a place of it (`Record::lost`), and records on the
 /// chosen candidate the rates it promised (`Candidate::rates`; M-6.4); loop 21 holds those rules
-/// for the parts that hold state, a learner's among them, and places, spreads, raises and places
-/// again a job's parts with no state as any job's (M-2.3).
+/// for the parts that hold state, a learner's among them, places, spreads, raises and places
+/// again a job's parts with no state as any job's, and rates a learner and the copies it takes
+/// from in the items it takes, the copy beside it losing its share of the device (M-2.3).
 pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+loop.21");
 
 /// The most candidates listed one by one before generation turns greedy (proposed).
@@ -1067,6 +1076,68 @@ fn traced_cost(
         seconds_per_step: cost.seconds_per_step * scale / copies,
         ..cost
     })
+}
+
+/// A learner's take of a replicable part's results, as the job is placed, as the rate model weighs
+/// it (M-2, [`Pool::takings`]): the part `source` whose copies' results the atomic part `learner`
+/// takes, `k` a step ([`mag_by::Edge::take`]); the learner's device and the seconds of its step,
+/// its share of that device's time; and each device a copy of `source` is on, in its place's
+/// order, with the copies there and the seconds of an item of one, the learner's share of the
+/// device not among them.
+#[derive(Clone, Debug)]
+struct Taking {
+    source: usize,
+    learner: usize,
+    k: f64,
+    device: DeviceId,
+    learner_seconds: f64,
+    copies: Vec<(DeviceId, f64, f64)>,
+}
+
+impl Taking {
+    /// The version period, in seconds, with the copies `counted` says counted: the time between
+    /// the learner's steps, the greater of a step's seconds L and K over the copies' summed rate,
+    /// the copy beside the learner on its device losing L of every period's seconds P to it. With
+    /// the rate R of the other copies and r of that one, R + r × (1 − L / P) = K / P gives
+    /// P = (K + r × L) / (R + r). With no copy counted it is never over: infinite.
+    fn period(&self, counted: &dyn Fn(&DeviceId) -> bool) -> f64 {
+        let (mut others, mut beside) = (0.0, 0.0);
+        for (d, n, seconds) in self.copies.iter().filter(|(d, ..)| counted(d)) {
+            if *seconds > 0.0 {
+                match *d == self.device {
+                    true => beside += n / seconds,
+                    false => others += n / seconds,
+                }
+            }
+        }
+        if others + beside <= 0.0 {
+            return f64::INFINITY;
+        }
+        ((self.k + beside * self.learner_seconds) / (others + beside)).max(self.learner_seconds)
+    }
+
+    /// The summed rate of the copies `counted` says counted, in items a second, the copy beside
+    /// the learner at the share of its device's time the learner leaves it: K over the period,
+    /// where the copies and not the learner bound it.
+    fn copies_rate(&self, counted: &dyn Fn(&DeviceId) -> bool) -> f64 {
+        let period = self.period(counted);
+        if !period.is_finite() {
+            return 0.0;
+        }
+        let left = 1.0 - (self.learner_seconds / period).min(1.0);
+        (self.copies.iter())
+            .filter(|(d, _, seconds)| counted(d) && *seconds > 0.0)
+            .map(|(d, n, seconds)| n / seconds * if *d == self.device { left } else { 1.0 })
+            .sum()
+    }
+
+    /// The learner's rate in the items it takes: K times its steps a second.
+    fn learner_rate(&self) -> f64 {
+        match self.learner_seconds > 0.0 {
+            true => self.k / self.learner_seconds,
+            false => f64::INFINITY,
+        }
+    }
 }
 
 /// A running job a share's trial slowed: its name, its rate alone there before and its band,
@@ -5592,42 +5663,38 @@ impl Pool {
                 }
                 // The widest band among the figures it is rated by: the costs summed in a device's
                 // load, or the spread measured where that stands for the load.
-                let given = over.is_some_and(|(o, _)| o == k);
                 let mut band: f64 = 0.0;
                 // Each device's time an item of the job, for a job with state, which runs one item
                 // at a time and overlaps nothing.
                 let mut seconds_on: BTreeMap<&DeviceId, f64> = BTreeMap::new();
-                let rate = j
-                    .arrangement
-                    .places
-                    .iter()
-                    .enumerate()
+                let mut rates: Vec<f64> = (j.arrangement.places.iter().enumerate())
                     .map(|(i, place)| {
                         self.part_costs(j, k, i, place, over)
                             .iter()
                             .map(|(d, _)| {
-                                // Measured beside the same parts of other jobs, the device's time
-                                // an item of the job takes there is what it was; else its load.
-                                let measured = match given && fresh.contains(d) {
-                                    true => None,
-                                    false => self
-                                        .shared_seconds(jobs, k, d, least)
-                                        .or_else(|| self.copies_summed(jobs, k, d, least)),
-                                };
-                                let (seconds, b) = measured
-                                    .map(|(seconds, band, _)| (seconds, band))
-                                    .or_else(|| load.get(*d).copied())
-                                    .unwrap_or((0.0, 0.0));
+                                let (seconds, b) =
+                                    self.device_seconds(jobs, k, d, (&load, over), (fresh, least));
                                 band = band.max(b);
                                 seconds_on.insert(*d, seconds);
                                 if seconds > 0.0 { 1.0 / seconds } else { 0.0 }
                             })
                             .sum::<f64>()
                     })
-                    .fold(f64::INFINITY, f64::min);
+                    .collect();
+                let serial = serial(j);
+                // A part whose results a learner takes, and the learner, are rated in the items it
+                // takes (M-2): the copies' summed rate, the copy beside the learner at the share of
+                // its device the learner leaves it, and K times the learner's steps a second. The
+                // lesser is K over the version period ([`Taking::period`]).
+                if !serial {
+                    for t in self.takings(jobs, k, (&load, over), (fresh, least)) {
+                        rates[t.source] = t.copies_rate(&|_| true);
+                        rates[t.learner] = t.learner_rate();
+                    }
+                }
+                let rate = rates.into_iter().fold(f64::INFINITY, f64::min);
                 // A job with state runs an item through every device it holds in turn, forward and
                 // back: its seconds an item are the sum of theirs.
-                let serial = serial(j);
                 let rate = if serial {
                     let sum: f64 = seconds_on.values().sum();
                     if sum > 0.0 { 1.0 / sum } else { 0.0 }
@@ -5648,6 +5715,94 @@ impl Pool {
                 (name, (rate, band))
             })
             .collect()
+    }
+
+    /// The seconds an item of job `jobs[k]` takes on device `d` as the rate model has it, with its
+    /// band: measured beside the same parts of other jobs, or at a count of copies the sum gives
+    /// from one measured, what it was there ([`Pool::shared_seconds`], [`Pool::copies_summed`]),
+    /// once it has `least` steps; else the device's load, `load` as [`Pool::loads_by`] gives it
+    /// with the costs of `over`. On the devices `fresh`, for the job `over` gives costs of, its
+    /// load alone.
+    fn device_seconds(
+        &self,
+        jobs: &[Live],
+        k: usize,
+        d: &DeviceId,
+        (load, over): Loaded<'_, '_>,
+        (fresh, least): (&[&DeviceId], u64),
+    ) -> (f64, f64) {
+        let given = over.is_some_and(|(o, _)| o == k);
+        let measured = match given && fresh.contains(&d) {
+            true => None,
+            false => (self.shared_seconds(jobs, k, d, least))
+                .or_else(|| self.copies_summed(jobs, k, d, least)),
+        };
+        measured
+            .map(|(seconds, band, _)| (seconds, band))
+            .or_else(|| load.get(d).copied())
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// Each learner's take of job `jobs[k]` as it is placed (M-2): for each edge with a `take`
+    /// ([`mag_by::Edge::take`]) whose learner is placed and whose source is in copies, the
+    /// learner's device and step, and each copy's item, from each device's seconds as the rate
+    /// model has them ([`Pool::device_seconds`]). A device runs a step of each part on it in
+    /// turn; the learner steps once a version, not every turn, so of its device's time it takes
+    /// its own cost's share, the rest the copies' and any other part's there.
+    fn takings(
+        &self,
+        jobs: &[Live],
+        k: usize,
+        (load, over): Loaded<'_, '_>,
+        (fresh, least): (&[&DeviceId], u64),
+    ) -> Vec<Taking> {
+        let j = &jobs[k];
+        let g = &j.graph;
+        let index = |name: &str| g.parts.iter().position(|p| p.name == name);
+        let seconds = |d: &DeviceId| {
+            self.device_seconds(jobs, k, d, (load, over), (fresh, least))
+                .0
+        };
+        let mut out = Vec::new();
+        for e in &g.edges {
+            let (Some(take), Some(source)) = (e.take, index(&e.from)) else {
+                continue;
+            };
+            let Some(learner) = e.to.as_deref().and_then(index) else {
+                continue;
+            };
+            let places = &j.arrangement.places;
+            let (Place::On(device), Place::Copies(on)) = (&places[learner], &places[source]) else {
+                continue;
+            };
+            let Some(cost) = self
+                .part_costs(j, k, learner, &places[learner], over)
+                .first()
+                .map(|(_, c)| c.seconds_per_step)
+            else {
+                continue;
+            };
+            let (whole, round) = (load.get(device).map_or(0.0, |l| l.0), seconds(device));
+            let learner_seconds = match whole > 0.0 {
+                true => round * cost.min(whole) / whole,
+                false => round,
+            };
+            let copies = (on.iter())
+                .map(|d| {
+                    let item = seconds(d) - if d == device { learner_seconds } else { 0.0 };
+                    (d.clone(), f64::from(copies_on(j, source, d)), item)
+                })
+                .collect();
+            out.push(Taking {
+                source,
+                learner,
+                k: f64::from(take),
+                device: device.clone(),
+                learner_seconds,
+                copies,
+            });
+        }
+        out
     }
 
     /// The seconds an item of job `jobs[k]` takes on device `d` beside the parts of other jobs
@@ -6007,6 +6162,13 @@ fn copied(graph: &Graph, p: usize) -> bool {
 
 /// A part's cost on a device, by its index and the device, from the cost stated or estimated.
 type CostBy<'a> = dyn Fn(usize, &DeviceId, Cost) -> Cost + 'a;
+
+/// What the rate model rates the jobs on: each device's load ([`Pool::loads_by`]), with the
+/// costs of one job, by its index, given by a function where it is so rated.
+type Loaded<'a, 'c> = (
+    &'a BTreeMap<DeviceId, (f64, f64)>,
+    Option<(usize, &'a CostBy<'c>)>,
+);
 
 /// The members a place's devices are of.
 fn members_of(place: &Place) -> BTreeSet<&str> {

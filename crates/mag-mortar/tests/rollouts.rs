@@ -436,7 +436,8 @@ fn rollout_copies_alone_on_a_device_are_raised() {
         vec![member("l", Owner), member("a", Owner)],
         vec![
             offer(device("l", 0), Backend::Cuda, 6, &COSTS),
-            offer(device("a", 0), Backend::Cuda, 8, &COSTS),
+            // Room for two copies, and not for `learn`.
+            offer(device("a", 0), Backend::Cuda, 5, &COSTS),
         ],
     );
     pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
@@ -453,4 +454,77 @@ fn rollout_copies_alone_on_a_device_are_raised() {
     assert_eq!(counts.len(), 1, "{counts:?}");
     assert_eq!((counts[0].part, counts[0].copies), (0, 2));
     assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+/// A pool of `l`, of 6 GiB, where a learner's step takes `learner` seconds, and one device of
+/// 2 GiB for each of `rollouts`, a member's name and a rollout's seconds there.
+fn rated(learner: f64, rollouts: &[(&str, f64)]) -> Pool {
+    let mut members = vec![member("l", Owner)];
+    let mut offers = vec![offer(
+        device("l", 0),
+        Backend::Cuda,
+        6,
+        &[("learn", learner)],
+    )];
+    for &(m, seconds) in rollouts {
+        members.push(member(m, Owner));
+        offers.push(offer(device(m, 0), Backend::Cuda, 2, &[("roll", seconds)]));
+    }
+    Pool::new(members, offers)
+}
+
+/// The job's rate is the lesser of the copies' summed rate and K times the learner's steps a
+/// second, both in items: where the copies bound it, their sum; where the learner does, K over
+/// its step, not its steps alone. The chosen candidate promises it.
+#[test]
+fn a_loop_runs_at_the_lesser_of_its_copies_sum_and_k_times_its_learner_s_steps() {
+    // Copies of 1 s and 2 s: 1.5 items a second; the learner takes 4 in 0.5 s, 8 a second.
+    let mut pool = rated(0.5, &[("a", 1.0), ("b", 2.0)]);
+    let record = pool
+        .apply(submit_items(looped("rl"), 400), 0.0)
+        .unwrap()
+        .clone();
+    assert_eq!(places(&pool, "rl"), [copies(&["a", "b"]), on("l")]);
+    let (rate, _) = pool.rate("rl").unwrap();
+    assert!(close(rate, 1.5), "{rate}");
+    let promised = &record.candidates[record.chosen.unwrap()].rates;
+    assert_eq!((promised[0].job.as_str(), promised[0].rate), ("rl", rate));
+
+    // A learner's step of 4 s takes 4 items: 1 a second, under the copies' 1.5, though it steps
+    // a quarter as often as a copy of 1 s.
+    let mut pool = rated(4.0, &[("a", 1.0), ("b", 2.0)]);
+    pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+    let (rate, _) = pool.rate("rl").unwrap();
+    assert!(close(rate, 1.0), "{rate}");
+}
+
+/// A copy on the learner's device loses the learner's share of the device's time: L of every
+/// period P. With the designer's figures, copies of 4.9 s, 4.9 s beside the learner and 9.8 s,
+/// a learner's step of 2.5 s and K = 4, P solves to (4 + 2.5 / 4.9) / (2 / 4.9 + 1 / 9.8), about
+/// 8.84 s, and the job runs at K / P.
+#[test]
+fn the_copy_beside_the_learner_loses_the_learner_s_share_of_its_device() {
+    let costs = |roll: f64| [("roll", roll), ("learn", 2.5)];
+    let mut pool = Pool::new(
+        vec![member("l", Owner), member("a", Owner), member("b", Owner)],
+        vec![
+            // `learn` and a copy fit here, and nowhere else does `learn`.
+            offer(device("l", 0), Backend::Cuda, 8, &costs(4.9)),
+            offer(device("a", 0), Backend::Cuda, 2, &costs(4.9)),
+            offer(device("b", 0), Backend::Cuda, 2, &costs(9.8)),
+        ],
+    );
+    pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+    assert_eq!(places(&pool, "rl"), [copies(&["a", "b", "l"]), on("l")]);
+    let period: f64 = (4.0 + 2.5 / 4.9) / (2.0 / 4.9 + 1.0 / 9.8);
+    assert!((period - 8.84).abs() < 0.005, "{period}");
+    let (rate, _) = pool.rate("rl").unwrap();
+    assert!(close(rate, 4.0 / period), "{rate} against {}", 4.0 / period);
+    // The copies' own rates summed, the one beside the learner losing 2.5 s of each period.
+    let summed = 1.0 / 4.9 + 1.0 / 9.8 + (1.0 - 2.5 / period) / 4.9;
+    assert!(close(rate, summed), "{rate} against {summed}");
 }
