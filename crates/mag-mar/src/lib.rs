@@ -82,6 +82,7 @@ pub mod member;
 mod outbox;
 pub mod placed;
 mod queue;
+pub mod rollouts;
 pub mod store;
 mod tensors;
 mod tls;

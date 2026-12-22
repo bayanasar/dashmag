@@ -169,6 +169,24 @@ impl Files {
         listen: &str,
         coordinator: Option<&str>,
     ) -> PathBuf {
+        let other = if member == "workstation" {
+            "laptop"
+        } else {
+            "workstation"
+        };
+        self.start_among(pool, member, (listen, coordinator), &[other])
+    }
+
+    /// [`Files::start`], in a pool that `workstation` coordinates and `peers` join besides
+    /// `member`: the coordinator at `coordinator`, if given, for the one of them it is, and no
+    /// address for the rest, which the coordinator announces.
+    pub fn start_among(
+        &self,
+        pool: &Description,
+        member: &str,
+        (listen, coordinator): (&str, Option<&str>),
+        peers: &[&str],
+    ) -> PathBuf {
         let issued = self.authority.issue(member, 1).unwrap();
         let (cert, key) = (format!("{member}.pem"), format!("{member}.key"));
         std::fs::write(self.dir.join(&cert), &issued.certificate).unwrap();
@@ -178,20 +196,19 @@ impl Files {
             std::os::unix::fs::PermissionsExt::from_mode(0o600),
         )
         .unwrap();
-        let other = if member == "workstation" {
-            "laptop"
-        } else {
-            "workstation"
-        };
         let start = Start {
             member: member.into(),
             listen: Some(listen.into()),
             pool: pool.clone(),
             authority: self.authority.certificate().into(),
-            peers: vec![Peer {
-                member: other.into(),
-                address: coordinator.map(String::from),
-            }],
+            peers: (peers.iter())
+                .map(|&other| Peer {
+                    member: other.into(),
+                    address: coordinator
+                        .filter(|_| other == "workstation")
+                        .map(String::from),
+                })
+                .collect(),
             coordinator: "workstation".into(),
             ledger: self.path("ledger.jsonl"),
             door: self.path("door.sock"),

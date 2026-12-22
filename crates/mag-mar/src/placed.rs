@@ -606,9 +606,9 @@ impl Placed {
     }
 
     /// The member what the edge `edge` of `job` carries goes to, whoever sends it: the member that
-    /// runs the part it enters, or for a result `coordinator`. Or why it goes to none: the job has
-    /// no work here, no such edge, or its part waits. Whether it may be sent there is
-    /// [`Placed::may_send`]'s.
+    /// runs the part it enters, or for a result, or what an edge with a `take` carries
+    /// ([`mag_by::Edge::take`]), `coordinator`. Or why it goes to none: the job has no work here,
+    /// no such edge, or its part waits. Whether it may be sent there is [`Placed::may_send`]'s.
     pub fn goes_to<'a>(
         &'a self,
         coordinator: &'a str,
@@ -624,6 +624,7 @@ impl Placed {
             .get(edge)
             .ok_or_else(|| format!("the job `{job}` has no edge {edge}"))?;
         match &e.to {
+            Some(_) if e.take.is_some() => Ok(coordinator),
             Some(part) => self
                 .runs(job, part)
                 .ok_or_else(|| format!("the part `{part}` of `{job}` waits")),
@@ -631,11 +632,22 @@ impl Placed {
         }
     }
 
+    /// Whether what `tensor` carries of `job` goes to the coordinator: a result, or what an edge
+    /// with a `take` carries, which the coordinator holds for the part it enters.
+    pub fn to_coordinator(&self, job: &str, tensor: &Tensor) -> bool {
+        tensor.to.is_none()
+            || self.work(job).is_some_and(|w| {
+                crate::rollouts::taken(&w.graph, &tensor.from, tensor.to.as_deref())
+            })
+    }
+
     /// Whether `me` takes `tensor` from `peer` on the job `job`'s channel: it is what an edge of
     /// the job carries from a part `peer` runs, at an item of the job, of the edge's dtype and
-    /// size, and it enters a part `me` runs, or, for a result, `results` says `me` takes the
-    /// job's results. The edge, or why not, and whether a word from the coordinator could lift it
-    /// ([`NotReceived`]).
+    /// size, and it enters a part `me` runs, or, for a result or what an edge with a `take`
+    /// carries, `results` says `me` takes the job's results. The edge, or why not, and whether a
+    /// word from the coordinator could lift it ([`NotReceived`]). A learner's state and its
+    /// weight's next version ([`crate::rollouts`]) state no size, and are at its step, not at an
+    /// item.
     pub fn may_receive(
         &self,
         me: &str,
@@ -647,15 +659,21 @@ impl Placed {
         let work = self
             .work(job)
             .ok_or_else(|| NotReceived::until_told(format!("the job `{job}` has no work here")))?;
-        let k = (work.graph.edges.iter())
-            .position(|e| e.from == tensor.from && e.to == tensor.to)
-            .ok_or_else(|| {
-                NotReceived::for_good(format!(
-                    "the job `{job}` has no edge from `{}` to {}",
-                    tensor.from,
-                    to_name(tensor.to.as_deref())
-                ))
-            })?;
+        // A learner's state, to no part, is told from its next version by its step: it is sent
+        // once, after the last item; either is of opaque bytes, and of no size stated.
+        let k = crate::rollouts::edge_of(
+            &work.graph,
+            (&tensor.from, tensor.to.as_deref()),
+            tensor.dtype,
+            false,
+        )
+        .ok_or_else(|| {
+            NotReceived::for_good(format!(
+                "the job `{job}` has no edge from `{}` to {}",
+                tensor.from,
+                to_name(tensor.to.as_deref())
+            ))
+        })?;
         let edge = &work.graph.edges[k];
         if !work.graph.parts.iter().any(|p| p.name == tensor.from) {
             return Err(NotReceived::for_good(format!(
@@ -669,8 +687,14 @@ impl Placed {
                 tensor.from
             )));
         }
+        let taken = edge.take.is_some();
         match &tensor.to {
-            Some(part) if self.runs(job, part) != Some(me) => {
+            Some(_) if taken && !results => {
+                return Err(NotReceived::until_told(
+                    "what an edge with a `take` carries goes to the coordinator",
+                ));
+            }
+            Some(part) if !taken && self.runs(job, part) != Some(me) => {
                 return Err(NotReceived::until_told(format!(
                     "this member does not run the part `{part}`"
                 )));
@@ -681,7 +705,8 @@ impl Placed {
             _ => {}
         }
         let items = work.items.first().map_or(0, |i| i.items.len()) as u64;
-        if tensor.step >= items {
+        let stepped = edge.version_of.is_some() || work.graph.is_state(k);
+        if tensor.step >= items && !(stepped && crate::rollouts::learner_edge(&work.graph, k)) {
             // A service's items grow under one submission: an item asked that this member has not
             // been told of yet is told of by a word to come.
             let why = format!("its step is {}, and the job has {items} items", tensor.step);
@@ -691,8 +716,9 @@ impl Placed {
                 NotReceived::for_good(why)
             });
         }
-        // A state edge states no size: a state is as large as its unit makes it.
-        let size = work.graph.is_state(k) || tensor.bytes == edge.bytes;
+        // A state edge states no size: a state is as large as its unit makes it; nor does a
+        // weight's next version.
+        let size = stepped || tensor.bytes == edge.bytes;
         if tensor.dtype != edge.dtype || !size {
             return Err(NotReceived::for_good(format!(
                 "it is {:?} of {} bytes, and the edge carries {:?} of {}",
@@ -882,7 +908,8 @@ pub(crate) struct Taking {
 /// for the job ([`Work::arrangement`]): an earlier one is counted and dropped; a later one, this
 /// member not told it yet, is refused until it is; its own is taken as [`Placed::may_receive`]
 /// allows. A result is taken as that allows, whatever its arrangement: the coordinator counts a
-/// result by its part and item, whichever runner made it.
+/// result by its part and item, whichever runner made it. So is what an edge with a `take`
+/// carries, which the coordinator holds by its item ([`Placed::to_coordinator`]).
 pub(crate) fn judge(
     placed: &Placed,
     me: &str,
@@ -891,7 +918,7 @@ pub(crate) fn judge(
     tensor: &Tensor,
     results: bool,
 ) -> Judged {
-    if tensor.to.is_some()
+    if !placed.to_coordinator(job, tensor)
         && let Some(own) = placed.arranged(job)
     {
         if tensor.arrangement < own {
@@ -925,18 +952,19 @@ pub(crate) type Deliver = Arc<dyn Fn(Arrived) -> Count + Send + Sync>;
 /// ([`serve_probe`]); any other member refuses it. One refused is told why, as a refusal a
 /// word from the coordinator could lift ([`Refused`]), and closed; a control channel refused, to a
 /// member that does not coordinate, is dropped unclosed. `results` says whether this member takes
-/// the job's results: the coordinator's does.
+/// the job's results: the coordinator's does, and is told of every blob it gives whole
+/// ([`Gave`]).
 pub(crate) fn answer(
     name: &str,
     placed: &Arc<Mutex<Placed>>,
     store: Option<&Arc<Store>>,
     deliver: &Deliver,
-    results: bool,
+    results: Option<&Gave>,
     channel: TlsChannel,
 ) {
     let (peer, job) = (channel.peer().clone(), channel.job().to_string());
     if job == PROBE {
-        if results {
+        if results.is_some() {
             let name = name.to_string();
             match Serving::probe() {
                 Some(serving) => {
@@ -1000,14 +1028,22 @@ pub(crate) fn answer(
                     peer.serial_hex()
                 ),
             );
-            let (name, placed, store, deliver) = (
+            let (name, placed, store, deliver, results) = (
                 name.to_string(),
                 placed.clone(),
                 store.cloned(),
                 deliver.clone(),
+                results.cloned(),
             );
             thread::spawn(move || {
-                serve_channel(&name, &placed, store.as_deref(), &deliver, results, channel)
+                serve_channel(
+                    &name,
+                    &placed,
+                    store.as_deref(),
+                    &deliver,
+                    results.as_ref(),
+                    channel,
+                )
             });
         }
         Err(why) => {
@@ -1057,9 +1093,10 @@ fn serve_channel(
     placed: &Mutex<Placed>,
     store: Option<&Store>,
     deliver: &Deliver,
-    results: bool,
+    gave: Option<&Gave>,
     channel: TlsChannel,
 ) {
+    let results = gave.is_some();
     let (peer, job) = (channel.peer().clone(), channel.job().to_string());
     let ended = |e: String| {
         say(
@@ -1099,7 +1136,13 @@ fn serve_channel(
             Ok(Fetch::Ask { hash }) if incoming.body == 0 => {
                 let mut sending = sending.lock().unwrap_or_else(|e| e.into_inner());
                 match give(name, placed, store, &peer, &job, hash, &mut sending) {
-                    Ok(()) => continue,
+                    Ok(Some(hash)) => {
+                        if let Some(gave) = gave {
+                            gave(&peer.member, &job, &hash);
+                        }
+                        continue;
+                    }
+                    Ok(None) => continue,
                     Err(e) => return ended(e.to_string()),
                 }
             }
@@ -1546,8 +1589,14 @@ fn serve_probe(name: &str, channel: TlsChannel) {
     }
 }
 
+/// What the coordinator is told of each blob it gave a member whole, on that member's channel
+/// for a job: the member, the job and the blob's hash. A weight's version so given is written
+/// ([`mag_by::Change::WeightsGiven`]).
+pub(crate) type Gave = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
 /// Gives `peer` the blob `hash` for `job` on `sending`, a channel's sending half, as `placed`
-/// allows now, or says why not. Fails only if the channel does.
+/// allows now, or says why not: the hash, if it gave it, its every byte handed to the channel.
+/// Fails only if the channel does.
 fn give(
     name: &str,
     placed: &Mutex<Placed>,
@@ -1556,7 +1605,7 @@ fn give(
     job: &str,
     hash: String,
     sending: &mut TlsSender,
-) -> Result<(), LinkError> {
+) -> Result<Option<String>, LinkError> {
     let allowed = placed
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1585,14 +1634,16 @@ fn give(
                     peer.member, holding.bytes, holding.job
                 ),
             );
-            Ok(())
+            Ok(Some(hash))
         }
         Err(reason) => {
             say(
                 name,
                 format_args!("does not give `{}` {hash}: {reason}", peer.member),
             );
-            sending.send_word(&Fetch::NotGiven { hash, reason })
+            sending
+                .send_word(&Fetch::NotGiven { hash, reason })
+                .map(|()| None)
         }
     }
 }
@@ -1609,7 +1660,7 @@ pub(crate) fn serve(
     thread::spawn(move || {
         loop {
             match link.accept_any() {
-                Ok(channel) => answer(&name, &placed, store.as_ref(), &deliver, false, channel),
+                Ok(channel) => answer(&name, &placed, store.as_ref(), &deliver, None, channel),
                 Err(LinkError::Io(e)) => {
                     say(&name, format_args!("takes no channel ({e})"));
                     thread::sleep(Duration::from_millis(100));

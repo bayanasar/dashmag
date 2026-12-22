@@ -334,6 +334,24 @@ The door refuses a submission whose job cannot run one item at a time: edges bet
 make a cycle, two edges between the same two parts, a part with two results, no result, or inputs
 with different numbers of items.
 
+A loop (graph version 4, M-2) is a replicable part, the rollouts, whose results an atomic learner
+takes K at a time, at most `stale` versions old, and gives a weight of the rollouts its next version
+each step. The rollouts' copies run their items one at a time, and send their results to the
+coordinator, which holds them: a copy is given an item only while the results held and those being
+made are fewer than the learner's next step takes, so that a result waits at most for the step
+running when it is made. The learner pulls, and is given its K as one blob, the oldest version first,
+each result's `Change::Result` written as it is taken; one too old is written `Change::Stale`, and
+its item runs again under its own seed. Each step the learner sends the next version, which the
+coordinator keeps and writes (`Change::Weights`), and tells each member that runs a copy of
+(`Control::Weights`). A member fetches the latest, keeps its copies running under the version it
+holds, and changes at an item's boundary; each step says the version it began under and its item's
+seed, and the learner's step the items it took (`Change::Step`). The coordinator writes each version
+given to a member once (`Change::WeightsGiven`). A copy's member that leaves loses the item it runs,
+which runs again on another copy, and the learner runs on where it is. A copy whose items and
+version's lag, measured, break the device rule is taken off, and the record says so
+(`Removal::Late`). `MAG_MAR_VERSION_LAG`, in seconds, makes a member wait that long once it holds a
+version before its copies run under it, for a test to stand for a fetch over a slower network.
+
 ## The member program
 
 The host starts `mag-mar` on each member, with the environment variable `MAG_START` naming its
@@ -981,6 +999,17 @@ two buffers:
 A tensor of 4 GiB arrived byte for byte at 1.25 to 1.42 GB/s, on one channel, on an x86-64
 desktop CPU under WSL2 that was not idle. The process held at most 104 KiB more than before
 sending (2026-11-25, three runs).
+
+`tests/rollouts.rs` runs a loop on a pool of three over loopback, the learner's step 0.3 s, K = 2,
+a staleness of 2 and a version of 1 MiB, its lag of 0.108 s stood for by `MAG_MAR_VERSION_LAG`: a
+copy of 0.05 s and one at the device rule's bound, its rollout and lag 0.95 of a period. No result
+came stale, and the most a result waited in the coordinator's queue, from its step's line to the
+line that took it, was 0.92 periods, 0.52 on average: what `mag-mortar`'s `QUEUE_PERIODS`, 1, is
+set from. Holding a copy's pull only once K results were made, the rule first written, results
+waited up to 1.6 periods and came stale at the bound. A period past it, the slow copy's results
+came stale and its copy was taken off once its figure settled, recorded as late. A copy's member
+that left lost the item it ran, which ran again on the other copy (2026-12-21, an x86-64 desktop
+CPU under WSL2).
 
 ## Not built yet
 

@@ -44,7 +44,19 @@
 //! submission changes. A part placed as copies with an edge from or to another part runs on its
 //! first copy, through every item, in the job's runner.
 //!
-//! Not built yet: a part's state between items, and moving a part with its state.
+//! A loop's source, a replicable part whose results an atomic learner takes K at a time (M-2,
+//! [`crate::rollouts`]), runs as such copies do, one item at a time, and its results go to the
+//! coordinator, which holds them for the learner. The learner runs in a runner of its own
+//! ([`run_learner`]): it pulls, and is given the K results its step takes as one blob, which it
+//! fetches by hash; each step it sends the weight's next version on its `version_of` edge, and
+//! its result for each item it took, and its last step its state. A copy runs each item under
+//! the latest version of its weight it has held for [`crate::rollouts::VERSION_LAG`], taking it
+//! at the item's boundary ([`Unit::weight`]) and saying it in its step ([`Control::Stepped`]),
+//! and drops the versions too old for a result made under them to be taken. Each step of a job
+//! that states a seed is told its item's first ([`Unit::seed`]). A learner's runner stays through
+//! an arrangement that moves only the copies.
+//!
+//! Not built yet: moving a part with its state.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -74,7 +86,10 @@ const RESEND: Duration = Duration::from_millis(250);
 /// in the graph's order. Or why the job cannot be run so: its edges between parts make a cycle,
 /// two edges join the same two parts, it has no result but its states (a back part's state edge
 /// is no item's: [`Graph::is_state`]), or its inputs have different numbers of items (`items`,
-/// each input's count, if known).
+/// each input's count, if known). A learner's state edge and its edge of a weight's versions
+/// ([`mag_by::Edge::version_of`]) carry no item's result, and leave it beside its result: they
+/// are not two edges to the same place, as a tensor on each is told from the other by its dtype
+/// ([`edge_of`]).
 pub fn order(graph: &Graph, items: Option<&[usize]>) -> Result<Vec<usize>, String> {
     let index = |name: &str| graph.parts.iter().position(|p| p.name == name);
     let mut pairs = BTreeSet::new();
@@ -82,7 +97,9 @@ pub fn order(graph: &Graph, items: Option<&[usize]>) -> Result<Vec<usize>, Strin
     let mut before: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); graph.parts.len()];
     for (k, edge) in graph.edges.iter().enumerate() {
         let pair = (edge.from.as_str(), edge.to.as_deref());
-        if !pairs.insert(pair) {
+        let beside = edge.version_of.is_some()
+            || (graph.is_state(k) && crate::rollouts::learner_edge(graph, k));
+        if !beside && !pairs.insert(pair) {
             return Err(format!(
                 "two edges go from `{}` to {}",
                 edge.from,
@@ -90,7 +107,7 @@ pub fn order(graph: &Graph, items: Option<&[usize]>) -> Result<Vec<usize>, Strin
             ));
         }
         match (&edge.to, index(&edge.from)) {
-            (None, Some(_)) if graph.is_state(k) => {}
+            (None, Some(_)) if graph.is_state(k) || edge.version_of.is_some() => {}
             (None, Some(from)) => {
                 results.insert(from);
             }
@@ -600,6 +617,9 @@ pub(crate) struct Context {
     /// When it last heard the coordinator, which raises each runner's stop once it has heard
     /// nothing for half its grace ([`crate::alive::Heard`]): none on the coordinator.
     pub heard: Option<Arc<crate::alive::Heard>>,
+    /// The versions of each weight it was told, which its copies switch to
+    /// ([`crate::rollouts::Versions`]).
+    pub versions: Arc<crate::rollouts::Versions>,
 }
 
 /// A runner, until it is dropped: then it stops at its next step boundary.
@@ -608,6 +628,9 @@ struct Running {
     places: Vec<Place>,
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
+    /// Where what it is told goes: a job's runner, to its learner's, if it runs one
+    /// ([`run_learner`]).
+    told: Option<mpsc::Sender<Told>>,
 }
 
 impl Running {
@@ -639,10 +662,13 @@ impl Drop for Running {
 }
 
 /// What the runner of a copy is told, apart from what is placed: a batch of items the
-/// coordinator gave it, or that its member joined again, on a new control channel.
+/// coordinator gave it, or that its member joined again, on a new control channel. A learner's
+/// runner is given its step's items and the blob their results are
+/// ([`crate::rollouts::Batch`]).
 enum Told {
     Given(Vec<u64>),
     Joined,
+    Batch(Vec<u64>, String),
 }
 
 /// A copy, of a part whose copies share the job's items, by its job, its part, its device and
@@ -675,15 +701,40 @@ impl Runners {
 
     /// Hands copy `copy` on `device` of the part `part` of `job` the items `items` the
     /// coordinator gave it ([`Control::Given`]), if it runs under that submission and
-    /// arrangement; a batch given under another is void, and dropped.
+    /// arrangement; a batch given under another is void, and dropped. A learner's batch, with
+    /// the blob `batch` its results are, goes to the job's runner of that submission whatever
+    /// the arrangement: a learner runs on across those that move only the copies.
     pub(crate) fn given(
         &mut self,
         (job, submission, arrangement): (&str, u64, u64),
         part: &str,
         (device, copy): (&DeviceId, u32),
         items: Vec<u64>,
+        batch: Option<String>,
     ) {
         let key = (job.to_string(), part.to_string(), device.clone(), copy);
+        let learner = self.running.get(job).filter(|r| {
+            r.work.submission == submission
+                && crate::rollouts::learner(&r.work.graph)
+                    .is_some_and(|p| r.work.graph.parts[p].name == part)
+        });
+        if let Some(running) = learner {
+            match (batch, &running.told) {
+                (Some(hash), Some(told)) => {
+                    let _ = told.send(Told::Batch(items, hash));
+                }
+                _ => fail(
+                    &self.context,
+                    (job, submission, running.work.arrangement),
+                    &running.places,
+                    part,
+                    None,
+                    "it was given a batch whose blob is not among what is placed on its member"
+                        .into(),
+                ),
+            }
+            return;
+        }
         match self.copies.get(&key) {
             Some(copy)
                 if copy.running.work.submission == submission
@@ -751,6 +802,9 @@ impl Runners {
         for copy in self.copies.values() {
             let _ = copy.told.send(Told::Joined);
         }
+        for told in self.running.values().filter_map(|r| r.told.as_ref()) {
+            let _ = told.send(Told::Joined);
+        }
     }
 
     /// Starts, stops and starts again the runners as `placed`, just said, says: a job whose
@@ -802,18 +856,30 @@ impl Runners {
                 }
             }
         }
-        // Its runner is the arrangement's: one of another, or of a job no longer here, stops.
+        // Its runner is the arrangement's: one of another, or of a job no longer here, stops. A
+        // learner's runs on where the learner stays, through what moves only its job's copies,
+        // under the arrangement now.
         let replaced: Vec<String> = self
             .running
             .iter()
             .filter(|(job, running)| {
-                !now.get(*job).is_some_and(|(work, _)| {
+                !now.get(*job).is_some_and(|(work, places)| {
                     work.submission == running.work.submission
-                        && work.arrangement == running.work.arrangement
+                        && (work.arrangement == running.work.arrangement
+                            || learner_stays(running, places))
                 })
             })
             .map(|(job, _)| job.clone())
             .collect();
+        for (job, running) in &mut self.running {
+            if let Some((work, places)) = now.get(job)
+                && work.arrangement != running.work.arrangement
+                && !replaced.contains(job)
+            {
+                running.work = work.clone();
+                running.places = places.clone();
+            }
+        }
         let copies_replaced: Vec<CopyOf> = self
             .copies
             .iter()
@@ -867,7 +933,10 @@ impl Runners {
             );
             let (context, w, s) = (self.context.clone(), work.clone(), stop.clone());
             let p = places.clone();
-            let thread = Some(spawn_feeding(move || run(&context, &w, &p, &mailbox, &s)));
+            let (told, inbox) = mpsc::channel();
+            let thread = Some(spawn_feeding(move || {
+                run(&context, &w, &p, (&mailbox, &inbox), &s);
+            }));
             self.running.insert(
                 job,
                 Running {
@@ -875,6 +944,7 @@ impl Runners {
                     places,
                     stop,
                     thread,
+                    told: Some(told),
                 },
             );
         }
@@ -897,6 +967,7 @@ impl Runners {
                         places,
                         stop,
                         thread,
+                        told: None,
                     },
                     told,
                 },
@@ -1012,6 +1083,13 @@ impl Runners {
     }
 }
 
+/// Whether the learner `running` runs stays where it is under the placing `places`: the job's
+/// graph has one, and its place is the same.
+fn learner_stays(running: &Running, places: &[Place]) -> bool {
+    crate::rollouts::learner(&running.work.graph)
+        .is_some_and(|p| running.places.get(p).is_some() && running.places.get(p) == places.get(p))
+}
+
 /// Waits until `f` gives something, or `stop`.
 fn wait_for<T>(stop: &AtomicBool, mut f: impl FnMut() -> Option<T>) -> Option<T> {
     loop {
@@ -1038,11 +1116,27 @@ fn hold_step() {
 }
 
 /// Runs this member's parts of `work`'s job, placed at `places`, through its pending items, until
-/// done or `stop`.
-fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop: &AtomicBool) {
+/// done or `stop`. A learner placed here runs as [`run_learner`] says, told its batches through
+/// `inbox`.
+fn run(
+    context: &Context,
+    work: &Work,
+    places: &[Place],
+    (mailbox, inbox): (&Mailbox, &mpsc::Receiver<Told>),
+    stop: &AtomicBool,
+) {
     let me = context.name.as_str();
     let job = work.graph.job.name.as_str();
     let graph = &work.graph;
+    if let Some(p) = crate::rollouts::learner(graph) {
+        let here = {
+            let placed = context.placed.lock().unwrap_or_else(|e| e.into_inner());
+            placed.runs(job, &graph.parts[p].name) == Some(me)
+        };
+        if here {
+            return run_learner(context, work, places, (p, inbox), stop);
+        }
+    }
     let failed = |part: &str, item: Option<u64>, reason: String| {
         fail(
             context,
@@ -1257,7 +1351,7 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
                 (p, device, 0),
                 (unit.as_mut(), &here, back.is_some()),
                 (&mut settling, turn),
-                item,
+                (item, 0),
                 inputs,
             ) else {
                 return;
@@ -1356,6 +1450,304 @@ fn run(context: &Context, work: &Work, places: &[Place], mailbox: &Mailbox, stop
     );
 }
 
+/// Runs the learner of `work`'s job, the part of index `p`, placed here at `places`
+/// ([`crate::rollouts`]), until it has taken the job's pending items or `stop`. It pulls a batch
+/// ([`Control::Pull`]); given one through `inbox`, its step's items and the blob their results
+/// are, one after another in the order given, it waits until the blob is in this member's store,
+/// and steps its unit on it as one tensor of shape `[n, elements]` of the `take` edge's dtype,
+/// `n` the batch's items; then it pulls again. Its step is counted from 0 and is the step's item
+/// ([`Control::Stepped`]), its seed said to the unit first, and the version it ran under is the
+/// step's: it makes the next.
+///
+/// Its unit gives, in the order of its edges out but the state edge, the next version of the
+/// weight, as opaque bytes of any length, and its result, if it has one, of shape `[n, ...]`:
+/// the version goes to the coordinator at the step, and each item's result, `...` of the edge's
+/// bytes, at the item. Once it has taken every item, its state goes to the coordinator at the
+/// step that is the count of its steps. It runs on through the arrangements that move only its
+/// job's copies, each tensor said under the arrangement placed here when it is sent.
+fn run_learner(
+    context: &Context,
+    work: &Work,
+    places: &[Place],
+    (p, inbox): (usize, &mpsc::Receiver<Told>),
+    stop: &AtomicBool,
+) {
+    let me = context.name.as_str();
+    let graph = &work.graph;
+    let job = graph.job.name.as_str();
+    let part = &graph.parts[p];
+    let current = || {
+        (context.placed.lock().unwrap_or_else(|e| e.into_inner()))
+            .arranged(job)
+            .unwrap_or(work.arrangement)
+    };
+    // Said under the placing now, which the coordinator judges a failure by.
+    let failed = |item: Option<u64>, why: String| {
+        let now = (context.placed.lock().unwrap_or_else(|e| e.into_inner()))
+            .arrangement(job)
+            .map(|a| a.places.clone())
+            .unwrap_or_else(|| places.to_vec());
+        fail(
+            context,
+            (job, work.submission, current()),
+            &now,
+            &part.name,
+            item,
+            why,
+        );
+    };
+    if let Some(why) = crate::rollouts::refused(graph) {
+        return failed(None, why);
+    }
+    let shape = crate::rollouts::Shape::of(graph).expect("it has a learner");
+    let device = match places.get(p) {
+        Some(Place::On(device)) if device.member == me => device.clone(),
+        _ => {
+            return failed(
+                None,
+                "it is not placed on one of this member's devices".into(),
+            );
+        }
+    };
+    let mut unit = match make_unit(context, part, stop) {
+        Some(Ok(unit)) => unit,
+        Some(Err(why)) => return failed(None, why),
+        None => return,
+    };
+    let take = &graph.edges[shape.take];
+    let elements = take.bytes / element_bytes(take.dtype);
+    // The edges its unit's outputs are on, in order: every edge out but the state edge.
+    let out: Vec<usize> = (0..graph.edges.len())
+        .filter(|&k| graph.edges[k].from == part.name && !graph.is_state(k))
+        .collect();
+    let target = work.pending.len() as u64;
+    say(
+        me,
+        format_args!(
+            "runs `{}` of the job `{job}`, the learner, taking {target} items",
+            part.name
+        ),
+    );
+    let mut outboxes = Outboxes::default();
+    // Sends `bytes` on the edge `k`, under the arrangement placed here as it sends: again under
+    // the next, if the job's arrangement changed as it did.
+    let mut send_on = |k: usize, tensor: Tensor, bytes: Vec<u8>| -> bool {
+        loop {
+            let under = current();
+            let tensor = Tensor {
+                arrangement: under,
+                ..tensor.clone()
+            };
+            if send(
+                context,
+                stop,
+                &mut outboxes.0,
+                (job, (work.submission, under), places),
+                k,
+                tensor,
+                bytes.clone(),
+            ) {
+                return true;
+            }
+            let now = context
+                .placed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .submission(job);
+            if stop.load(Ordering::Relaxed) || now != Some(work.submission) || current() == under {
+                return false;
+            }
+        }
+    };
+    let pull = || {
+        (context.tell)(Control::Pull {
+            job: job.into(),
+            submission: work.submission,
+            arrangement: current(),
+            part: part.name.clone(),
+            device: device.clone(),
+            holds: Vec::new(),
+            copy: 0,
+        });
+    };
+    let (mut step, mut taken, mut asked) = (0u64, 0u64, false);
+    while taken < target {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        if !asked {
+            pull();
+            asked = true;
+        }
+        let (items, hash) = match inbox.recv_timeout(LOOK) {
+            Ok(Told::Batch(items, hash)) => (items, hash),
+            Ok(Told::Joined) => {
+                pull();
+                continue;
+            }
+            Ok(Told::Given(_)) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        asked = false;
+        let n = items.len() as u64;
+        let Some(path) = wait_for(stop, || context.store.path(&hash)) else {
+            return;
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) if bytes.len() as u64 == n * take.bytes => bytes,
+            Ok(bytes) => {
+                return failed(
+                    Some(step),
+                    format!(
+                        "its batch {hash} is {} bytes, and {n} results of `{}` are {}",
+                        bytes.len(),
+                        take.from,
+                        n * take.bytes
+                    ),
+                );
+            }
+            Err(e) => return failed(Some(step), format!("{}: {e}", path.display())),
+        };
+        let input = Value::Host(HostTensor {
+            dtype: take.dtype,
+            shape: vec![n, elements],
+            bytes,
+        });
+        if let Some(seed) = graph.job.seed {
+            unit.seed(mag_by::item_seed(seed, step));
+        }
+        hold_step();
+        let began = Instant::now();
+        let outputs = match unit.step(&[input]) {
+            Ok(outputs) => outputs,
+            Err(e) => return failed(Some(step), format!("its unit refused the step: {e}")),
+        };
+        if outputs.len() != out.len() {
+            return failed(
+                Some(step),
+                format!(
+                    "it made {} outputs, and it has {} edges out but its state's",
+                    outputs.len(),
+                    out.len()
+                ),
+            );
+        }
+        let mut hosted = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            match output.into_host() {
+                Ok(t) => hosted.push(t),
+                Err(why) => {
+                    return failed(
+                        Some(step),
+                        format!("what it made could not be read from the device: {why}"),
+                    );
+                }
+            }
+        }
+        let seconds = began.elapsed().as_secs_f64();
+        (context.tell)(Control::Stepped {
+            job: job.into(),
+            part: part.name.clone(),
+            item: step,
+            device: device.clone(),
+            arrangement: current(),
+            seconds,
+            settled: step > 0,
+            copy: 0,
+            sent: 0,
+            version: step,
+        });
+        for (&k, t) in out.iter().zip(hosted) {
+            let edge = &graph.edges[k];
+            if edge.version_of.is_some() {
+                if t.dtype != Dtype::Bytes {
+                    return failed(
+                        Some(step),
+                        format!("it made {:?} for its weight's next version", t.dtype),
+                    );
+                }
+                let tensor = Tensor {
+                    from: part.name.clone(),
+                    to: None,
+                    step,
+                    arrangement: 0,
+                    dtype: Dtype::Bytes,
+                    shape: vec![t.bytes.len() as u64],
+                    bytes: t.bytes.len() as u64,
+                };
+                if !send_on(k, tensor, t.bytes) {
+                    return;
+                }
+                continue;
+            }
+            // Its result: one for each item it took, in the order given.
+            let each = &t.shape.get(1..).unwrap_or_default();
+            let whole = t.shape.first() == Some(&n)
+                && t.dtype == edge.dtype
+                && t.bytes.len() as u64 == n * edge.bytes
+                && crate::tensors::fills(t.dtype, each, edge.bytes);
+            if !whole {
+                return failed(
+                    Some(step),
+                    format!(
+                        "it made {:?} of shape {:?} for {}, and {n} items' results are {:?} of \
+                         shape [{n}, ...], {} bytes each",
+                        t.dtype,
+                        t.shape,
+                        to_name(edge.to.as_deref()),
+                        edge.dtype,
+                        edge.bytes
+                    ),
+                );
+            }
+            for (i, &item) in items.iter().enumerate() {
+                let at = i * edge.bytes as usize;
+                let tensor = Tensor {
+                    from: part.name.clone(),
+                    to: None,
+                    step: item,
+                    arrangement: 0,
+                    dtype: t.dtype,
+                    shape: each.to_vec(),
+                    bytes: edge.bytes,
+                };
+                if !send_on(k, tensor, t.bytes[at..at + edge.bytes as usize].to_vec()) {
+                    return;
+                }
+            }
+        }
+        step += 1;
+        taken += n;
+    }
+    let state = match unit.state() {
+        Ok(named) => match crate::tensors::files(&named) {
+            Ok(bytes) => bytes,
+            Err(why) => return failed(None, format!("its state could not be written: {why}")),
+        },
+        Err(e) => return failed(None, format!("its unit gave no state: {e}")),
+    };
+    let tensor = Tensor {
+        from: part.name.clone(),
+        to: None,
+        step,
+        arrangement: 0,
+        dtype: Dtype::Bytes,
+        shape: vec![state.len() as u64],
+        bytes: state.len() as u64,
+    };
+    if !send_on(shape.state, tensor, state) {
+        return;
+    }
+    say(
+        me,
+        format_args!(
+            "sent the state of `{}` of `{job}`, after its {step} steps",
+            part.name
+        ),
+    );
+    drop(outboxes);
+}
+
 /// Spawns a thread that feeds a device, its runner's: on Apple's systems at the quality of
 /// service of work a user waits for (`QOS_CLASS_USER_INITIATED`). A thread spawned at the default
 /// class there may run on the efficiency cores: on an Apple M5, a copy of ResNet-18 run so took 10
@@ -1397,8 +1789,25 @@ fn run_copy(
     let me = context.name.as_str();
     let graph = &work.graph;
     let job = graph.job.name.as_str();
-    let part = &graph.parts[p];
-    let mut unit = match make_unit(context, part, stop) {
+    // The part as the graph names it, for the threads that read its inputs and send its results;
+    // `part`, with the version of its weights it runs under.
+    let named = &graph.parts[p];
+    let mut part = Cow::Borrowed(named);
+    // A part whose results a learner takes holds one item at a time; one whose weight a learner
+    // gives versions of runs under the latest its member holds, from an item's boundary.
+    let one = graph
+        .edges
+        .iter()
+        .any(|e| e.take.is_some() && e.from == part.name);
+    let versioned: Option<crate::rollouts::Weighed> = crate::rollouts::Shape::of(graph)
+        .and_then(|shape| shape.versioned(graph))
+        .filter(|&(q, _)| q == p)
+        .map(|(_, blob)| (job.to_string(), part.name.clone(), blob));
+    let stale = (crate::rollouts::Shape::of(graph))
+        .and_then(|shape| shape.take(graph).1)
+        .unwrap_or(0);
+    let mut version: u64 = 0;
+    let mut unit = match make_unit(context, &part, stop) {
         Some(Ok(unit)) => unit,
         Some(Err(why)) => {
             return fail(
@@ -1438,7 +1847,7 @@ fn run_copy(
             job: job.into(),
             submission: work.submission,
             arrangement: work.arrangement,
-            part: part.name.clone(),
+            part: named.name.clone(),
             device: device.clone(),
             holds: crate::placed::runs(&holds),
             copy,
@@ -1472,7 +1881,7 @@ fn run_copy(
         scope.spawn(move || {
             for item in asked_for {
                 if read
-                    .send((item, read_inputs(context, halt, work, part, item)))
+                    .send((item, read_inputs(context, halt, work, named, item)))
                     .is_err()
                 {
                     return;
@@ -1490,8 +1899,8 @@ fn run_copy(
                 for (k, value) in outputs {
                     let edge = &graph.edges[k];
                     let tensor = Tensor {
-                        from: part.name.clone(),
-                        to: None,
+                        from: named.name.clone(),
+                        to: edge.to.clone(),
                         step: item,
                         arrangement: work.arrangement,
                         dtype: value.dtype,
@@ -1527,8 +1936,9 @@ fn run_copy(
             if batch.is_empty() {
                 batch.extend(next.drain(..));
             }
-            // No batch after the one it runs: it pulls the next as soon as it begins this one.
-            if next.is_empty() && !asked {
+            // No batch after the one it runs: it pulls the next as soon as it begins this one; one
+            // whose results are taken, once it has run what it holds.
+            if next.is_empty() && !asked && (!one || batch.is_empty()) {
                 pull(&batch, &next, &mut ran);
                 asked = true;
             }
@@ -1555,13 +1965,64 @@ fn run_copy(
                     }
                     // Its pull may have been said on the channel that ended, or on none.
                     Told::Joined if asked => pull(&batch, &next, &mut ran),
-                    Told::Joined => {}
+                    Told::Joined | Told::Batch(..) => {}
                 }
                 continue;
             }
             let Some(item) = batch.pop_front() else {
                 continue;
             };
+            // At the item's boundary, the latest version of its weight held here, if later.
+            if let Some(weight) = &versioned
+                && let Some((v, hash)) = (context.versions).latest(weight, version, |h| {
+                    let path = context.store.path(h)?;
+                    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+                })
+            {
+                match take_version(context, (&part, unit.as_mut()), weight.2, &hash, stop) {
+                    Some(Ok(remade)) => {
+                        say(
+                            me,
+                            format_args!(
+                                "copy {copy} of `{}` of `{job}` runs under version {v} of its \
+                                 weight {} from item {item}",
+                                part.name, weight.2
+                            ),
+                        );
+                        let mut changed = part.into_owned();
+                        changed.weights[weight.2].hash = hash;
+                        part = Cow::Owned(changed);
+                        if let Some(remade) = remade {
+                            unit = remade;
+                        }
+                        version = v;
+                        // The versions too old for a result made under them to be taken are of
+                        // no more use: dropped, unless this member is the coordinator, which
+                        // holds them for the others.
+                        if *me != *context.coordinator {
+                            for hash in context
+                                .versions
+                                .forget_before(weight, v.saturating_sub(stale))
+                            {
+                                if hash != graph.parts[p].weights[weight.2].hash {
+                                    let _ = context.store.remove(&hash);
+                                }
+                            }
+                        }
+                    }
+                    Some(Err(why)) => {
+                        return fail(
+                            context,
+                            (job, work.submission, work.arrangement),
+                            places,
+                            &part.name,
+                            Some(item),
+                            why,
+                        );
+                    }
+                    None => return,
+                }
+            }
             ran.push(item);
             if reading.front() == Some(&item) {
                 reading.pop_front();
@@ -1603,7 +2064,7 @@ fn run_copy(
                 (p, device, copy),
                 (unit.as_mut(), &|_| false, false),
                 (&mut settling, turn),
-                item,
+                (item, version),
                 inputs,
             ) else {
                 return;
@@ -1711,6 +2172,43 @@ fn read_inputs(
     Some(Ok(inputs))
 }
 
+/// `unit`, the unit of `part`, given the blob `hash` as its weight of index `blob`, the next
+/// version of it ([`Unit::weight`]): `None` within if it took it so, and otherwise the unit made
+/// again with its weights, that one replaced. Why not, if it could do neither; `None` if
+/// stopped first.
+#[allow(clippy::type_complexity)]
+fn take_version(
+    context: &Context,
+    (part, unit): (&mag_by::Part, &mut dyn Unit),
+    blob: usize,
+    hash: &str,
+    stop: &AtomicBool,
+) -> Option<Result<Option<Box<dyn Unit>>, String>> {
+    let Some(path) = context.store.path(hash) else {
+        return Some(Err(format!(
+            "the version {hash} is not in this member's store"
+        )));
+    };
+    let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let mut changed = part.clone();
+    changed.weights[blob].hash = hash.to_string();
+    changed.weights[blob].bytes = bytes;
+    let weight = Weight {
+        blob: &changed.weights[blob],
+        path: &path,
+    };
+    match unit.weight(blob, weight) {
+        Ok(true) => Some(Ok(None)),
+        Ok(false) => match make_unit(context, &changed, stop)? {
+            Ok(unit) => Some(Ok(Some(unit))),
+            Err(why) => Some(Err(why)),
+        },
+        Err(e) => Some(Err(format!(
+            "its unit did not take the version {hash} of its weight {blob}: {e}"
+        ))),
+    }
+}
+
 /// The unit of `part`, made with its weights once they are fetched; why not, if it could not be
 /// made; `None` if stopped first.
 fn make_unit(
@@ -1739,7 +2237,9 @@ fn make_unit(
 }
 
 /// Runs one step of the part of index `p` in `work`'s graph, its unit `unit` on `device`, on the
-/// item `item` with `inputs`, and says how long it took ([`Control::Stepped`]): what it made, by
+/// item `item` with `inputs`, under the version `version` of its weights
+/// ([`crate::rollouts`]), its seed said to the unit first if the job states one ([`Unit::seed`]),
+/// and says how long it took ([`Control::Stepped`]): what it made, by
 /// the index of the edge out that carries each, in the order of its edges out. `None` once the
 /// part has failed, its unit refusing the step or making outputs its edges do not carry, which is
 /// said ([`fail`]).
@@ -1840,7 +2340,7 @@ fn step_part(
     (p, device, copy): (usize, &DeviceId, u32),
     (unit, kept, back): (&mut dyn Unit, &dyn Fn(usize) -> bool, bool),
     (settling, turn): (&mut Settling, Turn),
-    item: u64,
+    (item, version): (u64, u64),
     mut inputs: Vec<Value>,
 ) -> Option<Vec<(usize, Value)>> {
     let graph = &work.graph;
@@ -1865,6 +2365,10 @@ fn step_part(
         settling.queued = false;
     }
     let clear = !settling.queued;
+    // A job that states a seed has each item's said to its unit before the item's step.
+    if let Some(seed) = graph.job.seed {
+        unit.seed(mag_by::item_seed(seed, item));
+    }
     hold_step();
     let began = Instant::now();
     if let Err(why) = hand_in(unit.takes_device(), &mut inputs) {
@@ -1927,7 +2431,7 @@ fn step_part(
         settled,
         copy,
         sent,
-        version: 0,
+        version,
     });
     match made {
         Ok((made, _)) => Some(made),

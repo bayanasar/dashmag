@@ -83,6 +83,14 @@ pub(crate) struct Queue {
     held: BTreeMap<CopyAt, On>,
     /// How many gifts it has made: the order items were given out in.
     gifts: u64,
+    /// The most items it has out at once, if set: for a part whose results another takes K at
+    /// a time ([`mag_by::Edge::take`]), what the next step of that part takes less the results
+    /// held for it; a copy that ran more would make results older by the time they are taken.
+    cap: Option<usize>,
+    /// It gives one item at a time: a part whose results are taken, each held by the copy that
+    /// runs it until it is made, so that the copy is not given one more while the results
+    /// already made wait to be taken.
+    one: bool,
 }
 
 impl Queue {
@@ -95,7 +103,21 @@ impl Queue {
             out: BTreeMap::new(),
             held: BTreeMap::new(),
             gifts: 0,
+            cap: None,
+            one: false,
         }
+    }
+
+    /// The queue, giving one item to a pull ([`Queue::one`]).
+    pub(crate) fn one_at_a_time(mut self) -> Queue {
+        self.one = true;
+        self
+    }
+
+    /// Has at most `cap` items out at once, if set, holding the pulls it would give more; none
+    /// once it is not.
+    pub(crate) fn cap(&mut self, cap: Option<usize>) {
+        self.cap = cap;
     }
 
     /// Whether `copy` is one of its copies.
@@ -163,6 +185,10 @@ impl Queue {
 
     /// Gives the copy `device` a batch, if it has anything for it.
     fn give(&mut self, device: &CopyAt, step: Option<f64>) -> Option<Vec<u64>> {
+        if self.cap.is_some_and(|cap| self.out.len() >= cap) {
+            return None;
+        }
+        let step = if self.one { None } else { step };
         let items: Vec<u64> = if self.free.is_empty() {
             // The end-game, for a copy that is idle: items out that it does not hold, given out
             // first first.
@@ -231,6 +257,13 @@ impl Queue {
         self.free.remove(&item);
         self.urgent.remove(&item);
         self.out.remove(&item);
+    }
+
+    /// The result of `item` was not taken, too old by the time it would have been
+    /// (`mag_by::Change::Stale`): it is free again, for its next pull or one held.
+    pub(crate) fn again(&mut self, item: u64) {
+        self.out.remove(&item);
+        self.free.insert(item);
     }
 
     /// Answers each pull held that it now has something for, each copy's step time as `step`

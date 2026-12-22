@@ -186,6 +186,7 @@ use mag_mortar::{ChangeError, Pool, ReplayError};
 use crate::member::{Ended, MemberError, Notice, give_back_by, say};
 use crate::placed::{Arrived, Deliver, Placed};
 use crate::queue::{CopyAt, On, Queue, STEPS_MEANT};
+use crate::rollouts::{Batch, Shape};
 use crate::store::{Store, hash_file};
 use crate::unit::Registry;
 use crate::work::{Context, Runners, Written};
@@ -894,9 +895,10 @@ impl Timer {
 
     /// When the next tick is due: [`TICK_SECONDS`] after the loop last ran, while a job waits
     /// and the pool holds a member, or a count of a part's copies may be raised, which only a
-    /// tick weighs ([`Pool::raise_due`]). None otherwise.
+    /// tick weighs ([`Pool::raise_due`]), or a loop's copy is placed that the device rule no
+    /// longer counts, which a tick takes off ([`Pool::late_due`]). None otherwise.
     fn due(&self, pool: &Pool) -> Option<Instant> {
-        (pool.waits_with_members() || pool.raise_due())
+        (pool.waits_with_members() || pool.raise_due() || pool.late_due())
             .then(|| self.ran + Duration::from_secs_f64(TICK_SECONDS))
     }
 }
@@ -971,6 +973,12 @@ enum Event {
     Result(Arrived, Arc<Written>),
     /// A step a part on the coordinator's own devices ran.
     Stepped(Control),
+    /// It gave `member` every byte of the blob `hash` for `job` ([`crate::placed::Gave`]).
+    Gave {
+        member: String,
+        job: String,
+        hash: String,
+    },
     /// The ledger's writer synced its entries up to this many.
     Synced(usize),
     /// The ledger's writer could not write a line: the coordinator stops.
@@ -1066,6 +1074,8 @@ struct Attached {
     /// The fetches ahead of a move asked of it on this channel ([`Control::FetchAhead`]), while
     /// the pool asks them: one asked again, after a join, is said again.
     ahead: Vec<FetchAhead>,
+    /// The latest version of each job's weight told on this channel ([`Control::Weights`]).
+    versions: BTreeMap<String, u64>,
 }
 
 /// A word held for a member's channel until what it rests on is synced.
@@ -1082,6 +1092,8 @@ enum Held {
 enum Own {
     Placed(Placed),
     Given(Control),
+    /// A batch given to a learner on its devices, with the blob its results are.
+    Taken(Control, String),
 }
 
 /// What the coordinator holds until it is synced: each member's words ([`Attached::held`]), its
@@ -1199,6 +1211,7 @@ fn release(
                         // with what is still held.
                         m.told = None;
                         m.ahead.clear();
+                        m.versions.clear();
                         m.held.clear();
                         giving
                             .iter_mut()
@@ -1240,6 +1253,7 @@ fn release(
                         &part,
                         (&device, copy),
                         items,
+                        None,
                     );
                 }
                 None => say(
@@ -1250,7 +1264,30 @@ fn release(
                     ),
                 ),
             },
-            Own::Given(_) => {}
+            Own::Taken(
+                Control::Given {
+                    job,
+                    submission,
+                    arrangement,
+                    part,
+                    device,
+                    items,
+                    copy,
+                },
+                hash,
+            ) => {
+                if let Some(runners) = runners.as_mut() {
+                    let items = items.iter().flat_map(|&[first, end]| first..end).collect();
+                    runners.given(
+                        (&job, submission, arrangement),
+                        &part,
+                        (&device, copy),
+                        items,
+                        Some(hash),
+                    );
+                }
+            }
+            Own::Given(_) | Own::Taken(..) => {}
         }
     }
     members.retain(|_, m| !(m.gone && m.held.is_empty()));
@@ -1513,6 +1550,21 @@ fn asked_since(told: &mut Placed, now: &Placed, data: &BTreeMap<String, Data>) -
 /// come free then.
 fn give(members: &mut BTreeMap<u64, Attached>, holding: &mut Holding, keeper: &mut Keeper) {
     let need = keeper.decided;
+    // A learner's batch goes after its results' lines, and after the word that names its
+    // member a reader of its blob, which went before it.
+    let taken = keeper.len();
+    for (on, word, hash) in std::mem::take(&mut keeper.rollouts.given) {
+        match on {
+            None => holding.own.push_back((taken, Own::Taken(word, hash))),
+            Some(id) => match members.get_mut(&id) {
+                Some(m) => m.held.push_back((taken, Held::Word(word, None))),
+                None => say(
+                    &keeper.name,
+                    format_args!("could not give {}", what_word(&word)),
+                ),
+            },
+        }
+    }
     for (on, word) in std::mem::take(&mut keeper.answers) {
         match on {
             None => holding.own.push_back((need, Own::Given(word))),
@@ -1523,6 +1575,46 @@ fn give(members: &mut BTreeMap<u64, Attached>, holding: &mut Holding, keeper: &m
                     format_args!("could not give {}", what_word(&word)),
                 ),
             },
+        }
+    }
+}
+
+/// Tells each member running a copy of a part whose weight a loop's learner gives versions of
+/// the latest version it was not told on its channel ([`Control::Weights`]): it fetches it, as
+/// what is placed on it names it a reader of it, and its copies switch to it.
+fn tell_versions(members: &mut BTreeMap<u64, Attached>, keeper: &Keeper) {
+    let described = keeper.pool.describe();
+    for (job, run) in &keeper.runs {
+        let current = run.rollouts.current();
+        if current == 0 {
+            continue;
+        }
+        let Some(graph) = keeper.data.get(job).and_then(|d| d.graph.as_ref()) else {
+            continue;
+        };
+        let Some((q, blob)) = Shape::of(graph).and_then(|s| s.versioned(graph)) else {
+            continue;
+        };
+        let Some(place) = (described.jobs.iter())
+            .find(|h| h.arrangement.job == *job)
+            .and_then(|h| h.arrangement.places.get(q))
+        else {
+            continue;
+        };
+        for m in members.values_mut().filter(|m| m.joined.is_some()) {
+            let runs = crate::placed::devices(place).any(|d| d.member == m.peer.member);
+            if !runs || m.versions.get(job).is_some_and(|&v| v >= current) {
+                continue;
+            }
+            m.versions.insert(job.clone(), current);
+            let word = Control::Weights {
+                job: job.clone(),
+                part: graph.parts[q].name.clone(),
+                blob,
+                version: current,
+                hash: run.rollouts.versions[current as usize].clone(),
+            };
+            m.held.push_back((keeper.len(), Held::Word(word, None)));
         }
     }
 }
@@ -1542,14 +1634,15 @@ pub(crate) fn sharing(placed: &Placed) -> String {
 
 /// Takes channels on a thread of its own, and hands each control channel on. A channel for a job
 /// is taken or refused as what is placed on the coordinator's own member says
-/// ([`crate::placed::answer`]), and a result taken on it goes to `deliver`.
+/// ([`crate::placed::answer`]), a result taken on it goes to `deliver`, and a blob given whole
+/// on it is told to `gave`.
 fn take(
     link: Arc<TlsLink>,
     name: String,
     events: mpsc::Sender<Event>,
     own: Arc<Mutex<Placed>>,
     store: Option<Arc<Store>>,
-    deliver: Deliver,
+    (deliver, gave): (Deliver, crate::placed::Gave),
     silences: BTreeMap<String, Duration>,
 ) {
     thread::spawn(move || {
@@ -1569,9 +1662,14 @@ fn take(
                     }
                     hear(id, receiving, events.clone(), silence);
                 }
-                Ok(channel) => {
-                    crate::placed::answer(&name, &own, store.as_ref(), &deliver, true, channel)
-                }
+                Ok(channel) => crate::placed::answer(
+                    &name,
+                    &own,
+                    store.as_ref(),
+                    &deliver,
+                    Some(&gave),
+                    channel,
+                ),
                 Err(LinkError::Io(e)) => {
                     say(&name, format_args!("takes no channel ({e})"));
                     thread::sleep(Duration::from_millis(100));
@@ -1668,6 +1766,23 @@ struct Keeper {
     /// What the coordinator says of a line it wrote, each with the ledger's entries after it:
     /// said once those are synced, so that "written" is so when it is said.
     said: Vec<(usize, String)>,
+    /// What it keeps for the loops of rollouts and a learner beside each job's run.
+    rollouts: Rollouts,
+}
+
+/// What the coordinator keeps for the loops of rollouts and a learner ([`crate::rollouts`]),
+/// beside what each job's [`Run`] holds of its own.
+#[derive(Default)]
+struct Rollouts {
+    /// The versions of each weight its own member's copies switch to: shared with its runners.
+    versions: Arc<crate::rollouts::Versions>,
+    /// Its members are told again what is placed on them before the next answers go: a batch's
+    /// blob, or a weight's next version, was named a reader's since they were last told, and a
+    /// batch's `Given` goes after the holding that names its blob.
+    retell: bool,
+    /// The batches given and not yet said, each a [`Control::Given`] with the channel its
+    /// learner's pull came on and its blob.
+    given: Vec<(On, Control, String)>,
 }
 
 /// What has run of a job: its results, by the part that made each and its item, each kept by
@@ -1701,6 +1816,9 @@ struct Run {
     /// The queue of the items of each part whose copies share them, by the part, made when its
     /// pending items are ([`crate::queue`]).
     queues: BTreeMap<String, Queue>,
+    /// Its loop of rollouts and a learner, if its graph has one ([`crate::rollouts`]): kept
+    /// through its arrangements.
+    rollouts: crate::rollouts::Loop,
     /// Why it ended before its results were all in: a part failed.
     failed: Option<Failure>,
     /// The ledger's length once its `Done` or `Failed` was taken: an answer at the door that says
@@ -1721,10 +1839,37 @@ struct Kept {
     at: usize,
 }
 
-/// The parts of `graph` with an edge to a result: one each, as `work::order` allows.
+/// The most items a loop's source may have out to its copies, of the loop `shape` of `graph`
+/// as `rollouts` holds it ([`Queue::cap`]): none while the results held for its learner are as
+/// many as it takes a step, K; while the learner steps, K less those held, so that the results
+/// made and those being made are what its next step takes; and no bound while it waits for
+/// them, its pull held, as the copies then bound the loop: each copy holds one item at a time
+/// ([`Queue::one_at_a_time`]), so that a wait gives each idle copy one.
+///
+/// Holding a copy's pull only once K results are made and not taken, the rule first written,
+/// let the rollouts in flight come in beyond K each step, and the one left over waited for a
+/// second step: at the device rule's bound with a staleness of 2, results waited up to 1.6
+/// periods in the queue and came stale, the fast copy's as well as the slow one's (M-2.3's
+/// first pool test, `tests/rollouts.rs`). Counting those in flight, they waited 0.92 at most.
+fn cap(shape: &Shape, graph: &Graph, rollouts: &crate::rollouts::Loop) -> Option<usize> {
+    let take = shape.take(graph).0;
+    let untaken = rollouts.untaken();
+    match (untaken >= take, rollouts.pull.is_some()) {
+        (true, _) => Some(0),
+        (false, true) => None,
+        (false, false) => Some((take - untaken) as usize),
+    }
+}
+
+/// The parts of `graph` with an edge to a result: one each, as `work::order` allows. The source
+/// of an edge with a `take` is one too: each of its results is written as its learner takes it
+/// ([`crate::rollouts`]). An edge of a weight's versions carries no result.
 fn result_parts(graph: &Graph) -> Vec<String> {
     (0..graph.edges.len())
-        .filter(|&k| graph.edges[k].to.is_none() && !graph.is_state(k))
+        .filter(|&k| {
+            let e = &graph.edges[k];
+            (e.to.is_none() && !graph.is_state(k) && e.version_of.is_none()) || e.take.is_some()
+        })
         .map(|k| graph.edges[k].from.clone())
         .collect()
 }
@@ -2279,7 +2424,7 @@ fn result_level(graph: &Graph, part: &str) -> Option<Trust> {
         .edges
         .iter()
         .zip(&keeps.edges)
-        .find(|(e, _)| e.from == part && e.to.is_none())
+        .find(|(e, _)| e.from == part && (e.to.is_none() || e.take.is_some()))
         .map(|(_, &keep)| keep)
 }
 
@@ -2884,6 +3029,27 @@ impl Keeper {
                     Some((part.name.clone(), queue))
                 })
                 .collect();
+            // A loop's source holds an item at a time, and gives none of those whose results
+            // are held for its learner, nor any while they are as many as it takes a step.
+            if let Some(shape) = Shape::of(graph) {
+                let rollouts = &mut run.rollouts;
+                if rollouts.versions.is_empty()
+                    && let Some((q, blob)) = shape.versioned(graph)
+                {
+                    rollouts
+                        .versions
+                        .push(graph.parts[q].weights[blob].hash.clone());
+                }
+                let source = &graph.parts[shape.source].name;
+                if let Some(queue) = run.queues.remove(source) {
+                    let mut queue = queue.one_at_a_time();
+                    for &item in rollouts.held.keys() {
+                        queue.result(item);
+                    }
+                    queue.cap(cap(&shape, graph, rollouts));
+                    run.queues.insert(source.clone(), queue);
+                }
+            }
         }
     }
 
@@ -2925,6 +3091,34 @@ impl Keeper {
         let Some(run) = self.runs.get_mut(&job) else {
             return void("the job does not run here");
         };
+        // A learner's pull, of whatever arrangement: it runs on through those that move only
+        // its job's copies. Held until a batch is whole.
+        let graph = self.data.get(&job).and_then(|d| d.graph.as_ref());
+        let learner = graph
+            .and_then(Shape::of)
+            .zip(graph)
+            .is_some_and(|(shape, g)| g.parts[shape.learner].name == part);
+        if learner {
+            run.rollouts.pull = Some((on, at.0.clone(), at.1));
+            if !self.makes(&job, &part, who) {
+                if let Some(run) = self.runs.get_mut(&job) {
+                    run.rollouts.pull = None;
+                }
+                return say(
+                    &self.name,
+                    format_args!(
+                        "drops the pull of `{part}` of `{job}`: `{who}` does not run the learner"
+                    ),
+                );
+            }
+            if let Err(e) = self.next_batch(&job) {
+                say(
+                    &self.name,
+                    format_args!("gives `{part}` of `{job}` no batch ({e})"),
+                );
+            }
+            return;
+        }
         if run.arranged != Some(arrangement) {
             return void("not the job's arrangement now");
         }
@@ -3338,7 +3532,10 @@ impl Keeper {
     }
 
     /// A step `who` said it ran ([`Control::Stepped`]), of a job running or done, written to the
-    /// ledger: one entry for each step attempted. A step on a device not `who`'s is dropped.
+    /// ledger: one entry for each step attempted, with the version of the weights it began under,
+    /// its item's seed if the job states one, and for a learner's step the items it took. A step
+    /// on a device not `who`'s is dropped, and so is one under a version the ledger has not
+    /// written ([`Change::Weights`]).
     fn stepped(&mut self, who: &str, word: Control) -> Result<(), MemberError> {
         let Control::Stepped {
             job,
@@ -3350,7 +3547,7 @@ impl Keeper {
             settled,
             copy,
             sent,
-            version: 0,
+            version,
         } = word
         else {
             return Ok(());
@@ -3374,6 +3571,16 @@ impl Keeper {
             );
             return Ok(());
         };
+        if version > run.rollouts.current() {
+            say(
+                &self.name,
+                format_args!(
+                    "drops a step of `{part}` on item {item} of `{job}` from `{who}`: it names \
+                     version {version} of its weight, which is not written"
+                ),
+            );
+            return Ok(());
+        }
         if !run.recorded.insert((
             part.into(),
             item,
@@ -3394,6 +3601,35 @@ impl Keeper {
         *count += 1;
         *total += seconds;
         run.timed(part, who, seconds);
+        // A learner's step took its batch; a source's step began its item's result under its
+        // version, by which the result is judged when it would be taken.
+        let graph = self.data.get(job).and_then(|d| d.graph.as_ref());
+        let seed = graph
+            .and_then(|g| g.job.seed)
+            .map(|s| mag_by::item_seed(s, item));
+        let shape = graph.and_then(Shape::of);
+        let named = |p: usize| graph.is_some_and(|g| g.parts[p].name == part);
+        let (learner, source) =
+            (shape.as_ref()).map_or((false, false), |s| (named(s.learner), named(s.source)));
+        let learner_index = shape.as_ref().map(|s| s.learner);
+        let run = self
+            .runs
+            .get_mut(job)
+            .or_else(|| self.done.get_mut(job))
+            .expect("found above");
+        let mut took = Vec::new();
+        let mut unread = None;
+        if learner
+            && run.rollouts.steps.insert(item)
+            && let Some(batch) = run.rollouts.batches.get(item as usize)
+        {
+            took = batch.items.clone();
+            unread = Some(batch.hash.clone());
+        }
+        let fresh = source && !run.results.contains_key(&(part.to_string(), item));
+        if fresh {
+            run.rollouts.stepped.insert(item, version);
+        }
         self.note(vec![Change::Step {
             job: job.into(),
             part: part.into(),
@@ -3404,10 +3640,21 @@ impl Keeper {
             settled,
             copy,
             sent,
-            version: 0,
-            seed: None,
-            took: vec![],
+            version,
+            seed,
+            took,
         }]);
+        // The learner has read its batch's blob: no member is named a reader of it any more.
+        if let (Some(hash), Some(p)) = (unread, learner_index)
+            && let Some(reads) = self.data.get_mut(job).and_then(|d| d.reads.get_mut(p))
+        {
+            reads.retain(|b| b.hash != hash);
+            self.rollouts.retell = true;
+        }
+        // A result held for the learner may be ready now that its step is heard.
+        if fresh {
+            self.next_batch(job)?;
+        }
         Ok(())
     }
 
@@ -3668,14 +3915,16 @@ impl Keeper {
         self.end_failed(job, failure)
     }
 
-    /// Ends as failed every live job with state ([`mag_by::Part::with`]) when the coordinator
-    /// `name` takes up its ledger: at its first back part, no item, for the restart.
+    /// Ends as failed every live job with state ([`Graph::holds_state`]) when the coordinator
+    /// `name` takes up its ledger: at its first back part, or else its learner, no item, for the
+    /// restart.
     fn end_with_state(&mut self, name: &str) -> Result<(), MemberError> {
         let with_state: Vec<(String, String)> = (self.runs.keys())
             .filter_map(|job| {
                 let graph = self.data.get(job)?.graph.as_ref()?;
-                let back = graph.parts.iter().find(|p| p.with.is_some())?;
-                Some((job.clone(), back.name.clone()))
+                let back = (graph.parts.iter().position(|p| p.with.is_some()))
+                    .or_else(|| (0..graph.parts.len()).find(|&p| graph.holds_state(p)))?;
+                Some((job.clone(), graph.parts[back].name.clone()))
             })
             .collect();
         for (job, part) in with_state {
@@ -3684,7 +3933,7 @@ impl Keeper {
                 item: None,
                 member: name.into(),
                 reason: "the coordinator began again, and a job with state does not run on \
-                         across that: which items its pairs applied is not known"
+                         across that: which items its parts that hold state applied is not known"
                     .into(),
             };
             self.end_failed(&job, failure)?;
@@ -3763,7 +4012,7 @@ impl Keeper {
             bytes,
             ..
         } = arrived;
-        let (from, item) = (tensor.from, tensor.step);
+        let (from, item) = (tensor.from.clone(), tensor.step);
         // Sent for an earlier submission of the name, and taken before this one was placed.
         if self.submissions.get(&job) != Some(&submission) {
             say(
@@ -3785,9 +4034,26 @@ impl Keeper {
             );
             return Ok(());
         };
-        // What a back part sends to no part is its state, sent once, after its last item.
+        // A loop's: a source's result for its learner is held, and a learner's opaque bytes are
+        // its weight's next version, but at the step after its last, its state.
         let graph = self.data.get(&job).and_then(|d| d.graph.as_ref());
-        let state = graph.is_some_and(|g| sends_state(g, &from));
+        if let Some((g, shape)) = graph.and_then(|g| Some((g, Shape::of(g)?))) {
+            let learner = g.parts[shape.learner].name.as_str();
+            if from == g.parts[shape.source].name && tensor.to.as_deref() == Some(learner) {
+                return self.hold(&job, &peer, tensor, bytes);
+            }
+            let all = self.data.get(&job).map_or(0, item_count);
+            let last = item == run.rollouts.batches.len() as u64 && run.rollouts.given == all;
+            if from == learner && tensor.dtype == Dtype::Bytes && !last {
+                return self.take_version(&job, &peer, item, bytes);
+            }
+        }
+        // What a back part sends to no part is its state, sent once, after its last item; a
+        // learner's, of opaque bytes, as its result is not.
+        let graph = self.data.get(&job).and_then(|d| d.graph.as_ref());
+        let state = graph.is_some_and(|g| {
+            sends_state(g, &from) && (Shape::of(g).is_none() || tensor.dtype == Dtype::Bytes)
+        });
         if state && run.states.contains_key(&from) {
             say(
                 &self.name,
@@ -3902,6 +4168,391 @@ impl Keeper {
             self.answer_held(&job, &from, Vec::new());
         }
         self.done_if_all_in(&job)
+    }
+
+    /// Holds the result `tensor`, of `bytes`, that `peer` sent of a loop's source for its learner
+    /// ([`crate::rollouts`]): kept by hash in the store, its line written when it is taken, and
+    /// counted once, by its item. Its item leaves the source's queue.
+    fn hold(
+        &mut self,
+        job: &str,
+        peer: &str,
+        tensor: mag_by::Tensor,
+        bytes: Vec<u8>,
+    ) -> Result<(), MemberError> {
+        let (from, item) = (tensor.from.clone(), tensor.step);
+        let (Some(run), Some(store)) = (self.runs.get_mut(job), self.store.as_ref()) else {
+            return Ok(());
+        };
+        if run.results.contains_key(&(from.clone(), item)) || run.rollouts.held.contains_key(&item)
+        {
+            say(
+                &self.name,
+                format_args!(
+                    "has the result of `{from}` for item {item} of `{job}` already: the one \
+                     `{peer}` sent again is not counted again"
+                ),
+            );
+            return Ok(());
+        }
+        // Synced with the line that takes it.
+        let hash = match store.put_unsynced(&mut &bytes[..]) {
+            Ok((_, hash, _)) => hash,
+            Err(e) => {
+                say(
+                    &self.name,
+                    format_args!(
+                        "did not keep the result of `{from}` for item {item} of `{job}` ({e})"
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        let rollouts = &mut run.rollouts;
+        rollouts.held.insert(
+            item,
+            crate::rollouts::Held {
+                hash,
+                dtype: tensor.dtype,
+                shape: tensor.shape,
+                member: peer.into(),
+            },
+        );
+        rollouts.came.push_back(item);
+        let held = rollouts.untaken();
+        if let Some(queue) = run.queues.get_mut(&from) {
+            queue.result(item);
+        }
+        say(
+            &self.name,
+            format_args!(
+                "holds the result of `{from}` for item {item} of `{job}` from `{peer}` for its \
+                 learner: {held} held"
+            ),
+        );
+        self.next_batch(job)
+    }
+
+    /// Takes the next version of a loop's weight, `bytes`, that `peer` sent of the learner's
+    /// step `step` ([`crate::rollouts`]): the version `step + 1`, kept by hash in the store and
+    /// written ([`Change::Weights`]). Each member running a copy of the part is named a reader of
+    /// it in place of the version before, and told its hash; the coordinator's own copies hold
+    /// it at once ([`Change::WeightsGiven`]). A version it has, or one not next, is not taken.
+    fn take_version(
+        &mut self,
+        job: &str,
+        peer: &str,
+        step: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), MemberError> {
+        let Some(graph) = self.data.get(job).and_then(|d| d.graph.clone()) else {
+            return Ok(());
+        };
+        let Some((q, blob)) = Shape::of(&graph).and_then(|s| s.versioned(&graph)) else {
+            return Ok(());
+        };
+        let (Some(run), Some(store)) = (self.runs.get_mut(job), self.store.as_ref()) else {
+            return Ok(());
+        };
+        let version = step + 1;
+        let current = run.rollouts.current();
+        if version != current + 1 {
+            say(
+                &self.name,
+                format_args!(
+                    "takes no version {version} of `{job}`'s weight from `{peer}`: version \
+                     {current} is current"
+                ),
+            );
+            return Ok(());
+        }
+        let hash = match store.put_unsynced(&mut &bytes[..]) {
+            Ok((_, hash, _)) => hash,
+            Err(e) => {
+                say(
+                    &self.name,
+                    format_args!("did not keep version {version} of `{job}`'s weight ({e})"),
+                );
+                return Ok(());
+            }
+        };
+        let before = run.rollouts.versions.last().cloned();
+        run.rollouts.versions.push(hash.clone());
+        let part = graph.parts[q].name.clone();
+        let mut changes = vec![Change::Weights {
+            job: job.into(),
+            part: part.clone(),
+            blob,
+            version,
+            hash: hash.clone(),
+        }];
+        // Its own copies read it where it is.
+        let described = self.pool.describe();
+        let here = (described.jobs.iter())
+            .find(|h| h.arrangement.job == job)
+            .and_then(|h| h.arrangement.places.get(q))
+            .is_some_and(|place| crate::placed::devices(place).any(|d| d.member == self.name));
+        if here
+            && run
+                .rollouts
+                .weights_given
+                .insert((self.name.clone(), version))
+        {
+            changes.push(Change::WeightsGiven {
+                job: job.into(),
+                part: part.clone(),
+                blob,
+                version,
+                member: self.name.clone(),
+            });
+        }
+        let keep = graph.parts[q].weights[blob].keep;
+        let first = graph.parts[q].weights[blob].hash.clone();
+        if let Some(reads) = self.data.get_mut(job).and_then(|d| d.reads.get_mut(q)) {
+            reads.retain(|b| Some(&b.hash) != before.as_ref() || b.hash == first);
+            reads.push(Blob {
+                hash: hash.clone(),
+                bytes: bytes.len() as u64,
+                keep,
+            });
+        }
+        self.rollouts
+            .versions
+            .told((job.into(), part.clone(), blob), version, hash.clone());
+        self.rollouts.retell = true;
+        self.note(changes);
+        say(
+            &self.name,
+            format_args!(
+                "takes version {version} of the weight {blob} of `{part}` of `{job}` from \
+                 `{peer}`, made by its step {step}: {hash}"
+            ),
+        );
+        Ok(())
+    }
+
+    /// Gives a loop's learner its next batch if it can ([`crate::rollouts::Loop::next`]): the
+    /// results too old written stale ([`Change::Stale`]) and their items free again, and those
+    /// given written ([`Change::Result`]), their bytes one blob its member is named a reader of.
+    /// Then its source's copies are held or let go ([`Keeper::pace`]).
+    fn next_batch(&mut self, job: &str) -> Result<(), MemberError> {
+        let Some(data) = self.data.get(job) else {
+            return Ok(());
+        };
+        let Some(graph) = data.graph.clone() else {
+            return Ok(());
+        };
+        let Some(shape) = Shape::of(&graph) else {
+            return Ok(());
+        };
+        let items = item_count(data);
+        let (take, stale) = shape.take(&graph);
+        let (source, learner) = (
+            graph.parts[shape.source].name.clone(),
+            graph.parts[shape.learner].name.clone(),
+        );
+        let submission = self.submissions.get(job).copied().unwrap_or_default();
+        let (Some(run), Some(store)) = (self.runs.get_mut(job), self.store.as_ref()) else {
+            return Ok(());
+        };
+        let next = run.rollouts.next(take, stale, items);
+        let current = run.rollouts.current();
+        let mut changes = Vec::new();
+        for &(item, version) in &next.stale {
+            say(
+                &self.name,
+                format_args!(
+                    "takes no result of `{source}` for item {item} of `{job}`: its step began \
+                     under version {version}, and {current} is current; it runs again"
+                ),
+            );
+            changes.push(Change::Stale {
+                job: job.into(),
+                part: source.clone(),
+                item,
+                version,
+                current,
+            });
+            if let Some(queue) = run.queues.get_mut(&source) {
+                queue.again(item);
+            }
+        }
+        if !next.given.is_empty() {
+            let mut bytes = Vec::new();
+            for item in &next.given {
+                let held = &run.rollouts.held[item];
+                match store.path(&held.hash).map(std::fs::read) {
+                    Some(Ok(read)) => bytes.extend(read),
+                    _ => {
+                        self.note(changes);
+                        let failure = Failure {
+                            part: learner,
+                            item: None,
+                            member: self.name.clone(),
+                            reason: format!(
+                                "the result of `{source}` for item {item} is not in the \
+                                 coordinator's store"
+                            ),
+                        };
+                        return self.end_failed(job, failure);
+                    }
+                }
+            }
+            let hash = match store.put_unsynced(&mut &bytes[..]) {
+                Ok((_, hash, _)) => hash,
+                Err(e) => {
+                    self.note(changes);
+                    let failure = Failure {
+                        part: learner,
+                        item: None,
+                        member: self.name.clone(),
+                        reason: format!("its batch was not kept ({e})"),
+                    };
+                    return self.end_failed(job, failure);
+                }
+            };
+            let step = run.rollouts.batches.len();
+            let mut taken = Vec::new();
+            for &item in &next.given {
+                let held = run.rollouts.held.remove(&item).expect("held above");
+                changes.push(Change::Result {
+                    job: job.into(),
+                    part: source.clone(),
+                    item,
+                    member: held.member.clone(),
+                    hash: held.hash.clone(),
+                    dtype: held.dtype,
+                    shape: held.shape.clone(),
+                });
+                taken.push((item, held));
+            }
+            run.rollouts.batches.push(Batch {
+                items: next.given.clone(),
+                hash: hash.clone(),
+            });
+            let (on, device, copy) = run.rollouts.pull.take().expect("a batch is given a pull");
+            let arrangement = run.arranged.unwrap_or_default();
+            self.note(changes);
+            changes = Vec::new();
+            let at = self.len();
+            let keep = result_level(&graph, &source);
+            let run = self.runs.get_mut(job).expect("found above");
+            for (item, held) in taken {
+                run.results.insert(
+                    (source.clone(), item),
+                    Kept {
+                        hash: held.hash.clone(),
+                        dtype: held.dtype,
+                        shape: held.shape,
+                        at,
+                    },
+                );
+                if let Some(keep) = keep {
+                    raise(&mut self.levels, &held.hash, keep);
+                }
+            }
+            let (have, wanted) = (run.have(), run.wanted());
+            let level = (graph.keeps().ok()).map_or(Trust::Owner, |k| k.edges[shape.take]);
+            if let Some(reads) = self
+                .data
+                .get_mut(job)
+                .and_then(|d| d.reads.get_mut(shape.learner))
+            {
+                reads.push(Blob {
+                    hash: hash.clone(),
+                    bytes: bytes.len() as u64,
+                    keep: level,
+                });
+            }
+            say(
+                &self.name,
+                format_args!(
+                    "gives `{learner}` of `{job}` its step {step}, {} results of `{source}` from \
+                     item {}, as {hash}: {have} of {wanted}",
+                    next.given.len(),
+                    next.given[0]
+                ),
+            );
+            self.rollouts.retell = true;
+            self.rollouts.given.push((
+                on,
+                Control::Given {
+                    job: job.into(),
+                    submission,
+                    arrangement,
+                    part: learner,
+                    device,
+                    copy,
+                    items: crate::placed::runs(&next.given),
+                },
+                hash,
+            ));
+        }
+        self.note(changes);
+        self.pace(job);
+        Ok(())
+    }
+
+    /// Holds a loop's source's copies as [`cap`] says, and answers their pulls held that it
+    /// lets go.
+    fn pace(&mut self, job: &str) {
+        let Some(graph) = self.data.get(job).and_then(|d| d.graph.as_ref()) else {
+            return;
+        };
+        let Some(shape) = Shape::of(graph) else {
+            return;
+        };
+        let source = graph.parts[shape.source].name.clone();
+        let Some(run) = self.runs.get_mut(job) else {
+            return;
+        };
+        let cap = cap(&shape, graph, &run.rollouts);
+        if let Some(queue) = run.queues.get_mut(&source) {
+            queue.cap(cap);
+        }
+        if cap != Some(0) {
+            self.answer_held(job, &source, Vec::new());
+        }
+    }
+
+    /// Takes its word that it gave `member` every byte of the blob `hash` for `job`
+    /// ([`Event::Gave`]): for a version of a loop's weight, written once for the member and the
+    /// version while it stays ([`Change::WeightsGiven`]). Any other blob changes nothing.
+    fn gave(&mut self, member: &str, job: &str, hash: &str) {
+        let Some(graph) = self.data.get(job).and_then(|d| d.graph.as_ref()) else {
+            return;
+        };
+        let Some((q, blob)) = Shape::of(graph).and_then(|s| s.versioned(graph)) else {
+            return;
+        };
+        let part = graph.parts[q].name.clone();
+        let Some(run) = self.runs.get_mut(job) else {
+            return;
+        };
+        let rollouts = &mut run.rollouts;
+        let Some(version) = (1..rollouts.versions.len())
+            .rev()
+            .find(|&v| rollouts.versions[v] == hash)
+        else {
+            return;
+        };
+        let version = version as u64;
+        if rollouts.weights_given.insert((member.into(), version)) {
+            self.note(vec![Change::WeightsGiven {
+                job: job.into(),
+                part,
+                blob,
+                version,
+                member: member.into(),
+            }]);
+        }
+    }
+
+    /// `member` left: the versions given it are given anew if it joins again.
+    fn forget_given(&mut self, member: &str) {
+        for run in self.runs.values_mut() {
+            run.rollouts.weights_given.retain(|(m, _)| m != member);
+        }
     }
 
     /// Ends `job` as done once every result and every state is in: a job with state is done only
@@ -4382,6 +5033,7 @@ pub(crate) fn run(
         answers: Vec::new(),
         written: Vec::new(),
         said: Vec::new(),
+        rollouts: Rollouts::default(),
     };
     // The data of each job it holds, and what has run of it, as the ledger it took up recorded
     // them.
@@ -4564,7 +5216,10 @@ pub(crate) fn run(
     let deliver: Deliver = {
         let (events, mailboxes, own) = (events_tx.clone(), mailboxes.clone(), own.clone());
         Arc::new(move |arrived: Arrived| {
-            if arrived.tensor.to.is_none() {
+            let to_coordinator = arrived.tensor.to.is_none()
+                || (own.lock().unwrap_or_else(|e| e.into_inner()))
+                    .to_coordinator(&arrived.job, &arrived.tensor);
+            if to_coordinator {
                 // Counted once the ledger line that counts it is synced, not at once: its sender
                 // holds it until then, and sends it again to a coordinator started again after a
                 // kill that lost the line.
@@ -4596,6 +5251,7 @@ pub(crate) fn run(
             wants: None,
             // It is the coordinator: it is never cut off from it.
             heard: None,
+            versions: keeper.rollouts.versions.clone(),
         })
     });
     // How long it hears nothing from each member before it ends its channel: half the member's
@@ -4609,13 +5265,23 @@ pub(crate) fn run(
             (m.name.clone(), crate::alive::silence(grace))
         })
         .collect();
+    let gave: crate::placed::Gave = {
+        let events = events_tx.clone();
+        Arc::new(move |member: &str, job: &str, hash: &str| {
+            let _ = events.send(Event::Gave {
+                member: member.into(),
+                job: job.into(),
+                hash: hash.into(),
+            });
+        })
+    };
     take(
         link,
         name.clone(),
         events_tx,
         own.clone(),
         keeper.store.clone(),
-        deliver,
+        (deliver, gave),
         silences,
     );
 
@@ -4784,6 +5450,7 @@ pub(crate) fn run(
                 | Event::Synced(_)
                 | Event::Stepped(_)
                 | Event::Result(..)
+                | Event::Gave { .. }
                 | Event::Said {
                     word: Control::Stepped { .. } | Control::Pull { .. },
                     ..
@@ -4907,6 +5574,7 @@ pub(crate) fn run(
                         held: VecDeque::new(),
                         gone: false,
                         ahead: Vec::new(),
+                        versions: BTreeMap::new(),
                     },
                 );
             }
@@ -5260,6 +5928,7 @@ pub(crate) fn run(
                 ),
             },
             Event::Result(arrived, written) => keeper.result(arrived, written)?,
+            Event::Gave { member, job, hash } => keeper.gave(&member, &job, &hash),
             // Its request is on the door's queue, taken at the next turn, if not already.
             Event::Knock => {}
             Event::Said {
@@ -5295,6 +5964,7 @@ pub(crate) fn run(
                 let Some(mut m) = members.remove(&id) else {
                     continue;
                 };
+                keeper.forget_given(&m.peer.member);
                 // Told to give a device back, or about to be: what would tell it goes with its
                 // channel, and the door's answer is left to the deadline, which runs from now.
                 giving
@@ -5333,6 +6003,23 @@ pub(crate) fn run(
                 );
                 away.insert(who, by);
             }
+        }
+        // Each member running a loop's copy is told its weight's latest version, and the members
+        // are told again what is placed on them if a batch's blob or a version is new: before
+        // the answers, which a learner's batch is among.
+        tell_versions(&mut members, &keeper);
+        if std::mem::take(&mut keeper.rollouts.retell) {
+            let ahead: Vec<FetchAhead> = keeper.pool.fetching_ahead().cloned().collect();
+            tell(
+                &mut members,
+                &keeper.pool.describe(),
+                &keeper.data,
+                &keeper.works(),
+                &me_announced,
+                &mut holding,
+                keeper.len(),
+                &ahead,
+            );
         }
         // The answers to the copies' pulls this event made, or a result it took.
         give(&mut members, &mut holding, &mut keeper);
@@ -5731,6 +6418,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         let submit = |keeper: &mut Keeper| {
             let request = DoorRequest::Submit {
@@ -5986,6 +6674,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         // Three items of one part with a result: item 0's written, item 1's taken and not yet
         // synced (its line the sixth, the ledger synced through five), item 2's not in.
@@ -6104,6 +6793,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         let submit = Change::Submit {
             service: false,
@@ -6165,6 +6855,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         let submit = Change::Submit {
             service: false,
@@ -6225,6 +6916,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         let submit = Change::Submit {
             service: false,
@@ -6337,6 +7029,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         assert_eq!(
             keeper.drops("lab"),
@@ -6529,6 +7222,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         let submit = Change::Submit {
             service: false,
@@ -6590,6 +7284,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         let submit = Change::Submit {
             service: false,
@@ -6716,6 +7411,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         let submit = Change::Submit {
             service: false,
@@ -6795,6 +7491,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         let submit = Change::Submit {
             service: false,
@@ -7337,6 +8034,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         // `sum` trains: its back part updates it from the result's cotangent.
         let mut g = graph(Trust::Site, None, None);
@@ -7446,6 +8144,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         };
         // Both parts train: `sum.back` from the result's cotangent, `split.back` from its.
         let mut g = graph(Trust::Site, None, None);
@@ -7944,6 +8643,7 @@ mod tests {
             answers: Vec::new(),
             written: Vec::new(),
             said: Vec::new(),
+            rollouts: Rollouts::default(),
         }
     }
 

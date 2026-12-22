@@ -406,7 +406,7 @@ enum Verdict {
 /// its item is no longer pending (it has its result), if `me` no longer runs the part that made it
 /// (its receiver would refuse it as not from that part's member), or if its edge goes to another
 /// member or to none; holds it while `to` may not be sent it ([`Placed::may_send`]); and otherwise
-/// sends it.
+/// sends it. What a learner made is judged by neither its arrangement nor its item.
 fn verdict(
     placed: &Placed,
     me: &str,
@@ -420,7 +420,11 @@ fn verdict(
             "the job's work here is no longer the submission it was made for".into(),
         );
     };
-    if work.arrangement != arrangement {
+    // A learner runs on through the arrangements that move only its job's copies, and its
+    // versions and its state are at its steps: neither its arrangement nor the pending items
+    // judge what it made ([`crate::rollouts`]).
+    let learner = crate::rollouts::learner_edge(&work.graph, held.edge);
+    if work.arrangement != arrangement && !learner {
         return Verdict::Drop(format!(
             "the job's work here is now under its arrangement {}, and it was made under {}",
             work.arrangement, arrangement
@@ -428,7 +432,7 @@ fn verdict(
     }
     // The pending items are in order, as the coordinator says them.
     let step = held.tensor.step;
-    if work.pending.binary_search(&step).is_err() {
+    if work.pending.binary_search(&step).is_err() && !learner {
         return Verdict::Drop(format!("item {step} is no longer pending"));
     }
     let from = &held.tensor.from;

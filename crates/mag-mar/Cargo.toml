@@ -96,3 +96,7 @@ harness = false
 [[test]]
 name = "train"
 harness = false
+
+[[test]]
+name = "rollouts"
+harness = false

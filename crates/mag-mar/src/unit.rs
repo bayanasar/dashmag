@@ -179,10 +179,30 @@ pub trait Unit {
     }
 
     /// Its state once the job's items are run, each tensor by name: its weights as they now are
-    /// and its optimiser's state, written as one safetensors file on its back part's state edge.
-    /// A unit that does not train, as by default, refuses it.
+    /// and its optimiser's state, written as one safetensors file on its back part's state edge,
+    /// or on a learner's own (`mag_by::Graph::holds_state`). A unit that does not train, as by
+    /// default, refuses it.
     fn state(&self) -> Result<Vec<(String, HostTensor)>, UnitError> {
         Err(UnitError::NoBack)
+    }
+
+    /// The seed of the item its next step runs on, `mag_by::item_seed` of the job's seed and the
+    /// item's number: said by the runner before each step of a job that states a seed
+    /// (`mag_by::Job::seed`), so that a unit that samples draws from it, and an item run again,
+    /// after a member left or its result came too late, draws the same. A unit that draws
+    /// nothing, as by default, takes no notice of it.
+    fn seed(&mut self, seed: u64) {
+        let _ = seed;
+    }
+
+    /// Takes `weight` as its weight of index `blob` from its next step on: the next version of
+    /// that weight, which a learner gave (`mag_by::Edge::version_of`), handed to it at an item's
+    /// boundary once the member holds every byte of it. True if it took it so; a unit that does
+    /// not, as by default, is made again with its weights, that one replaced, which costs what
+    /// making it costs.
+    fn weight(&mut self, blob: usize, weight: Weight<'_>) -> Result<bool, UnitError> {
+        let _ = (blob, weight);
+        Ok(false)
     }
 }
 
