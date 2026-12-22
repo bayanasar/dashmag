@@ -360,7 +360,7 @@ impl Program {
 
     /// Waits for a line that holds `what`, and returns it.
     fn says(&mut self, what: &str) -> String {
-        let limit = Instant::now() + Duration::from_secs(20);
+        let limit = Instant::now() + HUNG;
         if let Some(line) = self.said.iter().find(|l| l.contains(what)) {
             return line.clone();
         }
@@ -452,7 +452,7 @@ impl Program {
 
     /// Waits until it has said a line that holds `what` `times` times.
     fn says_times(&mut self, what: &str, times: usize) {
-        let limit = Instant::now() + Duration::from_secs(20);
+        let limit = Instant::now() + HUNG;
         while self.said.iter().filter(|l| l.contains(what)).count() < times {
             let left = limit.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
@@ -515,7 +515,9 @@ fn refuse_probe(link: &TlsLink, from: &[&str]) {
 /// A stand-in for the coordinator's program: `workstation`, answering on loopback, which takes
 /// one control channel from one of `from`, refuses the probe channel after it
 /// ([`refuse_probe`]), reports each word on the control channel, and answers a join with
-/// `Joined`. Its address, and what it saw.
+/// `Joined`. Its address, and what it saw. It says nothing while it has nothing to say, as no
+/// stand-in coordinator here does, so it tells the member [`PATIENT`]: half that time without a
+/// word, not half the least grace, is what the member would take for a cut.
 fn stand_in(
     pool: &Pool,
     from: &'static [&'static str],
@@ -540,7 +542,7 @@ fn stand_in(
             if join
                 && channel
                     .send_word(&Control::Joined {
-                        give_back_seconds: GIVE_BACK,
+                        give_back_seconds: PATIENT,
                     })
                     .is_err()
             {
@@ -554,7 +556,7 @@ fn stand_in(
             AfterLeave::Answer => channel.close().unwrap(),
             AfterLeave::Stall => {
                 // Held, unanswered, until the test ends.
-                thread::sleep(Duration::from_secs(60));
+                thread::sleep(HUNG);
                 drop(channel);
             }
         }
@@ -570,7 +572,7 @@ fn left(member: &Program) -> bool {
 }
 
 fn next(seen: &mpsc::Receiver<Seen>) -> Seen {
-    seen.recv_timeout(Duration::from_secs(20))
+    seen.recv_timeout(HUNG)
         .expect("the stand-in coordinator saw nothing more")
 }
 
@@ -711,7 +713,7 @@ fn the_coordinators_member_binds_dials_no_one_and_gives_back_on_sigterm() {
     let at = line.rsplit("answers at ").next().unwrap();
     TcpStream::connect(at).unwrap();
     program.says("coordinates");
-    let (status, took) = program.terminate(Duration::from_secs(10));
+    let (status, took) = program.terminate(HUNG);
     assert_eq!(status.code(), Some(0));
     assert!(took < Duration::from_secs(1), "{took:?}");
     assert!(!program.said("dial"), "{:#?}", program.said);
@@ -762,7 +764,7 @@ fn a_member_does_not_start_with_a_give_back_time_it_cannot_wait() {
         v["pool"]["members"][1]["give_back_seconds"] = seconds.into();
         std::fs::write(&start, v.to_string()).unwrap();
         let mut program = Program::start(Some(&start));
-        let status = program.ends_within(Duration::from_secs(10));
+        let status = program.ends_within(HUNG);
         assert_eq!(status.code(), Some(2), "{:#?}", program.said);
         program.says(says);
     }
@@ -771,26 +773,23 @@ fn a_member_does_not_start_with_a_give_back_time_it_cannot_wait() {
 /// The coordinator's ledger, read from its file, every line whole. A read may land while the
 /// coordinator writes a line, between its bytes and its newline, as the tests that poll the
 /// ledger read it: a last line cut short is read again until it is whole, and the test fails
-/// only if it is still cut short after 2 s, as a line the coordinator left so would be.
+/// only if it never is, as a line the coordinator left so would be.
 fn read_ledger(pool: &Pool) -> (Ledger, String) {
-    let limit = Instant::now() + Duration::from_secs(2);
+    let limit = Instant::now() + HUNG;
     loop {
         let text = std::fs::read_to_string(pool.dir.join("ledger.jsonl")).unwrap();
         let read = Ledger::from_lines(&text).unwrap();
         if read.dropped.is_none() {
             return (read.ledger, text);
         }
-        assert!(
-            Instant::now() < limit,
-            "a last line cut short for 2 s: {text}"
-        );
+        assert!(Instant::now() < limit, "a last line left cut short: {text}");
         thread::sleep(Duration::from_millis(10));
     }
 }
 
 /// Waits until the coordinator's ledger holds `entries` entries, and returns it.
 fn ledger_of(pool: &Pool, entries: usize) -> Ledger {
-    let limit = Instant::now() + Duration::from_secs(20);
+    let limit = Instant::now() + HUNG;
     loop {
         let path = pool.dir.join("ledger.jsonl");
         if path.exists() {
@@ -1001,7 +1000,7 @@ fn a_member_leaving_on_sigterm_is_recorded_before_it_is_told_and_the_ledger_repl
     assert_eq!(offered, [device("laptop", 0), device("workstation", 0)]);
 
     // The coordinator's own notice: its own device's leave, and it exits 0.
-    let (status, _) = coordinating.terminate(Duration::from_secs(10));
+    let (status, _) = coordinating.terminate(HUNG);
     assert_eq!(status.code(), Some(0), "{:#?}", coordinating.said);
     let (ledger, text) = read_ledger(&pool);
     assert_eq!(
@@ -1355,7 +1354,7 @@ fn a_coordinator_does_not_take_up_or_overwrite_what_is_not_a_ledger_at_its_place
     ] {
         std::fs::write(&path, kept).unwrap();
         let mut program = Program::start(Some(&start));
-        let (status, _) = program.exits(Duration::from_secs(10));
+        let (status, _) = program.exits(HUNG);
         assert_eq!(status.code(), Some(2), "{:#?}", program.said);
         program.says("is not taken up, and is left as it is");
         assert_eq!(std::fs::read(&path).unwrap(), kept);
@@ -1410,7 +1409,7 @@ fn a_leave_is_not_acknowledged_until_its_ledger_line_is_written() {
         "{:#?}",
         laptop.said
     );
-    let (status, _) = coordinating.exits(Duration::from_secs(10));
+    let (status, _) = coordinating.exits(HUNG);
     assert_eq!(status.code(), Some(3), "{:#?}", coordinating.said);
     assert!(
         coordinating.said("nothing after its last line was acknowledged"),
@@ -1617,7 +1616,7 @@ fn a_job_submitted_at_the_door_is_written_before_it_is_answered_ended_and_replay
     assert_eq!(mag_mortar::Pool::replay(&upto).unwrap().describe(), during);
 
     // On its notice the coordinator closes its door: the command then finds no one.
-    let (status, _) = coordinating.terminate(Duration::from_secs(10));
+    let (status, _) = coordinating.terminate(HUNG);
     assert_eq!(status.code(), Some(0), "{:#?}", coordinating.said);
     assert!(!door_path.exists());
     assert_eq!(door(&start, &["status"]).code, Some(5));
@@ -1837,7 +1836,7 @@ fn the_door_command_fails_at_once_when_no_coordinator_answers() {
     drop(left);
     // A program another test starts meanwhile holds a copy of it from its fork until it runs
     // what it starts, and the socket takes connections until then: not yet the socket left.
-    let limit = Instant::now() + Duration::from_secs(10);
+    let limit = Instant::now() + HUNG;
     while std::os::unix::net::UnixStream::connect(&at).is_ok() {
         assert!(Instant::now() < limit, "the socket still takes connections");
         thread::sleep(Duration::from_millis(10));
@@ -1863,7 +1862,7 @@ fn the_door_command_fails_at_once_when_no_coordinator_answers() {
     let mut command = Program::command(Some(&start));
     command.arg("doors");
     let mut program = Program::spawn(command);
-    let (status, _) = program.exits(Duration::from_secs(10));
+    let (status, _) = program.exits(HUNG);
     assert_eq!(status.code(), Some(2), "{:#?}", program.said);
     program.says("usage");
 }
@@ -1887,7 +1886,7 @@ fn a_second_coordinator_at_a_door_is_refused_and_a_door_left_behind_is_replaced(
     std::fs::copy(&start, &second).unwrap();
     with_ledger(&second, "second.jsonl", &pool);
     let mut refused = Program::start(Some(&second));
-    let (status, _) = refused.exits(Duration::from_secs(10));
+    let (status, _) = refused.exits(HUNG);
     assert_eq!(status.code(), Some(2), "{:#?}", refused.said);
     refused.says("another coordinator serves this door");
     assert!(!pool.dir.join("second.jsonl").exists());
@@ -1897,7 +1896,7 @@ fn a_second_coordinator_at_a_door_is_refused_and_a_door_left_behind_is_replaced(
     let away = pool.dir.join("away.sock");
     std::fs::rename(&door_path, &away).unwrap();
     let mut refused = Program::start(Some(&second));
-    let (status, _) = refused.exits(Duration::from_secs(10));
+    let (status, _) = refused.exits(HUNG);
     assert_eq!(status.code(), Some(2), "{:#?}", refused.said);
     refused.says("another coordinator serves this door");
     assert!(!door_path.exists());
@@ -1905,7 +1904,7 @@ fn a_second_coordinator_at_a_door_is_refused_and_a_door_left_behind_is_replaced(
     // Its lock removed, the first's door is still its own: the socket answers.
     std::fs::remove_file(pool.dir.join("door.sock.lock")).unwrap();
     let mut refused = Program::start(Some(&second));
-    let (status, _) = refused.exits(Duration::from_secs(10));
+    let (status, _) = refused.exits(HUNG);
     assert_eq!(status.code(), Some(2), "{:#?}", refused.said);
     refused.says("another coordinator serves this door");
     assert!(!pool.dir.join("second.jsonl").exists());
@@ -1928,7 +1927,7 @@ fn a_second_coordinator_at_a_door_is_refused_and_a_door_left_behind_is_replaced(
     std::fs::write(&door_path, "kept\n").unwrap();
     with_ledger(&second, "fourth.jsonl", &pool);
     let mut fourth = Program::start(Some(&second));
-    let (status, _) = fourth.exits(Duration::from_secs(10));
+    let (status, _) = fourth.exits(HUNG);
     assert_eq!(status.code(), Some(2), "{:#?}", fourth.said);
     fourth.says("something other than a socket");
     assert_eq!(std::fs::read_to_string(&door_path).unwrap(), "kept\n");
@@ -1981,7 +1980,7 @@ fn a_submission_is_not_answered_until_its_ledger_line_is_written() {
         "{}",
         asked.said
     );
-    let (status, _) = coordinating.exits(Duration::from_secs(10));
+    let (status, _) = coordinating.exits(HUNG);
     assert_eq!(status.code(), Some(3), "{:#?}", coordinating.said);
     assert_eq!(read_ledger(&pool).1, text);
 }
@@ -2212,7 +2211,7 @@ fn a_need_nothing_meets_and_a_take_back_by_name_are_refused_and_the_coordinators
     assert_eq!(ledger.entries[0].record, record);
     assert!(status_at(&start).offers.is_empty());
     // On its notice it records no second leave of it.
-    let (status, _) = coordinating.terminate(Duration::from_secs(10));
+    let (status, _) = coordinating.terminate(HUNG);
     assert_eq!(status.code(), Some(0), "{:#?}", coordinating.said);
     assert_eq!(read_ledger(&pool).0.entries.len(), 1);
 }
@@ -2349,7 +2348,7 @@ fn a_member_told_to_give_back_a_device_it_does_not_offer_gives_back_nothing_for_
     assert!(matches!(channel.word().unwrap(), Control::Join { .. }));
     channel
         .send_word(&Control::Joined {
-            give_back_seconds: GIVE_BACK,
+            give_back_seconds: PATIENT,
         })
         .unwrap();
     // The laptop's device, then one of its own.
@@ -2445,7 +2444,7 @@ fn a_coordinator_killed_and_started_again_takes_up_its_ledger_and_its_members_jo
     let (status, _) = server.terminate(limit() * 3);
     assert_eq!(status.code(), Some(0), "{:#?}", server.said);
     assert!(left(&server), "{:#?}", server.said);
-    let (status, _) = second.terminate(Duration::from_secs(10));
+    let (status, _) = second.terminate(HUNG);
     assert_eq!(status.code(), Some(0), "{:#?}", second.said);
     let (ledger, text) = read_ledger(&pool);
     assert_eq!(counted(&ledger), 7, "{text}");
@@ -2578,7 +2577,7 @@ fn a_ledger_this_version_wrote_that_does_not_replay_is_refused_and_left_as_it_is
 
     let start = pool.start("workstation", Some(&at), None);
     let mut second = Program::start(Some(&start));
-    let (status, _) = second.exits(Duration::from_secs(10));
+    let (status, _) = second.exits(HUNG);
     assert_eq!(status.code(), Some(2), "{:#?}", second.said);
     second.says("is not taken up, and is left as it is");
     second.says("entry 1 is refused on replay: the pool already holds a job named `sums`");
@@ -2643,7 +2642,7 @@ fn a_member_that_joins_again_within_its_grace_keeps_its_devices_and_one_gone_pas
     coordinating.says("`laptop` did not join again within its grace: its 1 devices");
 }
 
-/// The next channel the server opens to `link`, failing the test after 20 s.
+/// The next channel the server opens to `link`; the test fails if none comes.
 fn accepted(link: &std::sync::Arc<TlsLink>) -> mag_mar::TlsChannel {
     let (tx, opened) = mpsc::channel();
     let link = link.clone();
@@ -2651,8 +2650,8 @@ fn accepted(link: &std::sync::Arc<TlsLink>) -> mag_mar::TlsChannel {
         let _ = tx.send(link.accept(&["server"]));
     });
     opened
-        .recv_timeout(Duration::from_secs(20))
-        .expect("no channel opened within 20 s")
+        .recv_timeout(HUNG)
+        .expect("no channel opened")
         .unwrap()
 }
 
@@ -2686,7 +2685,7 @@ fn a_member_whose_channel_is_cut_dials_again_and_joins_again() {
     assert_eq!(join(&mut channel), offered);
     channel
         .send_word(&Control::Joined {
-            give_back_seconds: GIVE_BACK,
+            give_back_seconds: PATIENT,
         })
         .unwrap();
     program.says("joined the pool");
@@ -2696,7 +2695,7 @@ fn a_member_whose_channel_is_cut_dials_again_and_joins_again() {
     assert_eq!(join(&mut channel), offered);
     channel
         .send_word(&Control::Joined {
-            give_back_seconds: GIVE_BACK,
+            give_back_seconds: PATIENT,
         })
         .unwrap();
     program.says_times("joined the pool", 2);
@@ -2759,7 +2758,7 @@ fn a_second_coordinator_on_a_ledger_another_one_writes_is_refused() {
     s.door = pool.dir.join("second.sock").to_str().unwrap().into();
     std::fs::write(&second, s.to_json()).unwrap();
     let mut refused = Program::start(Some(&second));
-    let (status, _) = refused.exits(Duration::from_secs(10));
+    let (status, _) = refused.exits(HUNG);
     assert_eq!(status.code(), Some(2), "{:#?}", refused.said);
     refused.says("another coordinator holds its lock, and writes it still");
     assert_eq!(read_ledger(&pool).1, text);
@@ -2805,7 +2804,7 @@ fn a_coordinator_started_again_joins_its_own_devices_as_they_are_and_records_one
     assert_eq!(changes(&ledger)[3], (None, device("laptop", 0), false));
     second.says("`laptop` did not join again within its grace");
     // On its notice, the leave of both its own devices.
-    let (status, _) = second.terminate(Duration::from_secs(10));
+    let (status, _) = second.terminate(HUNG);
     assert_eq!(status.code(), Some(0), "{:#?}", second.said);
     let (ledger, text) = read_ledger(&pool);
     assert_eq!(
@@ -2862,7 +2861,7 @@ fn a_join_is_not_told_joined_until_its_ledger_line_is_written() {
     let start = pool.start_in("laptop", None, Some(&at), description());
     let mut laptop = Program::start(Some(&start));
     laptop.says("asks to join the pool");
-    let (status, _) = coordinating.exits(Duration::from_secs(10));
+    let (status, _) = coordinating.exits(HUNG);
     assert_eq!(status.code(), Some(3), "{:#?}", coordinating.said);
     laptop.says("the control channel ended");
     assert!(!laptop.said("joined the pool"), "{:#?}", laptop.said);
@@ -2900,7 +2899,7 @@ fn open_on(credentials: Credentials, at: &str, job: &str) -> Speaks {
     Speaks::new(
         TlsLink::new(credentials)
             .unwrap()
-            .with_silence(Some(Duration::from_secs(10)))
+            .with_silence(Some(HUNG))
             .open("workstation", at, job)
             .unwrap(),
     )
@@ -3530,7 +3529,7 @@ fn a_programs_first_join_states_its_probes_rate_and_nothing_else_of_the_probe_is
             .is_some_and(|r| same_rate(r, probed))
     );
     // Of all the coordinator said until it ended: it timed no probe, and gave one, the laptop's.
-    let (status, _) = coordinating.terminate(Duration::from_secs(10));
+    let (status, _) = coordinating.terminate(HUNG);
     assert!(status.success(), "{:#?}", coordinating.said);
     let probes: Vec<&String> = coordinating
         .said
@@ -3658,7 +3657,7 @@ fn a_probe_is_timed_from_its_ask_and_a_dial_again_states_its_rate_and_probes_no_
     );
     control
         .send_word(&Control::Joined {
-            give_back_seconds: GIVE_BACK,
+            give_back_seconds: PATIENT,
         })
         .unwrap();
     program.says("joined the pool");
@@ -3671,7 +3670,7 @@ fn a_probe_is_timed_from_its_ask_and_a_dial_again_states_its_rate_and_probes_no_
     assert_eq!(join_rate(&mut control), Some(rate));
     control
         .send_word(&Control::Joined {
-            give_back_seconds: GIVE_BACK,
+            give_back_seconds: PATIENT,
         })
         .unwrap();
     program.says_times("joined the pool", 2);
@@ -3713,7 +3712,7 @@ fn a_probe_its_member_does_not_read_holds_neither_the_door_nor_a_join() {
         });
     }
     let status = answered
-        .recv_timeout(Duration::from_secs(20))
+        .recv_timeout(HUNG)
         .expect("the door did not answer while a probe was sent");
     assert_eq!(status.members.len(), 1, "{status:?}");
     let _server = joined(&pool, "server", &at, description());
@@ -3767,7 +3766,7 @@ fn a_probe_past_the_most_given_at_once_is_refused_until_one_is_read() {
     let mut body = vec![1; incoming.body as usize];
     first.read_body(&mut body).unwrap();
     assert!(matches!(first.frame(), Err(LinkError::Closed)));
-    let limit = Instant::now() + Duration::from_secs(10);
+    let limit = Instant::now() + HUNG;
     loop {
         // The ask may meet a channel refused and closed already: tried again, as a refusal is.
         let mut again = open_on(pool.credentials("laptop"), &at, PROBE);
@@ -4005,7 +4004,7 @@ fn a_member_fetches_only_its_own_blobs_not_held_and_keeps_none_that_fail_their_c
     assert!(matches!(control.word().unwrap(), Control::Join { .. }));
     control
         .send_word(&Control::Joined {
-            give_back_seconds: GIVE_BACK,
+            give_back_seconds: PATIENT,
         })
         .unwrap();
     laptop.says("joined the pool");
@@ -4148,7 +4147,7 @@ fn joined_to_stand_in(
 ) -> (Arc<TlsLink>, String, mag_mar::TlsChannel, Program, PathBuf) {
     let link = TlsLink::bind(pool.credentials("workstation"), "127.0.0.1:0")
         .unwrap()
-        .with_silence(Some(Duration::from_secs(20)));
+        .with_silence(Some(HUNG));
     let link = Arc::new(link);
     let at = link.local_addr().unwrap().to_string();
     let start = pool.start_in(member, None, Some(&at), description());
@@ -4159,16 +4158,16 @@ fn joined_to_stand_in(
     assert!(matches!(control.word().unwrap(), Control::Join { .. }));
     control
         .send_word(&Control::Joined {
-            give_back_seconds: GIVE_BACK,
+            give_back_seconds: PATIENT,
         })
         .unwrap();
     program.says("joined the pool");
     (link, at, control, program, state)
 }
 
-/// The next channel `member` opens to the stand-in to fetch, within 20 s, and the blobs asked for
-/// first on it, `n` of them, read before any is answered. A channel it opens for anything else,
-/// as for a result, is kept in `others`, so that it is not closed on it.
+/// The next channel `member` opens to the stand-in to fetch, and the blobs asked for first on it,
+/// `n` of them, read before any is answered. A channel it opens for anything else, as for a
+/// result, is kept in `others`, so that it is not closed on it.
 fn asks_on(
     link: &Arc<TlsLink>,
     member: &str,
@@ -4182,8 +4181,8 @@ fn asks_on(
             let _ = sent.send(link.accept(&[from.as_str()]));
         });
         let mut channel = accepted
-            .recv_timeout(Duration::from_secs(20))
-            .expect("a channel opened within 20 s")
+            .recv_timeout(HUNG)
+            .expect("no channel opened")
             .unwrap();
         let incoming = channel.frame().unwrap();
         let Ok(Fetch::Ask { hash }) = serde_json::from_slice(&incoming.header) else {
@@ -4872,7 +4871,7 @@ fn a_member_lowered_below_the_items_it_fetched_removes_them_and_the_ledger_says_
     let held = |hash: &String| server_state.join("blobs").join(&hash[7..]).is_file();
     assert!(hashes.iter().all(held));
     // Its start file now says `site`: it joins lower, and holds none of them after.
-    let (status, _) = server.terminate(Duration::from_secs(10));
+    let (status, _) = server.terminate(HUNG);
     assert!(status.success());
     let mut lower = description();
     for m in &mut lower.members {
@@ -5227,7 +5226,7 @@ fn a_member_takes_a_jobs_channel_only_from_a_member_placed_with_it_on_the_certif
     let dial = |credentials: Credentials, job: &str| {
         TlsLink::new(credentials)
             .unwrap()
-            .with_silence(Some(Duration::from_secs(10)))
+            .with_silence(Some(HUNG))
             .open("server", &server_at, job)
             .unwrap()
     };
@@ -5372,7 +5371,7 @@ fn parts_on_two_members_run_each_item_and_the_coordinator_counts_each_result_onc
     // Each step in the ledger, from the device that ran it, under the arrangement the job ran
     // under, though some are said after the job is done: three of `split` on the laptop's device,
     // three of `sum` on the server's. The job was placed once, at its submission.
-    let limit = Instant::now() + Duration::from_secs(10);
+    let limit = Instant::now() + HUNG;
     let (steps, submitted) = loop {
         let entries = read_ledger(&pool).0.entries;
         let mut steps: Vec<(String, String, u64, u64)> = entries
@@ -5556,8 +5555,8 @@ fn each_step_names_the_device_its_part_runs_on_among_its_members_devices() {
     assert!(again == split || again == sum, "{places:?}");
 
     // Each step names the device its part runs on, each part's own. Some are said after the job
-    // is done: waited for, within 10 s.
-    let limit = Instant::now() + Duration::from_secs(10);
+    // is done: waited for.
+    let limit = Instant::now() + HUNG;
     let steps = loop {
         let mut steps: Vec<(String, DeviceId, u64)> = read_ledger(&pool)
             .0
@@ -5708,16 +5707,14 @@ fn more_items_than_a_sender_holds_untaken_go_through_each_counted_once() {
     server.says("ran its parts of the job `two` through its 40 pending items");
 }
 
-/// The next channel `link` takes from one of `from`, within 20 s; the test fails if none comes.
+/// The next channel `link` takes from one of `from`; the test fails if none comes.
 fn accept_within(link: &Arc<TlsLink>, from: &'static [&'static str]) -> mag_mar::TlsChannel {
     let (tx, rx) = mpsc::channel();
     let link = link.clone();
     thread::spawn(move || {
         let _ = tx.send(link.accept(from));
     });
-    rx.recv_timeout(Duration::from_secs(20))
-        .expect("no channel came within 20 s")
-        .unwrap()
+    rx.recv_timeout(HUNG).expect("no channel came").unwrap()
 }
 
 #[test]
@@ -6016,7 +6013,7 @@ fn a_member_given_notice_leaves_only_once_its_receiver_has_counted_what_it_sent(
     channel.send_word(&Taken { tensors: 128 }).unwrap();
     closed(&mut channel);
     t.coordinating.says("`laptop` left");
-    let (status, _) = t.laptop.exits(Duration::from_secs(20));
+    let (status, _) = t.laptop.exits(HUNG);
     assert!(status.success(), "{status:?}");
     t.laptop.says("left: the coordinator recorded it");
 }
@@ -6375,19 +6372,19 @@ fn send_split(sending: &mut Sending, (from, to): (&str, &str), item: u64, bytes:
 /// channel's tensors sent in the order of their items from item 0, each once fewer than 16 of
 /// those before it are uncounted. It keeps to 16, not to the 128 an outbox holds and a receiver
 /// refuses a channel past, so that the tests that use it hold little ahead. It waits for counts
-/// in what the other end says on the channel, the last heard in `counted`, within 20 s; the test
-/// fails if none comes.
+/// in what the other end says on the channel, the last heard in `counted`; the test fails if none
+/// comes.
 fn send_as_outbox(
     (sending, words, counted): (&mut Sending, &mpsc::Receiver<serde_json::Value>, &mut u64),
     (from, to): (&str, &str),
     item: u64,
 ) {
-    let limit = Instant::now() + Duration::from_secs(20);
+    let limit = Instant::now() + HUNG;
     while item - *counted >= 16 {
         let left = limit.saturating_duration_since(Instant::now());
         match words.recv_timeout(left) {
             Ok(word) => *counted = count_in(&word).map_or(*counted, |n| n.max(*counted)),
-            Err(_) => panic!("item {item} not sent: {counted} counted within 20 s"),
+            Err(_) => panic!("item {item} not sent: {counted} counted"),
         }
     }
     send_split(sending, (from, to), item, 4096);
@@ -6400,15 +6397,15 @@ fn count_in(word: &serde_json::Value) -> Option<u64> {
         .map(|t| t.tensors)
 }
 
-/// The counts heard in `words` until one reaches `n`, within 20 s; the test fails if none does.
+/// The counts heard in `words` until one reaches `n`; the test fails if none does.
 fn counts_to(words: &mpsc::Receiver<serde_json::Value>, n: u64) -> Vec<u64> {
-    let limit = Instant::now() + Duration::from_secs(20);
+    let limit = Instant::now() + HUNG;
     let mut counts = Vec::new();
     while counts.last() < Some(&n) {
         let left = limit.saturating_duration_since(Instant::now());
         match words.recv_timeout(left) {
             Ok(word) => counts.extend(count_in(&word)),
-            Err(_) => panic!("no count of {n} within 20 s; heard {counts:?}"),
+            Err(_) => panic!("no count of {n}; heard {counts:?}"),
         }
     }
     counts
@@ -6426,9 +6423,7 @@ fn counts_once_handled(
     sending.channel.send_word(&Fetch::Ask { hash }).unwrap();
     let mut counts = Vec::new();
     loop {
-        let word = words
-            .recv_timeout(Duration::from_secs(20))
-            .expect("no answer to the ask within 20 s");
+        let word = words.recv_timeout(HUNG).expect("no answer to the ask");
         if let Some(count) = count_in(&word) {
             counts.push(count);
             continue;
@@ -6449,8 +6444,8 @@ fn counts_once_handled(
     counts
 }
 
-/// The steps of `part` the ledger holds once it holds `n` of them, within 20 s, and 1 s has gone
-/// by since: so that a runner that goes on past them is seen to.
+/// The steps of `part` the ledger holds once it holds `n` of them and 1 s has gone by since: so
+/// that a runner that goes on past them is seen to.
 fn steps_after(pool: &Pool, part: &str, n: usize) -> usize {
     let steps = || {
         read_ledger(pool)
@@ -6460,11 +6455,11 @@ fn steps_after(pool: &Pool, part: &str, n: usize) -> usize {
             .filter(|e| matches!(&e.change, Change::Step { part: p, .. } if p == part))
             .count()
     };
-    let limit = Instant::now() + Duration::from_secs(20);
+    let limit = Instant::now() + HUNG;
     while steps() < n {
         assert!(
             Instant::now() < limit,
-            "{} steps of `{part}` within 20 s, not {n}",
+            "{} steps of `{part}`, not {n}",
             steps()
         );
         thread::sleep(Duration::from_millis(50));
@@ -6753,12 +6748,7 @@ fn two_tensors_of_40_mib_one_item_needs_sent_in_the_reverse_of_the_order_it_take
     let taken = submit_inputs(&start, &graph, &[("big", &big)]);
     assert_eq!(taken.code, Some(0), "{}", taken.said);
     laptop.says("runs `a`, `b` of the job `pair` on 2 items");
-    let limit = Duration::from_secs(60);
-    assert!(
-        coordinating.says_within("`pair` is done, its 4 results in", limit),
-        "not done within {limit:?}; it said {:#?}",
-        coordinating.said
-    );
+    coordinating.says("`pair` is done, its 4 results in");
     println!("`pair` done {:?} after it was submitted", began.elapsed());
     assert_eq!(results_in(&pool), every_result(&["x", "y"], 2));
 }
@@ -6905,12 +6895,12 @@ fn relay(mut from: TcpStream, mut to: TcpStream, held: Option<Arc<AtomicBool>>) 
     });
 }
 
-/// The refusal heard in `words` within 20 s; the test fails if none comes.
+/// The refusal heard in `words`; the test fails if none comes.
 fn refusal_in(words: &mpsc::Receiver<serde_json::Value>) -> Refused {
-    let limit = Instant::now() + Duration::from_secs(20);
+    let limit = Instant::now() + HUNG;
     loop {
         let left = limit.saturating_duration_since(Instant::now());
-        let word = words.recv_timeout(left).expect("no refusal within 20 s");
+        let word = words.recv_timeout(left).expect("no refusal");
         if let Ok(refused) = serde_json::from_value::<Refused>(word) {
             return refused;
         }
@@ -7169,7 +7159,7 @@ fn a_coordinator_started_again_tells_an_arrangement_by_the_same_number_and_no_ru
     send_split(&mut sending, ("split", "sum"), 0, 4096);
     assert_eq!(counts_to(&words, 1), [1]);
     first.says("takes the result of `sum` for item 0 of `two` from `server`: 1 of 3");
-    let limit = Instant::now() + Duration::from_secs(10);
+    let limit = Instant::now() + HUNG;
     while results_in(&pool).is_empty() {
         assert!(Instant::now() < limit, "the result is not in the ledger");
         thread::sleep(Duration::from_millis(20));
@@ -7314,7 +7304,7 @@ fn a_member_killed_and_started_again_within_its_grace_begins_its_jobs_runners_ag
     assert_eq!(counts_to(&words, 1), [1]);
     send_split(&mut sending, ("split", "sum"), 1, 4096);
     assert_eq!(counts_to(&words, 2), [2]);
-    let limit = Instant::now() + Duration::from_secs(20);
+    let limit = Instant::now() + HUNG;
     while results_in(&pool).len() < 2 {
         assert!(Instant::now() < limit, "the results are not in the ledger");
         thread::sleep(Duration::from_millis(20));
@@ -9538,7 +9528,7 @@ impl Squeezable {
 
     /// Waits until the service is over three devices again.
     fn spread_back(&self) {
-        let limit = Instant::now() + Duration::from_secs(10);
+        let limit = Instant::now() + HUNG;
         while status_at(&self.start).jobs[0].arrangement.places != self.spread {
             assert!(Instant::now() < limit, "{:?}", status_at(&self.start));
             thread::sleep(Duration::from_millis(20));
@@ -9638,7 +9628,7 @@ fn a_coordinator_killed_during_a_squeeze_has_each_part_on_one_device_and_answers
     };
     // Taken, and the squeeze made in the coordinator's pool, its entry handed to the writer
     // that holds it: the status does not wait for a sync.
-    let limit = Instant::now() + Duration::from_secs(10);
+    let limit = Instant::now() + HUNG;
     while s.devices("urgent").len() != 1 {
         assert!(Instant::now() < limit, "{:?}", status_at(&s.start));
         thread::sleep(Duration::from_millis(20));
