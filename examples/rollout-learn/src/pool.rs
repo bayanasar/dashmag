@@ -26,7 +26,7 @@
 //! A version of the adapter is one file: PEFT's `adapter_model.safetensors`, with
 //! `adapter_config.json`'s text and the version's number in its metadata ([`adapter_blob`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
@@ -433,7 +433,8 @@ impl Learned {
 
 /// The policy's adapter as one file, of the version `version`: PEFT's weights, with
 /// `adapter_config.json`'s text under `adapter_config` and the version under `version` in its
-/// metadata, beside PEFT's `format`. PEFT reads it as its weights file.
+/// metadata, beside PEFT's `format`. PEFT reads it as its weights file. The same adapter and
+/// version are the same bytes each time, and so one hash.
 pub fn adapter_blob(policy: &Policy, version: u64) -> Result<Vec<u8>, String> {
     let (config, weights) = policy.adapter().map_err(|e| e.0)?;
     let read = safetensors::SafeTensors::deserialize(&weights).map_err(|e| e.to_string())?;
@@ -444,12 +445,28 @@ pub fn adapter_blob(policy: &Policy, version: u64) -> Result<Vec<u8>, String> {
                 .map_err(|e| e.to_string())?;
         views.push((name, view));
     }
-    let metadata = HashMap::from([
-        ("format".to_string(), "pt".to_string()),
-        ("adapter_config".to_string(), config),
-        ("version".to_string(), version.to_string()),
+    let metadata = BTreeMap::from([
+        ("format", "pt".to_string()),
+        ("adapter_config", config),
+        ("version", version.to_string()),
     ]);
-    safetensors::serialize(views, Some(metadata)).map_err(|e| e.to_string())
+    // safetensors takes its metadata in a `HashMap`, whose order is another each time: so it
+    // writes the file without, and the metadata goes into the header here, in its keys' order.
+    let plain = safetensors::serialize(views, None).map_err(|e| e.to_string())?;
+    let (length, rest) = plain.split_first_chunk().ok_or("a file with no header")?;
+    let (header, data) = rest.split_at(u64::from_le_bytes(*length) as usize);
+    let tensors = (header.strip_prefix(b"{")).ok_or("a header that is no object")?;
+    let metadata = serde_json::to_vec(&metadata).map_err(|e| e.to_string())?;
+    let mut header = [
+        &b"{\"__metadata__\":"[..],
+        &metadata,
+        b",",
+        tensors.trim_ascii_end(),
+    ]
+    .concat();
+    // Padded to the 8 bytes its tensors are aligned to, as safetensors pads it.
+    header.resize(header.len().next_multiple_of(8), b' ');
+    Ok([&(header.len() as u64).to_le_bytes()[..], &header, data].concat())
 }
 
 /// Puts the adapter of the file `path`, as [`adapter_blob`] wrote it, in the policy's place;
@@ -1374,6 +1391,26 @@ mod tests {
             names.iter().any(|n| n.ends_with("q_proj.lora_A.weight")),
             "{names:?}"
         );
+    }
+
+    /// The same adapter and version are the same bytes, whoever writes them: a version's hash is
+    /// the ledger's name for it.
+    #[test]
+    fn an_adapter_s_file_is_the_same_each_time() {
+        let files = Files::new("blob", &small(1e-2));
+        let mut rollout = files.rollout();
+        let first = adapter_blob(&rollout.policy, 3).unwrap();
+        // Three keys have six orders: one order nine times is no chance.
+        for _ in 0..8 {
+            assert!(adapter_blob(&rollout.policy, 3).unwrap() == first);
+        }
+        files.give(&mut rollout, &first);
+        assert_eq!(rollout.version, 3);
+        assert!(adapter_blob(&rollout.policy, 3).unwrap() == first);
+        let (_, header) = safetensors::SafeTensors::read_metadata(&first).unwrap();
+        let metadata = header.metadata().as_ref().unwrap();
+        assert_eq!((metadata.len(), metadata["format"].as_str()), (3, "pt"));
+        assert!(adapter_blob(&rollout.policy, 4).unwrap() != first);
     }
 
     /// A group all of whose samples score alike has no advantage: a step on such groups alone
