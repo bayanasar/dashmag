@@ -332,7 +332,9 @@ runs the items without a result again, and only the step in flight is run twice,
 
 The door refuses a submission whose job cannot run one item at a time: edges between parts that
 make a cycle, two edges between the same two parts, a part with two results, no result, or inputs
-with different numbers of items.
+with different numbers of items. What a loop's rollouts send its learner is their result, so a
+learner need have none. It refuses a job whose loop is not built (see "Not built yet") with what is
+not.
 
 A loop (graph version 4, M-2) is a replicable part, the rollouts, whose results an atomic learner
 takes K at a time, at most `stale` versions old, and gives a weight of the rollouts its next version
@@ -1048,6 +1050,10 @@ other copy (2026-12-21 and 22, an x86-64 desktop CPU under WSL2).
 - Copies sharing the items of a part with an edge from or to another part: its first copy
   works through them all. A part after copies that share the items would wait on the slowest
   copy's batch.
+- Of a loop, what the door refuses: two loops in a job, or two learners of one part's results; an
+  edge out of the rollouts but their `take`, or into the learner but that one; a learner that sends
+  to a part, that gives versions of no weight or of two, or whose result is of `bytes`; and beside
+  the loop, a part whose copies do not share the items, a `with` pair among them.
 - Batches sized on the three machines: 2 s and 8 steps are constants, which M-1's throughput
   run is to check.
 - A second transport over RDMA, which is to wait until a run under Slurm shows the link limiting.

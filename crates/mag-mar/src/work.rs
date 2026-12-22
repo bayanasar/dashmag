@@ -83,14 +83,19 @@ const RESEND: Duration = Duration::from_millis(250);
 
 /// The order a step runs a job's parts in, by their index in the graph: each after every part
 /// with an edge into it, a back part after its forward part (`mag_by::Part::with`), and otherwise
-/// in the graph's order. Or why the job cannot be run so: its edges between parts make a cycle,
-/// two edges join the same two parts, it has no result but its states (a back part's state edge
-/// is no item's: [`Graph::is_state`]), or its inputs have different numbers of items (`items`,
-/// each input's count, if known). A learner's state edge and its edge of a weight's versions
-/// ([`mag_by::Edge::version_of`]) carry no item's result, and leave it beside its result: they
-/// are not two edges to the same place, as a tensor on each is told from the other by its dtype
-/// ([`edge_of`]).
+/// in the graph's order. Or why the job cannot be run so: its loop is one not built
+/// ([`crate::rollouts::refused`]), its edges between parts make a cycle, two edges join the same
+/// two parts, it has no result but its states (a back part's state edge is no item's:
+/// [`Graph::is_state`]), or its inputs have different numbers of items (`items`, each input's
+/// count, if known). What a loop's source sends on its `take` edge is its result, written as the
+/// learner takes it, so a learner need have none. A learner's state edge and its edge of a
+/// weight's versions ([`mag_by::Edge::version_of`]) carry no item's result, and leave it beside
+/// its result: they are not two edges to the same place, as a tensor on each is told from the
+/// other by its dtype ([`edge_of`]).
 pub fn order(graph: &Graph, items: Option<&[usize]>) -> Result<Vec<usize>, String> {
+    if let Some(why) = crate::rollouts::refused(graph) {
+        return Err(format!("has a loop that is not run: {why}"));
+    }
     let index = |name: &str| graph.parts.iter().position(|p| p.name == name);
     let mut pairs = BTreeSet::new();
     let mut results = BTreeSet::new();
@@ -118,6 +123,9 @@ pub fn order(graph: &Graph, items: Option<&[usize]>) -> Result<Vec<usize>, Strin
                 ));
             }
             (Some(to), Some(from)) => {
+                if edge.take.is_some() {
+                    results.insert(from);
+                }
                 if let Some(to) = index(to) {
                     before[to].insert(from);
                 }
@@ -2880,6 +2888,44 @@ mod tests {
                 .contains("numbers of items")
         );
         assert!(order(&ok, Some(&[3, 3])).is_ok());
+    }
+
+    /// A loop's source sends its results to the learner on its `take` edge, so the learner need
+    /// have none of its own: its items are done as they are taken, and the job with the learner's
+    /// state. A loop no runner here runs is refused, whatever its order.
+    #[test]
+    fn a_loop_whose_learner_has_no_result_is_run_and_one_not_built_is_refused() {
+        let mut g = graph(&[
+            ("numbers", Some("a")),
+            ("a", Some("b")),
+            ("b", None),
+            ("b", None),
+        ]);
+        g.parts.truncate(2);
+        g.parts[0].mark = mag_by::Mark::Replicable;
+        g.parts[0].weights = vec![mag_by::Blob {
+            hash: "w".into(),
+            bytes: 1,
+            keep: mag_by::Trust::Outside,
+        }];
+        g.edges[1].take = Some(2);
+        for e in &mut g.edges[2..] {
+            (e.dtype, e.bytes) = (Dtype::Bytes, 0);
+        }
+        g.edges[3].version_of = Some(mag_by::VersionOf {
+            part: "a".into(),
+            blob: 0,
+        });
+        g.check().unwrap();
+        assert_eq!(order(&g, Some(&[3])), Ok(vec![0, 1]));
+        // The same with no versions given.
+        g.edges.truncate(3);
+        g.check().unwrap();
+        assert_eq!(
+            order(&g, Some(&[3])).unwrap_err(),
+            "has a loop that is not run: the learner `b` gives versions of 0 weights, and of one \
+             is what is built"
+        );
     }
 
     #[test]

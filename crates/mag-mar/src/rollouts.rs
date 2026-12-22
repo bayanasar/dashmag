@@ -144,7 +144,8 @@ impl Shape {
 }
 
 /// Why the loop of `graph` is not run, if it is not: what this runtime does not build yet of the
-/// loops the check takes ([`Graph::check`]). A job has one loop. Its source sends on its `take`
+/// loops the check takes ([`Graph::check`]). The door refuses a job for it
+/// ([`crate::work::order`]). A job has one loop. Its source sends on its `take`
 /// edge alone; its learner takes from that edge alone, sends nothing to another part, and gives
 /// the versions of one weight, the source's; the learner's result, if it has one, is not of
 /// opaque bytes, which its versions and its state are. Beside the loop a job has only parts whose
@@ -582,7 +583,7 @@ mod tests {
         g.edges.extend([edge(2, "l2", None), edge(4, "l2", None)]);
     }
 
-    /// What the check and the door take and no runner here runs is refused, each with its reason:
+    /// What the check takes and no runner here runs is refused at the door, each with its reason:
     /// run, it would end no job, or drop a result, a version or a step without a word.
     #[test]
     fn a_loop_taken_by_the_check_and_not_built_is_refused_with_its_reason() {
@@ -690,8 +691,11 @@ mod tests {
             let mut g = looped();
             change(&mut g);
             g.check().unwrap();
-            crate::work::order(&g, None).unwrap();
             assert_eq!(refused(&g).as_deref(), Some(why));
+            assert_eq!(
+                crate::work::order(&g, None),
+                Err(format!("has a loop that is not run: {why}"))
+            );
         }
         // Its copies share the items: run beside the loop by their own runners.
         let mut g = looped();
@@ -708,9 +712,9 @@ mod tests {
 
     /// The graphs one gets from [`looped`] by up to three changes, each an edge put in or taken out
     /// or its `stale`, with a third part `o` where an edge names it. One with a learner that the
-    /// check and the door take is refused here, or is a loop as the runners and the coordinator
-    /// read one: so none comes to them that they would run wrongly without a word, nor one that
-    /// the learner's runner finds no [`Shape`] of.
+    /// check takes is refused here, or is a loop as the runners and the coordinator read one: so
+    /// none comes to them that they would run wrongly without a word, nor one that the learner's
+    /// runner finds no [`Shape`] of.
     #[test]
     fn a_small_loop_is_refused_or_is_as_its_runners_read_it() {
         let taken = |from, to| Edge {
@@ -761,12 +765,15 @@ mod tests {
                     ..part(0, "o")
                 });
             }
-            if learner(&g).is_none() || g.check().is_err() || crate::work::order(&g, None).is_err()
-            {
+            if learner(&g).is_none() || g.check().is_err() {
                 continue;
             }
             if let Some(why) = refused(&g) {
                 reasons.insert(why);
+                continue;
+            }
+            // Two results of one part, or a cycle: refused at the door whether it is a loop's.
+            if crate::work::order(&g, None).is_err() {
                 continue;
             }
             run += 1;
