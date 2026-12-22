@@ -101,9 +101,8 @@ const fn alone(member: &'static str, mib: u64) -> Device {
 /// a busy machine keeps a member from saying a word.
 const GRACE: f64 = 5.0;
 
-/// How long an item stays with no step before the tests take it for held: many times what the
-/// small decoder's group takes, some tens of milliseconds.
-const SETTLED: Duration = Duration::from_secs(1);
+/// How long a test waits for what must come before it fails, on a machine however busy.
+const PATIENCE: Duration = Duration::from_secs(300);
 
 /// The pool's files in a directory of their own, removed when dropped.
 struct Files {
@@ -286,7 +285,7 @@ impl Program {
 
     /// Waits for a line that holds `what`.
     fn says(&mut self, what: &str) {
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + PATIENCE;
         while !self.said.iter().any(|l| l.contains(what)) {
             match (self.lines).recv_timeout(limit.saturating_duration_since(Instant::now())) {
                 Ok(line) => self.said.push(line),
@@ -380,9 +379,12 @@ struct Loop {
 impl Loop {
     /// The pool of `devices` started and the loop submitted: `prepare`'s files for `steps` learner
     /// steps at the rate `rate`, the parts' memory [`ROLLOUT_MIB`] and [`LEARN_MIB`] where the
-    /// devices state their costs.
-    fn begin(test: &str, devices: &[Device], steps: usize, rate: &str) -> Loop {
+    /// devices state their costs. The members `held` are held ([`Loop::hold`]) before they start.
+    fn begin(test: &str, devices: &[Device], steps: usize, rate: &str, held: &[&str]) -> Loop {
         let files = Files::new(test, devices);
+        for member in held {
+            std::fs::write(files.hold(member), b"").unwrap();
+        }
         let (snapshot, train) = tiny(&files.dir, 5);
         let run = files.dir.join("run");
         let settings = format!(
@@ -435,12 +437,12 @@ impl Loop {
         program
     }
 
-    /// Waits until `f`, for at most 60 s, `what` the test waits for.
+    /// Waits until `f`, `what` the test waits for.
     fn until(&mut self, what: &str, mut f: impl FnMut(&mut Loop) -> bool) {
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + PATIENCE;
         while !f(self) {
             if Instant::now() > limit {
-                panic!("{what}: not in 60 s: {:#?}", self.said());
+                panic!("{what}: not in {PATIENCE:?}: {:#?}", self.said());
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -453,10 +455,10 @@ impl Loop {
             .collect()
     }
 
-    /// Waits for the job's end, for at most 300 s: whether it is done, or its failure. The line
-    /// of the learner's last step may come after that of the end, and is waited for.
+    /// Waits for the job's end: whether it is done, or its failure. The line of the learner's last
+    /// step may come after that of the end, and is waited for.
     fn end(&mut self) -> Result<(), serde_json::Value> {
-        let limit = Instant::now() + Duration::from_secs(300);
+        let limit = Instant::now() + PATIENCE;
         loop {
             let ledger = self.files.ledger();
             if let Some(failed) = ledger.iter().find_map(|c| c.pointer("/failed/failure")) {
@@ -467,7 +469,7 @@ impl Loop {
                 return Ok(());
             }
             if Instant::now() > limit {
-                panic!("no end in 300 s: {:#?}", self.said());
+                panic!("no end in {PATIENCE:?}: {:#?}", self.said());
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -476,7 +478,7 @@ impl Loop {
     /// `door result` of the job, asked again while the door says it is not done: the end is in the
     /// ledger's file a moment before it is synced, and the door answers by it only then.
     fn results(&self, dir: &Path) -> (Option<i32>, String) {
-        let limit = Instant::now() + Duration::from_secs(60);
+        let limit = Instant::now() + PATIENCE;
         loop {
             let args = ["door", "result", "loop", dir.to_str().unwrap()];
             let (code, said, _) = program(Some(&self.door), &args);
@@ -502,42 +504,89 @@ impl Loop {
             .collect()
     }
 
-    /// The items the coordinator has given `member`'s copy, as it says them, in order: one at a
-    /// time, as a loop's source is given.
-    fn given(&mut self, member: &str) -> Vec<u64> {
-        let given = format!("gives `rollout` of `loop` on {member}/0 1 items, from ");
+    /// The items the coordinator has given the copies, as it says them, in order: the member, and
+    /// the item, one at a time, as a loop's source is given.
+    fn all_given(&mut self) -> Vec<(String, u64)> {
         (self.programs[0].all_said().iter())
-            .filter_map(|l| l.split_once(&given))
-            .map(|(_, rest)| rest.split(':').next().unwrap().parse().unwrap())
+            .filter_map(|l| {
+                let (_, given) = l.split_once("gives `rollout` of `loop` on ")?;
+                let (member, rest) = given.split_once("/0 1 items, from ")?;
+                let item = rest.split(':').next().unwrap().parse().unwrap();
+                Some((member.to_string(), item))
+            })
             .collect()
     }
 
-    /// Holds `member`'s steps from the next it begins, and waits until it holds one: the item it
-    /// was given last, still with no step of its in the ledger [`SETTLED`] later. One it had begun
-    /// when the hold was put is ended by then, and it was given another.
-    fn holding(&mut self, member: &str) -> u64 {
+    /// Those given `member`'s.
+    fn given(&mut self, member: &str) -> Vec<u64> {
+        let all = self.all_given();
+        (all.iter().filter(|g| g.0 == member).map(|g| g.1)).collect()
+    }
+
+    /// How many rollouts `member` has made, or all of them: their steps in the ledger.
+    fn rolled(&self, member: Option<&str>) -> usize {
+        let steps = self.files.steps("rollout");
+        (steps.iter())
+            .filter(|s| member.is_none_or(|m| s.1 == m))
+            .count()
+    }
+
+    /// Holds each step `member` begins from now on, until it is let go.
+    fn hold(&self, member: &str) {
         std::fs::write(self.files.hold(member), b"").unwrap();
-        let mut held = (None, Instant::now());
-        self.until("an item held", |l| {
-            let given = l.given(member);
-            let ran = l.files.steps("rollout");
-            let item = given.last().copied().filter(|item| {
-                let times = given.iter().filter(|g| *g == item).count();
-                let ended = ran.iter().filter(|s| s.0 == *item && s.1 == member);
-                ended.count() < times
-            });
-            if item != held.0 {
-                held = (item, Instant::now());
-            }
-            held.0.is_some() && held.1.elapsed() > SETTLED
+    }
+
+    fn let_go(&self, member: &str) {
+        std::fs::remove_file(self.files.hold(member)).unwrap();
+    }
+
+    /// Brings a loop begun with the learner and the laptop held to where the phone holds an item,
+    /// and the laptop a later one, each at the beginning of its step: the two items.
+    ///
+    /// Nothing says that a step is held. A member held while it has an item may hold it, or have
+    /// begun its step before, which ends when it ends. One held while it has none holds the next
+    /// it is given, and it has none, for certain, when every item given out is made and no other
+    /// is to be. That is so while the learner is held in a step: the coordinator gives out K items
+    /// past those the learner has taken, and no more (at a `stale` of 2, `mag_mar`'s `rollouts`).
+    fn both_hold(&mut self) -> (u64, u64) {
+        let learned = |l: &Loop| l.files.steps("learn").len();
+        let holds_one = |l: &mut Loop, member: &str| {
+            let given = l.given(member).len();
+            given == l.rolled(Some(member)) + 1
+        };
+        // The learner holds its first step. The laptop holds the first item it is given, if it
+        // is there in time for one, so that the phone makes the rest of the first 2 K.
+        self.until("the phone's rollouts", |l| {
+            l.rolled(Some("phone")) + l.given("laptop").len() == 2 * K
         });
-        held.0.unwrap()
+        self.hold("phone");
+        self.let_go("laptop");
+        self.until("the first rollouts", |l| l.rolled(None) == 2 * K);
+        self.hold("laptop");
+        // The learner takes them in two steps, and waits: it needs both items it has given out,
+        // and each copy holds one.
+        self.let_go("workstation");
+        self.until("an item held by each copy", |l| {
+            learned(l) == 2 && holds_one(l, "phone") && holds_one(l, "laptop")
+        });
+        let held = *self.given("phone").last().unwrap();
+        // Held again as it waits, the learner holds its third step, on two of the laptop's, which
+        // makes K more: all of the first 4 K but the phone's.
+        self.hold("workstation");
+        self.let_go("laptop");
+        self.until("the laptop's rollouts", |l| l.rolled(None) == 4 * K - 1);
+        self.hold("laptop");
+        self.let_go("workstation");
+        self.until("a later item held by the laptop", |l| {
+            learned(l) == 3 && holds_one(l, "laptop")
+        });
+        (held, *self.given("laptop").last().unwrap())
     }
 }
 
 #[test]
 fn a_run_of_the_loop_holds_to_m2_s_checks() {
-    let mut run = Loop::begin("loop", &TWO, STEPS, "1e-2");
+    let mut run = Loop::begin("loop", &TWO, STEPS, "1e-2", &[]);
     run.end().unwrap();
     let lines = run.report();
     let of = |kind: &str| -> Vec<&serde_json::Value> {
@@ -591,7 +640,7 @@ fn a_run_of_the_loop_holds_to_m2_s_checks() {
 /// reason the step or the version that diverged, and the door gives that reason for a result.
 #[test]
 fn a_run_that_diverges_ends_as_failed_and_says_so() {
-    let mut run = Loop::begin("diverges", &TWO, 2 * STEPS, "1e25");
+    let mut run = Loop::begin("diverges", &TWO, 2 * STEPS, "1e25", &[]);
     let failure = run.end().expect_err("done, its adapter not a number");
     let reason = failure["reason"].as_str().unwrap();
     println!("{failure}");
@@ -605,36 +654,18 @@ fn a_run_that_diverges_ends_as_failed_and_says_so() {
     assert!(said.contains(reason), "{said}");
 }
 
-/// The phone's process killed as its copy runs an item, the laptop's copy in the middle of one of
-/// its own when the pool writes that the phone left: the item the phone held is made by the laptop
-/// and taken once, and nothing else runs again, neither the laptop's rollout nor the learner. With
+/// The phone's process killed as its copy holds an item, the laptop's copy holding a later one
+/// until the pool writes that the phone left: the item the phone held is made by the laptop and
+/// taken once, and nothing else runs again, neither the laptop's rollout nor the learner. With
 /// `returns`, the phone is started again once it has left, over the same state, and the run goes on
 /// through its joining as through its leaving.
-fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
-    let mut run = Loop::begin(test, &THREE, steps, "1e-2");
-    let rolls = |l: &Loop, member: &str| {
-        let steps = l.files.steps("rollout");
-        steps.iter().filter(|s| s.1 == member).count()
-    };
-    run.until("rollouts of both copies", |l| {
-        ["laptop", "phone"].iter().all(|m| rolls(l, m) >= 3)
-    });
-    let held = run.holding("phone");
-    // The items the phone was given last: the one it holds, and the one before, whose result it
-    // may have had still to send.
-    let mut its = run.given("phone").split_off(1);
-    its.drain(..its.len() - 2);
-    let killed = run.files.ledger().len();
+fn a_member_killed_in_a_rollout(test: &str, returns: bool) {
+    let steps = 3 * STEPS;
+    let held = ["workstation", "laptop"];
+    let mut run = Loop::begin(test, &THREE, steps, "1e-2", &held);
+    let (held, through) = run.both_hold();
     run.programs[2].child.kill().unwrap();
     run.programs[2].child.wait().unwrap();
-    // A later item is given out while the phone's is: without one the ledger, and so the report,
-    // has nothing that tells the phone's from one never given.
-    run.until("a later item given to the laptop", |l| {
-        l.given("laptop").iter().any(|item| *item > held)
-    });
-    // The laptop is held too, so that it is in a rollout when the leave is written, however long
-    // the pool takes to see that the phone has gone.
-    let through = run.holding("laptop");
     let left = |l: &Loop| {
         let ledger = l.files.ledger();
         ledger.iter().position(|c| {
@@ -645,7 +676,7 @@ fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
     run.until("the phone's leave", |l| left(l).is_some());
     let left = left(&run).unwrap();
     if returns {
-        std::fs::remove_file(run.files.hold("phone")).unwrap();
+        run.let_go("phone");
         run.programs[2] = run.join("phone");
         let joined =
             |c: &serde_json::Value| c.pointer("/join/offer/device/member") == Some(&"phone".into());
@@ -653,40 +684,38 @@ fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
             l.files.ledger()[left..].iter().any(joined)
         });
     }
-    std::fs::remove_file(run.files.hold("laptop")).unwrap();
+    run.let_go("laptop");
     run.end().unwrap();
     let rollouts = run.files.steps("rollout");
-    let ran = |item: u64| -> Vec<&(u64, String, usize)> {
-        rollouts.iter().filter(|s| s.0 == item).collect()
+    let after = |member: &str| {
+        let its = rollouts.iter().filter(|s| s.1 == member && s.2 > left);
+        its.count()
     };
     println!(
-        "the phone left holding {held}, the laptop in {through}; the phone's last {its:?}; after \
-         the leave the laptop ran {} and the phone {}",
-        rollouts
-            .iter()
-            .filter(|s| s.1 == "laptop" && s.2 > left)
-            .count(),
-        rollouts
-            .iter()
-            .filter(|s| s.1 == "phone" && s.2 > left)
-            .count(),
+        "the phone left holding {held}, the laptop {through}; after the leave the laptop ran {} \
+         and the phone {}",
+        after("laptop"),
+        after("phone"),
     );
-    // The item it held has no step of the phone's, and was made once, after its leave.
-    let made = ran(held);
-    assert!(made.len() == 1 && made[0].2 > left, "item {held}: {made:?}");
-    // The laptop's rollout went through the leave: one step, written after it.
-    let went = ran(through);
-    assert!(
-        went.len() == 1 && went[0].2 > left,
-        "item {through}: {went:?}"
-    );
-    // No item run since the kill was run twice, but the one whose result the phone had to send.
-    for (item, member, line) in &rollouts {
+    // Each item was run once, and once more for each result of it that came too old for the
+    // learner; and one given again when none was left ungiven may have been, by a copy with
+    // nothing else to do beside the one that had it. The two items held were run after the leave.
+    let ledger = run.files.ledger();
+    let items = (K * steps) as u64;
+    let given = run.all_given();
+    let first = |item: u64| given.iter().position(|g| g.1 == item).unwrap();
+    let none_left = (0..items).map(first).max().unwrap() + 1;
+    for item in 0..items {
+        let ran: Vec<_> = rollouts.iter().filter(|s| s.0 == item).collect();
+        let old = |c: &&serde_json::Value| c.pointer("/stale/item") == Some(&item.into());
+        let least = 1 + ledger.iter().filter(old).count();
+        let beside = given[none_left..].iter().filter(|g| g.1 == item).count();
         assert!(
-            *line < killed || its.contains(item) || ran(*item).len() == 1,
-            "item {item}, run by {member} after the kill: {:?}",
-            ran(*item)
+            (least..=least + beside).contains(&ran.len()),
+            "item {item}: {ran:?}"
         );
+        let was_held = item == held || item == through;
+        assert!(!was_held || ran[0].2 > left, "item {item}: {ran:?}");
     }
     // The learner ran on: begun once, its steps one after another.
     let said = run.programs[0].all_said().join("\n");
@@ -695,7 +724,6 @@ fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
     let learned: Vec<u64> = run.files.steps("learn").iter().map(|s| s.0).collect();
     assert_eq!(learned, (0..steps as u64).collect::<Vec<_>>());
     // Each item's rollout one result, taken by one step.
-    let ledger = run.files.ledger();
     let mut results: Vec<u64> = (ledger.iter())
         .filter_map(|c| c.get("result"))
         .filter(|r| r["part"] == "rollout")
@@ -708,7 +736,7 @@ fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
         .map(|i| i.as_u64().unwrap())
         .collect();
     taken.sort();
-    let items: Vec<u64> = (0..(K * steps) as u64).collect();
+    let items: Vec<u64> = (0..items).collect();
     assert_eq!((&results, &taken), (&items, &items));
     // The report tells the same from the ledger alone, which has no line of the item held.
     let lines = run.report();
@@ -724,7 +752,7 @@ fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
         "{went:#?}"
     );
     for w in &went {
-        for none in ["made_before", "of_the_others"] {
+        for none in ["result_on_its_way", "made_before", "of_the_others"] {
             assert_eq!(w[none], serde_json::json!([]), "{went:#?}");
         }
     }
@@ -734,10 +762,10 @@ fn a_member_killed_in_a_rollout(test: &str, steps: usize, returns: bool) {
 
 #[test]
 fn a_member_killed_in_a_rollout_costs_that_rollout_alone() {
-    a_member_killed_in_a_rollout("killed", 12, false);
+    a_member_killed_in_a_rollout("killed", false);
 }
 
 #[test]
 fn a_member_killed_in_a_rollout_and_started_again_costs_no_more() {
-    a_member_killed_in_a_rollout("returns", 60, true);
+    a_member_killed_in_a_rollout("returns", true);
 }
