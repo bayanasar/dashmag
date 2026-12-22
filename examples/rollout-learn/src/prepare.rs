@@ -16,7 +16,7 @@ use dash_mag::{DType, Memory};
 use mag_mar::unit::{Unit, UnitError, Weight};
 
 use crate::policy::{AdapterShape, Policy, Sampled};
-use crate::pool::{self, ADAPTER, Layout, Learn, Rolled, Rollout, Run};
+use crate::pool::{self, ADAPTER, Layout, Learn, Learned, Rolled, Rollout, Run};
 use crate::task;
 use crate::turn::turn;
 
@@ -164,14 +164,41 @@ fn blob() -> mag_by::Blob {
     }
 }
 
+/// What a part's unit takes of this device, `None` where the side counts nothing; and what it gave
+/// in the work that was read over.
+type Read<T> = (Option<u64>, Vec<T>);
+
+/// What each part's unit, `rollout`'s of the files `paths`, takes of this device over the run's
+/// widest work: `rollout` over the longest and the shortest of the `prompts`, each with its
+/// problem's index, and `learn` over steps on `take` groups of the longest.
+fn memory(
+    paths: &[&Path; 6],
+    prompts: &[(usize, Vec<i32>)],
+    take: u32,
+    seed: u64,
+) -> Result<(Read<Rolled>, Read<Learned>), String> {
+    let length = |p: &&(usize, Vec<i32>)| p.1.len();
+    let (Some(longest), Some(shortest)) = (
+        prompts.iter().max_by_key(length),
+        prompts.iter().min_by_key(length),
+    ) else {
+        return Err("no prompts".into());
+    };
+    Ok((
+        rollout_memory(paths, &[longest.0, shortest.0], seed)?,
+        learn_memory(&pool::learner_s(paths), take, longest)?,
+    ))
+}
+
 /// What `rollout`'s unit, of the files `paths`, takes of this device: made, and a group sampled of
-/// each of `problems`, the adapter given again after each, as a version is.
-fn rollout_memory(paths: &[&Path], problems: &[usize], seed: u64) -> Result<Option<u64>, String> {
+/// each of `problems`, the adapter given again after each, as a version is. The groups.
+fn rollout_memory(paths: &[&Path], problems: &[usize], seed: u64) -> Result<Read<Rolled>, String> {
     let mut meter = Meter::new()?;
     let mut rollout = unit(paths, Rollout::new)?;
     meter.read()?;
+    let mut groups = Vec::new();
     for &problem in problems {
-        rollout.roll(&turn(), problem as u64, seed)?;
+        groups.push(rollout.roll(&turn(), problem as u64, seed)?);
         meter.read()?;
         let (blob, path) = (blob(), paths[ADAPTER]);
         let version = Weight { blob: &blob, path };
@@ -180,24 +207,29 @@ fn rollout_memory(paths: &[&Path], problems: &[usize], seed: u64) -> Result<Opti
             .map_err(|e| e.to_string())?;
         meter.read()?;
     }
-    Ok(meter.taken())
+    Ok((meter.taken(), groups))
 }
 
 /// What `learn`'s unit, of the files `paths`, takes of this device: made, and two steps on `take`
-/// groups of the widest rows of the run, `prompt` and every sample at its full length, each group
-/// with an advantage, so with a gradient; at the second step each is of the version before, and so
-/// scored under it too. The steps move nothing: the rate is 0.
-fn learn_memory(paths: &[&Path], take: u32, prompt: &[i32]) -> Result<Option<u64>, String> {
+/// groups of the widest rows of the run, `prompt`, its problem's index with it, and every sample at
+/// its full length, each group with an advantage, so with a gradient; at the second step each is of
+/// the version before, and so scored under it too. The steps move nothing: the rate is 0. Their
+/// rows.
+fn learn_memory(
+    paths: &[&Path],
+    take: u32,
+    (problem, prompt): &(usize, Vec<i32>),
+) -> Result<Read<Learned>, String> {
     let mut meter = Meter::new()?;
     let mut learn = unit(paths, Learn::new)?;
     learn.run.rate = 0.0;
     meter.read()?;
     let (group, max_new) = (learn.run.group, learn.run.max_new);
     let widest = Rolled {
-        problem: 0,
+        problem: *problem as u64,
         version: 0,
         seed: 0,
-        prompt: prompt.to_vec(),
+        prompt: prompt.clone(),
         samples: vec![
             Sampled {
                 tokens: vec![prompt[0]; max_new],
@@ -211,11 +243,12 @@ fn learn_memory(paths: &[&Path], take: u32, prompt: &[i32]) -> Result<Option<u64
         worked: 0.0,
     };
     let batch = vec![widest; take as usize];
+    let mut rows = Vec::new();
     for _ in 0..=learn.run.stale.min(1) {
-        learn.learn(&turn(), &batch, &vec![0; batch.len()])?;
+        rows.extend(learn.learn(&turn(), &batch, &vec![0; batch.len()])?.0);
         meter.read()?;
     }
-    Ok(meter.taken())
+    Ok((meter.taken(), rows))
 }
 
 /// `prepare DIR SNAPSHOT TRAIN.jsonl [flags]`: the run's files in DIR, and what each part's
@@ -267,8 +300,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         prompts.push((i, prompt));
     }
     drop(policy);
-    prompts.sort_by_key(|(_, prompt)| prompt.len());
-    let (shortest, (longest, prompt)) = (prompts[0].0, &prompts[prompts.len() - 1]);
+    let longest = prompts.iter().map(|(_, prompt)| prompt.len()).max();
     let model = snapshot.join("model.safetensors");
     let model_bytes = std::fs::metadata(&model)
         .map_err(|e| format!("{model:?}: {e}"))?
@@ -292,8 +324,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         absolute(&adapter)?,
     ];
     let paths: [&Path; 6] = std::array::from_fn(|i| weights[i].as_path());
-    let rollout_memory = rollout_memory(&paths, &[*longest, shortest], f.seed)?;
-    let learn_memory = learn_memory(&pool::learner_s(&paths), f.take, prompt)?;
+    let ((rollout_memory, _), (learn_memory, _)) = memory(&paths, &prompts, f.take, f.seed)?;
     // Where the side counts no bytes, twice the checkpoint's file: it is read whole before the
     // decoder is made of it.
     let floor = 2 * model_bytes;
@@ -334,7 +365,7 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
         run.stale,
         run.group,
         run.max_new,
-        prompt.len(),
+        longest.unwrap_or(0),
         layout.prompt,
         layout.rolled() * 4,
         layout.learned() * 4,
@@ -348,8 +379,55 @@ pub fn prepare(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::most;
-    use dash_mag::Memory;
+    use super::*;
+    use crate::pool::{Under, tiny};
+
+    /// Each part's memory is read over the run's widest work, whatever the side counts of it: the
+    /// groups of the longest prompt and of the shortest, and two steps on K groups of the longest,
+    /// every sample at its full length and every group with a gradient, the second step's scored
+    /// under the version before besides.
+    #[test]
+    fn the_memory_is_read_over_the_widest_work() {
+        let dir = std::env::temp_dir().join(format!("rollout-learn-widest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tiny::snapshot(&dir.join("snapshot"));
+        // The second problem's prompt is the longest, the third's the shortest.
+        let problems = ["one two", "one two three", "one"]
+            .map(|q| serde_json::json!({ "question": q, "answer": "#### 1" }).to_string());
+        std::fs::write(dir.join("train.jsonl"), problems.join("\n")).unwrap();
+        let args = format!(
+            "{0}/run {0}/snapshot {0}/train.jsonl --k 2 --stale 2 --steps 2 --group 4 --max-new 8 \
+             --positions 64 --dtype f32 --rank 4 --alpha 8",
+            dir.display()
+        );
+        let args: Vec<String> = args.split(' ').map(String::from).collect();
+        prepare(&args).unwrap();
+        let paths = [
+            "snapshot/model.safetensors",
+            "snapshot/config.json",
+            "snapshot/tokenizer.json",
+            "train.jsonl",
+            "run/run.json",
+            "run/adapter-0.safetensors",
+        ]
+        .map(|file| dir.join(file));
+        let paths = paths.each_ref().map(|path| path.as_path());
+        let mut rollout = unit(&paths, Rollout::new).unwrap();
+        let prompts: Vec<(usize, Vec<i32>)> = (0..3)
+            .map(|i| (i, rollout.roll(&turn(), i as u64, 0).unwrap().prompt))
+            .collect();
+        let ((_, groups), (_, rows)) = memory(&paths, &prompts, 2, 0).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let sampled: Vec<u64> = groups.iter().map(|g| g.problem).collect();
+        assert_eq!(sampled, [1, 2]);
+        let steps: Vec<u64> = rows.iter().map(|r| r.step).collect();
+        assert_eq!(steps, [0, 0, 1, 1]);
+        for r in &rows {
+            assert_eq!((r.problem, r.tokens), (1, 4 * 8), "{r:?}");
+            assert!(r.group_learned, "{r:?}");
+            assert_eq!(r.under, [Under::Gradient, Under::Older][r.step as usize]);
+        }
+    }
 
     #[test]
     fn what_is_kept_for_reuse_is_counted() {
