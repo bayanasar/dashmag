@@ -68,6 +68,10 @@ fn main() -> std::process::ExitCode {
                 test::a_copy_whose_version_is_too_old_waits_for_a_later_one,
             ),
             (
+                "a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it",
+                test::a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it,
+            ),
+            (
                 "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
                 test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
             ),
@@ -120,7 +124,8 @@ mod test {
     }
 
     /// The file a member's environment names: while it is there, each step of the member's units
-    /// is held in its middle, and says so by the file [`within`] names.
+    /// is held in its middle, and says so by the file [`within`] names; or, if it holds a version's
+    /// number, no step, but each unit that takes that version, before it reads it.
     const HOLD: &str = "MAG_MAR_TEST_HOLD";
 
     /// The file that is there once a step is held by `hold`.
@@ -128,10 +133,11 @@ mod test {
         hold.with_extension("within")
     }
 
-    /// Holds a unit's step, as [`HOLD`] says.
-    fn held() {
+    /// Holds a unit's step, or its taking the version `version`, as [`HOLD`] says.
+    fn held(version: Option<f32>) {
         let hold = PathBuf::from(std::env::var_os(HOLD).expect("the file that holds its steps"));
-        if hold.exists() {
+        let what = version.map(|v| v.to_string()).unwrap_or_default();
+        if std::fs::read_to_string(&hold).is_ok_and(|held| held == what) {
             std::fs::write(within(&hold), b"").unwrap();
             while hold.exists() {
                 thread::sleep(Duration::from_millis(10));
@@ -164,7 +170,7 @@ mod test {
     impl Unit for Pick {
         fn step(&mut self, inputs: &[Value]) -> Result<Vec<Value>, UnitError> {
             let (x, _) = unit::one_f32("pick", inputs)?;
-            held();
+            held(None);
             let y = first("pick", x)?;
             Ok(vec![Value::Host(HostTensor {
                 bytes: (y * y).to_le_bytes().to_vec(),
@@ -172,7 +178,10 @@ mod test {
             })])
         }
 
-        fn weight(&mut self, _: usize, _: Weight<'_>) -> Result<bool, UnitError> {
+        fn weight(&mut self, _: usize, weight: Weight<'_>) -> Result<bool, UnitError> {
+            let bytes = std::fs::read(weight.path).unwrap();
+            held(Some(f32::from_le_bytes(bytes[..4].try_into().unwrap())));
+            assert_eq!(std::fs::read(weight.path).unwrap(), bytes);
             Ok(true)
         }
     }
@@ -195,7 +204,7 @@ mod test {
             let [Value::Host(batch)] = inputs else {
                 panic!("the learner takes its batch");
             };
-            held();
+            held(None);
             first("learn", batch)?;
             self.steps += 1;
             let bytes = version_bytes(self.steps);
@@ -630,6 +639,13 @@ mod test {
             std::fs::write(&self.hold, b"").unwrap();
         }
 
+        /// Holds each unit of its that takes the version `version` from now on.
+        fn hold_version(&self, version: u64) {
+            let whole = self.hold.with_extension("new");
+            std::fs::write(&whole, version.to_string()).unwrap();
+            std::fs::rename(&whole, &self.hold).unwrap();
+        }
+
         /// Waits until a step is held.
         fn in_step(&self) {
             wait_within(&self.hold);
@@ -1020,6 +1036,34 @@ mod test {
                 assert_eq!(stand.runs_under(), (0, under));
             }
         }
+    }
+
+    /// Two copies on the laptop. The first is reading version 1 when the second goes on to version
+    /// 4, under which no result made under 1 is taken: it has the versions before 2 dropped, but
+    /// not the one the first is reading, which then runs its item under it.
+    pub fn a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it() {
+        let mut stand = Stand::new("reading", graph(true), &[1.0, 2.0]);
+        let on = [
+            Place::Copies(vec![device("laptop"), second()]),
+            Place::On(device("phone")),
+        ];
+        let [zero, one, four] = [0, 1, 4].map(|v| stand.holds(version_bytes(v)));
+        stand.placed(1, &on, [0, 2], (2, &[zero.clone(), one.clone()]));
+        stand.version(1, &one);
+        stand.laptop.says(&format!("fetched {one}"));
+        stand.pulls();
+        stand.pulls();
+        stand.hold_version(1);
+        stand.gives("pick", 1, [0, 1], None);
+        stand.in_step();
+        stand.placed(1, &on, [0, 2], (2, &[zero, four.clone()]));
+        stand.version(4, &four);
+        stand.laptop.says(&format!("fetched {four}"));
+        stand.gives_on(second(), "pick", 1, [1, 2], None);
+        assert_eq!(stand.runs_under(), (1, 4));
+        stand.pulls();
+        stand.release();
+        assert_eq!(stand.runs_under(), (0, 1));
     }
 
     /// `member`'s program in the pool of [`pool`], coordinated by `workstation` at `at`, each step

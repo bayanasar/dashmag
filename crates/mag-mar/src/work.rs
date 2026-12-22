@@ -2260,7 +2260,7 @@ fn run_copy(
                             ),
                         );
                         let mut changed = part.into_owned();
-                        changed.weights[weight.2].hash = hash;
+                        changed.weights[weight.2].hash = hash.to_string();
                         part = Cow::Owned(changed);
                         if let Some(remade) = remade {
                             unit = remade;
@@ -2274,7 +2274,7 @@ fn run_copy(
                                 .versions
                                 .forget_before(weight, v.saturating_sub(stale.unwrap_or(0)))
                             {
-                                if hash != graph.parts[p].weights[weight.2].hash {
+                                if *hash != *graph.parts[p].weights[weight.2].hash {
                                     let _ = context.store.remove(&hash);
                                 }
                             }

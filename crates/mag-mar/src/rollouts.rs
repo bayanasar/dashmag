@@ -58,7 +58,7 @@
 //! submitted with.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use mag_by::{Dtype, Graph, Mark};
@@ -303,10 +303,11 @@ pub(crate) fn read_batch(
 /// A weight of a part, by its job, the part and the blob's index among its weights.
 pub(crate) type Weighed = (String, String, usize);
 
-/// A version told: its blob.
-#[derive(Clone, Debug)]
+/// A version told: its blob, shared with each copy here that is changing to it
+/// ([`Versions::latest`]).
+#[derive(Debug)]
 struct Told {
-    hash: String,
+    hash: Arc<str>,
 }
 
 /// The versions of each weight a member was told ([`mag_by::Control::Weights`]), by the weight:
@@ -323,18 +324,19 @@ impl Versions {
         all.entry(weight)
             .or_default()
             .entry(version)
-            .or_insert(Told { hash });
+            .or_insert_with(|| Told { hash: hash.into() });
     }
 
     /// The latest version of `weight` later than `after` whose every byte this member holds,
-    /// and has for its [`VERSION_LAG`]; with its hash. `held` says when a blob's last byte was
-    /// kept in its store, if it was.
+    /// and has for its [`VERSION_LAG`]; with its hash, for as long as which is held no other copy
+    /// here has the blob dropped ([`Versions::forget_before`]). `held` says when a blob's last
+    /// byte was kept in its store, if it was.
     pub(crate) fn latest(
         &self,
         weight: &Weighed,
         after: u64,
         held: impl Fn(&str) -> Option<SystemTime>,
-    ) -> Option<(u64, String)> {
+    ) -> Option<(u64, Arc<str>)> {
         let all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let versions = all.get(weight)?;
         let lag = version_lag();
@@ -359,18 +361,21 @@ impl Versions {
     }
 
     /// Forgets the versions of `weight` before `before`, and says their blobs, those no version
-    /// kept is: what a member drops once its copies run under a version `stale` later.
-    pub(crate) fn forget_before(&self, weight: &Weighed, before: u64) -> Vec<String> {
+    /// kept is: what a member drops once a copy of it runs under a version `stale` later. One
+    /// that another copy here has chosen, and may still be reading, is kept until the next time.
+    pub(crate) fn forget_before(&self, weight: &Weighed, before: u64) -> Vec<Arc<str>> {
         let mut all = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Some(versions) = all.get_mut(weight) else {
             return Vec::new();
         };
-        let kept = versions.split_off(&before);
-        let gone = std::mem::replace(versions, kept);
-        let keep: BTreeSet<&str> = versions.values().map(|t| t.hash.as_str()).collect();
-        (gone.into_values())
-            .map(|t| t.hash)
-            .filter(|h| !keep.contains(h.as_str()))
+        // One is chosen under this lock, so a blob no copy shares now is shared by none later.
+        let gone: Vec<Arc<str>> = versions
+            .extract_if(..before, |_, told| Arc::strong_count(&told.hash) == 1)
+            .map(|(_, told)| told.hash)
+            .collect();
+        let keep: BTreeSet<&str> = versions.values().map(|t| &*t.hash).collect();
+        (gone.into_iter())
+            .filter(|h| !keep.contains(&**h))
             .collect()
     }
 
@@ -1401,6 +1406,12 @@ pub(crate) mod tests {
         assert_eq!(l.unheard(), Some(&batch(&[2])));
     }
 
+    /// The blobs that go with the versions of `w` before `before` ([`Versions::forget_before`]).
+    fn forgets(v: &Versions, w: &Weighed, before: u64) -> Vec<String> {
+        let gone = v.forget_before(w, before);
+        gone.iter().map(|hash| hash.to_string()).collect()
+    }
+
     #[test]
     fn a_version_is_taken_once_held_and_those_before_are_forgotten() {
         let v = Versions::default();
@@ -1415,7 +1426,24 @@ pub(crate) mod tests {
         );
         assert_eq!(v.latest(&w, 0, |_| then), Some((2, "a2".into())));
         assert_eq!(v.latest(&w, 2, |_| then), None);
-        assert_eq!(v.forget_before(&w, 2), vec!["a1".to_string()]);
+        assert_eq!(forgets(&v, &w, 2), ["a1"]);
+    }
+
+    /// Of two copies of one member the one is changing to version 1, its blob being read, when the
+    /// other, under 3, forgets those before: that of 1 is not dropped, and is the next time, once
+    /// the first copy has it no more.
+    #[test]
+    fn a_version_a_copy_is_changing_to_is_not_dropped_for_another_copy_s() {
+        let v = Versions::default();
+        let w: Weighed = ("j".into(), "r".into(), 0);
+        for version in 1..=3 {
+            v.told(w.clone(), version, format!("a{version}"));
+        }
+        let held = v.latest(&w, 0, |h| (h == "a1").then_some(SystemTime::UNIX_EPOCH));
+        assert_eq!(held, Some((1, "a1".into())));
+        assert_eq!(forgets(&v, &w, 3), ["a2"]);
+        drop(held);
+        assert_eq!(forgets(&v, &w, 3), ["a1"]);
     }
 
     /// Told the version 5, held or not, a learner that takes results two versions old takes one
@@ -1481,7 +1509,7 @@ pub(crate) mod tests {
         for (version, hash) in [(1, "a1"), (2, "a2"), (3, "a2"), (4, "a4")] {
             v.told(w.clone(), version, hash.into());
         }
-        assert_eq!(v.forget_before(&w, 3), vec!["a1".to_string()]);
-        assert_eq!(v.forget_before(&w, 4), vec!["a2".to_string()]);
+        assert_eq!(forgets(&v, &w, 3), ["a1"]);
+        assert_eq!(forgets(&v, &w, 4), ["a2"]);
     }
 }
