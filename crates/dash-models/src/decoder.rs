@@ -662,13 +662,29 @@ impl Decoder {
     /// that a [`dash_mag::step::Stepper`] may record it once and replay it: no value is read to
     /// the host, and the weights are read where they are (after changing an adapter, reset the
     /// stepper). A sequence past its capacity is the caller's to stop: nothing here reads the
-    /// positions to check them.
+    /// positions to check them. Each is held from 0 to `capacity - 1` instead, so that a sequence
+    /// run past its capacity gives a wrong answer in its own buffer, its last place written over,
+    /// and never writes outside the cache's tensors or into another sequence's. Keys of a
+    /// capacity past the rotation's positions are refused, from their shape.
     pub fn step_tensors(&self, state: Vec<Tensor>) -> Result<Vec<Tensor>> {
         if state.len() != 3 + 2 * self.blocks.len() {
             return Err(Error(format!(
                 "step_tensors: {} tensors, for {} blocks",
                 state.len(),
                 self.blocks.len()
+            )));
+        }
+        // The capacity is the keys' own second axis, known without reading a value.
+        let capacity = match state[2].shape()[..] {
+            [_, n, _, _] => n,
+            _ => 0,
+        };
+        if capacity == 0 || capacity > self.config.max_positions {
+            return Err(Error(format!(
+                "step_tensors: keys {:?}, of a capacity from 1 to the {} positions the rotation \
+                 holds",
+                state[2].shape(),
+                self.config.max_positions
             )));
         }
         let mut state = state.into_iter();
@@ -678,10 +694,14 @@ impl Decoder {
         let b = rows as isize;
         let c = &self.config;
         let (hq, hkv, hd) = (c.heads as isize, c.kv_heads as isize, c.head_dim as isize);
-        let lengths = positions
+        // Each position held from 0 to the capacity's last: a sequence run past its capacity
+        // writes over its own last place, never outside the cache's tensors, and reads the
+        // rotation's table within it. Two operations more, replayed as the rest are.
+        let held = positions
             .as_dtype(DType::F32)?
-            .add_scalar(1.0)?
-            .as_dtype(DType::I32)?;
+            .clip(0.0, (capacity - 1) as f64)?;
+        let positions = held.as_dtype(DType::I32)?;
+        let lengths = held.add_scalar(1.0)?.as_dtype(DType::I32)?;
         let at = positions
             .reshape(&[b, 1, 1, 1])?
             .broadcast_to(&[rows, 1, c.kv_heads, c.head_dim])?;

@@ -374,6 +374,51 @@ fn a_sequence_longer_than_the_rotation_is_refused() {
     let model = Decoder::from_safetensors(&config, &t.weights, DType::F32).unwrap();
     model.step(&tokens, &mut cache).unwrap();
     assert_eq!(cache.len(), len + 1);
+    // Keys of a capacity past the rotation's, from a model that holds more, are refused.
+    let (_, cache) = model.prefill(&ids(&t.ids)).unwrap();
+    let wider = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    let state = wider.step_state(&cache, &tokens, len + 2).unwrap();
+    let why = model.step_tensors(state).unwrap_err();
+    assert!(why.0.contains("capacity"), "{why:?}");
+}
+
+#[test]
+fn a_position_past_the_capacity_stays_in_its_own_sequence() {
+    let _device = device();
+    let t = tiny("qwen2");
+    let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    let (_, cache) = model.prefill(&ids(&t.ids)).unwrap();
+    let len = t.ids[0].len() as i32;
+    let capacity = len as usize + 2;
+    let tokens = Tensor::from_i32(&[1, 2], &[2]).unwrap();
+    let state = model.step_state(&cache, &tokens, capacity).unwrap();
+    // One step with the first sequence at `first` and the second where its cache ends: the
+    // positions after it, and every other tensor as f32.
+    let run = |first: i32| -> (Vec<i32>, Vec<Vec<f32>>) {
+        let mut s = state.clone();
+        s[1] = Tensor::from_i32(&[first, len], &[2]).unwrap();
+        let next = model.step_tensors(s).unwrap();
+        let positions = next[1].to_i32().unwrap();
+        let rest = next[2..].iter().map(|t| t.to_f32().unwrap()).collect();
+        (positions, rest)
+    };
+    let last = capacity as i32 - 1;
+    let (positions, past) = run(last + 3);
+    assert_eq!(positions, [capacity as i32, len + 1]);
+    // Past the capacity is held at its last place, and below 0 at the first.
+    assert_eq!(past, run(last).1, "past the capacity");
+    assert_eq!(run(-5).1, run(0).1, "below 0");
+    // The second sequence's keys, values and logits are those of a step where the first is
+    // where its own cache ends.
+    let (_, within) = run(len);
+    for (i, (got, want)) in past.iter().zip(&within).enumerate() {
+        let half = got.len() / 2;
+        assert_eq!(
+            got[half..],
+            want[half..],
+            "tensor {i}: the second sequence's half"
+        );
+    }
 }
 
 #[test]
