@@ -8,6 +8,7 @@
 //! rollout-learn standalone SNAPSHOT TRAIN.jsonl [--steps N] [--prompts P] [--group G] ...
 //!     [--save DIR] [--from DIR]
 //! rollout-learn bench SNAPSHOT TRAIN.jsonl [--prompts P] [--group G] [--max-new M]
+//! rollout-learn eval SNAPSHOT TEST.jsonl [--prompts P] [--group G] [--from DIR]
 //! ```
 //!
 //! `SNAPSHOT` is a transformers snapshot directory of the checkpoint, `TRAIN.jsonl` GSM8K's
@@ -15,7 +16,9 @@
 //! pool: each step samples `G` rollouts of each of `P` problems, scores every sampled token again
 //! as the learner, and steps on the adapter; a JSON line a step says the reward, the tokens, the
 //! times and the gap between the two log-probabilities of each token. `bench` samples alone, for
-//! the device's standalone rollout throughput. `--save` writes the adapter after the last step,
+//! the device's standalone rollout throughput. `eval` samples and scores `P` problems from
+//! `--first` without learning, one line for all: the mean reward of an adapter, or of the
+//! checkpoint alone, on problems held out. `--save` writes the adapter after the last step,
 //! in PEFT's format, and `--from` starts from one.
 
 mod policy;
@@ -150,7 +153,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             .set_adapter(&config, &read(ADAPTER_WEIGHTS)?)
             .map_err(|e| e.0)?;
     }
-    let steps = if command == "bench" { 1 } else { s.steps };
+    let steps = if command == "standalone" { s.steps } else { 1 };
     for step in 0..steps {
         let started = Instant::now();
         let (mut sampled_tokens, mut rewards_all) = (0usize, Vec::new());
@@ -191,7 +194,7 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             scored += n;
             let advantage = advantages(&rewards);
             rewards_all.extend_from_slice(&rewards);
-            if advantage.iter().all(|&a| a == 0.0) {
+            if command == "eval" || advantage.iter().all(|&a| a == 0.0) {
                 continue;
             }
             let t = Instant::now();
@@ -242,11 +245,11 @@ const ADAPTER_WEIGHTS: &str = "adapter_model.safetensors";
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
-        eprintln!("rollout-learn standalone|bench SNAPSHOT TRAIN.jsonl [settings]");
+        eprintln!("rollout-learn standalone|bench|eval SNAPSHOT PROBLEMS.jsonl [settings]");
         return ExitCode::from(2);
     };
-    if !matches!(command.as_str(), "standalone" | "bench") {
-        eprintln!("{command}: standalone or bench");
+    if !matches!(command.as_str(), "standalone" | "bench" | "eval") {
+        eprintln!("{command}: standalone, bench or eval");
         return ExitCode::from(2);
     }
     let result = settings(rest).and_then(|s| run(command, &s));
