@@ -8592,7 +8592,7 @@ fn ask_one(start: &Path, job: &str, key: &str, item: &Path) -> (u64, bool) {
 /// The sum the job's `sum` gave item `item`, read from the file `door answer` wrote it to in
 /// `directory`: asked again while its results are not all in.
 fn answered_sum(start: &Path, job: &str, item: u64, directory: &Path) -> f32 {
-    let limit = Instant::now() + patiently();
+    let limit = Instant::now() + HUNG;
     let number = item.to_string();
     loop {
         let asked = door(start, &["answer", job, &number, path(directory)]);
@@ -8695,6 +8695,28 @@ fn a_service_divided_over_two_members_answers_each_item_two_clients_ask_and_none
     items.sort_unstable();
     assert_eq!(items, (0..50).collect::<Vec<u64>>());
 
+    // Each item stepped once by each part. A step is said apart from the result it made: the last
+    // can reach the ledger after their items' answers, so they are waited for, and nothing more is
+    // on its way to the ledger after them.
+    let steps = || {
+        let mut steps: Vec<(String, u64)> = (read_ledger(&pool).0.entries.iter())
+            .filter_map(|e| match &e.change {
+                Change::Step {
+                    job, part, item, ..
+                } if job == "serve" => Some((part.clone(), *item)),
+                _ => None,
+            })
+            .collect();
+        steps.sort();
+        steps
+    };
+    let once = every_result(&["split", "sum"], 50);
+    let limit = Instant::now() + HUNG;
+    while steps().len() < once.len() && Instant::now() < limit {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(steps(), once);
+
     // An ask said again, its answer lost: the same number, nothing written; under a key held,
     // other items, or the same items of the other class, are refused.
     let lines = read_ledger(&pool).1.lines().count();
@@ -8740,29 +8762,14 @@ fn a_service_divided_over_two_members_answers_each_item_two_clients_ask_and_none
         }
     );
     assert_eq!(read_ledger(&pool).1.lines().count(), lines);
-    // An item it does not have, and the ledger: each item stepped once by each part, and the
-    // service not done.
+    // An item it does not have, and the ledger: each item stepped once by each part still, and
+    // the service not done.
     assert!(matches!(
         refused_at(&start, &["answer", "serve", "50", path(&answers)]),
         DoorRefusal::NoItem { items: 50, .. }
     ));
     let ledger = read_ledger(&pool).0;
-    let mut steps: Vec<(String, u64)> = ledger
-        .entries
-        .iter()
-        .filter_map(|e| match &e.change {
-            Change::Step {
-                job, part, item, ..
-            } if job == "serve" => Some((part.clone(), *item)),
-            _ => None,
-        })
-        .collect();
-    steps.sort();
-    let once: Vec<(String, u64)> = ["split", "sum"]
-        .iter()
-        .flat_map(|part| (0..50).map(|i| (part.to_string(), i)))
-        .collect();
-    assert_eq!(steps, once);
+    assert_eq!(steps(), once);
     assert!(
         !ledger
             .entries
@@ -8899,7 +8906,8 @@ const AHEAD_OF_INTERACTIVE: usize = 2 * 128 + 2;
 fn an_item_asked_interactively_passes_the_first_member_ahead_of_a_batch() {
     // A batch the service works through, two members over, and an item asked interactively
     // while it does: the first member runs it at its next item, and the next member as it comes,
-    // behind what was already sent to it.
+    // behind what was already sent to it. The first member's step is held from the ask until the
+    // item is there, so that how much of the batch goes before it is not how long the ask took.
     let pool = Pool::new("interactive");
     let start = pool.start("workstation", Some("127.0.0.1:0"), None);
     with_state(&pool, &start);
@@ -8910,7 +8918,10 @@ fn an_item_asked_interactively_passes_the_first_member_ahead_of_a_batch() {
     server.says("joined the pool");
     let laptop_start = pool.start_in("laptop", None, Some(&at), description());
     with_state(&pool, &laptop_start);
-    let mut laptop = Program::start(Some(&laptop_start));
+    let hold = pool.dir.join("hold-step");
+    let mut command = Program::command(Some(&laptop_start));
+    command.env(mag_mar::member::HOLD_STEP, &hold);
+    let mut laptop = Program::spawn(command);
     laptop.says("joined the pool");
     let graph = two_parts_on(&pool, "serve", ["laptop", "server"]);
     let taken = door(&start, &["submit", path(&graph), "--service"]);
@@ -8942,7 +8953,7 @@ fn an_item_asked_interactively_passes_the_first_member_ahead_of_a_batch() {
         asked.said
     );
     // Asked once the batch's results come.
-    let limit = Instant::now() + patiently();
+    let limit = Instant::now() + HUNG;
     while !read_ledger(&pool)
         .0
         .entries
@@ -8952,6 +8963,7 @@ fn an_item_asked_interactively_passes_the_first_member_ahead_of_a_batch() {
         assert!(Instant::now() < limit, "no result of the batch came");
         thread::sleep(Duration::from_millis(5));
     }
+    std::fs::write(&hold, b"").unwrap();
     let now = valued_item(&pool, "now", 9.0);
     let asked = door(
         &start,
@@ -8979,11 +8991,25 @@ fn an_item_asked_interactively_passes_the_first_member_ahead_of_a_batch() {
         asked.answer,
         asked.said
     );
+    // Its blob is the tensor's bytes: 1024 of its value.
+    let hash = mag_mar::store::hash_of(&9.0f32.to_le_bytes().repeat(1024));
+    laptop.says(&format!("fetched {hash}"));
+    std::fs::remove_file(&hold).unwrap();
     let answers = pool.dir.join("answers");
     assert_eq!(
         answered_sum(&start, "serve", BATCH, &answers.join("now")),
         9216.0
     );
+    // The batch goes on to its end, waited for as long as results come.
+    let (mut came, mut limit) = (0, Instant::now() + HUNG);
+    while came <= BATCH as usize {
+        thread::sleep(Duration::from_millis(100));
+        let now = results_in(&pool).len();
+        if now > came {
+            (came, limit) = (now, Instant::now() + HUNG);
+        }
+        assert!(Instant::now() < limit, "no result came after {came}");
+    }
     assert_eq!(
         answered_sum(&start, "serve", BATCH - 1, &answers.join("last")),
         1024.0 * ((BATCH - 1) % 7) as f32
