@@ -16,75 +16,88 @@ mod programs;
 
 fn main() -> std::process::ExitCode {
     #[cfg(unix)]
-    return programs::main(
-        test::units,
-        &[
-            (
-                "a_copy_that_stays_ends_its_item_and_speaks_under_the_arrangement_now",
-                test::a_copy_that_stays_ends_its_item_and_speaks_under_the_arrangement_now,
-            ),
-            (
-                "an_item_given_before_an_arrangement_is_fetched_and_run_after_it",
-                test::an_item_given_before_an_arrangement_is_fetched_and_run_after_it,
-            ),
-            (
-                "a_copy_that_stays_and_fails_says_so_under_the_arrangement_now",
-                test::a_copy_that_stays_and_fails_says_so_under_the_arrangement_now,
-            ),
-            (
-                "a_copy_taken_off_its_device_and_put_back_begins_again",
-                test::a_copy_taken_off_its_device_and_put_back_begins_again,
-            ),
-            (
-                "a_learner_that_fails_after_an_arrangement_says_so_under_it",
-                test::a_learner_that_fails_after_an_arrangement_says_so_under_it,
-            ),
-            (
-                "a_learner_s_step_an_arrangement_comes_in_is_said_under_it",
-                test::a_learner_s_step_an_arrangement_comes_in_is_said_under_it,
-            ),
-            (
-                "a_learner_that_failed_before_an_arrangement_says_so_again_under_it",
-                test::a_learner_that_failed_before_an_arrangement_says_so_again_under_it,
-            ),
-            (
-                "a_learner_runs_on_when_the_device_of_a_copy_beside_it_is_given_back",
-                test::a_learner_runs_on_when_the_device_of_a_copy_beside_it_is_given_back,
-            ),
-            (
-                "a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole",
-                test::a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole,
-            ),
-            (
-                "one_version_is_fetched_at_a_time_and_none_superseded",
-                test::one_version_is_fetched_at_a_time_and_none_superseded,
-            ),
-            (
-                "a_learner_s_batch_and_a_copy_s_item_wait_for_neither_s_bytes_nor_a_version_s",
-                test::a_learner_s_batch_and_a_copy_s_item_wait_for_neither_s_bytes_nor_a_version_s,
-            ),
-            (
-                "a_copy_whose_version_is_too_old_waits_for_a_later_one",
-                test::a_copy_whose_version_is_too_old_waits_for_a_later_one,
-            ),
-            (
-                "a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it",
-                test::a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it,
-            ),
-            (
-                "a_part_whose_member_cannot_keep_a_blob_it_reads_fails_and_says_why",
-                test::a_part_whose_member_cannot_keep_a_blob_it_reads_fails_and_says_why,
-            ),
-            (
-                "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
-                test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
-            ),
-            (
-                "the_door_is_answered_while_a_copy_taken_off_ends_its_step",
-                test::the_door_is_answered_while_a_copy_taken_off_ends_its_step,
-            ),
-        ],
-    );
+    let tests: &[(&str, fn())] = &[
+        (
+            "a_copy_that_stays_ends_its_item_and_speaks_under_the_arrangement_now",
+            test::a_copy_that_stays_ends_its_item_and_speaks_under_the_arrangement_now,
+        ),
+        (
+            "an_item_given_before_an_arrangement_is_fetched_and_run_after_it",
+            test::an_item_given_before_an_arrangement_is_fetched_and_run_after_it,
+        ),
+        (
+            "a_copy_that_stays_and_fails_says_so_under_the_arrangement_now",
+            test::a_copy_that_stays_and_fails_says_so_under_the_arrangement_now,
+        ),
+        (
+            "a_copy_taken_off_its_device_and_put_back_begins_again",
+            test::a_copy_taken_off_its_device_and_put_back_begins_again,
+        ),
+        (
+            "a_learner_that_fails_after_an_arrangement_says_so_under_it",
+            test::a_learner_that_fails_after_an_arrangement_says_so_under_it,
+        ),
+        (
+            "a_learner_s_step_an_arrangement_comes_in_is_said_under_it",
+            test::a_learner_s_step_an_arrangement_comes_in_is_said_under_it,
+        ),
+        (
+            "a_learner_that_failed_before_an_arrangement_says_so_again_under_it",
+            test::a_learner_that_failed_before_an_arrangement_says_so_again_under_it,
+        ),
+        (
+            "a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole",
+            test::a_copy_runs_on_while_a_version_is_fetched_and_takes_it_once_it_is_whole,
+        ),
+        (
+            "one_version_is_fetched_at_a_time_and_none_superseded",
+            test::one_version_is_fetched_at_a_time_and_none_superseded,
+        ),
+        (
+            "a_learner_s_batch_and_a_copy_s_item_wait_for_neither_s_bytes_nor_a_version_s",
+            test::a_learner_s_batch_and_a_copy_s_item_wait_for_neither_s_bytes_nor_a_version_s,
+        ),
+        (
+            "a_copy_whose_version_is_too_old_waits_for_a_later_one",
+            test::a_copy_whose_version_is_too_old_waits_for_a_later_one,
+        ),
+        (
+            "a_part_whose_member_cannot_keep_a_blob_it_reads_fails_and_says_why",
+            test::a_part_whose_member_cannot_keep_a_blob_it_reads_fails_and_says_why,
+        ),
+        (
+            "a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again",
+            test::a_member_leaving_runs_no_item_of_the_coordinator_s_own_copy_again,
+        ),
+        (
+            "the_door_is_answered_while_a_copy_taken_off_ends_its_step",
+            test::the_door_is_answered_while_a_copy_taken_off_ends_its_step,
+        ),
+    ];
+    // On a member of two devices. One built for a backend runs on one, and refuses to start with
+    // more listed.
+    #[cfg(unix)]
+    let on_two: &[(&str, fn())] = &[
+        (
+            "a_learner_runs_on_when_the_device_of_a_copy_beside_it_is_given_back",
+            test::a_learner_runs_on_when_the_device_of_a_copy_beside_it_is_given_back,
+        ),
+        (
+            "a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it",
+            test::a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it,
+        ),
+    ];
+    #[cfg(unix)]
+    return if cfg!(any(
+        feature = "flex",
+        feature = "cuda",
+        feature = "rocm",
+        feature = "mlx"
+    )) {
+        programs::main(test::units, tests)
+    } else {
+        programs::main(test::units, &[tests, on_two].concat())
+    };
     #[cfg(not(unix))]
     std::process::ExitCode::SUCCESS
 }
@@ -98,8 +111,8 @@ mod test {
     use std::time::{Duration, Instant};
 
     use mag_by::{
-        Announced, Arrangement, Control, DeviceId, Dtype, Fetch, Graph, Holding, InputItems, PROBE,
-        Place, Taken, Tensor, Trust, WorkTold,
+        Announced, Arrangement, Control, Description, DeviceId, Dtype, Fetch, Graph, Holding,
+        InputItems, PROBE, Place, Taken, Tensor, Trust, WorkTold,
     };
     use mag_mar::unit::{self, HostTensor, Registry, Unit, UnitError, Value, Weight};
     use mag_mar::{Channel, ChannelEnd, Link, Receiver, Sender, TlsLink, TlsSender};
@@ -240,7 +253,7 @@ mod test {
         }
     }
 
-    /// The laptop's other device, which a stand alone has.
+    /// The laptop's other device, which only [`Stand::on_two`] lists.
     fn second() -> DeviceId {
         DeviceId {
             index: 1,
@@ -350,21 +363,44 @@ mod test {
     impl Stand {
         /// Runs the job of `graph` on the items `items`, one number each, for the test `test`.
         fn new(test: &str, graph: Graph, items: &[f32]) -> Stand {
-            let files = Files::new("stays", test);
-            let link = TlsLink::bind(files.credentials("workstation"), "127.0.0.1:0").unwrap();
-            let link = Arc::new(link.with_silence(Some(PATIENCE)));
-            let at = link.local_addr().unwrap().to_string();
+            Stand::of(pool(1 << 30), test, graph, items)
+        }
+
+        /// [`Stand::new`], the laptop with a second device.
+        fn on_two(test: &str, graph: Graph, items: &[f32]) -> Stand {
             let mut pool = pool(1 << 30);
             let mut offer = pool.offers.last().unwrap().clone();
             assert_eq!(offer.device, device("laptop"));
             offer.device = second();
             pool.offers.push(offer);
+            Stand::of(pool, test, graph, items)
+        }
+
+        /// [`Stand::new`] in the pool `pool`.
+        fn of(pool: Description, test: &str, graph: Graph, items: &[f32]) -> Stand {
+            let files = Files::new("stays", test);
+            let link = TlsLink::bind(files.credentials("workstation"), "127.0.0.1:0").unwrap();
+            let link = Arc::new(link.with_silence(Some(PATIENCE)));
+            let at = link.local_addr().unwrap().to_string();
             let start = files.start(&pool, "laptop", "127.0.0.1:0", Some(&at));
             let hold = files.dir.join("hold");
             let env = [(HOLD, hold.to_str().unwrap())];
             let mut laptop = Program::start(&start, true, &env);
-            let mut control = link.accept(&["laptop"]).unwrap();
-            let probe = link.accept(&["laptop"]).unwrap();
+            // A member that refuses its start file ends before it says this, and dials no one: the
+            // test fails with what it said.
+            laptop.says("keeps blobs in");
+            let (came, dialled) = mpsc::channel();
+            let taking = link.clone();
+            thread::spawn(move || {
+                for _ in 0..2 {
+                    let _ = came.send(taking.accept(&["laptop"]));
+                }
+            });
+            let mut next = || match dialled.recv_timeout(PATIENCE) {
+                Ok(channel) => channel.unwrap(),
+                Err(_) => panic!("the laptop did not dial: {:#?}", laptop.all_said()),
+            };
+            let (mut control, probe) = (next(), next());
             assert_eq!(probe.job(), PROBE);
             probe.close().unwrap();
             assert!(matches!(
@@ -892,7 +928,7 @@ mod test {
     /// other. The copy's device is given back: the learner's runner, whose device it is not, goes
     /// on from the step it was at, with the state it has, under the arrangement that follows.
     pub fn a_learner_runs_on_when_the_device_of_a_copy_beside_it_is_given_back() {
-        let mut stand = Stand::new("beside", graph(true), &[0.0, 1.0, 2.0, 3.0]);
+        let mut stand = Stand::on_two("beside", graph(true), &[0.0, 1.0, 2.0, 3.0]);
         let zero = stand.holds(version_bytes(0));
         let [first, next] = [[0.0, 1.0], [2.0, 3.0]].map(|numbers| stand.batch(numbers));
         let blobs = [zero, first.clone(), next.clone()];
@@ -1053,7 +1089,7 @@ mod test {
     /// 4, under which no result made under 1 is taken: it has the versions before 2 dropped, but
     /// not the one the first is reading, which then runs its item under it.
     pub fn a_version_a_copy_is_reading_is_not_dropped_for_the_copy_beside_it() {
-        let mut stand = Stand::new("reading", graph(true), &[1.0, 2.0]);
+        let mut stand = Stand::on_two("reading", graph(true), &[1.0, 2.0]);
         let on = [
             Place::Copies(vec![device("laptop"), second()]),
             Place::On(device("phone")),
