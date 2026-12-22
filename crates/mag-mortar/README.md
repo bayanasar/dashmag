@@ -141,10 +141,12 @@ device, and one onto all of them for two or more, priced and tried as any move; 
 pass the 500 has one way a device, a copy of every part that may take one. A device freed, or one
 that joined, while the loop is past the bound stays to be weighed on the next run under it, and one
 a job on trial may take a copy on, until the trial is over, however it ends: a step or a result that
-ends it runs no loop, so `Pool::freed_due` says that a tick is due. A job with no end the pool knows
-spreads too, but only onto a freed device that no job holds and no waiting job may use, so that a
-device freed goes to a waiting job first; it runs on no trial, since a copy has no edge to or from
-another part and can only add to the job's rate there.
+ends it runs no loop, so `Pool::freed_due` says that a tick is due. Where a learner's rollouts have
+lost a device since the loop last ran, the idle devices that may take a copy of them are weighed as
+freed too: while the learner was the slower, one more was of no use. A job with no end the pool
+knows spreads too, but only onto a freed device that no job holds and no waiting job may use, so
+that a device freed goes to a waiting job first; it runs on no trial, since a copy has no edge to or
+from another part and can only add to the job's rate there.
 
 A running job with no end the pool knows gives up copies for a waiting job that has nowhere else to
 go: every placement of it alone removed or leaving it waiting (`Move::Squeeze`, ledger version 4,

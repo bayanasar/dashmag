@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeMap;
 
 use common::*;
-use mag_by::{Backend, Change, Dtype, Graph, Mark, Place, Record, Removal};
+use mag_by::{Backend, Change, Dtype, Graph, Mark, Move, Place, Record, Removal};
 use mag_mortar::{FETCH_BYTES_PER_SECOND, Pool, SHARE_STEPS, TRIAL_SHARE, TRIAL_STEPS};
 
 /// The bytes of a version of the adapter [`rollout_and_learn`] gives `rollout`.
@@ -1458,4 +1458,59 @@ fn a_spread_of_a_loop_s_copies_is_charged_no_step_of_the_learner_that_stays() {
     assert_eq!(moved.in_flight_seconds, 0.0, "{moved:#?}");
     assert_eq!(moved.stop_seconds, moved.fetch_seconds, "{moved:#?}");
     assert!(moved.fetch_seconds > 0.0, "{moved:#?}");
+}
+
+/// A loop whose learner is the slower gains nothing by one device more, and one that joins gets no
+/// copy. Once a device of the loop's is lost, the idle one is of use and is weighed in the same
+/// run: as one leaves, and as one gives its copy up, late. Where the learner is the slower still,
+/// it stays idle; and it is weighed for that loss alone, not on every run.
+#[test]
+fn a_device_idle_for_a_loop_bound_by_its_learner_gets_a_copy_once_one_is_lost() {
+    // K = 4 and a step of 1 s: four copies of 1 s an item keep the learner busy, three do not.
+    let loops = |rollouts: &[(&str, u64, f64)]| {
+        let mut run = Run::new(1.0, rollouts);
+        run.apply(submit_items(rl(4, 3), 100_000), 0.0);
+        run.steps("learn", "l", MEASURED, 1.0);
+        run.apply(joins("e", 2, 1.0), 0.001);
+        run
+    };
+    let four = [("a", 2, 1.0), ("b", 2, 1.0), ("c", 2, 1.0), ("d", 2, 1.0)];
+    let mut run = loops(&four);
+    assert_eq!(run.places("rl")[0], copies(&["a", "b", "c", "d"]));
+    run.tick();
+    assert_eq!(run.places("rl")[0], copies(&["a", "b", "c", "d"]));
+    let r = run.apply(leaves("a"), 0.001);
+    assert!(r.chosen.is_some(), "{r:#?}");
+    assert_eq!(run.places("rl")[0], copies(&["b", "c", "d", "e"]));
+    let again = Pool::replay(run.pool.ledger()).unwrap();
+    assert_eq!(again.ledger(), run.pool.ledger());
+    // Five copies, `e` idle: one leaves, and the four left are enough.
+    let mut run = loops(&[&four[..], &[("f", 2, 1.0)]].concat());
+    let r = run.apply(leaves("a"), 0.001);
+    assert_eq!(r.chosen, None, "{r:#?}");
+    assert_eq!(run.places("rl")[0], copies(&["b", "c", "d", "f"]));
+    let spread = |r: &Record| (r.candidates.iter()).any(|c| c.moves.contains(&Move::Spread));
+    assert!(spread(&r) && !spread(&run.tick()));
+    // `x` runs another job's part: it is not idle, and no copy beside that part is weighed.
+    let mut run = loops(&four);
+    run.apply(other(1), 0.001);
+    run.apply(joins("x", 16, 1.0), 0.001);
+    assert_eq!(run.places("o"), [on("x")]);
+    let r = run.apply(leaves("a"), 0.001);
+    assert_eq!(run.places("rl")[0], copies(&["b", "c", "d", "e"]));
+    let on_x = |a: &mag_by::Arrangement| {
+        a.job == "rl" && matches!(&a.places[0], Place::Copies(on) if on.contains(&device("x", 0)))
+    };
+    assert!(
+        !r.candidates.iter().flat_map(|c| &c.arrangements).any(on_x),
+        "{r:#?}"
+    );
+    // `d` takes 20 s an item, not the 1 s stated: late, its copy is taken off, and `e` takes one.
+    let mut run = loops(&four);
+    for member in ["a", "b", "c"] {
+        run.items(member, MEASURED, 1.0);
+    }
+    run.items("d", TRIAL_STEPS, 20.0);
+    assert_eq!(late(&run.tick())[0].0, "d");
+    assert_eq!(run.places("rl")[0], copies(&["a", "b", "c", "e"]));
 }

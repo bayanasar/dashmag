@@ -67,8 +67,10 @@
 //!    past it no spread is weighed on that run, and the devices freed stay to be weighed on the
 //!    next run under it, and with them one that joined. A device freed, or one that joined, that
 //!    a job on trial may take a copy on stays to be weighed once the trial is over, however it
-//!    ends ([`Pool::freed_due`]): for a copy, not for a group. Since loop 11 a running job with
-//!    no end the pool knows
+//!    ends ([`Pool::freed_due`]): for a copy, not for a group. Where a learner's rollouts (M-2)
+//!    have lost a device since the loop last ran, the idle devices that may take a copy of them
+//!    are weighed with those freed: while the learner was the slower, one more was of no use.
+//!    Since loop 11 a running job with no end the pool knows
 //!    spreads too, but only onto a device no job holds and no waiting job may use (a group of it
 //!    allowed there, as `kept_off` answers, memory alone included, or a copy of one of its parts):
 //!    a device freed goes to a waiting job first, so that a spread does not take it only for a
@@ -3572,6 +3574,8 @@ impl Pool {
         }
         // One where a copy would have been late as the loop last ran, and would not be now.
         freed.extend(self.counted_again());
+        // One idle, of no use to a loop while it had more copies than it has.
+        freed.extend(self.idle_for_a_loss(&held_now));
         // A device no longer offered is dropped: a copy there would be refused as ineligible
         // anyway, so this only keeps the set to devices in the pool.
         freed.retain(|d| self.offers.iter().any(|o| &o.device == d));
@@ -4356,6 +4360,34 @@ impl Pool {
             }
         }
         held
+    }
+
+    /// The devices that hold no part, as `held_now` has them, and may take a copy of a learner's
+    /// rollouts (M-2) that have lost a device since the loop last ran, which left or gave its copy
+    /// up. Where the learner is the slower, its job gains nothing by a device more, so one that
+    /// joined then was given no copy, and no change of its own brings it to be weighed again. Any
+    /// other job gains by each device its copies may go on.
+    fn idle_for_a_loss(
+        &self,
+        held_now: &BTreeMap<DeviceId, BTreeSet<(String, usize)>>,
+    ) -> Vec<DeviceId> {
+        let lost = |j: &&Live| {
+            let taken =
+                |name: &String| (j.graph.edges.iter()).any(|e| e.take.is_some() && &e.from == name);
+            (j.graph.parts.iter().enumerate())
+                .filter(|(_, part)| taken(&part.name))
+                .any(|(p, _)| {
+                    let copy = (j.graph.job.name.clone(), p);
+                    let holds = |parts: &BTreeSet<(String, usize)>| parts.contains(&copy);
+                    (self.placed.iter())
+                        .any(|(d, parts)| holds(parts) && !held_now.get(d).is_some_and(holds))
+                })
+        };
+        let lost: Vec<&Live> = self.jobs.iter().filter(lost).collect();
+        (self.offers.iter().map(|o| &o.device))
+            .filter(|d| !held_now.contains_key(*d) && lost.iter().any(|j| self.may_spread(j, d)))
+            .cloned()
+            .collect()
     }
 
     /// The places running job `i` may take when `d` joins (J6), each other than where it is:
