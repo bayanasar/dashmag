@@ -22,6 +22,10 @@
 //! distance of transformers' own bf16 (an rms of 0.153 on Flex and 0.118 on CUDA, against its
 //! 0.096). Greedy decoding through the cache gives transformers' tokens to the end of the turn in
 //! both dtypes.
+//!
+//! Held to the same bounds, set before it ran, ROCm on a Radeon 890M (gfx1150): the small models'
+//! f32 logits within 7.5e-8 of 0.55, the checkpoint's within 8.6e-5 of 23.8 in f32 and at an rms
+//! of 0.099 from transformers' f32 in bf16 (its own 0.096), and every test passes.
 
 use std::path::{Path, PathBuf};
 
