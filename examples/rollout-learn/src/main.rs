@@ -12,7 +12,7 @@
 //! rollout-learn prepare DIR SNAPSHOT TRAIN.jsonl --stale S [--k K] [--group G] [--steps N] ...
 //! MAG_START=start.json rollout-learn          # a member of a pool, as `mag-mar` is started
 //! rollout-learn door ...                      # the door's command, as `mag-mar door`
-//! rollout-learn report LEDGER RESULTS [--job JOB]
+//! rollout-learn report LEDGER RESULTS [--job JOB] [--standalone DEVICE=TOKENS_PER_SECOND]...
 //! ```
 //!
 //! `SNAPSHOT` is a transformers snapshot directory of the checkpoint, `TRAIN.jsonl` GSM8K's
@@ -359,26 +359,26 @@ fn main() -> ExitCode {
 
 const USAGE: &str = "usage: rollout-learn standalone|bench|eval SNAPSHOT PROBLEMS.jsonl [settings]
        rollout-learn prepare DIR SNAPSHOT TRAIN.jsonl --stale S [settings]
-       rollout-learn report LEDGER RESULTS [--job JOB]
+       rollout-learn report LEDGER RESULTS [--job JOB] [--standalone DEVICE=TOKENS_PER_SECOND]...
        rollout-learn, with MAG_START naming a member's start file
        rollout-learn door ...";
 
-/// `report LEDGER RESULTS [--job JOB]`: the report's lines on standard output, its table on
-/// standard error; a failure if a check does not hold.
+/// `report LEDGER RESULTS [--job JOB] [--standalone DEVICE=TOKENS_PER_SECOND]...`: the report's
+/// lines on standard output, its table on standard error; a failure if a condition does not hold.
+/// One that is not judged is no failure: the table says which, and why.
 fn report(args: &[String]) -> Result<(), String> {
-    let (ledger, results, job) = match args {
-        [ledger, results] => (ledger, results, None),
-        [ledger, results, flag, job] if flag == "--job" => (ledger, results, Some(job.as_str())),
-        _ => return Err("report LEDGER RESULTS [--job JOB]".into()),
+    let [ledger, results, flags @ ..] = args else {
+        return Err("report LEDGER RESULTS first".into());
     };
-    let (lines, holds) = report::report(Path::new(ledger), Path::new(results), job)?;
+    let asked = report::Asked::from_flags(flags)?;
+    let (lines, holds) = report::report(Path::new(ledger), Path::new(results), &asked)?;
     for line in &lines {
         println!("{line}");
     }
     eprint!("{}", report::table(&lines));
     match holds {
         true => Ok(()),
-        false => Err("a check of M-2's does not hold: see `summary`".into()),
+        false => Err("the run does not hold to M-2's conditions: see `summary`".into()),
     }
 }
 

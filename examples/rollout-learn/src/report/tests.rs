@@ -1,0 +1,1466 @@
+//! The report against runs written by hand: [`Made`] plays the loop's pool, its three devices, its
+//! learner and its clock, and writes the ledger and the results a run of it leaves. Each test
+//! breaks one thing in them and holds the report to say which of M-2's conditions it breaks, at
+//! which line; the runs that are as they should be pass.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde_json::{Value, json};
+
+use super::{Asked, Check, report};
+use crate::policy::Sampled;
+use crate::pool::{Layout, Learned, Rolled, Under};
+
+/// The loop's K, `stale`, items and seed.
+const K: usize = 4;
+const STALE: u64 = 2;
+const ITEMS: u64 = 144;
+const SEED: u64 = 9;
+
+/// Tokens a second each device makes alone, and the seconds of the learner's step.
+const RATE: f64 = 20.0;
+const LEARN: f64 = 0.1;
+
+const LAYOUT: Layout = Layout {
+    group: 2,
+    max_new: 30,
+    prompt: 4,
+};
+
+/// What of a played run differs from one that nothing happens to.
+#[derive(Clone, Copy, Default)]
+struct Plan {
+    /// The server is killed at this second, and the pool sees it gone a second later.
+    killed: Option<f64>,
+    /// It is started again at this one: within that second its return is all the ledger has.
+    back: Option<f64>,
+}
+
+/// A rollout under way.
+#[derive(Clone, Copy)]
+struct Roll {
+    item: u64,
+    version: u64,
+    began: f64,
+    waited: f64,
+    ends: f64,
+}
+
+/// The learner's step under way: the items and versions it took, when it began, its wait for the
+/// card, and its end.
+type Learns = (Vec<(u64, u64)>, f64, f64, f64);
+
+/// A run's ledger, its entries after the header, and each result's row, whose hash the ledger's
+/// line of it takes when the run is written out, unless it is `forged`.
+#[derive(Clone)]
+struct Made {
+    entries: Vec<Value>,
+    rolled: Vec<Option<Vec<f32>>>,
+    learned: Vec<Option<Vec<f32>>>,
+    forged: BTreeSet<(&'static str, u64)>,
+}
+
+const MEMBERS: [&str; 3] = ["workstation", "server", "laptop"];
+
+fn member(name: &str) -> Value {
+    json!({ "name": name, "trust": "owner", "give_back_seconds": 10.0 })
+}
+
+fn offer(name: &str) -> Value {
+    json!({
+        "device": { "member": name, "index": 0 }, "backend": "flex",
+        "memory_bytes": 1 << 30, "tolerances": ["f32"], "dtypes": ["f32"], "costs": []
+    })
+}
+
+fn entry(at: f64, change: Value) -> Value {
+    let record = json!({ "event": "tick", "candidates": [], "greedy": false, "lowered": [] });
+    json!({ "at": at, "change": change, "record": record })
+}
+
+fn submit(at: f64) -> Value {
+    let blob = json!({ "hash": "sha256:00", "bytes": 1, "keep": "site" });
+    let part = |name: &str, mark: &str| {
+        json!({
+            "name": name, "unit": { "name": name, "version": 1 }, "mark": mark, "step": "item",
+            "memory_bytes": 1, "weights": [blob], "tolerance": "f32"
+        })
+    };
+    let items: Vec<String> = (0..ITEMS).map(|i| format!("sha256:{i:02}")).collect();
+    let graph = json!({
+        "job": { "name": "loop", "priority": 1, "seed": SEED },
+        "inputs": [{ "name": "problem", "bytes": 4, "keep": "site" }],
+        "parts": [part("rollout", "replicable"), part("learn", "atomic")],
+        "chains": [],
+        "edges": [
+            { "from": "problem", "to": "rollout", "dtype": "f32", "bytes": 4 },
+            {
+                "from": "rollout", "to": "learn", "dtype": "f32", "bytes": 4,
+                "take": K, "stale": STALE
+            },
+            {
+                "from": "learn", "dtype": "bytes", "bytes": 0,
+                "version_of": { "part": "rollout", "blob": 0 }
+            },
+            { "from": "learn", "dtype": "f32", "bytes": 4 }
+        ]
+    });
+    let problem = json!({ "input": "problem", "dtype": "f32", "shape": [1], "items": items });
+    let change = json!({ "submit": { "graph": graph, "stamp": {}, "items": [problem] } });
+    entry(at, change)
+}
+
+fn counted(at: f64, part: &str, item: u64, member: &str) -> Value {
+    entry(
+        at,
+        json!({ "result": {
+            "job": "loop", "part": part, "item": item, "member": member, "hash": "",
+            "dtype": "f32", "shape": [1]
+        }}),
+    )
+}
+
+/// The change's kind and body.
+fn body(e: &Value) -> (&str, &Value) {
+    match &e["change"] {
+        Value::Object(o) => {
+            let (kind, body) = o.iter().next().unwrap();
+            (kind, body)
+        }
+        kind => (kind.as_str().unwrap(), &Value::Null),
+    }
+}
+
+impl Made {
+    /// The loop played: the workstation learns and rolls out on one card, a unit at a time, the
+    /// server and the laptop roll out; items go out in order to the copy that is free, and one of
+    /// the laptop's is so slow that its result is too old.
+    fn run(plan: Plan) -> Made {
+        let mut m = Made {
+            entries: Vec::new(),
+            rolled: vec![None; ITEMS as usize],
+            learned: vec![None; ITEMS as usize],
+            forged: BTreeSet::new(),
+        };
+        for name in &MEMBERS[1..] {
+            let change = json!({ "join": { "member": member(name), "offer": offer(name) } });
+            m.entries.push(entry(0.0, change));
+        }
+        m.entries.push(submit(0.0));
+        let mut arrangement = m.entries.len() - 1;
+        let mut free: BTreeSet<u64> = (0..ITEMS).collect();
+        let mut copies: [Option<Roll>; 3] = [None; 3];
+        let mut alive = [true; 3];
+        let mut holds = [0u64; 3];
+        // When the workstation's card is free.
+        let mut card = 0f64;
+        // The results made and not taken: item, version, member.
+        let mut waiting: Vec<(u64, u64, &str)> = Vec::new();
+        // The learner's step: what it took, when it began, its wait for the card, and its end.
+        let mut learning: Option<Learns> = None;
+        let (mut current, mut slowed) = (0u64, false);
+        let Plan {
+            mut killed,
+            mut back,
+        } = plan;
+        let mut goes = (killed.map(|t| t + 1.0)).filter(|&t| back.is_none_or(|b| b > t));
+        let mut now = 0f64;
+        while current < ITEMS / K as u64 {
+            // The learner takes what waits; a result too old goes back to its item.
+            if learning.is_none() {
+                let old = |v: u64| current - v > STALE;
+                for &(item, version, _) in waiting.iter().filter(|w| old(w.1)) {
+                    let change = json!({ "stale": {
+                        "job": "loop", "part": "rollout", "item": item, "version": version,
+                        "current": current
+                    }});
+                    m.entries.push(entry(now, change));
+                    free.insert(item);
+                }
+                waiting.retain(|w| !old(w.1));
+                if waiting.len() >= K {
+                    let batch: Vec<(u64, u64, &str)> = waiting.drain(..K).collect();
+                    for &(item, _, by) in &batch {
+                        m.entries.push(counted(now, "rollout", item, by));
+                    }
+                    let begins = card.max(now);
+                    card = begins + LEARN;
+                    let took = batch.iter().map(|b| (b.0, b.1)).collect();
+                    learning = Some((took, now, begins - now, card));
+                }
+            }
+            for i in 0..3 {
+                if !alive[i] || copies[i].is_some() {
+                    continue;
+                }
+                let Some(item) = free.pop_first() else { break };
+                let mut works = if i == 2 { 0.8 } else { 1.0 };
+                if i == 2 && item > 20 && !slowed {
+                    (works, slowed) = (4.6, true);
+                }
+                let begins = if i == 0 { card.max(now) } else { now };
+                if i == 0 {
+                    card = begins + works;
+                }
+                copies[i] = Some(Roll {
+                    item,
+                    version: holds[i],
+                    began: now,
+                    waited: begins - now,
+                    ends: begins + works,
+                });
+            }
+            let end = |i: usize| copies[i].filter(|_| alive[i]).map(|r| r.ends);
+            let times = [
+                killed,
+                goes,
+                back,
+                learning.as_ref().map(|l| l.3),
+                end(0),
+                end(1),
+                end(2),
+            ];
+            let (at, what) = (times.iter().enumerate())
+                .filter_map(|(what, t)| Some(((*t)?, what)))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .expect("the loop goes on");
+            now = at;
+            match what {
+                // The server's process is dead; the pool has not seen it.
+                0 => (alive[1], killed) = (false, None),
+                1 | 2 => {
+                    let joins = goes.is_none() && !alive[1] && copies[1].is_none();
+                    let device = json!({ "member": "server", "index": 0 });
+                    let change = match (what, joins) {
+                        (1, _) => json!({ "leave": { "device": device } }),
+                        (_, true) => {
+                            json!({ "join": { "member": member("server"), "offer": offer("server") } })
+                        }
+                        _ => json!({ "differs": { "member": "server", "placed": [], "said": [] } }),
+                    };
+                    m.entries.push(entry(now, change));
+                    arrangement = m.entries.len() - 1;
+                    free.extend(copies[1].take().map(|r| r.item));
+                    if what == 1 {
+                        goes = None;
+                        continue;
+                    }
+                    (alive[1], back) = (true, None);
+                    if joins || holds[1] < current {
+                        m.gives(now, "server", current);
+                        holds[1] = current;
+                    }
+                }
+                3 => {
+                    let (took, began, waited, _) = learning.take().unwrap();
+                    m.learns(now, arrangement, current, &took, began, waited);
+                    current += 1;
+                    for i in (0..3).filter(|&i| alive[i]) {
+                        m.gives(now, MEMBERS[i], current);
+                        holds[i] = current;
+                    }
+                }
+                _ => {
+                    let i = what - 4;
+                    let r = copies[i].take().unwrap();
+                    m.rolls(now, arrangement, i, r);
+                    waiting.push((r.item, r.version, MEMBERS[i]));
+                }
+            }
+        }
+        m.entries
+            .push(entry(now, json!({ "done": { "job": "loop" } })));
+        m
+    }
+
+    fn gives(&mut self, at: f64, member: &str, version: u64) {
+        let change = json!({ "weights_given": {
+            "job": "loop", "part": "rollout", "blob": 0, "version": version, "member": member
+        }});
+        self.entries.push(entry(at, change));
+    }
+
+    /// The step of the rollout `r` on the member `i`, and its row.
+    fn rolls(&mut self, at: f64, arrangement: usize, i: usize, r: Roll) {
+        let mut step = json!({
+            "job": "loop", "part": "rollout", "item": r.item,
+            "device": { "member": MEMBERS[i], "index": 0 }, "arrangement": arrangement,
+            "seconds": at - r.began, "seed": mag_by::item_seed(SEED, r.item)
+        });
+        if r.version > 0 {
+            step["version"] = json!(r.version);
+        }
+        self.entries.push(entry(at, json!({ "step": step })));
+        let tokens = (RATE * if i == 2 { 0.8 } else { 1.0 }).round() as usize;
+        let sample = |n: usize| Sampled {
+            tokens: vec![5; n],
+            logprobs: vec![-1.0; n],
+            finished: true,
+        };
+        let row = Rolled {
+            problem: r.item,
+            version: r.version,
+            seed: mag_by::item_seed(SEED, r.item),
+            prompt: vec![1, 2],
+            samples: vec![sample(tokens / 2), sample(tokens - tokens / 2)],
+            rewards: vec![0.0, 1.0],
+            waited: r.waited as f32,
+            worked: (at - r.began - r.waited) as f32,
+        };
+        self.rolled[r.item as usize] = Some(row.row(LAYOUT).unwrap());
+    }
+
+    /// The learner's step `n`, on the items and versions `took`: its line, its version, its
+    /// results' lines and their rows.
+    fn learns(
+        &mut self,
+        at: f64,
+        arrangement: usize,
+        n: u64,
+        took: &[(u64, u64)],
+        began: f64,
+        waited: f64,
+    ) {
+        let items: Vec<u64> = took.iter().map(|t| t.0).collect();
+        let mut step = json!({
+            "job": "loop", "part": "learn", "item": n,
+            "device": { "member": "workstation", "index": 0 }, "arrangement": arrangement,
+            "seconds": at - began, "seed": mag_by::item_seed(SEED, n), "took": items
+        });
+        if n > 0 {
+            step["version"] = json!(n);
+        }
+        self.entries.push(entry(at, json!({ "step": step })));
+        let change = json!({ "weights": {
+            "job": "loop", "part": "rollout", "blob": 0, "version": n + 1,
+            "hash": format!("sha256:v{}", n + 1)
+        }});
+        self.entries.push(entry(at, change));
+        for &(item, version) in took {
+            self.entries.push(counted(at, "learn", item, "workstation"));
+            let rolled = self.rolled[item as usize].as_ref().unwrap();
+            let rolled = Rolled::from_row(rolled, LAYOUT).unwrap();
+            let tokens = rolled.samples.iter().map(|s| s.tokens.len()).sum();
+            let gap = 1e-4 * (1 + item % 3) as f32;
+            let row = Learned {
+                problem: item,
+                version,
+                seed: rolled.seed,
+                step: n,
+                tokens,
+                // Every seventh step finds no advantage.
+                group_learned: n % 7 != 6,
+                learned: n % 7 != 6,
+                reward: 0.5,
+                loss: if n % 7 != 6 { -0.25 } else { 0.0 },
+                clipped: if n % 7 != 6 { 0.125 } else { 0.0 },
+                step_loss: if n % 7 != 6 { -0.25 } else { 0.0 },
+                step_reward: 0.5,
+                gap_mean: gap,
+                gap_max: gap,
+                under: match version == n {
+                    true => Under::Gradient,
+                    false => Under::Older,
+                },
+                older_seconds: 0.0,
+                older_groups: 0,
+                held_seconds: 0.0,
+                waited: waited as f32,
+                worked: LEARN as f32,
+                rollout_waited: rolled.waited,
+                rollout_worked: rolled.worked,
+                gaps: vec![gap; tokens],
+            };
+            self.learned[item as usize] = Some(row.row(LAYOUT).unwrap());
+        }
+    }
+
+    /// The indices and bodies of the entries of the kind `kind` that `is` takes.
+    fn of<'a>(&'a self, kind: &str, is: impl Fn(&Value) -> bool) -> Vec<(usize, &'a Value)> {
+        (self.entries.iter().enumerate())
+            .map(|(i, e)| (i, body(e)))
+            .filter(|(_, (k, b))| *k == kind && is(b))
+            .map(|(i, (_, b))| (i, b))
+            .collect()
+    }
+
+    /// The steps of the part `part`.
+    fn steps(&self, part: &str) -> Vec<(usize, &Value)> {
+        self.of("step", |b| b["part"] == part)
+    }
+
+    /// The step of `rollout` whose result of `item` was counted: its last.
+    fn step_of(&self, item: u64) -> usize {
+        let of = |b: &Value| b["part"] == "rollout" && b["item"] == item;
+        self.of("step", of).last().unwrap().0
+    }
+
+    /// The learner's step that took `item`: its index and number.
+    fn taker(&self, item: u64) -> (usize, u64) {
+        let took = |b: &Value| (b["took"].as_array()).is_some_and(|t| t.contains(&json!(item)));
+        let (i, b) = self.of("step", took)[0];
+        (i, b["item"].as_u64().unwrap())
+    }
+
+    /// The line `part` counts `item`'s result at.
+    fn count_of(&self, part: &str, item: u64) -> usize {
+        self.of("result", |b| b["part"] == part && b["item"] == item)[0].0
+    }
+
+    fn at(&mut self, index: usize) -> &mut Value {
+        let change = self.entries[index]["change"].as_object_mut().unwrap();
+        change.values_mut().next().unwrap()
+    }
+
+    /// Puts `new` before the entry `index`; an arrangement's number is its entry's place, and stays
+    /// so.
+    fn insert(&mut self, index: usize, mut new: Vec<Value>) {
+        let by = new.len();
+        self.renumber(|a| if a >= index { a + by } else { a });
+        for (i, e) in new.drain(..).enumerate() {
+            self.entries.insert(index + i, e);
+        }
+    }
+
+    fn remove(&mut self, gone: &[usize]) {
+        let gone: BTreeSet<usize> = gone.iter().copied().collect();
+        self.renumber(|a| a - gone.range(..a).count());
+        let mut i = 0;
+        self.entries.retain(|_| {
+            i += 1;
+            !gone.contains(&(i - 1))
+        });
+    }
+
+    fn renumber(&mut self, to: impl Fn(usize) -> usize) {
+        for e in &mut self.entries {
+            if let Some(a) = e.pointer_mut("/change/step/arrangement") {
+                *a = json!(to(a.as_u64().unwrap() as usize));
+            }
+        }
+    }
+
+    /// The run written out and read by the report: its lines, and whether it holds.
+    fn reported(&self, asked: &Asked) -> Result<(Vec<Value>, bool), String> {
+        static RUNS: AtomicU64 = AtomicU64::new(0);
+        let dir = Dir(std::env::temp_dir().join(format!(
+            "rollout-learn-report-{}-{}",
+            std::process::id(),
+            RUNS.fetch_add(1, Ordering::Relaxed)
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let mut hashes = BTreeMap::new();
+        for (part, rows) in [("rollout", &self.rolled), ("learn", &self.learned)] {
+            for (item, row) in rows.iter().enumerate() {
+                let Some(row) = row else { continue };
+                let file = dir.0.join(format!("{part}-{item}.safetensors"));
+                crate::pool::f32_file(&file, part, row).unwrap();
+                if !self.forged.contains(&(part, item as u64)) {
+                    let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    hashes.insert((part, item as u64), mag_mar::store::hash_of(&bytes));
+                }
+            }
+        }
+        let mut entries = self.entries.clone();
+        for r in (entries.iter_mut()).filter_map(|e| e["change"].get_mut("result")) {
+            let of = (r["part"].as_str().unwrap(), r["item"].as_u64().unwrap());
+            let hash = hashes.get(&of).cloned();
+            r["hash"] = json!(hash.unwrap_or_else(|| "sha256:11".into()));
+        }
+        let header = json!({
+            "format": "mag-ledger", "version": 5, "at": 0.0,
+            "members": [member("workstation")], "offers": [offer("workstation")]
+        });
+        let lines: Vec<String> = (std::iter::once(&header).chain(&entries))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let ledger = dir.0.join("ledger.jsonl");
+        std::fs::write(&ledger, lines.concat()).unwrap();
+        report(&ledger, &dir.0, asked)
+    }
+
+    /// Holds the report to say that the run breaks `broken`, each at the line of its entry's index
+    /// first and for a reason that has these words, and nothing else.
+    #[track_caller]
+    fn breaks(&self, broken: &[(Check, usize, &str)]) -> Vec<Value> {
+        let (lines, holds) = self.reported(&alone()).unwrap();
+        assert_eq!(holds, broken.is_empty(), "{:#}", of(&lines, "summary")[0]);
+        for check in super::CHECKS {
+            let verdict = verdict(&lines, check);
+            match broken.iter().find(|b| b.0 == check) {
+                Some(&(_, index, why)) => {
+                    assert_eq!(verdict["holds"], false, "{check:?}: {verdict:#}");
+                    assert_eq!(verdict["line"], index + 2, "{check:?}: {verdict:#}");
+                    let said = verdict["why"].as_str().unwrap();
+                    assert!(said.contains(why), "{check:?}: {said}");
+                }
+                None => assert_ne!(verdict["holds"], false, "{check:?}: {verdict:#}"),
+            }
+        }
+        lines
+    }
+}
+
+struct Dir(PathBuf);
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Each device's standalone figure.
+fn alone() -> Asked {
+    Asked {
+        job: None,
+        standalone: MEMBERS.map(|m| (format!("{m}/0"), RATE)).into(),
+    }
+}
+
+fn of<'a>(lines: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    lines.iter().filter_map(|l| l.get(kind)).collect()
+}
+
+fn verdict(lines: &[Value], check: Check) -> Value {
+    let summary = of(lines, "summary")[0];
+    match check {
+        Check::Whole => summary["run"].clone(),
+        _ => summary["conditions"][(check as usize).to_string()].clone(),
+    }
+}
+
+/// A run nothing happens to, but for one result too old.
+fn made() -> Made {
+    Made::run(Plan::default())
+}
+
+/// One whose server is killed, is seen gone, and joins again.
+fn made_with_a_leave() -> Made {
+    Made::run(Plan {
+        killed: Some(20.3),
+        back: Some(26.0),
+    })
+}
+
+#[test]
+fn a_run_as_it_should_be_holds() {
+    let made = made();
+    let lines = made.breaks(&[]);
+    let steps = (ITEMS / K as u64) as usize;
+    let summary = of(&lines, "summary")[0];
+    assert_eq!(summary["taken"], ITEMS);
+    assert_eq!(summary["learner_steps"], steps);
+    assert_eq!(summary["learner_steps_asked"], steps);
+    assert_eq!(summary["written_stale"], 1);
+    for check in [
+        Check::Whole,
+        Check::Versions,
+        Check::Given,
+        Check::Gaps,
+        Check::Throughput,
+    ] {
+        assert_eq!(verdict(&lines, check)["holds"], true, "{check:?}");
+    }
+    // The stale result is the laptop's, and its item's two steps are told apart.
+    let stale: Vec<u64> = (of(&lines, "stale").iter())
+        .map(|s| s["stale"].as_u64().unwrap())
+        .collect();
+    assert_eq!(stale, [1, 0, 0], "of laptop, server and workstation");
+    let (at, thrown) = made.of("stale", |_| true)[0];
+    let again = of(&lines, "again");
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0]["item"], thrown["item"]);
+    assert_eq!(
+        again[0]["steps"][0]["became"],
+        format!("too old at line {}", at + 2)
+    );
+    let counted = again[0]["steps"][1]["became"].as_str().unwrap();
+    assert!(counted.starts_with("counted at line"), "{counted}");
+    // A gap for every token, each pair apart, the workstation with itself the baseline.
+    let gaps = of(&lines, "gaps");
+    assert_eq!(gaps.len(), 3);
+    for g in &gaps {
+        assert_eq!(g["baseline"], g["rollout"] == "workstation/0");
+        assert_eq!((&g["nan"], &g["clipped"]), (&json!(0), &json!(0.125)));
+    }
+    let total =
+        |of: &[&Value], what: &str| of.iter().map(|g| g[what].as_u64().unwrap()).sum::<u64>();
+    let devices = of(&lines, "throughput");
+    assert_eq!(
+        total(&gaps, "count"),
+        devices.last().unwrap()["tokens"].as_u64().unwrap()
+    );
+    // Its loss is said where a step learned, and as none where no group had an advantage.
+    let learner = of(&lines, "learner");
+    assert_eq!(learner[0]["loss"], -0.25);
+    assert_eq!(
+        (&learner[6]["loss"], &learner[6]["learned"]),
+        (&Value::Null, &json!(false))
+    );
+    println!("{}", super::table(&lines));
+}
+
+/// An item both runs take, ran under the version before its learner's step's, and the entries of
+/// its step and of that step.
+fn one(made: &Made) -> (u64, usize, usize, u64) {
+    (30..ITEMS)
+        .map(|item| {
+            let (taker, n) = made.taker(item);
+            (item, made.step_of(item), taker, n)
+        })
+        .find(|&(_, step, _, n)| made.entries[step]["change"]["step"]["version"] == n - 1)
+        .unwrap()
+}
+
+/// The `f32`s of a learner's row the tests change, and of a rollout's: the version, the learner's
+/// step, the tokens, the group's loss, the step's, how the gaps were had.
+const VERSION: usize = 1;
+const STEP: usize = 6;
+const TOKENS: usize = 7;
+const LOSS: usize = 10;
+const STEP_LOSS: usize = 12;
+const UNDER: usize = 16;
+
+impl Made {
+    fn learned_row(&mut self, item: u64) -> &mut Vec<f32> {
+        self.learned[item as usize].as_mut().unwrap()
+    }
+
+    fn rolled_row(&mut self, item: u64) -> &mut Vec<f32> {
+        self.rolled[item as usize].as_mut().unwrap()
+    }
+
+    /// The items whose counted step is `member`'s.
+    fn items_of(&self, member: &str) -> Vec<u64> {
+        (0..ITEMS)
+            .filter(|&i| {
+                let r = self.count_of("rollout", i);
+                self.entries[r]["change"]["result"]["member"] == member
+            })
+            .collect()
+    }
+
+    /// The first entry at which a result of `items` is counted.
+    fn first_count(&self, part: &str, items: &[u64]) -> usize {
+        items.iter().map(|&i| self.count_of(part, i)).min().unwrap()
+    }
+
+    fn stale(&self) -> (usize, u64, usize) {
+        let (at, thrown) = self.of("stale", |_| true)[0];
+        let item = thrown["item"].as_u64().unwrap();
+        let steps = self.of("step", |b| b["part"] == "rollout" && b["item"] == item);
+        (at, item, steps[0].0)
+    }
+
+    fn done(&self) -> usize {
+        self.of("done", |_| true)[0].0
+    }
+}
+
+/// Whether the report has, among all it says is broken, this too.
+#[track_caller]
+fn also(lines: &[Value], check: Check, index: usize, why: &str) {
+    let broken = of(lines, "broken");
+    let has = broken.iter().any(|b| {
+        b["condition"] == check as usize
+            && b["line"] == index + 2
+            && b["why"].as_str().unwrap().contains(why)
+    });
+    assert!(has, "{check:?} at line {}, `{why}`: {broken:#?}", index + 2);
+}
+
+// Condition 1: every rollout's version and seed are in the ledger, and none used is older than the
+// bound.
+
+#[test]
+fn a_step_with_no_seed_or_another_is_told() {
+    for (seed, why) in [(None, "says no seed"), (Some(1), "says the seed 1,")] {
+        // Of a rollout taken, and of one too old.
+        for stale in [false, true] {
+            let mut m = made();
+            let step = if stale { m.stale().2 } else { one(&m).1 };
+            match seed {
+                None => drop(m.at(step).as_object_mut().unwrap().remove("seed")),
+                Some(seed) => m.at(step)["seed"] = json!(seed),
+            }
+            m.breaks(&[(Check::Versions, step, why)]);
+        }
+    }
+}
+
+#[test]
+fn a_job_with_no_seed_is_told() {
+    let mut m = made();
+    let submit = m.of("submit", |_| true)[0].0;
+    let job = m.at(submit)["graph"]["job"].as_object_mut().unwrap();
+    job.remove("seed");
+    let first = m.steps("rollout")[0].0;
+    m.breaks(&[(Check::Versions, first, "the job gives the item no seed")]);
+}
+
+#[test]
+fn a_rollout_taken_too_old_is_told() {
+    let mut m = made();
+    let (item, step, _, n) = one(&m);
+    m.at(step)["version"] = json!(n - 3);
+    // The ledger says so alone, and the rows say it ran under another.
+    let lines = m.breaks(&[
+        (Check::Versions, step, "3 older"),
+        (
+            Check::Gaps,
+            m.count_of("rollout", item),
+            "worked under version",
+        ),
+    ]);
+    let rollout = of(&lines, "rollout")
+        .into_iter()
+        .find(|r| r["item"] == item)
+        .unwrap();
+    assert_eq!(
+        (&rollout["staleness"], &rollout["over"]),
+        (&json!(3), &json!(true))
+    );
+    assert_eq!(rollout["agrees"], false);
+    // Both say so.
+    m.learned_row(item)[VERSION] = (n - 3) as f32;
+    m.rolled_row(item)[VERSION] = (n - 3) as f32;
+    let lines = m.breaks(&[(Check::Versions, step, "3 older")]);
+    let rollout = of(&lines, "rollout")
+        .into_iter()
+        .find(|r| r["item"] == item)
+        .unwrap();
+    assert_eq!(rollout["agrees"], true);
+}
+
+#[test]
+fn the_first_of_two_runs_under_one_arrangement_is_the_one_counted() {
+    let mut m = made();
+    let (item, step, _, n) = one(&m);
+    // The member ran the item before, under a version too old: that run's result came first, and
+    // the rows name the second's version.
+    let mut before = m.entries[step].clone();
+    before["change"]["step"]["version"] = json!(n - 3);
+    m.insert(step, vec![before]);
+    let lines = m.breaks(&[
+        (Check::Versions, step, "3 older"),
+        (
+            Check::Gaps,
+            m.count_of("rollout", item),
+            "worked under version",
+        ),
+    ]);
+    let again = of(&lines, "again")
+        .into_iter()
+        .find(|a| a["item"] == item)
+        .unwrap();
+    assert_eq!(
+        again["steps"][0]["became"],
+        format!("counted at line {}", m.count_of("rollout", item) + 2)
+    );
+    assert_eq!(
+        again["steps"][1]["became"],
+        "another run of the item was counted"
+    );
+}
+
+#[test]
+fn of_two_runs_under_two_arrangements_the_result_says_which_was_counted() {
+    let m = made_with_a_leave();
+    let leave = m.of("leave", |_| true)[0].0;
+    // The laptop ran an item before the leave and again after it, under a version later.
+    let after = |b: &Value| b["part"] == "rollout" && b["device"]["member"] == "laptop";
+    let (step, body) = (m.of("step", after).into_iter())
+        .find(|s| s.0 > leave + 6)
+        .unwrap();
+    let (item, version) = (
+        body["item"].as_u64().unwrap(),
+        body["version"].as_u64().unwrap(),
+    );
+    let mut m = m.clone();
+    let mut before = m.entries[step].clone();
+    before["change"]["step"]["version"] = json!(version - 1);
+    before["change"]["step"]["arrangement"] = json!(m.of("submit", |_| true)[0].0);
+    before["at"] = json!(m.entries[leave - 1]["at"].as_f64().unwrap());
+    m.insert(leave, vec![before]);
+    let which = |m: &Made| -> Vec<String> {
+        let (lines, _) = m.reported(&alone()).unwrap();
+        let again = of(&lines, "again")
+            .into_iter()
+            .find(|a| a["item"] == item)
+            .unwrap();
+        let steps = again["steps"].as_array().unwrap().iter();
+        steps
+            .map(|s| s["became"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let counted = format!("counted at line {}", m.count_of("rollout", item) + 2);
+    let dropped = format!("dropped at line {}: server left", leave + 1 + 2);
+    assert_eq!(which(&m), [dropped, counted.clone()]);
+    m.rolled_row(item)[VERSION] -= 1.0;
+    assert_eq!(
+        which(&m),
+        [counted, "another run of the item was counted".to_string()]
+    );
+}
+
+#[test]
+fn a_rollout_under_a_version_not_made_yet_is_told() {
+    let mut m = made();
+    let (item, step, _, n) = one(&m);
+    m.at(step)["version"] = json!(n + 5);
+    let row = m.learned_row(item);
+    (row[VERSION], row[UNDER]) = ((n + 5) as f32, 2.0);
+    m.rolled_row(item)[VERSION] = (n + 5) as f32;
+    let lines = m.breaks(&[
+        (Check::Versions, step, "which no line before it writes"),
+        (Check::Given, step, "which it had not been given"),
+    ]);
+    also(
+        &lines,
+        Check::Versions,
+        step,
+        "before that version was made",
+    );
+    let rollout = of(&lines, "rollout")
+        .into_iter()
+        .find(|r| r["item"] == item)
+        .unwrap();
+    assert_eq!(
+        (&rollout["staleness"], &rollout["over"]),
+        (&json!(-5), &json!(false))
+    );
+}
+
+#[test]
+fn versions_with_no_line_are_told() {
+    let mut m = made();
+    let gone: Vec<usize> = m.of("weights", |_| true).iter().map(|w| w.0).collect();
+    m.remove(&gone);
+    let under = |b: &Value| b["part"] == "rollout" && b["version"].is_u64();
+    m.breaks(&[
+        (
+            Check::Versions,
+            m.of("step", under)[0].0,
+            "which no line before it writes",
+        ),
+        (Check::Whole, m.steps("learn")[0].0, "wrote no version 1"),
+        (
+            Check::Given,
+            m.of("weights_given", |_| true)[0].0,
+            "which no line before it writes",
+        ),
+    ]);
+}
+
+#[test]
+fn a_version_written_after_what_ran_under_it_is_told() {
+    let mut m = made();
+    let written = m.of("weights", |b| b["version"] == 10)[0].0;
+    let line = m.entries[written].clone();
+    let under = |b: &Value| b["part"] == "rollout" && b["version"] == 10;
+    let to = m.of("step", under).last().unwrap().0;
+    m.insert(to + 1, vec![line]);
+    m.remove(&[written]);
+    // The batch the learner took under it was judged by the version before.
+    let took: Vec<u64> = (m.steps("learn")[10].1["took"].as_array().unwrap().iter())
+        .map(|i| i.as_u64().unwrap())
+        .collect();
+    let lines = m.breaks(&[
+        (
+            Check::Versions,
+            m.of("step", under)[0].0,
+            "ran under version 10, which no line before it",
+        ),
+        (
+            Check::Given,
+            m.of("weights_given", |b| b["version"] == 10)[0].0,
+            "no line before it",
+        ),
+    ]);
+    also(
+        &lines,
+        Check::Versions,
+        m.first_count("rollout", &took),
+        "step 10 was made here, before line",
+    );
+}
+
+#[test]
+fn a_result_thrown_away_that_was_not_too_old_is_told() {
+    let mut m = made();
+    let (at, item, step) = m.stale();
+    let version = m.at(at)["version"].as_u64().unwrap();
+    m.at(at)["current"] = json!(version + 2);
+    m.breaks(&[(Check::Versions, at, "within 2")]);
+    // And one of a version no step of the item ran under.
+    let mut m = made();
+    m.at(at)["version"] = json!(version - 1);
+    let lines = m.breaks(&[
+        // The step whose result was thrown away is then the first of the two that may be counted.
+        (Check::Versions, step, "3 older than the"),
+        (
+            Check::Gaps,
+            m.count_of("rollout", item),
+            "worked under version",
+        ),
+    ]);
+    also(&lines, Check::Versions, at, "no step of it ran under that");
+    let again = of(&lines, "again")[0];
+    assert_eq!(
+        (&again["item"], &again["steps"][0]["line"]),
+        (&json!(item), &json!(step + 2))
+    );
+}
+
+#[test]
+fn a_result_with_no_step_is_told() {
+    let mut m = made();
+    let (item, step, ..) = one(&m);
+    m.remove(&[step]);
+    m.breaks(&[(
+        Check::Versions,
+        m.count_of("rollout", item),
+        "no step of it there",
+    )]);
+}
+
+#[test]
+fn a_learner_s_step_under_another_version_is_told() {
+    let mut m = made();
+    let step = m.steps("learn")[12].0;
+    m.at(step)["version"] = json!(11);
+    m.breaks(&[(Check::Versions, step, "step 12 began under version 11")]);
+}
+
+#[test]
+fn a_row_that_says_another_run_is_told() {
+    // Two rows of one step that are each other's, as the results of the ledger.
+    let mut m = made();
+    let took = |m: &Made, n: usize| -> Vec<u64> {
+        let took = m.steps("learn")[n].1["took"].as_array().unwrap().clone();
+        took.iter().map(|i| i.as_u64().unwrap()).collect()
+    };
+    let alike = |m: &Made, a: u64, b: u64| {
+        let row = |i: u64| m.learned[i as usize].as_ref().unwrap();
+        row(a)[VERSION] == row(b)[VERSION] && row(a)[TOKENS] == row(b)[TOKENS]
+    };
+    let two = (0..36)
+        .map(|n| took(&m, n))
+        .find_map(|t| {
+            let other = t[1..].iter().find(|&&i| alike(&m, t[0], i))?;
+            Some([t[0], *other])
+        })
+        .unwrap();
+    m.learned.swap(two[0] as usize, two[1] as usize);
+    let step = m.step_of(two[0]).min(m.step_of(two[1]));
+    let lines = m.breaks(&[(Check::Versions, step, "the learner's row says version")]);
+    also(&lines, Check::Versions, step, "the learner's of");
+    // The same with the files alone exchanged: neither is the result the ledger counts.
+    m.forged.extend(two.iter().map(|&i| ("learn", i)));
+    let first = m.first_count("learn", &two);
+    m.breaks(&[(Check::Gaps, first, "is not the result the ledger counts")]);
+    // The learner's row of another step, and the rollout's own of another version.
+    let mut m = made();
+    let (item, step, ..) = one(&m);
+    m.learned_row(item)[STEP] += 1.0;
+    m.breaks(&[(Check::Versions, step, "the learner's row says")]);
+    let mut m = made();
+    m.rolled_row(item)[VERSION] -= 1.0;
+    m.breaks(&[(Check::Versions, step, "the rollout's row says")]);
+}
+
+// Condition 2: each version is given each member once.
+
+#[test]
+fn a_version_given_twice_is_told() {
+    let mut m = made();
+    let (give, _) = m.of("weights_given", |b| b["member"] == "laptop")[20];
+    let line = m.entries[give].clone();
+    m.insert(give + 1, vec![line]);
+    let lines = m.breaks(&[(Check::Given, give + 1, "again in one membership")]);
+    let over: Vec<&Value> = (of(&lines, "weights_given").into_iter())
+        .filter(|g| g["over"] == true)
+        .collect();
+    assert_eq!((over.len(), &over[0]["count"]), (1, &json!(2)));
+}
+
+#[test]
+fn a_version_run_and_never_given_is_told() {
+    for whose in [None, Some("laptop")] {
+        let mut m = made();
+        let its = |b: &Value| whose.is_none_or(|w| b["member"] == w);
+        let gone: Vec<usize> = m.of("weights_given", its).iter().map(|g| g.0).collect();
+        m.remove(&gone);
+        let ran = |b: &Value| {
+            let member = whose.is_none_or(|w| b["device"]["member"] == w);
+            b["part"] == "rollout" && b["version"].is_u64() && member
+        };
+        let step = m.of("step", ran)[0].0;
+        m.breaks(&[(Check::Given, step, "which it had not been given")]);
+    }
+}
+
+#[test]
+fn a_member_that_joined_again_may_be_given_a_version_again() {
+    let mut m = made_with_a_leave();
+    let join = m.of("join", |_| true)[2].0;
+    let (_, before) = m.of("weights_given", |b| b["member"] == "server")[2];
+    let line = entry(
+        m.entries[join]["at"].as_f64().unwrap(),
+        json!({ "weights_given": before }),
+    );
+    let version = before["version"].clone();
+    m.insert(join + 1, vec![line]);
+    let lines = m.breaks(&[]);
+    let again: Vec<&Value> = (of(&lines, "weights_given").into_iter())
+        .filter(|g| g["member"] == "server" && g["version"] == version)
+        .collect();
+    let said = |g: &Value| {
+        (
+            g["membership"].clone(),
+            g["count"].clone(),
+            g["before"].clone(),
+        )
+    };
+    assert_eq!(said(again[0]), (json!(1), json!(1), json!(false)));
+    assert_eq!(said(again[1]), (json!(2), json!(1), json!(true)));
+}
+
+// Condition 3: the gap of each token sampled, a device pair.
+
+#[test]
+fn a_gap_that_is_no_number_is_told() {
+    let head = crate::pool::LEARNED_HEAD;
+    // Every one of a device's, and one alone.
+    let mut m = made();
+    let laptop_s = m.items_of("laptop");
+    for &item in &laptop_s {
+        let row = m.learned_row(item);
+        let tokens = row[TOKENS] as usize;
+        row[head..head + tokens].fill(f32::NAN);
+    }
+    let first = m.first_count("rollout", &laptop_s);
+    let lines = m.breaks(&[(Check::Gaps, first, "16 of its 16 gaps are no number")]);
+    let pair = of(&lines, "gaps")
+        .into_iter()
+        .find(|g| g["rollout"] == "laptop/0")
+        .unwrap();
+    assert_eq!(
+        (&pair["count"], &pair["nan"]),
+        (&json!(0), &json!(16 * laptop_s.len()))
+    );
+    for odd in [f32::NAN, f32::INFINITY] {
+        let mut m = made();
+        m.learned_row(40)[head] = odd;
+        m.breaks(&[(Check::Gaps, m.count_of("rollout", 40), "1 of its")]);
+    }
+}
+
+#[test]
+fn a_gap_worked_under_another_version_is_told() {
+    let mut m = made();
+    let older: Vec<u64> = (0..ITEMS)
+        .filter(|&i| m.learned_row(i)[UNDER] == 2.0)
+        .collect();
+    for &item in &older {
+        m.learned_row(item)[UNDER] = 1.0;
+    }
+    let first = m.first_count("rollout", &older);
+    m.breaks(&[(Check::Gaps, first, "its gaps were worked under version")]);
+}
+
+#[test]
+fn a_file_that_is_not_the_ledger_s_result_is_told() {
+    let mut m = made();
+    for item in 0..ITEMS {
+        let row = m.learned_row(item);
+        row[crate::pool::LEARNED_HEAD..]
+            .iter_mut()
+            .for_each(|g| *g *= 100.0);
+        m.forged.insert(("learn", item));
+    }
+    let first = m.first_count("learn", &[0, 1, 2, 3]);
+    let lines = m.breaks(&[(Check::Gaps, first, "is not the result the ledger counts")]);
+    assert!(
+        of(&lines, "gaps").is_empty(),
+        "a gap read from a file that is no evidence"
+    );
+    // The rollout's own, whose tokens are then not known.
+    let mut m = made();
+    m.forged.insert(("rollout", 40));
+    let counted = m.count_of("rollout", 40);
+    let lines = m.breaks(&[(
+        Check::Gaps,
+        counted,
+        "rollout-40.safetensors is not the result",
+    )]);
+    assert_eq!(verdict(&lines, Check::Throughput)["holds"], "not judged");
+    // And a file that is not there.
+    let mut m = made();
+    let counted = m.count_of("learn", 40);
+    m.learned[40] = None;
+    m.breaks(&[(Check::Gaps, counted, "learn-40.safetensors")]);
+}
+
+#[test]
+fn a_row_with_fewer_gaps_than_tokens_is_told() {
+    let mut m = made();
+    for item in 0..ITEMS {
+        let row = m.learned_row(item);
+        row[TOKENS] = (row[TOKENS] / 2.0).floor();
+    }
+    let every: Vec<u64> = (0..ITEMS).collect();
+    let first = m.first_count("rollout", &every);
+    m.breaks(&[(Check::Gaps, first, " gaps, of the ")]);
+    let mut m = made();
+    let laptop_s = m.items_of("laptop");
+    for &item in &laptop_s {
+        m.learned_row(item)[TOKENS] = 0.0;
+    }
+    let first = m.first_count("rollout", &laptop_s);
+    m.breaks(&[(Check::Gaps, first, "0 gaps, of the 16 tokens")]);
+    // A rollout that sampled nothing has no gap to say.
+    let mut m = made();
+    m.learned_row(40)[TOKENS] = 0.0;
+    m.rolled_row(40)[TOKENS] = 0.0;
+    m.breaks(&[(
+        Check::Gaps,
+        m.count_of("rollout", 40),
+        "0 gaps, of the 0 tokens",
+    )]);
+}
+
+// Condition 4: the throughput against the devices' alone.
+
+/// The run's clock `by` times as slow; and its rollouts too, if `steps`.
+fn slower(by: f64, steps: bool) -> Made {
+    let mut m = made();
+    for e in &mut m.entries {
+        e["at"] = json!(e["at"].as_f64().unwrap() * by);
+        if let Some(s) = e.pointer_mut("/change/step/seconds")
+            && steps
+        {
+            *s = json!(s.as_f64().unwrap() * by);
+        }
+    }
+    m
+}
+
+#[test]
+fn a_run_too_slow_is_told_and_where_its_time_went() {
+    for (steps, why) in [(false, "idle with no rollout"), (true, "slower than alone")] {
+        let m = slower(10.0, steps);
+        let lines = m.breaks(&[(Check::Throughput, m.done(), "the pool made 9.")]);
+        let said = verdict(&lines, Check::Throughput)["why"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let first = said.split("the rest: ").nth(1).unwrap();
+        assert!(first.contains(why), "{first}");
+        // Without the devices' own figures it is not judged, and never held to be so.
+        let (lines, holds) = m.reported(&Asked::default()).unwrap();
+        assert!(holds);
+        let verdict = verdict(&lines, Check::Throughput);
+        assert_eq!(verdict["holds"], "not judged");
+        let why = verdict["why"].as_str().unwrap();
+        assert!(
+            why.ends_with("of laptop/0, server/0, workstation/0"),
+            "{why}"
+        );
+    }
+    // The spans no device ran anything in have their lines.
+    let (lines, _) = slower(10.0, false).reported(&alone()).unwrap();
+    assert!(!of(&lines, "nothing_ran").is_empty());
+}
+
+#[test]
+fn a_throughput_wants_every_device_s_figure_and_no_other_s() {
+    let m = made();
+    let mut asked = alone();
+    asked.standalone.remove("server/0");
+    let (lines, holds) = m.reported(&asked).unwrap();
+    assert!(holds);
+    let verdict = verdict(&lines, Check::Throughput);
+    assert_eq!(verdict["holds"], "not judged");
+    assert!(verdict["why"].as_str().unwrap().ends_with("of server/0"));
+    asked.standalone.insert("sever/0".into(), 20.0);
+    let why = m.reported(&asked).unwrap_err();
+    assert!(
+        why.contains("the pool's devices are laptop/0, server/0, workstation/0"),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_wait_behind_the_learner_is_told_apart() {
+    let (lines, _) = made().reported(&alone()).unwrap();
+    let of_device = |device: &str| -> f64 {
+        (of(&lines, "throughput").into_iter())
+            .find(|t| t["device"] == device)
+            .and_then(|t| t["seconds_not_useful"]["behind"].as_f64())
+            .unwrap()
+    };
+    assert_eq!((of_device("server/0"), of_device("laptop/0")), (0.0, 0.0));
+    assert!(
+        of_device("workstation/0") > 0.5,
+        "{}",
+        of_device("workstation/0")
+    );
+}
+
+// The run whole.
+
+#[test]
+fn an_item_counted_twice_is_told() {
+    for mut m in [made(), made_with_a_leave()] {
+        let counted = m.count_of("rollout", 50);
+        let line = m.entries[counted].clone();
+        m.insert(counted + 1, vec![line]);
+        m.breaks(&[(
+            Check::Whole,
+            counted + 1,
+            "item 50 of the 144 has 2 results",
+        )]);
+    }
+}
+
+#[test]
+fn a_run_with_steps_missing_is_told() {
+    let mut m = made();
+    let from = m.steps("learn")[20].0;
+    let done = m.done();
+    let gone: Vec<usize> = (from..done).collect();
+    // What the twenty steps took is all there is of the run.
+    m.remove(&gone);
+    let counted = |m: &Made, i: u64| {
+        let of = m.of("result", |b| b["part"] == "learn" && b["item"] == i);
+        !of.is_empty()
+    };
+    let not: Vec<u64> = (0..ITEMS).filter(|&i| !counted(&m, i)).collect();
+    let extra = |b: &Value| not.iter().any(|&i| b["item"] == i) && b["part"] == "rollout";
+    let steps = m.of("step", extra);
+    let results = m.of("result", extra);
+    let gone: Vec<usize> = steps.iter().chain(&results).map(|e| e.0).collect();
+    m.remove(&gone);
+    m.breaks(&[(Check::Whole, m.done(), "16 of the 36 learner's steps")]);
+}
+
+#[test]
+fn a_run_that_ended_before_a_step_judges_no_gap_and_no_throughput() {
+    let mut m = made();
+    let first = m.first_count("rollout", &(0..ITEMS).collect::<Vec<_>>());
+    let gone: Vec<usize> = (first..m.entries.len()).collect();
+    m.remove(&gone);
+    let lines = m.breaks(&[(Check::Whole, first - 1, "the ledger ends here")]);
+    for check in [Check::Gaps, Check::Throughput] {
+        let verdict = verdict(&lines, check);
+        assert_eq!(verdict["why"], "no rollout was taken", "{check:?}");
+    }
+}
+
+#[test]
+fn a_step_out_of_turn_is_told() {
+    let mut m = made();
+    let steps: Vec<usize> = m.steps("learn").iter().map(|s| s.0).collect();
+    let took = m.at(steps[6])["took"].as_array().unwrap().clone();
+    let first = (took.iter().map(|i| m.step_of(i.as_u64().unwrap())))
+        .min()
+        .unwrap();
+    // Of them, those whose gaps come from the step's own forward are under the version it says.
+    let own: Vec<u64> = (took.iter().map(|i| i.as_u64().unwrap()))
+        .filter(|&i| m.learned_row(i)[UNDER] == 0.0)
+        .collect();
+    let gaps = m.first_count("rollout", &own);
+    // The fifth step a second time, in the sixth's place, whose rows say the sixth.
+    m.at(steps[6])["item"] = json!(5);
+    let lines = m.breaks(&[
+        (Check::Whole, steps[6], "step 5 comes after step"),
+        (
+            Check::Versions,
+            first,
+            "and the learner's step 6, the ledger",
+        ),
+        (Check::Gaps, gaps, "under version 5, and it ran under 6"),
+    ]);
+    also(
+        &lines,
+        Check::Versions,
+        steps[6],
+        "step 5 began under version 6",
+    );
+    also(
+        &lines,
+        Check::Whole,
+        m.done(),
+        "1 of the 36 learner's steps",
+    );
+}
+
+#[test]
+fn a_step_with_no_items_is_told() {
+    let mut m = made();
+    let step = m.steps("learn").last().unwrap().0;
+    m.at(step).as_object_mut().unwrap().remove("took");
+    let lines = m.breaks(&[(Check::Whole, step, "step 35 names 0 items it took, of 4")]);
+    also(&lines, Check::Whole, m.done(), "was taken 0 times");
+}
+
+#[test]
+fn a_version_written_twice_or_not_is_told() {
+    let mut m = made();
+    let last = m.of("weights", |b| b["version"] == 36)[0].0;
+    let line = m.entries[last].clone();
+    m.insert(last + 1, vec![line]);
+    m.breaks(&[(
+        Check::Whole,
+        last + 1,
+        "version 36 is written a second time",
+    )]);
+    m.remove(&[last, last + 1]);
+    let given: Vec<usize> = (m.of("weights_given", |b| b["version"] == 36).iter())
+        .map(|g| g.0)
+        .collect();
+    m.remove(&given);
+    m.breaks(&[(Check::Whole, m.steps("learn")[35].0, "wrote no version 36")]);
+}
+
+#[test]
+fn a_learner_that_diverged_is_told() {
+    let mut m = made();
+    for item in 0..ITEMS {
+        let row = m.learned_row(item);
+        if row[STEP] >= 10.0 && row[20] == 1.0 {
+            (row[LOSS], row[STEP_LOSS]) = (f32::NAN, f32::NAN);
+        }
+    }
+    let lines = m.breaks(&[(
+        Check::Whole,
+        m.steps("learn")[10].0,
+        "step 10 has a loss of NaN",
+    )]);
+    assert_eq!(of(&lines, "learner")[10]["loss"], "NaN");
+    // A step's loss alone, and a group's.
+    for what in [STEP_LOSS, LOSS] {
+        let mut m = made();
+        let step = m.steps("learn")[15].0;
+        for item in 0..ITEMS {
+            let row = m.learned_row(item);
+            if row[STEP] == 15.0 {
+                row[what] = f32::INFINITY;
+            }
+        }
+        m.breaks(&[(Check::Whole, step, "step 15 has a loss of inf")]);
+    }
+}
+
+#[test]
+fn a_job_that_did_not_end_well_is_told() {
+    let failure = json!({ "part": "learn", "member": "workstation", "reason": "it diverged" });
+    let ends = [
+        (
+            json!({ "failed": { "job": "loop", "failure": failure } }),
+            "it diverged",
+        ),
+        (
+            json!({ "end": { "job": "loop" } }),
+            "ended before it was done",
+        ),
+        (json!("tick"), "the ledger ends here"),
+    ];
+    for (change, why) in ends {
+        let mut m = made();
+        let done = m.done();
+        m.entries[done]["change"] = change;
+        m.breaks(&[(Check::Whole, done, why)]);
+    }
+    // Lost with a device, in the record of the change that took it.
+    let mut m = made();
+    let done = m.done();
+    m.entries[done]["change"] = json!("tick");
+    m.entries[done]["record"]["lost"] = json!([{ "job": "loop", "failure": failure }]);
+    m.breaks(&[(Check::Whole, done, "it failed")]);
+}
+
+#[test]
+fn only_the_last_submission_is_read() {
+    // Submitted again after it was done, and nothing of it run.
+    let mut m = made();
+    m.entries.push(submit(100.0));
+    let last = m.entries.len() - 1;
+    let lines = m.breaks(&[(Check::Whole, last, "the ledger ends here")]);
+    for check in &super::CHECKS[1..] {
+        assert_eq!(verdict(&lines, *check)["holds"], "not judged", "{check:?}");
+    }
+    assert_eq!(of(&lines, "summary")[0]["submitted_line"], last + 2);
+    // A first try withdrawn after some rollouts, then the whole run.
+    let mut m = made();
+    let submitted = m.of("submit", |_| true)[0].0;
+    let mut first: Vec<Value> = m.entries[submitted..submitted + 40].to_vec();
+    first.push(entry(0.0, json!({ "end": { "job": "loop" } })));
+    m.insert(submitted, first);
+    m.breaks(&[]);
+}
+
+#[test]
+fn an_item_run_beside_the_one_counted_is_said_and_breaks_nothing() {
+    let mut m = made();
+    let step = m.step_of(ITEMS - 1);
+    let mut beside = m.entries[step].clone();
+    let is = beside["change"]["step"]["device"]["member"].clone();
+    let other = if is == "server" { "laptop" } else { "server" };
+    beside["change"]["step"]["device"]["member"] = json!(other);
+    m.insert(step, vec![beside]);
+    let lines = m.breaks(&[]);
+    let again = of(&lines, "again")
+        .into_iter()
+        .find(|a| a["item"] == ITEMS - 1)
+        .unwrap();
+    assert_eq!(
+        again["steps"][0]["became"],
+        "another run of the item was counted"
+    );
+}
+
+#[test]
+fn quantiles_are_by_nearest_rank() {
+    let v: Vec<f32> = (1..=100).map(|i| i as f32).collect();
+    assert_eq!(super::quantile(&v, 0.5), 50.0);
+    assert_eq!(super::quantile(&v, 0.9), 90.0);
+    assert_eq!(super::quantile(&v, 0.99), 99.0);
+    assert_eq!(super::quantile(&v[..1], 0.99), 1.0);
+    assert_eq!(super::quantile(&[], 0.5), 0.0);
+}
+
+#[test]
+fn the_flags_read() {
+    let flags = |f: &[&str]| -> Result<Asked, String> {
+        Asked::from_flags(&f.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    let asked = flags(&[
+        "--standalone",
+        "a/0=388.5",
+        "--job",
+        "loop",
+        "--standalone",
+        "b/1=2",
+    ]);
+    let asked = asked.unwrap();
+    assert_eq!(asked.job.as_deref(), Some("loop"));
+    assert_eq!(
+        asked.standalone,
+        [("a/0".into(), 388.5), ("b/1".into(), 2.0)].into()
+    );
+    for odd in [
+        &["--standalone", "a/0"][..],
+        &["--standalone", "a/0=fast"],
+        &["--standalone", "a/0=0"],
+        &["--standalone", "a/0=nan"],
+        &["--standalone", "a/0=1", "--standalone", "a/0=2"],
+        &["--standalone"],
+        &["--all", "a"],
+    ] {
+        assert!(flags(odd).is_err(), "{odd:?}");
+    }
+}

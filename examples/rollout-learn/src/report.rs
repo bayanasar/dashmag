@@ -1,60 +1,196 @@
 //! What M-2's acceptance reads of a finished run of the loop: its ledger, read through mag-by's
-//! reader, and the learner's results as the door writes them out (`door result JOB DIR`, one
-//! file `learn-ITEM.safetensors` an item, each one row of `pool::Learned`).
+//! reader, and its results as the door writes them out (`door result JOB DIR`, one file
+//! `PART-ITEM.safetensors` a result: the rollouts', each a row of `pool::Rolled`, and the
+//! learner's, each a row of `pool::Learned`).
 //!
-//! One JSON line a finding, on standard output, each an object of one key, its kind:
+//! Only the last submission of the job is read. A file is read only if its bytes' hash is the one
+//! the ledger counts the result by. The report judges the run whole, and each of M-2's five
+//! conditions, as it holds, does not hold, or is not judged, with its reason:
 //!
-//! - `rollout`, each item taken: the version and seed its rollout ran under and the device, as
-//!   the ledger's step of `rollout` names them, the learner's step that took it and its
-//!   staleness there, the versions between, and `over`, whether it was taken older than the
-//!   edge's `stale`; `agrees`, whether the learner's row names the same version, seed and step.
-//! - `weights_given`, each member and version: how many times the coordinator gave the member
-//!   every byte of it, and `over`, whether more than once.
-//! - `gaps`, each pair of a rollout's device and the learner's: the count of tokens, the mean,
-//!   p50, p90, p99 and the largest of `|rollout's log-probability - learner's|`, the learner's
-//!   under the rollout's version, and the NaNs, which no figure counts.
-//! - `throughput`, each device that ran rollouts and `total`: the tokens sampled in the rollouts
-//!   taken, the seconds its steps of them took, the span from its first step's beginning to its
-//!   last step's line, and the tokens a second over each.
-//! - `again`, each item whose rollout ran more than once: its steps, those written stale, those
-//!   lost (neither taken nor stale: its member left, or the step's result never came), and its
-//!   results and takes, each 1 when it is counted once.
-//! - `learner`, each step of the learner: its device, the items it took, its seconds, its loss
-//!   and reward, and its seconds and groups scored under older versions.
-//! - `summary`: the counts and whether each of M-2's checks holds.
+//! 0. **The run whole**: the job is done; every learner's step the items make is there, in turn,
+//!    once, began under its version, took K items (the last the rest) and wrote the next version;
+//!    every item has one result of each part and was taken once; the loss of a step that learned
+//!    is a number.
+//! 1. **Versions, seeds and staleness**: every rollout's step, also one not taken, says the seed
+//!    that is its item's and a version written before it; none was taken older than the edge's
+//!    `stale`, nor by a step before its version; none within `stale` was thrown away; each
+//!    learner's batch was made after the version its step began under was written, so that it was
+//!    judged by that one; and the rows of an item say the seed and version its step does.
+//! 2. **Each version once**: no member was given a version twice in one membership, and none ran
+//!    under one it was not given before. A member that left and joined again may be given one again,
+//!    which its line says. Version 0 is the submitted blob: it goes with the job's weights, and the
+//!    ledger has no line of its giving.
+//! 3. **The gaps**: the learner's row of every rollout taken is the result the ledger counts, has a
+//!    gap for each token the rollout sampled, each a number, worked under the rollout's version.
+//! 4. **Throughput**: the rollouts taken made at least 90% of the tokens the pool's devices make
+//!    alone in the time each was in the pool ([`rate`]). Not judged without a standalone figure of
+//!    every device. Below it, M-2 takes a gap whose mechanism is named: the report says where the
+//!    rest went, and whether that names it is the reader's to judge.
+//! 5. **A member's leaving**: not judged here yet.
+//!
+//! One JSON line a finding, on standard output, each an object of one key, its kind; a `line` in
+//! it is a line of the ledger's file:
+//!
+//! - `rollout`, each item taken: its step's line, version, seed, device, copy and arrangement, the
+//!   learner's step that took it and its staleness there, below 0 where the version is a later one;
+//!   `over`, whether it is over the bound; `agrees`, whether both rows say the same of it.
+//! - `again`, each item whose rollout ran more than once: each of its steps, in the ledger's order,
+//!   with its device, copy, arrangement and version, and what became of it.
+//! - `weights_given`, each member, membership and version: how many times the coordinator gave the
+//!   member every byte of it, `over`, whether more than once, and `before`, whether it was given it
+//!   in an earlier membership.
+//! - `gaps`, each pair of a rollout's device and the learner's: the count of tokens, the mean, p50,
+//!   p90, p99 and the largest of `|rollout's log-probability - learner's|`, the learner's under the
+//!   rollout's version, the count that are not numbers, the share of tokens the learner clipped,
+//!   and the mean by staleness. `baseline` is the pair of one device with itself: what the two
+//!   ways of computing differ by there, before any other device's arithmetic.
+//! - `throughput`, each device in the pool and `total`, and `nothing_ran`, each second or more in
+//!   which no device ran anything: see [`rate`].
+//! - `stale`, each device that rolled out: its steps, and those whose results were too old.
+//! - `learner`, each step of the learner: its device, the items it took, its seconds, those it
+//!   waited for its device and worked, its loss, or none where no group had an advantage, its
+//!   share of tokens clipped and its reward, and its seconds and groups scored under older versions.
+//! - `broken`, each thing that breaks a condition: the condition, the ledger's line, and why. A
+//!   thing that is missing is broken at the line that ended the job.
+//! - `summary`: the counts, and `run` and each of the `conditions` with `holds`, `true`, `false`
+//!   or `"not judged"`, and the first line that breaks it or why it is not judged; `holds`, whether
+//!   none is broken.
 //!
 //! A short table of the same follows on standard error.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod files;
+mod rate;
+mod run;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
 use std::path::Path;
 
-use mag_by::{Change, DeviceId, Graph};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::pool::Learned;
+use crate::pool::{Learned, Under};
+use files::Rolled;
+use rate::{Kind, Work};
+use run::{Fate, How, Roll, Run, Step, line, name};
 
-/// A device as the report names it: `member/index`.
-fn name(d: &DeviceId) -> String {
-    format!("{}/{}", d.member, d.index)
+/// What a report is asked of: a job, or the last of a loop, and the standalone throughput of
+/// devices, in tokens a second by the device's name.
+#[derive(Clone, Debug, Default)]
+pub struct Asked {
+    pub job: Option<String>,
+    pub standalone: BTreeMap<String, f64>,
 }
 
-/// A rollout's step, as its line says it.
-struct Roll {
+impl Asked {
+    /// As the command's flags say: `--job JOB`, and `--standalone DEVICE=TOKENS_PER_SECOND`, one a
+    /// device.
+    pub fn from_flags(flags: &[String]) -> Result<Asked, String> {
+        let mut asked = Asked::default();
+        let mut flags = flags.iter();
+        while let Some(flag) = flags.next() {
+            let value = flags
+                .next()
+                .ok_or_else(|| format!("{flag} wants a value"))?;
+            match flag.as_str() {
+                "--job" => asked.job = Some(value.clone()),
+                "--standalone" => {
+                    let wants = || format!("{flag} {value}: not DEVICE=TOKENS_PER_SECOND");
+                    let (device, figure) = value.split_once('=').ok_or_else(wants)?;
+                    let figure: f64 = figure.parse().map_err(|_| wants())?;
+                    if !figure.is_finite() || figure <= 0.0 {
+                        return Err(format!("{flag} {value}: a throughput is above 0"));
+                    }
+                    if asked.standalone.insert(device.into(), figure).is_some() {
+                        return Err(format!("{flag} {value}: {device} has its figure already"));
+                    }
+                }
+                _ => return Err(format!("{flag}: not a flag of `report`")),
+            }
+        }
+        Ok(asked)
+    }
+}
+
+/// What is judged: the run whole, and M-2's five conditions by their numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Check {
+    Whole,
+    Versions,
+    Given,
+    Gaps,
+    Throughput,
+}
+
+const CHECKS: [Check; 5] = [
+    Check::Whole,
+    Check::Versions,
+    Check::Given,
+    Check::Gaps,
+    Check::Throughput,
+];
+
+impl Check {
+    fn words(self) -> &'static str {
+        match self {
+            Check::Whole => "the run whole",
+            Check::Versions => "versions, seeds and staleness",
+            Check::Given => "each version given once a membership",
+            Check::Gaps => "the gaps a device pair",
+            Check::Throughput => "throughput against standalone",
+        }
+    }
+}
+
+/// What breaks each check, by the entry that does, and why a check is not judged.
+#[derive(Default)]
+struct Judged {
+    broken: BTreeMap<Check, Vec<(usize, String)>>,
+    not_judged: BTreeMap<Check, String>,
+}
+
+impl Judged {
+    fn breaks(&mut self, check: Check, index: usize, why: impl Into<String>) {
+        (self.broken.entry(check).or_default()).push((index, why.into()));
+    }
+
+    fn not_judged(&mut self, check: Check, why: impl Into<String>) {
+        self.not_judged.insert(check, why.into());
+    }
+
+    /// The check's verdict, with the first line that breaks it or why there is none.
+    fn verdict(&self, check: Check) -> Value {
+        if let Some(broken) = self.broken.get(&check) {
+            let (index, why) = (broken.iter().min_by_key(|b| b.0)).expect("a break");
+            return json!({
+                "holds": false,
+                "what": check.words(),
+                "broken": broken.len(),
+                "line": line(*index),
+                "why": why,
+            });
+        }
+        match self.not_judged.get(&check) {
+            Some(why) => json!({
+                "holds": "not judged",
+                "what": check.words(),
+                "why": why,
+            }),
+            None => json!({ "holds": true, "what": check.words() }),
+        }
+    }
+}
+
+/// A rollout taken: its step, the learner's that took it, the entry that counted it, and how many
+/// versions older than the learner's its own was.
+struct Taken<'a> {
     item: u64,
-    device: DeviceId,
-    version: u64,
-    seed: Option<u64>,
-    seconds: f64,
-    at: f64,
-    line: usize,
-}
-
-/// A learner's step, as its line says it.
-struct Step {
-    step: u64,
-    device: DeviceId,
-    took: Vec<u64>,
-    seconds: f64,
+    roll: &'a Roll,
+    by: &'a Step,
+    counted: usize,
+    age: i64,
+    rolled: Option<&'a Rolled>,
+    learned: Option<&'a Learned>,
 }
 
 /// The `p` quantile of `sorted`, by nearest rank; 0 of none.
@@ -66,379 +202,753 @@ fn quantile(sorted: &[f32], p: f64) -> f32 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
-/// A figure as JSON: a number, or `"nan"`, which JSON has no number for.
-fn number(v: f64) -> serde_json::Value {
+/// A figure as JSON: a number, or its word (`"NaN"`, `"inf"`), which JSON has no number for.
+fn number(v: f64) -> Value {
     match v.is_finite() {
         true => json!(v),
         false => json!(format!("{v}")),
     }
 }
 
-/// The gaps' figures.
-fn figures(gaps: &mut Vec<f32>) -> serde_json::Value {
-    let nan = gaps.iter().filter(|g| g.is_nan()).count();
-    gaps.retain(|g| !g.is_nan());
-    gaps.sort_by(f32::total_cmp);
-    let mean = gaps.iter().map(|&g| g as f64).sum::<f64>() / gaps.len().max(1) as f64;
-    json!({
-        "count": gaps.len(),
-        "mean": number(mean),
-        "p50": quantile(gaps, 0.5),
-        "p90": quantile(gaps, 0.9),
-        "p99": quantile(gaps, 0.99),
-        "max": gaps.last().copied().unwrap_or(0.0),
-        "nan": nan,
-    })
+fn mean(gaps: &[f32]) -> f64 {
+    gaps.iter().map(|&g| g as f64).sum::<f64>() / gaps.len().max(1) as f64
 }
 
-/// The learner's rows in `dir`, by item: each file `PART-ITEM.safetensors` of the part `part`.
-fn rows(dir: &Path, part: &str) -> Result<BTreeMap<u64, Learned>, String> {
-    let mut rows = BTreeMap::new();
-    let prefix = format!("{part}-");
-    for entry in std::fs::read_dir(dir).map_err(|e| format!("{dir:?}: {e}"))? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let Some(item) = (file.strip_prefix(&prefix))
-            .and_then(|f| f.strip_suffix(".safetensors"))
-            .and_then(|i| i.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        let bytes = std::fs::read(&path).map_err(|e| format!("{path:?}: {e}"))?;
-        let read = safetensors::SafeTensors::deserialize(&bytes).map_err(|e| e.to_string())?;
-        let (_, view) = (read.tensors().into_iter().next()).ok_or(format!("{path:?}: empty"))?;
-        let values: Vec<f32> = (view.data().as_chunks::<4>().0.iter())
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
-        rows.insert(
-            item,
-            Learned::from_row(&values).map_err(|e| format!("{path:?}: {e}"))?,
-        );
-    }
-    Ok(rows)
-}
-
-/// The report of the job `job` in the ledger `ledger`, its learner's results in `results`, or
-/// of the last job with a learner where `job` is `None`: its lines, and whether every check
-/// holds.
-pub fn report(
-    ledger: &Path,
-    results: &Path,
-    job: Option<&str>,
-) -> Result<(Vec<serde_json::Value>, bool), String> {
+/// The report of the run in the ledger `ledger`, its results in `results`: its lines, and
+/// whether nothing that was judged is broken.
+pub fn report(ledger: &Path, results: &Path, asked: &Asked) -> Result<(Vec<Value>, bool), String> {
     let text = std::fs::read_to_string(ledger).map_err(|e| format!("{ledger:?}: {e}"))?;
     let read = mag_by::Ledger::from_lines(&text).map_err(|e| format!("{ledger:?}: {e}"))?;
-    let entries = &read.ledger.entries;
-    let graph: &Graph = (entries.iter().rev())
-        .find_map(|e| match &e.change {
-            Change::Submit { graph, .. }
-                if job.is_none_or(|j| graph.job.name == j)
-                    && graph.edges.iter().any(|e| e.take.is_some()) =>
-            {
-                Some(graph)
-            }
-            _ => None,
-        })
-        .ok_or("no job of a loop submitted in the ledger")?;
-    let job = graph.job.name.as_str();
-    let take = (graph.edges.iter().find(|e| e.take.is_some())).expect("found by its take");
-    let (source, learner) = (take.from.as_str(), take.to.as_deref().unwrap_or_default());
-    let stale = u64::from(take.stale.unwrap_or(u32::MAX));
-    let mut rolls: Vec<Roll> = Vec::new();
-    let mut steps: Vec<Step> = Vec::new();
-    // Each result of the source, as taken: the item, its member and its line.
-    let mut taken: Vec<(u64, String, usize)> = Vec::new();
-    let mut stales: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut given: BTreeMap<(String, u64), usize> = BTreeMap::new();
-    let mut done = false;
-    for (line, e) in entries.iter().enumerate() {
-        match &e.change {
-            Change::Step {
-                job: j,
-                part,
-                item,
-                device,
-                seconds,
-                version,
-                seed,
-                took,
-                ..
-            } if j == job => {
-                if part == source {
-                    rolls.push(Roll {
-                        item: *item,
-                        device: device.clone(),
-                        version: *version,
-                        seed: *seed,
-                        seconds: *seconds,
-                        at: e.at,
-                        line,
-                    });
-                } else if part == learner {
-                    steps.push(Step {
-                        step: *item,
-                        device: device.clone(),
-                        took: took.clone(),
-                        seconds: *seconds,
-                    });
-                }
-            }
-            Change::Result {
-                job: j,
-                part,
-                item,
-                member,
-                ..
-            } if j == job && part == source => taken.push((*item, member.clone(), line)),
-            Change::Stale {
-                job: j, part, item, ..
-            } if j == job && part == source => *stales.entry(*item).or_default() += 1,
-            Change::WeightsGiven {
-                job: j,
-                version,
-                member,
-                ..
-            } if j == job => *given.entry((member.clone(), *version)).or_default() += 1,
-            Change::Done { job: j } if j == job => done = true,
-            _ => {}
+    let run = Run::of(&read.ledger, asked.job.as_deref())?;
+    for device in asked.standalone.keys() {
+        if !run.present.keys().any(|d| name(d) == *device) {
+            let devices: Vec<String> = run.present.keys().map(name).collect();
+            return Err(format!(
+                "--standalone {device}: the pool's devices are {}",
+                devices.join(", ")
+            ));
         }
     }
-    let rows = rows(results, learner)?;
+    let hashes = |of: &BTreeMap<u64, Vec<run::Counted>>| -> BTreeMap<u64, String> {
+        (of.iter().map(|(&i, r)| (i, r[0].hash.clone()))).collect()
+    };
+    let rolled = files::rows(results, run.source, &hashes(&run.rolled), Rolled::from_row);
+    let learned = files::rows(
+        results,
+        run.learner,
+        &hashes(&run.learned),
+        Learned::from_row,
+    );
+    let fates = run.fates(|item| {
+        let row = rolled.get(&item)?.as_ref().ok()?;
+        Some(row.version)
+    });
+    let mut judged = Judged::default();
     let mut out = Vec::new();
-    let mut ok = done;
-    // (1) Each rollout taken: its step, the learner's step that took it, its staleness.
-    let took_by: BTreeMap<u64, Vec<&Step>> = steps.iter().fold(BTreeMap::new(), |mut m, s| {
-        for &i in &s.took {
-            m.entry(i).or_insert_with(Vec::new).push(s);
-        }
-        m
-    });
-    let mut pairs: BTreeMap<(String, String), Vec<f32>> = BTreeMap::new();
-    let mut devices: BTreeMap<String, (usize, u64, f64, f64, f64)> = BTreeMap::new();
-    let (mut over, mut disagree) = (0usize, 0usize);
-    for (item, member, line) in &taken {
-        let row = rows.get(item);
-        let roll = (rolls.iter().rev())
-            .filter(|r| r.item == *item && r.device.member == *member && r.line < *line)
-            .find(|r| row.is_none_or(|row| row.version == r.version));
-        let by = took_by.get(item).and_then(|s| s.first());
-        let (Some(roll), Some(by)) = (roll, by) else {
-            out.push(json!({ "rollout": { "item": item, "member": member, "found": false } }));
-            ok = false;
-            continue;
-        };
-        let staleness = by.step.saturating_sub(roll.version);
-        let is_over = staleness > stale;
-        over += usize::from(is_over);
-        let seed_ok = roll.seed == graph.job.seed.map(|s| mag_by::item_seed(s, *item));
-        let agrees = row.is_some_and(|row| {
-            row.version == roll.version && Some(row.seed) == roll.seed && row.step == by.step
-        });
-        disagree += usize::from(!agrees || !seed_ok);
-        out.push(json!({ "rollout": {
-            "item": item,
-            "version": roll.version,
-            "seed": roll.seed,
-            "seed_is_the_item_s": seed_ok,
-            "device": name(&roll.device),
-            "learner_step": by.step,
-            "staleness": staleness,
-            "over": is_over,
-            "agrees": agrees,
-        }}));
-        if let Some(row) = row {
-            (pairs
-                .entry((name(&roll.device), name(&by.device)))
-                .or_default())
-            .extend_from_slice(&row.gaps);
-            let d = devices
-                .entry(name(&roll.device))
-                .or_insert((0, 0, 0.0, f64::MAX, 0.0));
-            d.0 += 1;
-            d.1 += row.tokens as u64;
-            d.2 += roll.seconds;
-            d.3 = d.3.min(roll.at - roll.seconds);
-            d.4 = d.4.max(roll.at);
+    let taken = taken(&run, &fates, &rolled, &learned, &mut judged);
+    whole(&run, &learned, &mut judged);
+    versions(&run, &fates, &taken, &mut judged, &mut out);
+    given(&run, &mut judged, &mut out);
+    gaps(&run, &taken, &rolled, &learned, &mut judged, &mut out);
+    throughput(&run, &fates, &taken, asked, &mut judged, &mut out);
+    learner(&run, &learned, &mut out);
+    if run.rolls.is_empty() {
+        for check in &CHECKS[1..] {
+            judged.not_judged(*check, "no rollout has a step in the ledger");
         }
     }
-    // (2) Each version given each member, once at most.
-    let mut given_over = 0usize;
-    for ((member, version), count) in &given {
-        given_over += usize::from(*count > 1);
-        out.push(json!({ "weights_given": {
-            "member": member, "version": version, "count": count, "over": *count > 1,
-        }}));
-    }
-    // (3) The gaps by pair of devices.
-    for ((rollout, on), gaps) in &mut pairs {
-        let mut line = figures(gaps);
-        line["rollout"] = json!(rollout);
-        line["learner"] = json!(on);
-        out.push(json!({ "gaps": line }));
-    }
-    // (4) The rollouts' throughput, each device's and the run's.
-    let mut total = (0usize, 0u64, 0f64, f64::MAX, 0f64);
-    for (device, &(n, tokens, busy, first, last)) in &devices {
-        total = (
-            total.0 + n,
-            total.1 + tokens,
-            total.2 + busy,
-            total.3.min(first),
-            total.4.max(last),
-        );
-        out.push(throughput(device, n, tokens, busy, last - first));
-    }
-    out.push(throughput(
-        "total",
-        total.0,
-        total.1,
-        total.2,
-        total.4 - total.3,
-    ));
-    // (5) The items run again, each counted once.
-    let mut results: BTreeMap<u64, usize> = BTreeMap::new();
-    for (item, ..) in &taken {
-        *results.entry(*item).or_default() += 1;
-    }
-    let ran: BTreeMap<u64, usize> = rolls.iter().fold(BTreeMap::new(), |mut m, r| {
-        *m.entry(r.item).or_default() += 1;
-        m
-    });
-    let (mut again, mut lost, mut twice) = (0usize, 0usize, 0usize);
-    let items: BTreeSet<u64> = ran.keys().chain(results.keys()).copied().collect();
-    for item in &items {
-        let r = results.get(item).copied().unwrap_or(0);
-        let t = took_by.get(item).map_or(0, |s| s.len());
-        twice += usize::from(r != 1 || t != 1);
-        let n = ran.get(item).copied().unwrap_or(0);
-        if n > 1 {
-            again += 1;
-            let s = stales.get(item).copied().unwrap_or(0);
-            let l = n.saturating_sub(1 + s);
-            lost += l;
-            out.push(json!({ "again": {
-                "item": item, "steps": n, "stale": s, "lost": l, "results": r, "taken": t,
+    for (check, broken) in &judged.broken {
+        for (index, why) in broken {
+            out.push(json!({ "broken": {
+                "condition": *check as usize, "line": line(*index), "why": why,
             }}));
         }
     }
-    // The learner's steps.
-    for s in &steps {
-        let row = s.took.iter().find_map(|i| rows.get(i));
+    let holds = judged.broken.is_empty();
+    let conditions: serde_json::Map<String, Value> = (CHECKS[1..].iter())
+        .map(|&c| ((c as usize).to_string(), judged.verdict(c)))
+        .collect();
+    let ran_again = (out.iter().filter(|l| l.get("again").is_some())).count();
+    out.push(json!({ "summary": {
+        "job": run.job(),
+        "submitted_line": line(run.submitted),
+        "done": run.is_done(),
+        "items": run.items,
+        "taken": taken.len(),
+        "learner_steps": run.steps.len(),
+        "learner_steps_asked": run.asked(),
+        "stale": run.stale,
+        "rollouts_of_version_0": run.rolls.iter().filter(|r| r.version == 0).count(),
+        "run_again": ran_again,
+        "written_stale": run.thrown.len(),
+        "went": run.went.iter().filter(|w| w.how != How::CameBack).count(),
+        "came_back": run.went.iter().filter(|w| w.how == How::CameBack).count(),
+        "run": judged.verdict(Check::Whole),
+        "conditions": conditions,
+        "holds": holds,
+    }}));
+    Ok((out, holds))
+}
+
+/// The rollouts taken, each with its step, its taker and its rows: every item counted and taken
+/// whose result has a step.
+fn taken<'a>(
+    run: &'a Run<'_>,
+    fates: &[Fate],
+    rolled: &'a BTreeMap<u64, files::Row<Rolled>>,
+    learned: &'a BTreeMap<u64, files::Row<Learned>>,
+    judged: &mut Judged,
+) -> Vec<Taken<'a>> {
+    let takers = run.takers();
+    let counted: BTreeMap<u64, &Roll> = (run.rolls.iter().zip(fates))
+        .filter(|(_, f)| matches!(f, Fate::Counted(_)))
+        .map(|(r, _)| (r.item, r))
+        .collect();
+    let mut taken = Vec::new();
+    for (&item, results) in &run.rolled {
+        let result = &results[0];
+        let Some(&roll) = counted.get(&item) else {
+            judged.breaks(
+                Check::Versions,
+                result.index,
+                format!(
+                    "item {item}'s result is {}'s, and no step of it there comes before: its \
+                     version and seed are not in the ledger",
+                    result.member
+                ),
+            );
+            continue;
+        };
+        let Some(&by) = takers.get(&item) else {
+            continue;
+        };
+        taken.push(Taken {
+            item,
+            roll,
+            by,
+            counted: result.index,
+            age: by.number as i64 - roll.version as i64,
+            rolled: rolled.get(&item).and_then(|r| r.as_ref().ok()),
+            learned: learned.get(&item).and_then(|r| r.as_ref().ok()),
+        });
+    }
+    taken
+}
+
+/// The run whole: see the module's 0.
+fn whole(run: &Run<'_>, learned: &BTreeMap<u64, files::Row<Learned>>, judged: &mut Judged) {
+    let end = run.end();
+    match &run.ended {
+        Some((_, None)) => {}
+        Some((index, Some(why))) => judged.breaks(Check::Whole, *index, format!("not done: {why}")),
+        None => judged.breaks(Check::Whole, end, "not done: the ledger ends here"),
+    }
+    let asked = run.asked();
+    let mut steps: BTreeMap<u64, Vec<&Step>> = BTreeMap::new();
+    for s in &run.steps {
+        steps.entry(s.number).or_default().push(s);
+    }
+    let missing: Vec<u64> = (0..asked).filter(|n| !steps.contains_key(n)).collect();
+    if let Some(first) = missing.first() {
+        judged.breaks(
+            Check::Whole,
+            end,
+            format!(
+                "{} of the {asked} learner's steps its {} items make have no line, the first \
+                 step {first}",
+                missing.len(),
+                run.items
+            ),
+        );
+    }
+    let mut last = None;
+    for s in &run.steps {
+        let n = s.number;
+        if last.is_some_and(|l| n <= l) || n >= asked {
+            let after = last.map_or("none".into(), |l: u64| format!("step {l}"));
+            judged.breaks(
+                Check::Whole,
+                s.index,
+                format!("the learner's step {n} comes after {after}, of {asked} in turn"),
+            );
+        }
+        last = last.max(Some(n));
+        let takes = run.take.min(run.items.saturating_sub(n * run.take));
+        if s.took.len() as u64 != takes {
+            judged.breaks(
+                Check::Whole,
+                s.index,
+                format!(
+                    "the learner's step {n} names {} items it took, of {takes}",
+                    s.took.len()
+                ),
+            );
+        }
+        // Where a step learned, its loss and its groups' are numbers: any other diverged.
+        let mut losses = (s.took.iter())
+            .filter_map(|i| learned.get(i)?.as_ref().ok())
+            .filter(|r| r.learned)
+            .flat_map(|r| [Some(r.step_loss), r.group_learned.then_some(r.loss)])
+            .flatten();
+        if let Some(odd) = losses.find(|l| !l.is_finite()) {
+            judged.breaks(
+                Check::Whole,
+                s.index,
+                format!("the learner's step {n} has a loss of {odd}"),
+            );
+        }
+        match run.versions.get(&(n + 1)).map(|w| w.as_slice()) {
+            Some([_]) => {}
+            Some([_, second, ..]) => judged.breaks(
+                Check::Whole,
+                *second,
+                format!("version {} is written a second time", n + 1),
+            ),
+            _ => judged.breaks(
+                Check::Whole,
+                s.index,
+                format!("the learner's step {n} wrote no version {}", n + 1),
+            ),
+        }
+    }
+    let mut takes: BTreeMap<u64, usize> = BTreeMap::new();
+    for item in run.steps.iter().flat_map(|s| &s.took) {
+        *takes.entry(*item).or_default() += 1;
+    }
+    let highest = run.rolled.keys().chain(run.learned.keys()).max();
+    for item in 0..run.items.max(highest.map_or(0, |h| h + 1)) {
+        let of = [&run.rolled, &run.learned].map(|r| r.get(&item).map_or(&[][..], |r| r));
+        let n = of.map(<[_]>::len);
+        let t = takes.get(&item).copied().unwrap_or(0);
+        if n == [1, 1] && t == 1 && item < run.items {
+            continue;
+        }
+        let second = of.iter().filter_map(|r| r.get(1)).map(|r| r.index).min();
+        let why = format!(
+            "item {item} of the {} has {} results of `{}` and {} of `{}`, and was taken {t} times: \
+             each is once",
+            run.items, n[0], run.source, n[1], run.learner
+        );
+        judged.breaks(Check::Whole, second.unwrap_or(end), why);
+    }
+}
+
+/// Condition 1, and the lines `rollout` and `again`.
+fn versions(
+    run: &Run<'_>,
+    fates: &[Fate],
+    taken: &[Taken<'_>],
+    judged: &mut Judged,
+    out: &mut Vec<Value>,
+) {
+    let check = Check::Versions;
+    for r in &run.rolls {
+        let seed = run.seed(r.item);
+        if seed.is_none() || r.seed != seed {
+            let why = format!(
+                "item {}'s step says {}, and the job gives the item {}",
+                r.item,
+                said(r.seed),
+                said(seed)
+            );
+            judged.breaks(check, r.index, why);
+        }
+        if !run.written(r.version, r.index) {
+            let why = format!(
+                "item {} ran under version {}, which no line before it writes",
+                r.item, r.version
+            );
+            judged.breaks(check, r.index, why);
+        }
+    }
+    let bound = run.stale.unwrap_or(u64::MAX);
+    for t in &run.thrown {
+        if t.current.saturating_sub(t.version) <= bound {
+            let why = format!(
+                "item {}'s result of version {} was thrown away as too old at version {}, within \
+                 {bound}",
+                t.item, t.version, t.current
+            );
+            judged.breaks(check, t.index, why);
+        }
+        if !fates.contains(&Fate::Stale(t.index)) {
+            let why = format!(
+                "item {}'s result of version {} was thrown away, and no step of it ran under that",
+                t.item, t.version
+            );
+            judged.breaks(check, t.index, why);
+        }
+    }
+    for s in &run.steps {
+        let n = s.number;
+        if s.version != n {
+            let why = format!("the learner's step {n} began under version {}", s.version);
+            judged.breaks(check, s.index, why);
+        }
+        let Some(&written) = run.versions.get(&n).and_then(|w| w.first()) else {
+            continue;
+        };
+        let counted = (s.took.iter())
+            .filter_map(|i| run.rolled.get(i)?.first())
+            .map(|r| r.index)
+            .min();
+        if let Some(counted) = counted.filter(|&c| c < written) {
+            let why = format!(
+                "the batch of the learner's step {n} was made here, before line {} wrote the \
+                 version {n} it began under: its rollouts were judged by an older one",
+                line(written)
+            );
+            judged.breaks(check, counted, why);
+        }
+    }
+    for t in taken {
+        let (item, r, by) = (t.item, t.roll, t.by);
+        let over = t.age > 0 && t.age as u64 > bound;
+        if over {
+            let why = format!(
+                "item {item} ran under version {}, {} older than the {} of the step that took it, \
+                 over {bound}",
+                r.version, t.age, by.number
+            );
+            judged.breaks(check, r.index, why);
+        }
+        if t.age < 0 {
+            let why = format!(
+                "item {item} ran under version {}, and the learner's step {} took it, before that \
+                 version was made",
+                r.version, by.number
+            );
+            judged.breaks(check, r.index, why);
+        }
+        // Each row says its version, its seed and, the learner's, its step.
+        let rows = [
+            t.rolled
+                .map(|r| ("rollout's", r.version, r.seed, by.number)),
+            t.learned.map(|r| ("learner's", r.version, r.seed, r.step)),
+        ];
+        let mut agrees = true;
+        for (whose, version, seed, step) in rows.into_iter().flatten() {
+            if (version, Some(seed), step) != (r.version, r.seed, by.number) {
+                agrees = false;
+                let why = format!(
+                    "item {item}: the {whose} row says version {version}, seed {seed} and the \
+                     learner's step {step}, the ledger version {}, {} and step {}",
+                    r.version,
+                    said(r.seed),
+                    by.number
+                );
+                judged.breaks(check, r.index, why);
+            }
+        }
+        if let (Some(a), Some(b)) = (t.rolled, t.learned)
+            && a.problem != b.problem
+        {
+            agrees = false;
+            let why = format!(
+                "item {item}: the rollout's row is of problem {}, the learner's of {}",
+                a.problem, b.problem
+            );
+            judged.breaks(check, r.index, why);
+        }
+        out.push(json!({ "rollout": {
+            "item": item,
+            "line": line(r.index),
+            "version": r.version,
+            "seed": r.seed,
+            "seed_is_the_item_s": r.seed.is_some() && r.seed == run.seed(item),
+            "device": name(&r.device),
+            "copy": r.copy,
+            "arrangement_line": line(r.arrangement),
+            "learner_step": by.number,
+            "staleness": t.age,
+            "over": over,
+            "agrees": agrees && t.rolled.is_some() && t.learned.is_some(),
+        }}));
+    }
+    let mut of: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (i, r) in run.rolls.iter().enumerate() {
+        of.entry(r.item).or_default().push(i);
+    }
+    for (item, its) in of.iter().filter(|(_, its)| its.len() > 1) {
+        let steps: Vec<Value> = (its.iter())
+            .map(|&i| {
+                let r = &run.rolls[i];
+                let became = match fates[i] {
+                    Fate::Counted(by) => format!("counted at line {}", line(by)),
+                    Fate::Stale(by) => format!("too old at line {}", line(by)),
+                    Fate::Dropped(by) => {
+                        format!("dropped at line {}: {}", line(by), run.what(by))
+                    }
+                    Fate::Beside => "another run of the item was counted".into(),
+                    Fate::Unheard => "its result is not in the ledger".into(),
+                };
+                json!({
+                    "line": line(r.index),
+                    "device": name(&r.device),
+                    "copy": r.copy,
+                    "arrangement_line": line(r.arrangement),
+                    "version": r.version,
+                    "became": became,
+                })
+            })
+            .collect();
+        out.push(json!({ "again": { "item": item, "steps": steps } }));
+    }
+}
+
+/// A seed in words.
+fn said(seed: Option<u64>) -> String {
+    match seed {
+        Some(seed) => format!("the seed {seed}"),
+        None => "no seed".into(),
+    }
+}
+
+/// Condition 2, and the lines `weights_given`.
+fn given(run: &Run<'_>, judged: &mut Judged, out: &mut Vec<Value>) {
+    let mut gives: BTreeMap<(&str, usize, u64), Vec<usize>> = BTreeMap::new();
+    for g in &run.given {
+        (gives
+            .entry((&g.member, g.membership, g.version))
+            .or_default())
+        .push(g.index);
+        if !run.written(g.version, g.index) {
+            let why = format!(
+                "{} was given version {}, which no line before it writes",
+                g.member, g.version
+            );
+            judged.breaks(Check::Given, g.index, why);
+        }
+    }
+    for (&(member, membership, version), at) in &gives {
+        for pair in at.windows(2) {
+            let back = (run.went.iter())
+                .find(|w| w.member == member && pair[0] < w.index && w.index < pair[1])
+                .map(|w| format!(", having come back at line {}", line(w.index)));
+            let why = format!(
+                "{member} was given version {version} again in one membership, first at line {}{}",
+                line(pair[0]),
+                back.unwrap_or_default()
+            );
+            judged.breaks(Check::Given, pair[1], why);
+        }
+        let before = (gives.range((member, 0, 0)..(member, membership, 0)))
+            .any(|((_, _, v), _)| *v == version);
+        out.push(json!({ "weights_given": {
+            "member": member,
+            "membership": membership,
+            "version": version,
+            "count": at.len(),
+            "over": at.len() > 1,
+            "before": before,
+        }}));
+    }
+    for r in run.rolls.iter().filter(|r| r.version > 0) {
+        let had = (run.given.iter())
+            .any(|g| g.member == r.device.member && g.version == r.version && g.index < r.index);
+        if !had {
+            let why = format!(
+                "{} ran item {} under version {}, which it had not been given",
+                r.device.member, r.item, r.version
+            );
+            judged.breaks(Check::Given, r.index, why);
+        }
+    }
+}
+
+/// Condition 3, and the lines `gaps`.
+fn gaps(
+    run: &Run<'_>,
+    taken: &[Taken<'_>],
+    rolled: &BTreeMap<u64, files::Row<Rolled>>,
+    learned: &BTreeMap<u64, files::Row<Learned>>,
+    judged: &mut Judged,
+    out: &mut Vec<Value>,
+) {
+    let check = Check::Gaps;
+    let failed = (run
+        .rolled
+        .iter()
+        .map(|(i, r)| (&r[0], rolled[i].as_ref().err())))
+    .chain((run.learned.iter()).map(|(i, r)| (&r[0], learned[i].as_ref().err())));
+    for (counted, why) in failed {
+        if let Some(why) = why {
+            judged.breaks(check, counted.index, why.clone());
+        }
+    }
+    /// The gaps of one pair of devices, by staleness, and the tokens learned from and clipped.
+    #[derive(Default)]
+    struct Pair {
+        by_age: BTreeMap<i64, Vec<f32>>,
+        odd: usize,
+        learned: f64,
+        clipped: f64,
+    }
+    let mut pairs: BTreeMap<(String, String), Pair> = BTreeMap::new();
+    for t in taken {
+        let Some(row) = t.learned else { continue };
+        let item = t.item;
+        if let Some(sampled) = t.rolled.map(|r| r.tokens)
+            && (row.gaps.len() as u64 != sampled || sampled == 0)
+        {
+            let why = format!(
+                "item {item}: {} gaps, of the {sampled} tokens its rollout sampled",
+                row.gaps.len()
+            );
+            judged.breaks(check, t.counted, why);
+        }
+        let odd = row.gaps.iter().filter(|g| !g.is_finite()).count();
+        if odd > 0 {
+            let why = format!(
+                "item {item}: {odd} of its {} gaps are no number",
+                row.gaps.len()
+            );
+            judged.breaks(check, t.counted, why);
+        }
+        // From the gradient's forward or a score under the version held, it is that version's.
+        let under = match row.under {
+            Under::Gradient | Under::Held => t.by.number,
+            Under::Older => row.version,
+        };
+        if under != t.roll.version {
+            let why = format!(
+                "item {item}: its gaps were worked under version {under}, and it ran under {}",
+                t.roll.version
+            );
+            judged.breaks(check, t.counted, why);
+        }
+        let pair = (pairs.entry((name(&t.roll.device), name(&t.by.device)))).or_default();
+        pair.odd += odd;
+        let gaps = row.gaps.iter().copied().filter(|g| g.is_finite());
+        pair.by_age.entry(t.age).or_default().extend(gaps);
+        if row.group_learned {
+            pair.learned += row.tokens as f64;
+            pair.clipped += row.tokens as f64 * row.clipped as f64;
+        }
+    }
+    for ((rollout, on), pair) in &pairs {
+        let mut all: Vec<f32> = pair.by_age.values().flatten().copied().collect();
+        all.sort_by(f32::total_cmp);
+        let by_staleness: BTreeMap<String, Value> = (pair.by_age.iter())
+            .map(|(age, g)| {
+                (
+                    age.to_string(),
+                    json!({ "count": g.len(), "mean": mean(g) }),
+                )
+            })
+            .collect();
+        let clipped = (pair.learned > 0.0).then(|| number(pair.clipped / pair.learned));
+        out.push(json!({ "gaps": {
+            "rollout": rollout,
+            "learner": on,
+            "baseline": rollout == on,
+            "count": all.len(),
+            "mean": mean(&all),
+            "p50": quantile(&all, 0.5),
+            "p90": quantile(&all, 0.9),
+            "p99": quantile(&all, 0.99),
+            "max": all.last().copied().unwrap_or(0.0),
+            "nan": pair.odd,
+            "clipped": clipped,
+            "by_staleness": by_staleness,
+        }}));
+    }
+    if taken.is_empty() {
+        judged.not_judged(check, "no rollout was taken");
+    }
+}
+
+/// Condition 4, and the lines `throughput`, `nothing_ran` and `stale`.
+fn throughput(
+    run: &Run<'_>,
+    fates: &[Fate],
+    taken: &[Taken<'_>],
+    asked: &Asked,
+    judged: &mut Judged,
+    out: &mut Vec<Value>,
+) {
+    let check = Check::Throughput;
+    let of: BTreeMap<usize, &Taken<'_>> = taken.iter().map(|t| (t.roll.index, t)).collect();
+    let rolls = (run.rolls.iter().zip(fates)).map(|(r, fate)| {
+        let t = of.get(&r.index);
+        let waited = t.and_then(|t| t.learned).map_or(0.0, |l| l.rollout_waited);
+        Work {
+            index: r.index,
+            device: &r.device,
+            began: r.began(),
+            at: r.at,
+            waited: f64::from(waited),
+            kind: match (t, fate) {
+                (Some(t), _) => Kind::Taken {
+                    tokens: t.rolled.map_or(0, |r| r.tokens),
+                },
+                (None, Fate::Stale(_)) => Kind::Stale,
+                _ => Kind::Again,
+            },
+        }
+    });
+    let waited: BTreeMap<u64, f64> = (taken.iter())
+        .filter_map(|t| Some((t.by.number, f64::from(t.learned?.waited))))
+        .collect();
+    let learner = run.steps.iter().map(|s| Work {
+        index: s.index,
+        device: &s.device,
+        began: s.at - s.seconds,
+        at: s.at,
+        waited: waited.get(&s.number).copied().unwrap_or(0.0),
+        kind: Kind::Learner,
+    });
+    let work: Vec<Work<'_>> = rolls.chain(learner).collect();
+    let mut stale: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (r, fate) in run.rolls.iter().zip(fates) {
+        let of = stale.entry(name(&r.device)).or_default();
+        of.0 += 1;
+        of.1 += usize::from(matches!(fate, Fate::Stale(_)));
+    }
+    for (device, (steps, stale)) in stale {
+        out.push(json!({ "stale": { "device": device, "steps": steps, "stale": stale } }));
+    }
+    let Some(rate) = rate::rate(&work, &run.present, &asked.standalone) else {
+        judged.not_judged(check, "no rollout was taken");
+        return;
+    };
+    let unread = taken.iter().filter(|t| t.rolled.is_none()).count();
+    if unread > 0 {
+        let why = format!("the tokens of {unread} rollouts taken are not known: see condition 3");
+        judged.not_judged(check, why);
+    } else if !rate.without.is_empty() {
+        let why = format!(
+            "no `--standalone DEVICE=TOKENS_PER_SECOND` of {}",
+            rate.without.join(", ")
+        );
+        judged.not_judged(check, why);
+    } else if rate.share.is_some_and(|(share, _)| share < rate::LEAST) {
+        judged.breaks(check, run.end(), rate.why());
+    }
+    out.extend(rate.lines);
+}
+
+/// The lines `learner`.
+fn learner(run: &Run<'_>, learned: &BTreeMap<u64, files::Row<Learned>>, out: &mut Vec<Value>) {
+    for s in &run.steps {
+        let rows: Vec<&Learned> = (s.took.iter())
+            .filter_map(|i| learned.get(i)?.as_ref().ok())
+            .collect();
+        let row = rows.first();
+        let from: Vec<&&Learned> = rows.iter().filter(|r| r.group_learned).collect();
+        let tokens = from.iter().map(|r| r.tokens as f64).sum::<f64>();
+        let clipped = from
+            .iter()
+            .map(|r| r.tokens as f64 * r.clipped as f64)
+            .sum::<f64>();
         out.push(json!({ "learner": {
-            "step": s.step,
+            "step": s.number,
+            "line": line(s.index),
             "device": name(&s.device),
             "took": s.took,
             "seconds": s.seconds,
-            "loss": row.map(|r| number(r.step_loss as f64)),
-            "reward": row.map(|r| r.step_reward),
+            "waited": row.map(|r| r.waited),
+            "worked": row.map(|r| r.worked),
+            "learned": row.map(|r| r.learned),
+            "loss": row.filter(|r| r.learned).map(|r| number(r.step_loss as f64)),
+            "clipped": (tokens > 0.0).then(|| number(clipped / tokens)),
+            "reward": row.map(|r| number(r.step_reward as f64)),
             "older_groups": row.map(|r| r.older_groups),
             "older_seconds": row.map(|r| r.older_seconds),
             "held_seconds": row.map(|r| r.held_seconds),
         }}));
     }
-    ok &= over == 0 && given_over == 0 && twice == 0 && disagree == 0;
-    ok &= rows.len() == taken.len();
-    out.push(json!({ "summary": {
-        "job": job,
-        "done": done,
-        "items": items.len(),
-        "taken": taken.len(),
-        "rows": rows.len(),
-        "learner_steps": steps.len(),
-        "stale": stale,
-        "taken_over_the_bound": over,
-        "versions_given_twice": given_over,
-        "items_not_counted_once": twice,
-        "disagreeing": disagree,
-        "run_again": again,
-        "written_stale": stales.values().sum::<usize>(),
-        "lost": lost,
-        "holds": ok,
-    }}));
-    Ok((out, ok))
-}
-
-fn throughput(device: &str, n: usize, tokens: u64, busy: f64, span: f64) -> serde_json::Value {
-    json!({ "throughput": {
-        "device": device,
-        "rollouts": n,
-        "tokens": tokens,
-        "seconds": busy,
-        "tokens_per_second": number(tokens as f64 / busy),
-        "span": span,
-        "tokens_per_second_over_the_span": number(tokens as f64 / span),
-    }})
 }
 
 /// The report's short table, of its lines.
-pub fn table(lines: &[serde_json::Value]) -> String {
+pub fn table(lines: &[Value]) -> String {
     let mut t = String::new();
-    let f = |v: &serde_json::Value| match v.as_f64() {
+    let f = |v: &Value| match v.as_f64() {
         Some(x) => format!("{x:.3e}"),
         None => v.to_string(),
     };
+    let rate = |v: &Value| v.as_f64().map_or("no".into(), |x| format!("{x:.1}"));
+    let share = |v: &Value| {
+        v.as_f64()
+            .map_or("not known".into(), |x| format!("{:.1}%", 100.0 * x))
+    };
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     for l in lines {
         if let Some(g) = l.get("gaps") {
             t += &format!(
-                "gaps {} -> {}: {} tokens, mean {}, p50 {}, p90 {}, p99 {}, max {}, NaN {}\n",
-                g["rollout"].as_str().unwrap_or_default(),
-                g["learner"].as_str().unwrap_or_default(),
+                "gaps {} -> {}{}: {} tokens, mean {}, p50 {}, p90 {}, p99 {}, max {}, no number \
+                 {}, clipped {}\n",
+                text(&g["rollout"]),
+                text(&g["learner"]),
+                match g["baseline"] == true {
+                    true => " (one device: the baseline)",
+                    false => "",
+                },
                 g["count"],
                 f(&g["mean"]),
                 f(&g["p50"]),
                 f(&g["p90"]),
                 f(&g["p99"]),
                 f(&g["max"]),
-                g["nan"]
+                g["nan"],
+                share(&g["clipped"]),
             );
         }
         if let Some(r) = l.get("throughput") {
             t += &format!(
-                "throughput {}: {} rollouts, {} tokens, {:.1} tokens/s over its steps' seconds, \
-                 {:.1} over the span\n",
-                r["device"].as_str().unwrap_or_default(),
+                "throughput {}: {} rollouts, {} tokens, {} tokens/s while it worked, {} over the \
+                 {} s it was in the pool, {} of standalone\n",
+                text(&r["device"]),
                 r["rollouts"],
                 r["tokens"],
-                r["tokens_per_second"].as_f64().unwrap_or(f64::NAN),
-                r["tokens_per_second_over_the_span"]
-                    .as_f64()
-                    .unwrap_or(f64::NAN),
+                rate(&r["tokens_per_second"]),
+                rate(&r["tokens_per_second_over_the_span"]),
+                rate(&r["span"]),
+                share(&r["share"]),
+            );
+        }
+        if let Some(s) = l.get("stale") {
+            t += &format!(
+                "stale {}: {} of {} rollouts\n",
+                text(&s["device"]),
+                s["stale"],
+                s["steps"]
             );
         }
         if let Some(s) = l.get("summary") {
             t += &format!(
-                "{}: {} items, {} taken, {} learner steps; over the bound of {}: {}; versions \
-                 given twice: {}; not counted once: {}; run again {} ({} stale, {} lost); holds: \
-                 {}\n",
-                s["job"].as_str().unwrap_or_default(),
+                "{} of line {}: {} items, {} taken, {} learner steps of {}, stale {}; {} items run \
+                 again, {} results too old\n",
+                text(&s["job"]),
+                s["submitted_line"],
                 s["items"],
                 s["taken"],
                 s["learner_steps"],
+                s["learner_steps_asked"],
                 s["stale"],
-                s["taken_over_the_bound"],
-                s["versions_given_twice"],
-                s["items_not_counted_once"],
                 s["run_again"],
                 s["written_stale"],
-                s["lost"],
-                s["holds"]
             );
+            let none = serde_json::Map::new();
+            let conditions = s["conditions"].as_object().unwrap_or(&none);
+            let run = ("run".to_string(), s["run"].clone());
+            let conditions = conditions
+                .iter()
+                .map(|(k, v)| (format!("  {k}"), v.clone()));
+            for (which, c) in std::iter::once(run).chain(conditions) {
+                let verdict = match &c["holds"] {
+                    Value::Bool(true) => "holds".into(),
+                    Value::Bool(false) => format!(
+                        "DOES NOT HOLD, {} times, first at line {}: {}",
+                        c["broken"],
+                        c["line"],
+                        text(&c["why"])
+                    ),
+                    _ => format!("not judged: {}", text(&c["why"])),
+                };
+                t += &format!("{which} {}: {verdict}\n", text(&c["what"]));
+            }
         }
     }
     t
-}
-
-#[cfg(test)]
-mod tests {
-    use super::quantile;
-
-    #[test]
-    fn quantiles_are_by_nearest_rank() {
-        let v: Vec<f32> = (1..=100).map(|i| i as f32).collect();
-        assert_eq!(quantile(&v, 0.5), 50.0);
-        assert_eq!(quantile(&v, 0.9), 90.0);
-        assert_eq!(quantile(&v, 0.99), 99.0);
-        assert_eq!(quantile(&v[..1], 0.99), 1.0);
-        assert_eq!(quantile(&[], 0.5), 0.0);
-    }
 }
