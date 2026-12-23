@@ -5,9 +5,11 @@ Requires torch and transformers (the CPU builds are enough; 5.15 wrote the fixtu
 
     python tools/record_decoder.py tiny [out dir]
     python tools/record_decoder.py checkpoint <snapshot dir> [out dir]
+    python tools/record_decoder.py tiny-gptq [out dir]
+    python tools/record_decoder.py gptq <packed snapshot dir> <float snapshot dir> [out dir]
 
-The default out dir is `crates/dash-models/tests/fixtures/decoder` for `tiny`, and `decoder/` in
-`$DASH_FIXTURES` (default `fixtures/`) for `checkpoint`.
+The default out dir is `crates/dash-models/tests/fixtures/decoder` for `tiny` and `tiny-gptq`, and
+`decoder/` in `$DASH_FIXTURES` (default `fixtures/`) for `checkpoint` and `gptq`.
 
 `tiny`: three small models drawn from seed 0, one of each kind the family reads, small enough to
 keep in the repository:
@@ -36,6 +38,18 @@ kept too, by transformers' steps through its cache (`<stem>.steps.f32`, `<stem>.
 [n, vocab], about 1 MB a token), the f32 run's tokens fed in both. Greedy is by the scores
 alone, with none of the checkpoint's generation settings. `<stem>` names the checkpoint.
 `record.json` says what wrote them.
+
+`gptq`: a published checkpoint of the family packed in 4 bits as GPTQ stores it, on the prompt of
+`checkpoint`, which must be recorded first. torch unpacks every weight here, `(q - zero) * scale`
+in f32 with the zero read from the file, and transformers runs the family's float model over them:
+no GPTQ kernel, and none of this repository's code. It writes what `checkpoint` does, under the
+packed snapshot's directory name, and `<stem>.moved.json`: how far the last logits of the unpacked
+weights are from the float snapshot's, both in f32, which is what the quantization itself does.
+
+`tiny-gptq`: a small Qwen2-shaped model drawn from seed 0 and packed the same way, in two shards
+with their index (`qwen2-gptq/`): groups of 128, the zero 8 stored as 7, `k_proj` left dense as
+some published files leave a part of the projections. Each weight is rounded to its group's nearest
+of 16 values, which is not GPTQ's choice of them; the format is. With its logits as `tiny` has them.
 
 torch runs on one thread, in eager attention, so the sums are in one order.
 """
@@ -255,6 +269,160 @@ def checkpoint(snapshot, out):
     record(out, {"checkpoint": stem})
 
 
+def unpack(tensors, group, stored_zero_offset):
+    """A state dict with every packed projection's weight dense in f32, `[out, in]`."""
+    out = {}
+    for name, t in tensors.items():
+        path, _, part = name.rpartition(".")
+        if part == "qweight":
+            words = t.to(torch.int64) & 0xFFFFFFFF
+            q = torch.stack([(words >> (4 * i)) & 15 for i in range(8)], 1)
+            q = q.reshape(-1, words.shape[1])
+            zeros = tensors[path + ".qzeros"].to(torch.int64) & 0xFFFFFFFF
+            zeros = torch.stack([(zeros >> (4 * i)) & 15 for i in range(8)], 2)
+            zeros = zeros.reshape(zeros.shape[0], -1) + stored_zero_offset
+            scales = tensors[path + ".scales"].to(torch.float32)
+            index = torch.arange(q.shape[0]) // group
+            assert torch.equal(tensors.get(path + ".g_idx", index).to(torch.int64), index)
+            out[path + ".weight"] = ((q - zeros[index]).to(torch.float32) * scales[index]).T
+        elif part not in ("qzeros", "scales", "g_idx"):
+            out[name] = t.to(torch.float32)
+    return out
+
+
+def unpacked_model(config, tensors, dtype, group, stored_zero_offset):
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
+    state = unpack(tensors, group, stored_zero_offset)
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    assert not unexpected and set(missing) <= {"lm_head.weight"}, (missing, unexpected)
+    model.tie_weights()
+    return model.to(dtype).eval()
+
+
+def pack(w, group):
+    """`[out, in]` to GPTQ's qweight, qzeros (the zero 8 stored as 7) and scales, each value the
+    nearest of its group's 16."""
+    w = w.T
+    grouped = w.reshape(-1, group, w.shape[1])
+    scales = (grouped.abs().amax(1) / 7.5).to(torch.float16)
+    q = torch.round(grouped / scales.to(torch.float32)[:, None]).clamp(-8, 7) + 8
+    q = q.to(torch.int64).reshape(-1, 8, w.shape[1])
+    words = sum(q[:, i] << (4 * i) for i in range(8))
+    signed = torch.where(words >= 2**31, words - 2**32, words).to(torch.int32)
+    zeros = torch.full((scales.shape[0], w.shape[1] // 8), 0x77777777, dtype=torch.int32)
+    return signed.contiguous(), zeros, scales.contiguous()
+
+
+def tiny_gptq(out):
+    from safetensors.torch import save_file
+
+    kind = "qwen2-gptq"
+    config = Qwen2Config(**{
+        **TINY,
+        "vocab_size": 64,
+        "hidden_size": 128,
+        "intermediate_size": 128,
+        "head_dim": 32,
+        "tie_word_embeddings": True,
+    })
+    config._attn_implementation = "eager"
+    torch.manual_seed(0)
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
+    shards = [{}, {}]
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith(".bias"):
+                p.normal_(0, 0.1)
+            shard = shards[1 if ".layers.1." in name else 0]
+            path = name.removesuffix(".weight")
+            if not path.endswith("_proj") or path.endswith("k_proj"):
+                shard[name] = p.detach().to(torch.float16).contiguous()
+                continue
+            qweight, qzeros, scales = pack(p, 128)
+            shard[path + ".qweight"] = qweight
+            shard[path + ".qzeros"] = qzeros
+            shard[path + ".scales"] = scales
+            shard[path + ".g_idx"] = (torch.arange(p.shape[1]) // 128).to(torch.int32)
+    d = os.path.join(out, kind)
+    os.makedirs(d, exist_ok=True)
+    names = [f"model-0000{i + 1}-of-00002.safetensors" for i in range(2)]
+    for name, shard in zip(names, shards):
+        save_file(shard, os.path.join(d, name), metadata={"format": "pt"})
+    with open(os.path.join(d, "model.safetensors.index.json"), "w") as f:
+        weight_map = {t: name for name, shard in zip(names, shards) for t in sorted(shard)}
+        json.dump({"metadata": {}, "weight_map": weight_map}, f, indent=1)
+    written = config.to_dict()
+    written["quantization_config"] = {
+        "quant_method": "gptq",
+        "bits": 4,
+        "group_size": 128,
+        "sym": True,
+        "desc_act": False,
+        "lm_head": False,
+        "checkpoint_format": "gptq",
+        "pack_dtype": "int32",
+    }
+    with open(os.path.join(d, "config.json"), "w") as f:
+        json.dump(written, f, indent=1)
+    gen = torch.Generator().manual_seed(1)
+    ids = torch.randint(0, 64, (2, 7), generator=gen)
+    tensors = {**shards[0], **shards[1]}
+    with torch.no_grad():
+        exact = unpacked_model(config, tensors, torch.float32, 128, 1)
+        write_f32(os.path.join(d, "logits.f32"), exact(ids).logits)
+        greedy_ids = greedy(exact, ids, 12)
+        bf16 = unpacked_model(config, tensors, torch.bfloat16, 128, 1)
+        write_f32(os.path.join(d, "logits.bf16.f32"), bf16(ids).logits)
+    with open(os.path.join(d, "greedy.json"), "w") as f:
+        json.dump({"ids": ids.tolist(), "greedy": greedy_ids}, f)
+
+
+def gptq(packed, dense, out):
+    from safetensors.torch import load_file
+    from transformers import AutoConfig
+
+    with open(os.path.join(out, "prompt.json")) as f:
+        ids = torch.tensor([json.load(f)["ids"]])
+    config = AutoConfig.from_pretrained(packed)
+    q = config.quantization_config
+    group = q["group_size"]
+    del config.quantization_config
+    config._attn_implementation = "eager"
+    tensors = {}
+    for name in sorted(os.listdir(packed)):
+        if name.endswith(".safetensors"):
+            tensors.update(load_file(os.path.join(packed, name)))
+    stored = {int(w) & 0xFFFFFFFF for n, t in tensors.items() if n.endswith("qzeros") for w in t.unique()}
+    assert stored in ({0x77777777}, {0x88888888}), stored
+    offset = 1 if stored == {0x77777777} else 0
+    stem = os.path.basename(os.path.normpath(packed)).lower()
+    result = {"ids": ids[0].tolist(), "stored_zeros": hex(stored.pop())}
+    last = {}
+    for dtype, suffix in ((torch.float32, ""), (torch.bfloat16, ".bf16")):
+        model = unpacked_model(config, tensors, dtype, group, offset)
+        model.generation_config = GenerationConfig.from_pretrained(dense)
+        with torch.no_grad():
+            last[suffix] = model(ids).logits[0, -1].to(torch.float32)
+        write_f32(os.path.join(out, f"{stem}.last{suffix}.f32"), last[suffix])
+        result[f"greedy{suffix}"] = greedy(model, ids, 32)[0]
+        del model
+    model = AutoModelForCausalLM.from_pretrained(
+        dense, dtype=torch.float32, attn_implementation="eager"
+    ).eval()
+    with torch.no_grad():
+        exact = model(ids).logits[0, -1]
+    moved = last[""] - exact
+    with open(os.path.join(out, f"{stem}.moved.json"), "w") as f:
+        json.dump({
+            "rms": moved.pow(2).mean().sqrt().item(),
+            "max": moved.abs().max().item(),
+            "size": exact.abs().max().item(),
+            "same_top": bool(last[""].argmax() == exact.argmax()),
+        }, f)
+    with open(os.path.join(out, f"{stem}.greedy.json"), "w") as f:
+        json.dump(result, f)
+
+
 def peft_version():
     try:
         import peft
@@ -287,5 +455,12 @@ if __name__ == "__main__":
         fixtures = os.environ.get("DASH_FIXTURES", os.path.join(HERE, "..", "fixtures"))
         checkpoint(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else
                    os.path.join(fixtures, "decoder"))
+    elif sys.argv[1:2] == ["tiny-gptq"]:
+        tiny_gptq(sys.argv[2] if len(sys.argv) > 2 else
+                  os.path.join(HERE, "..", "crates/dash-models/tests/fixtures/decoder"))
+    elif sys.argv[1:2] == ["gptq"] and len(sys.argv) > 3:
+        fixtures = os.environ.get("DASH_FIXTURES", os.path.join(HERE, "..", "fixtures"))
+        gptq(sys.argv[2], sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else
+             os.path.join(fixtures, "decoder"))
     else:
         sys.exit(__doc__)

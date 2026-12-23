@@ -32,6 +32,7 @@
 
 pub mod blaze;
 pub mod blazeface;
+pub mod checkpoint;
 pub mod decoder;
 pub mod face_mesh;
 pub mod layers;
@@ -46,6 +47,7 @@ use dash_mag::random::Rng;
 use dash_mag::{Result, Tensor};
 
 pub use blazeface::BlazeFace;
+pub use checkpoint::Checkpoint;
 pub use decoder::{Decoder, DecoderConfig};
 pub use face_mesh::FaceMesh;
 pub use mobilenet_v3::MobileNetV3Small;

@@ -13,7 +13,8 @@
 //!
 //! Every projection is a [`LoraLinear`], its weight frozen at the dtype the model was loaded in,
 //! so that an adapter in PEFT's format goes on any of them by its module path
-//! (`model.layers.0.self_attn.q_proj`), and a step trains the adapter alone.
+//! (`model.layers.0.self_attn.q_proj`), and a step trains the adapter alone; or, where the
+//! checkpoint packs it in 4 bits ([`crate::checkpoint`]), a packed weight, with no adapter.
 //!
 //! The arithmetic is transformers' at the model's dtype. Llama's and Qwen2's RMSNorm normalises in
 //! f32, rounds to the input's dtype and then takes the weight; Qwen3.5's stores its weight less 1
@@ -116,14 +117,15 @@
 use dash_mag::lora::LoraLinear;
 use dash_mag::ops::{
     Activation, AttentionMask, AttentionOptions, CausalConv1dOptions, ChunkGatedDeltaOptions,
-    attention, attention_decode, causal_conv1d, causal_conv1d_update, chunk_gated_delta_rule,
-    gated_delta_step,
+    QuantizedWeight, attention, attention_decode, causal_conv1d, causal_conv1d_update,
+    chunk_gated_delta_rule, gated_delta_step, quantized_linear,
 };
 use dash_mag::random::Rng;
 use dash_mag::rope::Rope;
 use dash_mag::{DType, Error, Result, Tensor};
 
-use crate::tensors::{Draw, Init, Reader, Source};
+use crate::checkpoint::Checkpoint;
+use crate::tensors::{Draw, Init, Reader, Source, Weight};
 
 /// What mixes a layer's tokens, transformers' `layer_types`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -450,10 +452,19 @@ impl DecoderConfig {
     }
 }
 
+/// A projection's weight: dense, adapters over it, or packed in 4 bits, with none.
+// Each is a few handles.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+enum Linear {
+    Dense(LoraLinear),
+    Packed(Box<QuantizedWeight>),
+}
+
 /// A projection and its bias, if it has one.
 #[derive(Clone, Debug)]
 struct Projection {
-    linear: LoraLinear,
+    linear: Linear,
     bias: Option<Tensor>,
 }
 
@@ -467,24 +478,37 @@ impl Projection {
         dtype: DType,
     ) -> Result<Self> {
         let init = Init::Uniform { fan_in: inp };
-        let weight = file
-            .take(&format!("{path}.weight"), &[out, inp], init)?
-            .as_dtype(dtype)?;
+        let linear = match file.take_weight(path, inp, out, init, dtype)? {
+            Weight::Dense(weight) => Linear::Dense(LoraLinear::frozen(&weight)?),
+            Weight::Packed(weight) => Linear::Packed(weight),
+        };
         let bias = match bias {
-            true => Some(
-                file.take(&format!("{path}.bias"), &[out], init)?
-                    .as_dtype(dtype)?,
-            ),
+            true => Some(file.take_as(&format!("{path}.bias"), &[out], init, dtype)?),
             false => None,
         };
-        Ok(Self {
-            linear: LoraLinear::frozen(&weight)?,
-            bias,
-        })
+        Ok(Self { linear, bias })
+    }
+
+    /// The layer adapters go on: none over a packed weight.
+    fn lora(&self) -> Option<&LoraLinear> {
+        match &self.linear {
+            Linear::Dense(linear) => Some(linear),
+            Linear::Packed(_) => None,
+        }
+    }
+
+    fn lora_mut(&mut self) -> Option<&mut LoraLinear> {
+        match &mut self.linear {
+            Linear::Dense(linear) => Some(linear),
+            Linear::Packed(_) => None,
+        }
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let y = self.linear.forward(x)?;
+        let y = match &self.linear {
+            Linear::Dense(linear) => linear.forward(x)?,
+            Linear::Packed(weight) => return quantized_linear(x, weight, self.bias.as_ref()),
+        };
         match &self.bias {
             Some(b) => y.add(b),
             None => Ok(y),
@@ -560,8 +584,7 @@ impl LinearAttention {
         let (channels, values) = (l.channels(), l.value_heads * l.value_dim);
         // At the model's dtype first, as transformers holds them.
         let mut take = |name: &str, shape: &[usize], init| {
-            file.take(&format!("{path}.{name}"), shape, init)?
-                .as_dtype(dtype)
+            file.take_as(&format!("{path}.{name}"), shape, init, dtype)
         };
         let a_log = take("A_log", &[l.value_heads], Init::Zeros)?;
         let dt_bias = take("dt_bias", &[l.value_heads], Init::Ones)?;
@@ -905,6 +928,16 @@ fn conv_options() -> CausalConv1dOptions {
     CausalConv1dOptions::default().with_activation(Activation::Silu)
 }
 
+/// What the names of a checkpoint's text model start with, among `names`: transformers' for a
+/// model of text alone, or for the text part of one that also sees images.
+pub(crate) fn text_root<'a>(names: impl IntoIterator<Item = &'a str>) -> &'static str {
+    let nested = "model.language_model";
+    match names.into_iter().any(|n| n.starts_with(nested)) {
+        true => nested,
+        false => "model",
+    }
+}
+
 /// A decoder of the family, its weights at one dtype.
 #[derive(Clone, Debug)]
 pub struct Decoder {
@@ -926,13 +959,27 @@ impl Decoder {
     /// the vision part (`model.visual.`) and of multi-token prediction (`mtp.`) are passed over;
     /// any other that names no parameter is refused.
     pub fn from_safetensors(config: &DecoderConfig, bytes: &[u8], dtype: DType) -> Result<Self> {
-        let mut file = Reader::new(bytes)?;
+        Self::read(config, Reader::new(bytes)?, dtype)
+    }
+
+    /// The decoder `config` describes, from a checkpoint on disk, in one file or in shards: each
+    /// tensor read, sent to the device and dropped in turn, so that the host holds one at a time
+    /// ([`crate::checkpoint`]). As [`Decoder::from_safetensors`] reads it, the same bits, and as
+    /// strictly; a projection the files hold packed in 4 bits stays packed, read as
+    /// [`Checkpoint::with_gptq`] says, and runs through [`dash_mag::ops::quantized_linear`] with
+    /// activations at `dtype`. A packed projection takes no adapter.
+    pub fn from_checkpoint(
+        config: &DecoderConfig,
+        files: &Checkpoint,
+        dtype: DType,
+    ) -> Result<Self> {
+        Self::read(config, Reader::on_disk(files), dtype)
+    }
+
+    /// The model of `file`, whole: its text part, under whichever names the file has.
+    fn read(config: &DecoderConfig, mut file: Reader, dtype: DType) -> Result<Self> {
         file.pass_over(&["model.visual.", "mtp."]);
-        let nested = "model.language_model";
-        let root = match file.names().iter().any(|n| n.starts_with(nested)) {
-            true => nested,
-            false => "model",
-        };
+        let root = text_root(file.names());
         let model = Self::build(config, &mut file, root, dtype)?;
         file.finish()?;
         Ok(model)
@@ -956,11 +1003,10 @@ impl Decoder {
     ) -> Result<Tensor> {
         match config.norm_from_one {
             true => file
-                .take(name, &[n], Init::Zeros)?
-                .as_dtype(dtype)?
+                .take_as(name, &[n], Init::Zeros, dtype)?
                 .as_dtype(DType::F32)?
                 .add_scalar(1.0),
-            false => file.take(name, &[n], Init::Ones)?.as_dtype(dtype),
+            false => file.take_as(name, &[n], Init::Ones, dtype),
         }
     }
 
@@ -977,13 +1023,10 @@ impl Decoder {
         }
         let c = config;
         let d = c.hidden;
-        let embed = file
-            .take(
-                &format!("{root}.embed_tokens.weight"),
-                &[c.vocab, d],
-                Init::Uniform { fan_in: d },
-            )?
-            .as_dtype(dtype)?;
+        let table = |file: &mut dyn Source, name: &str| -> Result<Tensor> {
+            file.take_as(name, &[c.vocab, d], Init::Uniform { fan_in: d }, dtype)
+        };
+        let embed = table(file, &format!("{root}.embed_tokens.weight"))?;
         let mut blocks = Vec::with_capacity(c.layers);
         for (i, kind) in c.layer_types.iter().enumerate() {
             let at = format!("{root}.layers.{i}");
@@ -1016,10 +1059,7 @@ impl Decoder {
         let final_norm = Self::norm_weight(c, file, &format!("{root}.norm.weight"), d, dtype)?;
         let output = match c.tie_embeddings {
             true => None,
-            false => Some(
-                file.take("lm_head.weight", &[c.vocab, d], Init::Uniform { fan_in: d })?
-                    .as_dtype(dtype)?,
-            ),
+            false => Some(table(file, "lm_head.weight")?),
         };
         Ok(Self {
             config: config.clone(),
@@ -1047,29 +1087,31 @@ impl Decoder {
         self.output.as_ref().unwrap_or(&self.embed)
     }
 
-    /// Every projection, with its PEFT module path in the text model alone (`model.layers.`,
-    /// whatever names the file had), in the model's order: for
-    /// [`dash_mag::lora::PeftAdapter::apply`] and [`dash_mag::lora::set_adapter`].
+    /// Every dense projection (one packed in 4 bits takes no adapter), with its PEFT module path in
+    /// the text model alone (`model.layers.`, whatever names the file had), in the model's order:
+    /// for [`dash_mag::lora::PeftAdapter::apply`] and [`dash_mag::lora::set_adapter`].
     pub fn linears_mut(&mut self) -> Vec<(String, &mut LoraLinear)> {
         let blocks = self.blocks.iter_mut().enumerate();
         blocks
             .flat_map(|(i, b)| {
                 projections!(b, &mut)
                     .into_iter()
-                    .map(move |(name, p)| (format!("model.layers.{i}.{name}"), &mut p.linear))
+                    .filter_map(move |(name, p)| {
+                        Some((format!("model.layers.{i}.{name}"), p.lora_mut()?))
+                    })
             })
             .collect()
     }
 
-    /// Every projection, with its PEFT module path, in the model's order: for
-    /// [`dash_mag::lora::PeftAdapter::from_layers`].
+    /// Every dense projection, with its PEFT module path, in the model's order, as
+    /// [`Decoder::linears_mut`] gives them: for [`dash_mag::lora::PeftAdapter::from_layers`].
     pub fn linears(&self) -> Vec<(String, &LoraLinear)> {
         let blocks = self.blocks.iter().enumerate();
         blocks
             .flat_map(|(i, b)| {
-                projections!(b, &)
-                    .into_iter()
-                    .map(move |(name, p)| (format!("model.layers.{i}.{name}"), &p.linear))
+                projections!(b, &).into_iter().filter_map(move |(name, p)| {
+                    Some((format!("model.layers.{i}.{name}"), p.lora()?))
+                })
             })
             .collect()
     }
