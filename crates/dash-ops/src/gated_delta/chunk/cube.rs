@@ -36,7 +36,7 @@
 //! batch element, head and block of 32 state columns.
 
 use super::reference::{self, CHUNK};
-use super::{ChunkGatedDeltaBackend, MAX_KERNEL_HEAD_DIM, probe};
+use super::{ChunkGatedDeltaBackend, MAX_KERNEL_HEAD_DIM, chunks, probe};
 use crate::cube::Requirements;
 use crate::gated_delta::Sequences;
 use burn::backend::TensorMetadata;
@@ -3040,12 +3040,6 @@ struct Layout {
     packed: bool,
 }
 
-/// The most chunks `S` sequences over `T` tokens can take, each chunked on its own:
-/// `sum ceil(len / 64) <= ceil(T / 64) + S - 1`.
-fn max_chunks(t: usize, sequences: usize) -> usize {
-    t.div_ceil(CHUNK) + sequences.saturating_sub(1)
-}
-
 /// The layout of a call over `q` `[B, T, H, Dk]` and `v`, launching [`plan_kernel`] for packed
 /// sequences.
 fn layout(q: &CubeTensor, v: &CubeTensor, sequences: Sequences<CubeBackend>) -> Layout {
@@ -3059,7 +3053,7 @@ fn layout(q: &CubeTensor, v: &CubeTensor, sequences: Sequences<CubeBackend>) -> 
             h,
             dk,
             dv,
-            n: t.div_ceil(CHUNK),
+            n: chunks(t, 1),
             seqs: b,
             offsets: placeholder(),
             plan: placeholder(),
@@ -3068,7 +3062,7 @@ fn layout(q: &CubeTensor, v: &CubeTensor, sequences: Sequences<CubeBackend>) -> 
         Sequences::Packed(cu_seqlens) => {
             let cu_seqlens = into_contiguous(cu_seqlens);
             let seqs = cu_seqlens.shape()[0] - 1;
-            let n = max_chunks(t, seqs);
+            let n = chunks(t, seqs);
             let offsets = empty_with(q, Shape::new([seqs + 1]), DType::U32);
             let plan = empty_with(q, Shape::new([2 * n]), DType::U32);
             let dtype = dtype_to_storage_type(cu_seqlens.dtype);
@@ -3924,8 +3918,8 @@ pub(super) fn requirements(
     backward: bool,
 ) -> Requirements {
     let (n, rows) = match packed {
-        None => (t.div_ceil(CHUNK), b),
-        Some(seqs) => (max_chunks(t, seqs), seqs),
+        None => (chunks(t, 1), b),
+        Some(seqs) => (chunks(t, seqs), seqs),
     };
     let per_chunk = Requirements::new((THREADS, 1), (b * h * n, 1), if backward { 20 } else { 11 });
     let state = Requirements::new((THREADS, 1), (dv.div_ceil(BV), rows * h), 11);
@@ -4037,8 +4031,8 @@ fn tc_requirements(
     backward: bool,
 ) -> Requirements {
     let (n, rows) = match packed {
-        None => (t.div_ceil(CHUNK), b),
-        Some(seqs) => (max_chunks(t, seqs), seqs),
+        None => (chunks(t, 1), b),
+        Some(seqs) => (chunks(t, seqs), seqs),
     };
     let per_chunk = Requirements::new(
         (tc::CHUNK_UNITS, 1),
@@ -4244,8 +4238,8 @@ fn wmma_requirements(
     backward: bool,
 ) -> Requirements {
     let (n, rows) = match packed {
-        None => (t.div_ceil(CHUNK), b),
-        Some(seqs) => (max_chunks(t, seqs), seqs),
+        None => (chunks(t, 1), b),
+        Some(seqs) => (chunks(t, seqs), seqs),
     };
     // The backward's per-chunk kernels bind up to 21 tensors, its state passing 13.
     let per_chunk = Requirements::new(

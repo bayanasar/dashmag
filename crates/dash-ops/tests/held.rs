@@ -4,8 +4,36 @@
 //! byte on CUDA. Not run on ROCm.
 //!
 //! - `quant::decoding_runs`: a packed product's partial sums.
+//! - `gated_delta::chunk::chunks`: the states and the working rows of a prompt's chunks.
 
+use dash_ops::gated_delta::chunk::{CHUNK_SIZE, chunks};
 use dash_ops::quant::decoding_runs;
+
+/// Sequences end to end, each chunked on its own, never take more chunks than is said, and take
+/// that many where every one but the first is of one token past a chunk's end.
+#[test]
+fn sequences_take_no_more_chunks_than_is_said() {
+    let mut state = 7u64;
+    let mut draw = |below: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % below
+    };
+    for sequences in 1..40 {
+        for longest in [1, 63, 64, 65, 200, 1000] {
+            let lens: Vec<usize> = (0..sequences).map(|_| 1 + draw(longest)).collect();
+            let taken: usize = lens.iter().map(|n| n.div_ceil(CHUNK_SIZE)).sum();
+            let tokens = lens.iter().sum();
+            assert!(taken <= chunks(tokens, sequences), "{lens:?}");
+        }
+        let tokens = CHUNK_SIZE + (sequences - 1);
+        assert_eq!(
+            chunks(tokens, sequences),
+            tokens.div_ceil(CHUNK_SIZE) + sequences - 1
+        );
+    }
+}
 
 /// A product's runs: none past the rows the kernels take, one at least, never more than the
 /// groups there are to split.
@@ -32,6 +60,9 @@ mod common;
 mod on_the_device {
     use super::common::{cube_device, on_cuda};
     use burn::tensor::{DType, Device, Int, Tensor, TensorData};
+    use dash_ops::gated_delta::chunk::{
+        self, CHUNK_SIZE, ChunkGatedDeltaOptions, chunk_gated_delta_rule, chunks,
+    };
     use dash_ops::memory_usage;
     use dash_ops::quant::{self, QuantOptions, QuantizedWeight, decoding_runs, quantized_linear};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -138,6 +169,59 @@ mod on_the_device {
                     _ => elsewhere(&device, &what),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_gated_delta_rule_holds_its_chunks() {
+        let _alone = alone();
+        let device = cube_device();
+        let (h, dk, dv) = (8, 128, 128);
+        for (b, t, lens) in [
+            (2, 1000, None),
+            (1, 2048, None),
+            (1, 1030, Some([65, 900, 1, 64])),
+        ] {
+            let int = DType::I32;
+            let packed = lens.map(|l| (l.len(), int));
+            if !chunk::kernels_take(&device, DType::F32, [b, t, h, dk, dv], packed)[0] {
+                elsewhere(&device, &format!("[{b}, {t}, {h}, {dk}, {dv}]"));
+                continue;
+            }
+            let of = |d| zeros([b, t, h, d], DType::F32, &device);
+            let (q, k, v) = (of(dk), of(dk), of(dv));
+            let single = zeros([b, t, h], DType::F32, &device);
+            let ends = lens.map(|lens| {
+                let mut ends = vec![0i32];
+                lens.iter()
+                    .for_each(|n| ends.push(ends[ends.len() - 1] + n));
+                let shape = [ends.len()];
+                Tensor::<1, Int>::from_data(TensorData::new(ends, shape), (&device, int))
+            });
+            let n = match lens {
+                None => b * chunks(t, 1),
+                Some(lens) => chunks(t, lens.len()),
+            };
+            // While the states pass, before there is an output: for each token of a chunk the
+            // rows of W, U, the decayed keys and the values added, and its decay; the state each
+            // chunk starts from; and the states before the first chunk and after the last.
+            let prepared = n * CHUNK_SIZE * h * (2 * dk + 2 * dv + 1);
+            let states = n * h * dk * dv;
+            let last = lens.map_or(b, |l| l.len()) * h * dk * dv;
+            let said = 4 * (prepared + states + 2 * last);
+            let what = format!("[{b}, {t}, {h}, {dk}, {dv}]");
+            holds(&device, &what, said, || {
+                chunk_gated_delta_rule(
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    single.clone(),
+                    single.clone(),
+                    None,
+                    ends.clone(),
+                    ChunkGatedDeltaOptions::default(),
+                )
+            });
         }
     }
 }

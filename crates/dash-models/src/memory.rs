@@ -37,9 +37,10 @@
 //! [`Decoder::extend`](crate::Decoder::extend) and the steps run it, every tensor held for as long
 //! as the code holds it, the kernels' own working buffers and a packed projection unpacked for a
 //! prompt among them. Linear attention's rule runs in f32 over whole prompts, whatever the
-//! model's dtype, and keeps a state for every 64 tokens of each while it does: its working memory
-//! grows with the tokens read in one call, and is most of what such a decoder needs to read a
-//! long prompt. [`Reading::Extend`] reads one in pieces.
+//! model's dtype, and keeps a state for every chunk of each while it does
+//! ([`dash_mag::kernels::CHUNK`] tokens): its working memory grows with the tokens read in one
+//! call, and is most of what such a decoder needs to read a long prompt. [`Reading::Extend`] reads
+//! one in pieces.
 //!
 //! What the calls that move states about are taken to be:
 //!
@@ -776,17 +777,14 @@ impl LinearAttention {
                 .saturating_mul(2)
                 .saturating_add(input(l.value_dim, cut || values_split));
             live.hold(inputs);
-            // By chunks of 64 tokens, each sequence's own: the matrices W and U and the decayed
+            // By chunks of tokens, each sequence's own: the matrices W and U and the decayed
             // keys, the decays and the inputs they are read from; the state each chunk starts from
             // and the values it adds; and the states before the first chunk and after the last.
             let chunks = match pass.call {
-                Call::Extend { .. } => tokens.div_ceil(64).saturating_add(pass.batch - 1),
-                _ => tokens
-                    .div_ceil(pass.batch)
-                    .div_ceil(64)
-                    .saturating_mul(pass.batch),
+                Call::Extend { .. } => kernels::chunks(tokens, pass.batch),
+                _ => kernels::chunks(tokens.div_ceil(pass.batch), 1).saturating_mul(pass.batch),
             };
-            let padded = chunks.saturating_mul(64);
+            let padded = chunks.saturating_mul(kernels::CHUNK);
             let prepared = bytes(&[padded, heads, 2 * l.key_dim + l.value_dim + 4, 4]);
             let states = bytes(&[chunks, heads, l.key_dim, l.value_dim, 4]);
             let added = bytes(&[padded, heads, l.value_dim, 4]);

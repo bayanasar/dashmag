@@ -128,6 +128,7 @@ impl Arm for Mlx {
     const HAS_ROPE: bool = true;
     const LORA_AS_ROWS: bool = false;
     const QUANTIZED_BACKWARD: bool = true;
+    const CHUNK: usize = dash_mlx::gated_delta::chunk::CHUNK_SIZE as usize;
 
     // What dash-ops' kernels are written for and split by, and not what MLX does.
     fn attention_runs_a_kernel(dtype: DType, [.., hq, hkv, d]: [usize; 6]) -> bool {
@@ -144,6 +145,12 @@ impl Arm for Mlx {
         let groups = groups.max(1);
         let run = groups.div_ceil((1usize << 16).div_ceil(out.max(1)).clamp(1, groups));
         (rows <= 16).then(|| groups.div_ceil(run))
+    }
+
+    fn chunks(tokens: usize, sequences: usize) -> usize {
+        tokens
+            .div_ceil(Self::CHUNK)
+            .saturating_add(sequences.saturating_sub(1))
     }
 
     fn describe() -> String {

@@ -12,9 +12,9 @@
 //! are written for.
 //!
 //! The splits are the same whatever the device, and asking for them fixes none. On Burn they are
-//! dash-ops', by which its kernels allocate; Flex runs none of those. On MLX they are the same
-//! figures written out again, which nothing holds to dash-ops', so that a sum comes to the same
-//! there: what MLX holds was not measured.
+//! dash-ops', by which its kernels allocate; Flex runs none of those. On MLX the gated delta rule's
+//! chunk is dash-mlx's own; the others are the same figures written out again, which nothing holds
+//! to dash-ops', so that a sum comes to the same there: what MLX holds was not measured.
 
 use crate::DType;
 use crate::arm::{Arm, Selected};
@@ -39,4 +39,16 @@ pub fn attention_decode(dtype: DType, dims: [usize; 5]) -> bool {
 /// first instead.
 pub fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
     Selected::packed_runs(rows, groups, out)
+}
+
+/// The tokens of a chunk of the gated delta rule
+/// ([`chunk_gated_delta_rule`](crate::ops::chunk_gated_delta_rule)).
+pub const CHUNK: usize = <Selected as Arm>::CHUNK;
+
+/// The most chunks `sequences` over `tokens` tokens in all take, end to end, each chunked on its
+/// own. For each head the rule holds the state every chunk starts from, f32 `[Dk, Dv]`, and for
+/// each of a chunk's [`CHUNK`] tokens the rows of its matrices `W` and `U`, the decayed keys and
+/// the values it adds, whole however few tokens the last has.
+pub fn chunks(tokens: usize, sequences: usize) -> usize {
+    Selected::chunks(tokens, sequences)
 }

@@ -122,6 +122,8 @@ pub(crate) trait Arm {
     /// Whether [`Arm::quantized_linear`] has a backward pass held to its definition, so that the
     /// gateway takes it inside [`crate::vjp`].
     const QUANTIZED_BACKWARD: bool = false;
+    /// [`crate::kernels::CHUNK`].
+    const CHUNK: usize;
 
     /// [`crate::kernels::attention`].
     fn attention_runs_a_kernel(dtype: DType, dims: [usize; 6]) -> bool;
@@ -129,6 +131,8 @@ pub(crate) trait Arm {
     fn decoding_runs_a_kernel(dtype: DType, dims: [usize; 5]) -> bool;
     /// [`crate::kernels::packed_runs`].
     fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize>;
+    /// [`crate::kernels::chunks`].
+    fn chunks(tokens: usize, sequences: usize) -> usize;
 
     fn describe() -> String;
     fn clear_cache();

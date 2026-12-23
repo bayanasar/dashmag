@@ -115,6 +115,17 @@ pub use reference::CHUNK as CHUNK_SIZE;
 /// reference.
 pub const MAX_KERNEL_HEAD_DIM: usize = 256;
 
+/// The most chunks `sequences` over `tokens` tokens in all can take, end to end, each chunked on
+/// its own: `sum ceil(len / 64) <= ceil(tokens / 64) + sequences - 1`. The kernels lay their
+/// working tensors out by it: for each head a forward pass holds the state every chunk starts
+/// from, f32 `[Dk, Dv]`, and for each of a chunk's [`CHUNK_SIZE`] tokens the rows of `W`, `U`, the
+/// decayed keys and the values it adds. For a caller that sums what a call holds.
+pub fn chunks(tokens: usize, sequences: usize) -> usize {
+    tokens
+        .div_ceil(CHUNK_SIZE)
+        .saturating_add(sequences.saturating_sub(1))
+}
+
 /// Counters tests read to tell which path ran. Not part of the API.
 #[doc(hidden)]
 pub mod probe {
@@ -243,7 +254,7 @@ pub(crate) fn saved_shape(
     save: bool,
 ) -> Option<Shape> {
     let narrow = |d: usize| matches!(d, 32 | 64 | 128);
-    let n = t.div_ceil(CHUNK_SIZE) + packed.map_or(0, |seqs| seqs.saturating_sub(1));
+    let n = chunks(t, packed.unwrap_or(1));
     (save && matches!(dtype, DType::BF16 | DType::F16) && narrow(dk) && narrow(dv))
         .then(|| Shape::new([b, h, n, CHUNK_SIZE, CHUNK_SIZE]))
 }
