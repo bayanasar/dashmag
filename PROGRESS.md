@@ -2469,6 +2469,29 @@ On `main`, and re-runnable by anyone who checks it out.
   in f32; in bf16, where rounding moves the logits (the entry above), 5 of 16 parted from their own
   among the others, the first after 15 tokens, and 7 taken up again after 32. `cargo test -p
   dash-ops --test sample` and `cargo test -p dash-models --test decoder`.
+- The decoder family loaded from disk a tensor at a time, its projections in 4 bits
+  (`dash_models::Checkpoint`, `Decoder::from_checkpoint`): a folder of safetensors, in shards or
+  one file, and GPTQ's symmetric groups of 128 kept packed as they run, dense projections beside
+  packed ones. Held to transformers over the unpacked weights on Flex and CUDA (RTX 5070 Ti), not
+  on ROCm or MLX: a small Qwen2-shaped and a small Qwen3.5-shaped model, the latter's logits within
+  5.8e-7 of 1.06 in f32 and 1.3e-2 in bf16, the greedy tokens transformers'. GPTQ files store a
+  symmetric group's zero as 8 or as 7 (its v1); the caller names which, and every stored zero is
+  held to it. Loading the 1.5B took 1,325 MiB of host memory at the most, where the whole file in
+  memory took 3,821. FP8, AWQ and GGUF are not read. `cargo test -p dash-models --test checkpoint`.
+- What a decoder needs of the device's memory, summed before anything is allocated
+  (`dash_models::memory`): the weights, the states, and the most held while loading, reading
+  prompts and stepping. On CUDA the bytes in use at the peak were 0.91 to 1.00 of the sum for
+  Qwen2.5-0.5B and 1.5B, dense and packed, and 0.80 to 1.00 for Qwen3.5-0.8B in bf16 and f32,
+  prompts of 512 to 32768 tokens, 1 to 8 sequences; on Flex every byte is counted by the test's
+  allocator. A packed model's step holds the partial sums of its products, which the sum has since
+  a review measured it 3% past; conversations of unequal lengths that take their turns in one call
+  hold up to the longest's length each, which the caller states. Outside the sum: the allocator's pools (2 to 29% past the peak on those models), and,
+  in about one read in a thousand on CUDA, a tensor or two in use past it, for which the tests drop
+  the two highest of 48 sampled peaks. Two terms of the sum are held by no kept test: the f32
+  norm's extra tensor and the end-to-end keys in `extend`. For Qwen3.8-27B in 4 bits, computed and
+  not run: 17.7 GB of weights, and at the peak 24.7 GB for eight conversations of 8192 tokens read
+  and 1024 written, their prompts read one at a time in pieces of 1024. `cargo test -p dash-models
+  --test memory`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the
