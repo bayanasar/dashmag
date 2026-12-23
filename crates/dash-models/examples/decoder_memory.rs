@@ -109,7 +109,8 @@ fn main() -> Result<()> {
         .with_together(count("together", sequences)?);
     if option("piece").is_some() {
         let tokens = count("piece", 0)?;
-        run = run.with_reading(Reading::Extend { tokens });
+        let held = run.prompt.saturating_sub(tokens);
+        run = run.with_reading(Reading::Extend { tokens, held });
     }
     run = run.with_stepping(match option("stepping").unwrap_or("fixed") {
         "fixed" => Stepping::Fixed,
@@ -161,7 +162,7 @@ fn main() -> Result<()> {
                 let at = hidden.slice(1, run.prompt - 1..run.prompt)?.squeeze(1)?;
                 Ok((model.logits(&at)?, cache))
             }
-            Reading::Extend { tokens } => {
+            Reading::Extend { tokens, .. } => {
                 let mut cache = model.empty(run.together)?;
                 loop {
                     let from = cache.len();

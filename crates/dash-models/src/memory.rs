@@ -44,7 +44,8 @@
 //! What the calls that move states about are taken to be:
 //!
 //! - [`Decoder::prefill_each`](crate::Decoder::prefill_each) is [`Reading::Extend`] with pieces as
-//!   long as the longest prompt, each of the prompts read together taken to be that long.
+//!   long as the longest prompt and none held, each of the prompts read together taken to be that
+//!   long.
 //! - [`Decoder::step_state`](crate::Decoder::step_state) copies the keys and values of the
 //!   prompts just read, and shares the rest; [`Stepper::put`](dash_mag::step::Stepper::put) writes
 //!   them into the batch's state in place, where [`Stepping::Rows`] has both held.
@@ -110,10 +111,13 @@ pub enum Reading {
     Prefill,
     /// By [`crate::Decoder::extend`], a call taking at most `tokens` of each sequence: of prompts
     /// whose lengths differ, of one read in pieces, or of a turn added to a conversation whose
-    /// states were kept, where [`Run::prompt`] is the positions held after it. The states before
-    /// the call are held beside those after it, and attention's keys gathered from both. At the
-    /// prompt's own length this is [`crate::Decoder::prefill_each`].
-    Extend { tokens: usize },
+    /// states were kept, where [`Run::prompt`] is the most positions a sequence holds after it and
+    /// `held` the most one holds before it. The states before the call are held beside those after
+    /// it, and attention's keys gathered from both, every one with room for the longest: a
+    /// sequence that holds much and gets one token makes the call cost what it holds, for each of
+    /// the sequences. Prompts read in pieces from nothing hold at most [`Run::prompt`] less
+    /// `tokens` before a call; read whole, `held` 0, this is [`crate::Decoder::prefill_each`].
+    Extend { tokens: usize, held: usize },
 }
 
 /// How the steps keep the sequences' states.
@@ -330,14 +334,18 @@ impl Projection {
     /// Runs it over `tokens` rows, its output held.
     fn run(&self, live: &mut Live, tokens: usize, size: usize) {
         let out = rows(&[tokens], self.out, size);
-        if self.packed.is_some() {
-            // Past 16 rows the weight is unpacked to the activations' dtype first.
-            let unpacked = if tokens > 16 {
+        if let Some(group) = self.packed {
+            // Past 16 rows the weight is unpacked to the activations' dtype first. To 16 the
+            // kernel reads it packed, the inputs split into runs of groups until 65536 units are
+            // at work, and adds up the runs' f32 sums after.
+            let beside = if tokens > 16 {
                 rows(&[self.inp], self.out, size).max(rows(&[self.out], self.inp, size))
             } else {
-                0
+                let groups = (self.inp / group).max(1);
+                let run = groups.div_ceil((1usize << 16).div_ceil(self.out).clamp(1, groups));
+                bytes(&[groups.div_ceil(run), tokens, self.out, 4])
             };
-            live.pass(out.saturating_add(unpacked));
+            live.pass(out.saturating_add(beside));
             if self.bias {
                 // The product, then it and the sum, in f32.
                 live.pass(rows(&[tokens], self.out, 4).saturating_mul(2));
@@ -1067,15 +1075,23 @@ pub fn need(config: &DecoderConfig, dtype: DType, weights: &Weights, run: &Run) 
     };
     let read = match run.reading {
         Reading::Prefill => read(Call::Prefill, run.prompt, held),
-        Reading::Extend { tokens } if tokens == 0 || tokens > run.prompt => {
+        // Some sequence comes to hold the prompt's length, from what one holds and what one gets.
+        Reading::Extend { tokens, held }
+            if tokens == 0
+                || tokens.max(held) > run.prompt
+                || tokens.saturating_add(held) < run.prompt =>
+        {
             return Err(Error(format!(
-                "memory: {tokens} tokens a call of prompts of {}",
+                "memory: {tokens} tokens a call, to sequences that hold {held} at most, for \
+                 prompts of {}",
                 run.prompt
             )));
         }
         // The last piece, which finds the most held. An empty cache has a place a sequence.
-        Reading::Extend { tokens } => {
-            let before = run.prompt - tokens;
+        Reading::Extend {
+            tokens,
+            held: before,
+        } => {
             let cache = shape.state(together, before.max(1));
             read(Call::Extend { before }, tokens, held.saturating_add(cache))
         }

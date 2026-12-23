@@ -605,7 +605,10 @@ fn prompts_read_end_to_end_and_in_pieces_stay_within_the_sum() {
             let model = Decoder::init(&config, &mut Rng::new(1), dtype).unwrap();
             for piece in [tokens, 32] {
                 let run = Run::new(rows, tokens, 0).with_stepping(Stepping::Growing);
-                let run = run.with_reading(Reading::Extend { tokens: piece });
+                let run = run.with_reading(Reading::Extend {
+                    tokens: piece,
+                    held: tokens - piece,
+                });
                 let read = |counts: &[usize]| {
                     let ids = end_to_end(counts);
                     let mut cache = model.empty(rows).unwrap();
@@ -626,6 +629,93 @@ fn prompts_read_end_to_end_and_in_pieces_stay_within_the_sum() {
                 holds(&what("other lengths"), summed, got, beside, 0.1);
             }
         }
+    }
+}
+
+/// A call in which one sequence that holds little gets much, and those that hold much get a token
+/// or none: every sequence's keys have room for the longest before the call and after it. Many
+/// narrow layers, so that the states are most of what is held.
+#[test]
+fn turns_added_to_conversations_of_unequal_lengths_stay_within_the_sum() {
+    let _alone = alone();
+    let config = DecoderConfig {
+        vocab: 256,
+        hidden: 64,
+        layers: 64,
+        heads: 2,
+        kv_heads: 2,
+        intermediate: 64,
+        layer_types: vec![LayerType::FullAttention; 64],
+        ..small(true)
+    };
+    let rows = 4;
+    for &dtype in dtypes() {
+        let model = Decoder::init(&config, &mut Rng::new(1), dtype).unwrap();
+        for (before, counts) in [
+            ([255, 255, 255, 1], [1, 1, 1, 255]),
+            ([256, 256, 256, 56], [0, 0, 0, 200]),
+        ] {
+            let tokens = counts[3];
+            let summed = |held| {
+                let run = Run::new(rows, 256, 0).with_stepping(Stepping::Growing);
+                let run = run.with_reading(Reading::Extend { tokens, held });
+                sum(&config, dtype, run).prefill
+            };
+            let start = held();
+            let (hidden, cache) = model.prefill_each(&end_to_end(&before), &before).unwrap();
+            drop(hidden);
+            let from = held() - start;
+            let ids = end_to_end(&counts);
+            let got = from + most(|| model.extend(&ids, &counts, &mut cache.clone()).unwrap());
+            let what = format!("{dtype:?}, {counts:?} to {before:?}");
+            holds(&what, summed(before[0]), got, 0, 0.6);
+            // As if all held what the one that gets the most does, it would not have been.
+            assert!(got as u64 > summed(256 - tokens), "{what}: {got}");
+        }
+    }
+}
+
+/// A packed projection's weight, unpacked for more tokens than the kernel decodes by, its bias in
+/// f32, and the partial sums the decoding kernel adds up are in the sum. Flex unpacks in ways of
+/// its own, which the sum does not count.
+#[test]
+fn a_packed_models_prompts_and_steps_stay_within_the_sum() {
+    let _alone = alone();
+    if on_flex() {
+        eprintln!("skipped: the sum is of a card's kernels");
+        return;
+    }
+    let (rows, tokens, answer) = (3, 128, 16);
+    for config in [small(true), hybrid(true)] {
+        let dir = write(&config, DType::BF16, true);
+        let files = open(&dir);
+        let model = Decoder::from_checkpoint(&config, &files, DType::BF16).unwrap();
+        let weights = Weights::Of(&files);
+        let run = Run::new(rows, tokens, answer);
+        let summed = |run| need(&config, DType::BF16, &weights, &run).unwrap();
+        let growing = summed(run.with_stepping(Stepping::Growing));
+        let got = most(|| read(&model, rows, tokens));
+        let what = format!("{}, packed, the prompts", kind(&config));
+        holds(&what, growing.prefill, got, 0, 0.6);
+        let next = end_to_end(&[rows]);
+        let start = held();
+        let cache = read(&model, rows, tokens).1;
+        let state = model.step_state(&cache, &next, run.positions()).unwrap();
+        drop(cache);
+        let mut state = Some(state);
+        let from = held() - start;
+        // As `most`, of steps that each go on from the last.
+        let mut peaks: Vec<_> = (0..48)
+            .map(|_| {
+                let taken = state.take().unwrap();
+                let (after, most) = peak(|| model.step_tensors(taken).unwrap());
+                state = Some(after);
+                most
+            })
+            .collect();
+        peaks.sort_unstable();
+        let what = format!("{}, packed, a step", kind(&config));
+        holds(&what, summed(run).step, from + peaks[45], 0, 0.6);
     }
 }
 
@@ -810,6 +900,23 @@ fn a_need_past_the_limit_is_refused_before_anything_is_allocated() {
         Run::new(1, 512, 1),
         run.with_together(0),
         run.with_together(3),
+        // No token, more than the prompt, and too few to come to it.
+        run.with_reading(Reading::Extend {
+            tokens: 0,
+            held: 256,
+        }),
+        run.with_reading(Reading::Extend {
+            tokens: 257,
+            held: 0,
+        }),
+        run.with_reading(Reading::Extend {
+            tokens: 1,
+            held: 257,
+        }),
+        run.with_reading(Reading::Extend {
+            tokens: 100,
+            held: 100,
+        }),
     ] {
         refused(run);
     }
