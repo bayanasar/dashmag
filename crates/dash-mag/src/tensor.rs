@@ -91,6 +91,13 @@ pub fn eval_async(tensors: &[&Tensor]) -> Result<()> {
 /// nothing to wait for. Before any tensor, it waits for nothing and does not fix the device
 /// ([`crate::use_device`]). Inside a step being recorded ([`crate::step`]) it is not to be asked
 /// for: what a wait does during a recording is not tested.
+///
+/// A program that ends with work it never read ends with this, on the thread that gave the work.
+/// CubeCL 0.11.1 hands work to the card by 32 operations at a time, on a thread of its own that
+/// nothing waits for as the process ends. If that thread first reaches the card then, on ROCm the
+/// process dies of a segmentation fault (exit code 139), though all it did had succeeded, and on
+/// CUDA it prints panics and ends with 0. A value read back waits too. CubeCL 0.12's
+/// pre-releases say that they close the device first, which was not run here.
 pub fn synchronize() -> Result<()> {
     Selected::sync()
 }

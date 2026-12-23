@@ -3296,20 +3296,28 @@ On `main`, and re-runnable by anyone who checks it out.
   28.81, against the tree before built in the same session (medians of 18 passes as above,
   2026-11-16 UTC, the card idle, host load averages 3.14-3.51); forward and backward 6.86-7.06 ms
   and 29.25-29.39 against 6.84-7.05 and 29.77-30.32, the test errors unchanged.
-- A clean exit on ROCm with work still queued — not under WSL2: a process that exits while CubeCL's
-  device thread is still running work it queued crashes with SIGSEGV in the HIP runtime's teardown.
-  Under `rocgdb` (2026-11-16 UTC) the main thread was in `hsaKmtReleaseSystemProperties` destroying
-  the WDDM device while the device thread created a HIP stream for a test thread's first work
-  (`hsaKmtCreateQueueV2`, in librocdxg's `ComputeQueue`).
+- A clean exit on ROCm with work still queued — not with CubeCL 0.11.1, under WSL2 or natively on
+  Linux: a process that exits while CubeCL's device thread is still running work it queued crashes
+  with SIGSEGV in the HIP runtime's teardown. Under `rocgdb` (2026-11-16 UTC) the main thread was in
+  `hsaKmtReleaseSystemProperties` destroying the WDDM device while the device thread created a HIP
+  stream for a test thread's first work (`hsaKmtCreateQueueV2`, in librocdxg's `ComputeQueue`).
   `tests/operations_dtypes.rs` in dash-mag ended that way every time (40 of 40 runs, on one thread
-  and on the default threads): it creates tensors to see them refused and never read them.
-  Each of its tests now reads one result before it ends, and it exits cleanly (40 of 40), the whole
-  dash-mag suite with it.
-  An application that ends with work queued and unread would crash the same way after correct
-  results; reading a result first waits for the work.
-  Whether ROCm on native Linux, without librocdxg, does the same is not known.
-  Reported upstream with a reproduction on Burn alone
-  (https://github.com/tracel-ai/cubecl/issues/2196).
+  and on the default threads): it creates tensors to see them refused and never read them. Each of
+  its tests now reads one result before it ends, and it exits cleanly (40 of 40), the whole dash-mag
+  suite with it. An application that ends with work queued and unread would crash the same way after
+  correct results; reading a result first waits for the work. ROCm on native Linux, without
+  librocdxg, does the same (below). Reported upstream with a reproduction on Burn alone
+  (https://github.com/tracel-ai/cubecl/issues/2196). Made small on 2026-12-23, with CubeCL alone on
+  a Radeon 890M, natively on Linux: a program that asks for 31 small buffers and returns ended with
+  0 in 10 runs of 10, with 32, 33, 48 or 64 with 139 in 10 of 10 each, and with 100 with 0. CubeCL
+  hands its work over by 32 operations at a time, and the crash is its thread's first call reaching
+  HIP as the process ends. On CUDA (RTX 5070 Ti) the same programs end with 0 and, from 32 on, print
+  16 to 31 panics (`CUDA_ERROR_DEINITIALIZED`). A sync, a flush or a value read before the end
+  leaves neither, and `dash_mag::synchronize()` says so now: `tests/loss.rs` in dash-mag, whose
+  `what_does_not_fit_is_refused` crashed 5 of 5, ends with it, and 10 runs of 10 ended with 0.
+  CubeCL closes its devices before the exit from 0.12.0-pre on
+  (https://github.com/tracel-ai/cubecl/pull/1972 and https://github.com/tracel-ai/cubecl/pull/2137),
+  not run here.
 - ROCm's speed — measured once, on one idle Radeon AI PRO R9700 (gfx1201) under WSL2 with ROCm
   7.2.1, on a 4-core i3-10105F host (2026-11-13), wall clock, best of three passes.
   Burn's bf16 matmul without autotune (`examples/matmul_bench.rs --features rocm`) against hipBLASLt

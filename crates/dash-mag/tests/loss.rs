@@ -2,7 +2,7 @@
 //! worked out in f64, its class weights, and what it refuses.
 
 use dash_mag::loss::{ClassWeight, IGNORE, class_weights, head_loss, loss};
-use dash_mag::{DType, Tensor, vjp};
+use dash_mag::{DType, Tensor, synchronize, vjp};
 
 fn t2(rows: &[&[f32]]) -> Tensor {
     let flat: Vec<f32> = rows.iter().flat_map(|r| r.iter().copied()).collect();
@@ -154,4 +154,6 @@ fn what_does_not_fit_is_refused() {
     assert!(loss(&heads, &[vec![0, 1], vec![1, 0]], &[w.to_vec()]).is_err());
     let masked = vec![vec![IGNORE, IGNORE]; 2];
     assert!(loss(&heads, &masked, &[w.to_vec(), w.to_vec()]).is_err());
+    // Nothing here is read, and a process that ends on work of its own may crash on ROCm.
+    synchronize().unwrap();
 }

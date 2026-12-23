@@ -141,6 +141,13 @@ The wait takes the products' time and leaves the read nothing to wait for; all o
 Flex has nothing to wait for. Why CUDA's wait with nothing queued is an order above ROCm's and
 MLX's is not known.
 
+End a program with `synchronize()` too, if it gave the device work and read none of the last of it.
+CubeCL 0.11.1 hands work over by 32 operations at a time, on a thread nothing waits for as the
+process ends. A program of nothing but small buffers ended well with 31 of them; with 32, on a Radeon
+890M it died of a segmentation fault every time (exit code 139), and on CUDA it printed 16 to 31
+panics and ended with 0. With the wait, or a value read back, neither did (2026-12-23). Results
+already read are not touched.
+
 ## On MLX
 
 `src/arm/mlx.rs` is the side on macOS, over dash-mlx. Building it is dash-mlx's: a prebuilt MLX through
