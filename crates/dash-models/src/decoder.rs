@@ -36,9 +36,63 @@
 //! (a learner recomputing log-probabilities); and [`Decoder::prefill`] then [`Decoder::step`]
 //! against a cache of each layer's state, one token a sequence a step, for generating. Both give
 //! the hidden states after the last norm; [`Decoder::logits`] and [`Decoder::output_weight`]
-//! turn them into scores. Every sequence of a batch has the same length: a batch is one prompt's
-//! samples, or prompts of one length. The generation loop, sampling's choices and when to stop
-//! are the caller's.
+//! turn them into scores. The generation loop, sampling's choices, which sequences share a batch
+//! and when each stops are the caller's.
+//!
+//! # Sequences that come and go
+//!
+//! The sequences of a batch need not have one length. [`Decoder::prefill_each`] runs prompts of
+//! any lengths end to end, [`Decoder::extend`] several tokens a sequence from where each stands,
+//! and [`Decoder::step`] each sequence's next token at its own position. Between two steps
+//! [`Cache::select`] takes sequences out, or copies one, and [`Cache::join`] puts them together:
+//! a layer's state, linear attention's included, is one row a sequence, and none is computed
+//! again. For a step that is recorded and replayed ([`Decoder::step_state`]) the number of rows is
+//! fixed, and a sequence takes the row of one that went.
+//!
+//! ```
+//! use dash_mag::random::Rng;
+//! use dash_mag::{DType, Tensor};
+//! use dash_models::decoder::{Cache, Decoder, DecoderConfig};
+//!
+//! # fn main() -> dash_mag::Result<()> {
+//! let config = r#"{"model_type": "llama", "hidden_act": "silu", "hidden_size": 16,
+//!     "intermediate_size": 24, "max_position_embeddings": 64, "num_attention_heads": 2,
+//!     "num_hidden_layers": 2, "num_key_value_heads": 1, "rms_norm_eps": 1e-06,
+//!     "rope_theta": 10000.0, "tie_word_embeddings": true, "vocab_size": 32}"#;
+//! let config = DecoderConfig::from_transformers(config)?;
+//! let model = Decoder::init(&config, &mut Rng::new(1), DType::F32)?;
+//! let ints = |v: &[i32]| Tensor::from_i32(v, &[v.len()]);
+//! // Two prompts, of three tokens and of one, and the hidden state at the last token of each.
+//! let (hidden, mut cache) = model.prefill_each(&ints(&[5, 9, 2, 7])?, &[3, 1])?;
+//! let mut last = hidden.take(&ints(&[2, 3])?, 0)?;
+//! for _ in 0..2 {
+//!     let next = model.logits(&last)?.argmax(-1, false)?;
+//!     last = model.step(&next, &mut cache)?;
+//! }
+//! assert_eq!(cache.lengths(), [5, 3]);
+//! // The first leaves; another comes, its prompt run by itself.
+//! let (hidden, new) = model.prefill_each(&ints(&[1, 2, 3, 4])?, &[4])?;
+//! cache = Cache::join(&[&cache.select(&[1])?, &new])?;
+//! last = Tensor::concat(&[&last.slice(0, 1..2)?, &hidden.slice(0, 3..4)?], 0)?;
+//! let next = model.logits(&last)?.argmax(-1, false)?;
+//! model.step(&next, &mut cache)?;
+//! assert_eq!(cache.lengths(), [4, 5]);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! What shares a batch with a sequence moves its results by rounding alone, since a matrix product
+//! over other shapes adds in another order. In f32 every greedy token of the tests is the one the
+//! sequence takes by itself, on Flex and on CUDA, the 48 of Qwen3.5-0.8B after prompts of 7 to 110
+//! tokens among them, and the logits are within 1.0e-4 of 32. In bf16 its logits lie an eighth
+//! apart at that size, so that the two likeliest tokens may tie or be one step apart, and a
+//! sequence may then take the other of the two and go another way from there: of four sequences
+//! whose prompts ran in one pass, two did on Flex (after 13 tokens and after 34) and one on CUDA
+//! (after 2). On CUDA two things move the bits. One is running prompts in one pass: with each
+//! prompt run by itself and the states put together, the 48 steps gave the bits the four have
+//! alone. The other is attention's decoding kernel, which divides the keys by the number of rows:
+//! on an RTX 5070 Ti a sequence of that model beside 3, 7, 15 and 31 others kept its own bits up to
+//! 280, 141, 72 and 36 keys, and no further. On Flex the steps move them at any length.
 
 use dash_mag::lora::LoraLinear;
 use dash_mag::ops::{
@@ -579,29 +633,217 @@ impl LayerState {
             LayerState::Linear { conv, delta } => [conv, delta],
         }
     }
+
+    fn kind(&self) -> LayerType {
+        match self {
+            LayerState::Attention { .. } => LayerType::FullAttention,
+            LayerState::Linear { .. } => LayerType::LinearAttention,
+        }
+    }
+
+    /// A state of this kind of `first` and `second`, in [`LayerState::tensors`]' order.
+    fn with(&self, first: Tensor, second: Tensor) -> Self {
+        match self {
+            LayerState::Attention { .. } => LayerState::Attention {
+                keys: first,
+                values: second,
+            },
+            LayerState::Linear { .. } => LayerState::Linear {
+                conv: first,
+                delta: second,
+            },
+        }
+    }
+
+    /// Its two tensors through `f`.
+    fn each(&self, f: impl Fn(&Tensor) -> Result<Tensor>) -> Result<Self> {
+        let [first, second] = self.tensors();
+        Ok(self.with(f(first)?, f(second)?))
+    }
 }
 
-/// Every block's state for the `S` positions run so far: attention's keys and values, which grow
-/// with them, and linear attention's two states, which do not.
+/// Every block's state for the sequences run so far, one a row: attention's keys and values, which
+/// grow with them, and linear attention's two states, which do not. The rows may be of unequal
+/// length. Each is its own: [`Cache::select`] takes rows out, in any order, a row named twice
+/// copied, and [`Cache::join`] puts them together again, computing nothing of what they hold.
 #[derive(Clone, Debug)]
 pub struct Cache {
+    /// Attention's `[B, S, Hkv, D]` with `S` the longest row's length, at least 1; what a shorter
+    /// row has past its own length is read by nothing.
     layers: Vec<LayerState>,
-    len: usize,
+    lengths: Vec<usize>,
 }
 
 impl Cache {
-    /// The positions it holds: the next token is at this one.
+    /// The positions the longest of its sequences holds.
     pub fn len(&self) -> usize {
-        self.len
+        self.lengths.iter().copied().max().unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
+    }
+
+    /// The positions each of its sequences holds: the next token of each is at this one.
+    pub fn lengths(&self) -> &[usize] {
+        &self.lengths
     }
 
     /// The sequences it holds.
-    fn rows(&self) -> Option<usize> {
-        self.layers.first().map(|l| l.tensors()[0].shape()[0])
+    pub fn rows(&self) -> usize {
+        self.lengths.len()
+    }
+
+    /// The positions its keys have room for.
+    fn room(&self) -> usize {
+        self.len().max(1)
+    }
+
+    /// The sequences at `rows`, in that order, in a cache of their own: to take some out, to go on
+    /// without some, or, naming one twice, to copy it, as for prompts that share a prefix. The
+    /// keys and values are cut to the longest left. This cache is not changed.
+    pub fn select(&self, rows: &[usize]) -> Result<Cache> {
+        if rows.is_empty() || rows.iter().any(|&r| r >= self.rows()) {
+            return Err(Error(format!(
+                "Cache::select: rows {rows:?} of {}",
+                self.rows()
+            )));
+        }
+        let lengths: Vec<usize> = rows.iter().map(|&r| self.lengths[r]).collect();
+        let room = lengths.iter().copied().max().unwrap_or(0).max(1);
+        let at: Vec<i32> = rows.iter().map(|&r| r as i32).collect();
+        let at = Tensor::from_i32(&at, &[at.len()])?;
+        let layers = self.layers.iter().map(|layer| {
+            layer.each(|t| match layer {
+                LayerState::Attention { .. } => t.slice(1, 0..room)?.take(&at, 0),
+                LayerState::Linear { .. } => t.take(&at, 0),
+            })
+        });
+        Ok(Cache {
+            layers: layers.collect::<Result<_>>()?,
+            lengths,
+        })
+    }
+
+    /// The sequences of `caches`, those of the first before those of the second, in one cache.
+    /// All are of one model. They are not changed.
+    pub fn join(caches: &[&Cache]) -> Result<Cache> {
+        let Some(first) = caches.first() else {
+            return Err(Error("Cache::join: no cache".into()));
+        };
+        let of_one_model = |c: &&Cache| {
+            let mut pairs = first.layers.iter().zip(&c.layers);
+            c.layers.len() == first.layers.len() && pairs.all(|(a, b)| a.kind() == b.kind())
+        };
+        if !caches.iter().all(of_one_model) {
+            return Err(Error("Cache::join: caches of different models".into()));
+        }
+        let room = caches.iter().map(|c| c.room()).max().expect("one");
+        let layers = (0..first.layers.len()).map(|i| {
+            let mut parts = [Vec::new(), Vec::new()];
+            for cache in caches {
+                let layer = &cache.layers[i];
+                let more = match layer {
+                    LayerState::Attention { .. } => room - cache.room(),
+                    LayerState::Linear { .. } => 0,
+                };
+                for (part, t) in parts.iter_mut().zip(layer.tensors()) {
+                    part.push(widened(t, more)?);
+                }
+            }
+            let [a, b] = parts.map(|p| Tensor::concat(&p.iter().collect::<Vec<_>>(), 0));
+            Ok(first.layers[i].with(a?, b?))
+        });
+        Ok(Cache {
+            layers: layers.collect::<Result<_>>()?,
+            lengths: caches.iter().flat_map(|c| c.lengths.clone()).collect(),
+        })
+    }
+}
+
+/// `t` `[B, S, ..]` with `more` positions of zeros after its own.
+fn widened(t: &Tensor, more: usize) -> Result<Tensor> {
+    match more {
+        0 => Ok(t.clone()),
+        _ => t.pad(1, 0, more, 0.0),
+    }
+}
+
+/// How several tokens a sequence lie end to end, and where they go in a cache
+/// ([`Decoder::extend`]).
+struct Packing {
+    /// Each token's position in its sequence, `[N]`.
+    positions: Tensor,
+    /// Where each sequence's tokens start, `[B + 1]`.
+    tokens: Tensor,
+    /// Where each sequence's keys start among those the tokens see, `[B + 1]`.
+    keys: Tensor,
+    /// Those keys, and the cache's after the run row by row: places in the cache's keys of every
+    /// row end to end, then the tokens' own, then one of zeros. The first is none where the tokens'
+    /// own are all there are, the cache's rows then empty and left out.
+    seen: Option<Tensor>,
+    grown: Tensor,
+    /// The positions a row of the cache has room for after the run.
+    room: usize,
+}
+
+impl Packing {
+    fn new(held: &[usize], room: usize, counts: &[usize]) -> Result<Self> {
+        let fresh = held.iter().all(|&l| l == 0);
+        let tokens: usize = counts.iter().sum();
+        // Where the tokens' own keys start in the places, and the one of zeros.
+        let own = if fresh { 0 } else { held.len() * room };
+        let zero = own + tokens;
+        let grown_room = held.iter().zip(counts).map(|(l, n)| l + n).max();
+        let grown_room = grown_room.unwrap_or(0).max(1);
+        let (mut positions, mut seen, mut grown) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut starts, mut key_starts) = (vec![0], vec![0]);
+        let mut at = own;
+        for (row, (&held, &count)) in held.iter().zip(counts).enumerate() {
+            let places = (row * room..row * room + held).chain(at..at + count);
+            if count > 0 {
+                seen.extend(places.clone());
+            }
+            grown.extend(places.chain(std::iter::repeat(zero)).take(grown_room));
+            positions.extend(held..held + count);
+            at += count;
+            starts.push(positions.len());
+            key_starts.push(seen.len());
+        }
+        let ints = |v: &[usize]| {
+            let v: Vec<i32> = v.iter().map(|&x| x as i32).collect();
+            Tensor::from_i32(&v, &[v.len()])
+        };
+        Ok(Self {
+            positions: ints(&positions)?,
+            tokens: ints(&starts)?,
+            keys: ints(&key_starts)?,
+            seen: match fresh {
+                true => None,
+                false => Some(ints(&seen)?),
+            },
+            grown: ints(&grown)?,
+            room: grown_room,
+        })
+    }
+
+    /// From the cache's keys (or values) `[B, S, Hkv, D]` and the tokens' own `[1, N, Hkv, D]`:
+    /// those the tokens see, `[1, K, Hkv, D]`, and the cache's after them.
+    fn put(&self, held: &Tensor, own: &Tensor) -> Result<(Tensor, Tensor)> {
+        let shape = held.shape();
+        let (b, h, d) = (shape[0] as isize, shape[2] as isize, shape[3] as isize);
+        let zero = Tensor::zeros(&[1, shape[2], shape[3]], held.dtype())?;
+        let flat = own.squeeze(0)?;
+        let places = match self.seen {
+            None => Tensor::concat(&[&flat, &zero], 0)?,
+            Some(_) => Tensor::concat(&[&held.reshape(&[-1, h, d])?, &flat, &zero], 0)?,
+        };
+        let seen = match &self.seen {
+            None => own.clone(),
+            Some(seen) => places.take(seen, 0)?.expand_dims(0)?,
+        };
+        let grown = places.take(&self.grown, 0)?;
+        Ok((seen, grown.reshape(&[b, self.room as isize, h, d])?))
     }
 }
 
@@ -990,13 +1232,164 @@ impl Decoder {
     }
 
     /// [`Decoder::forward`] over a prompt, `[B, T]`, keeping each layer's state: the hidden
-    /// states `[B, T, D]` and the cache, from which [`Decoder::step`] goes on.
+    /// states `[B, T, D]` and the cache, from which [`Decoder::step`] goes on. For prompts of
+    /// unequal length, [`Decoder::prefill_each`].
     pub fn prefill(&self, ids: &Tensor) -> Result<(Tensor, Cache)> {
-        let (hidden, cache) = self.run(ids, true)?;
-        Ok((hidden, cache.expect("kept")))
+        let (hidden, layers) = self.run(ids, true)?;
+        let shape = ids.shape();
+        let lengths = vec![shape[1]; shape[0]];
+        Ok((hidden, Cache { layers, lengths }))
     }
 
-    fn run(&self, ids: &Tensor, keep: bool) -> Result<(Tensor, Option<Cache>)> {
+    /// Prompts of any lengths in one run, with no padding computed: `ids` `[N]` (integer) holds
+    /// them end to end, `lengths[b]` tokens of row `b`, none in a row to be filled later. The
+    /// hidden states `[N, D]`, in the tokens' order, and the cache. [`Decoder::extend`] from
+    /// [`Decoder::empty`].
+    pub fn prefill_each(&self, ids: &Tensor, lengths: &[usize]) -> Result<(Tensor, Cache)> {
+        let mut cache = self.empty(lengths.len())?;
+        let hidden = self.extend(ids, lengths, &mut cache)?;
+        Ok((hidden, cache))
+    }
+
+    /// The cache of `rows` sequences that hold nothing yet.
+    pub fn empty(&self, rows: usize) -> Result<Cache> {
+        if rows == 0 {
+            return Err(Error("decoder: a cache of no sequence".into()));
+        }
+        let c = &self.config;
+        let layers = self
+            .blocks
+            .iter()
+            .map(|block| match (&block.mixer, &c.linear) {
+                (Mixer::Linear(_), Some(l)) => Ok(LayerState::Linear {
+                    conv: Tensor::zeros(&[rows, l.conv_kernel - 1, l.channels()], DType::F32)?,
+                    delta: Tensor::zeros(
+                        &[rows, l.value_heads, l.key_dim, l.value_dim],
+                        DType::F32,
+                    )?,
+                }),
+                _ => {
+                    let keys = Tensor::zeros(&[rows, 1, c.kv_heads, c.head_dim], self.dtype)?;
+                    let values = keys.clone();
+                    Ok(LayerState::Attention { keys, values })
+                }
+            });
+        Ok(Cache {
+            layers: layers.collect::<Result<_>>()?,
+            lengths: vec![0; rows],
+        })
+    }
+
+    /// Several tokens a sequence, from where each stands: `ids` `[N]` (integer) holds them end to
+    /// end, `counts[b]` of row `b` of the cache, which may be none (the row is then left as it
+    /// is). The hidden states `[N, D]`, in the tokens' order; the cache holds the tokens after. A
+    /// sequence's new prompt after a copied prefix, or a long prompt a piece at a time between the
+    /// other sequences' steps. The cache is changed only once the run is through.
+    ///
+    /// Where attention has no kernel for the dtype (f32 on CUDA; every dtype on Flex) it holds the
+    /// scores of each head for every token of the run against every key: a long prompt then goes a
+    /// piece at a time. In bf16 on CUDA a prompt of 32768 tokens runs whole on a card of 16 GB, to
+    /// the same bits as in pieces of 4096.
+    pub fn extend(&self, ids: &Tensor, counts: &[usize], cache: &mut Cache) -> Result<Tensor> {
+        let tokens: usize = counts.iter().sum();
+        if counts.len() != cache.rows() || tokens == 0 || ids.shape() != [tokens] {
+            return Err(Error(format!(
+                "decoder: token ids {:?} for {tokens} tokens of {} sequences, against a cache of \
+                 {}",
+                ids.shape(),
+                counts.len(),
+                cache.rows()
+            )));
+        }
+        self.check_cache(cache)?;
+        let lengths = cache.lengths.iter().zip(counts).map(|(l, n)| l + n);
+        let lengths: Vec<usize> = lengths.collect();
+        let longest = lengths.iter().copied().max().unwrap_or(0);
+        if longest > self.config.max_positions {
+            return Err(Error(format!(
+                "decoder: a sequence of {longest} positions, past the {} the rotation holds",
+                self.config.max_positions
+            )));
+        }
+        let packing = Packing::new(&cache.lengths, cache.room(), counts)?;
+        let lead = [1, tokens as isize];
+        let mut x = self.embed(ids)?.expand_dims(0)?;
+        let mut grown = Vec::with_capacity(self.blocks.len());
+        for (block, state) in self.blocks.iter().zip(&cache.layers) {
+            let h = self.rms_norm(&x, &block.input_norm)?;
+            let (mixed, state) = match (&block.mixer, state) {
+                (Mixer::Attention(m), LayerState::Attention { keys, values }) => {
+                    let heads = self.heads(m, &h, &lead)?;
+                    let turned = |t: &Tensor| {
+                        let turned = self.rope.apply_at(&t.squeeze(0)?, &packing.positions)?;
+                        turned.expand_dims(0)
+                    };
+                    let q = turned(&heads.queries)?;
+                    let (k, keys) = packing.put(keys, &turned(&heads.keys)?)?;
+                    let (v, values) = packing.put(values, &heads.values)?;
+                    let own = AttentionMask::Packed {
+                        cu_seqlens_q: packing.tokens.clone(),
+                        cu_seqlens_k: packing.keys.clone(),
+                    };
+                    let out = attention(&q, &k, &v, &own, AttentionOptions::causal())?;
+                    let out = self.attended(m, &out, heads.gate.as_ref(), &lead)?;
+                    (out, LayerState::Attention { keys, values })
+                }
+                (Mixer::Linear(m), LayerState::Linear { conv, delta }) => {
+                    let from = Some((conv, delta, &packing.tokens));
+                    let (out, state) = self.linear(m, &h, &lead, from, true)?;
+                    (out, state.expect("asked for"))
+                }
+                _ => return Err(Error("decoder: a state of another kind of layer".into())),
+            };
+            x = self.feed_forward(block, &x.add(&mixed)?)?;
+            grown.push(state);
+        }
+        let hidden = self.rms_norm(&x, &self.norm)?.squeeze(0)?;
+        cache.layers = grown;
+        cache.lengths = lengths;
+        Ok(hidden)
+    }
+
+    /// Linear attention over `h` `[lead.., D]`, whole sequences or, `from` their states and
+    /// offsets, sequences end to end: its output, and the states after where `keep` asks.
+    fn linear(
+        &self,
+        m: &LinearAttention,
+        h: &Tensor,
+        lead: &[isize],
+        from: Option<(&Tensor, &Tensor, &Tensor)>,
+        keep: bool,
+    ) -> Result<(Tensor, Option<LayerState>)> {
+        let (conv, delta, offsets) = match from {
+            Some((conv, delta, offsets)) => (Some(conv), Some(delta), Some(offsets)),
+            None => (None, None, None),
+        };
+        let options = conv_options().with_final_state(keep);
+        let qkv = m.qkv.forward(h)?;
+        let (qkv, conv) = causal_conv1d(&qkv, &m.conv, None, conv, offsets, options)?;
+        let r = self.rule(m, h, &qkv, lead)?;
+        // In f32 whatever the model's dtype: the module's description says why.
+        let (out, delta) = chunk_gated_delta_rule(
+            &r.q.as_dtype(DType::F32)?,
+            &r.k.as_dtype(DType::F32)?,
+            &r.v.as_dtype(DType::F32)?,
+            &r.g,
+            &r.beta,
+            delta,
+            offsets,
+            rule_options().with_final_state(keep),
+        )?;
+        let out = self.ruled(m, h, &out.as_dtype(self.dtype)?, lead)?;
+        let state = conv.zip(delta);
+        Ok((
+            out,
+            state.map(|(conv, delta)| LayerState::Linear { conv, delta }),
+        ))
+    }
+
+    /// The hidden states `[B, T, D]` of `ids` `[B, T]`, and each block's state where `keep` asks.
+    fn run(&self, ids: &Tensor, keep: bool) -> Result<(Tensor, Vec<LayerState>)> {
         let shape = ids.shape();
         if shape.len() != 2
             || shape[0] == 0
@@ -1027,45 +1420,38 @@ impl Decoder {
                     let out = self.attended(m, &out, heads.gate.as_ref(), &lead)?;
                     (out, keep.then_some(LayerState::Attention { keys, values }))
                 }
-                Mixer::Linear(m) => {
-                    let options = conv_options().with_final_state(keep);
-                    let qkv = m.qkv.forward(&h)?;
-                    let (qkv, conv) = causal_conv1d(&qkv, &m.conv, None, None, None, options)?;
-                    let r = self.rule(m, &h, &qkv, &lead)?;
-                    // In f32 whatever the model's dtype: the module's description says why.
-                    let (out, delta) = chunk_gated_delta_rule(
-                        &r.q.as_dtype(DType::F32)?,
-                        &r.k.as_dtype(DType::F32)?,
-                        &r.v.as_dtype(DType::F32)?,
-                        &r.g,
-                        &r.beta,
-                        None,
-                        None,
-                        rule_options().with_final_state(keep),
-                    )?;
-                    let out = self.ruled(m, &h, &out.as_dtype(self.dtype)?, &lead)?;
-                    let state = conv.zip(delta);
-                    let state = state.map(|(conv, delta)| LayerState::Linear { conv, delta });
-                    (out, state)
-                }
+                Mixer::Linear(m) => self.linear(m, &h, &lead, None, keep)?,
             };
             x = self.feed_forward(block, &x.add(&mixed)?)?;
             layers.extend(state);
         }
-        let hidden = self.rms_norm(&x, &self.norm)?;
-        let cache = keep.then_some(Cache {
-            layers,
-            len: shape[1],
-        });
-        Ok((hidden, cache))
+        Ok((self.rms_norm(&x, &self.norm)?, layers))
     }
 
-    /// Whether `state` is what `block` leaves after `len` positions of `rows` sequences.
-    fn fits(&self, block: &Block, state: &LayerState, rows: usize, len: usize) -> bool {
+    /// Refuses a cache that is not of this model's.
+    fn check_cache(&self, cache: &Cache) -> Result<()> {
+        let mut held = self.blocks.iter().zip(&cache.layers);
+        let fits = |(block, state)| self.fits(block, state, cache.rows(), cache.room());
+        if cache.layers.len() != self.blocks.len() || !held.all(fits) {
+            return Err(Error(format!(
+                "decoder: a cache not of this model's: {:?} of {} blocks, {:?} positions, for \
+                 {:?} key-value heads of {} features",
+                self.dtype,
+                cache.layers.len(),
+                cache.lengths,
+                self.config.kv_heads,
+                self.config.head_dim
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `state` is what `block` leaves for `rows` sequences, with room for `room` positions.
+    fn fits(&self, block: &Block, state: &LayerState, rows: usize, room: usize) -> bool {
         let c = &self.config;
         let (dtype, shapes) = match (&block.mixer, state, &c.linear) {
             (Mixer::Attention(_), LayerState::Attention { .. }, _) => {
-                let shape = vec![rows, len, c.kv_heads, c.head_dim];
+                let shape = vec![rows, room, c.kv_heads, c.head_dim];
                 (self.dtype, [shape.clone(), shape])
             }
             (Mixer::Linear(_), LayerState::Linear { .. }, Some(l)) => {
@@ -1122,96 +1508,150 @@ impl Decoder {
         Ok((self.feed_forward(block, &x.add(&mixed)?)?, state))
     }
 
-    /// One token a sequence, `tokens` `[B]` (integer), at the cache's next position: its hidden
-    /// state after the last norm, `[B, D]`, and each layer's state in the cache moved on by it: its
-    /// keys and values added, linear attention's states replaced. The cache is
-    /// changed only once the step has run: one that errs leaves it as it was.
+    /// One token a sequence, `tokens` `[B]` (integer), each at its own sequence's next position:
+    /// its hidden state after the last norm, `[B, D]`, and each layer's state in the cache moved on
+    /// by it: its keys and values added, linear attention's states replaced. The cache is changed
+    /// only once the step has run: one that errs leaves it as it was.
     pub fn step(&self, tokens: &Tensor, cache: &mut Cache) -> Result<Tensor> {
-        let shape = tokens.shape();
-        let batch = cache.rows();
-        if shape.len() != 1 || Some(shape[0]) != batch || cache.layers.len() != self.blocks.len() {
+        let rows = cache.rows();
+        if tokens.shape() != [rows] {
             return Err(Error(format!(
-                "decoder: tokens {shape:?} against a cache of {batch:?} sequences and {} blocks",
-                cache.layers.len()
+                "decoder: tokens {:?} against a cache of {rows} sequences",
+                tokens.shape()
             )));
         }
-        let mut held = self.blocks.iter().zip(&cache.layers);
-        if !held.all(|(block, state)| self.fits(block, state, shape[0], cache.len)) {
+        self.check_cache(cache)?;
+        let longest = cache.len();
+        if longest >= self.config.max_positions {
             return Err(Error(format!(
-                "decoder: a cache not of this model's: {:?} of {} positions, for {:?} key-value \
-                 heads of {} features",
-                self.dtype, cache.len, self.config.kv_heads, self.config.head_dim
+                "decoder: position {longest} past the {} the rotation holds",
+                self.config.max_positions
             )));
         }
-        if cache.len >= self.config.max_positions {
-            return Err(Error(format!(
-                "decoder: position {} past the {} the rotation holds",
-                cache.len, self.config.max_positions
-            )));
-        }
-        let positions = Tensor::from_i32(&vec![cache.len as i32; shape[0]], &[shape[0]])?;
+        let ints = |v: Vec<i32>| Tensor::from_i32(&v, &[rows]);
+        let held = cache.lengths.iter().map(|&l| l as i32);
+        let positions = ints(held.clone().collect())?;
+        // Sequences of one length take their keys at the end; others each at its own.
+        let even = longest > 0 && cache.lengths.iter().all(|&l| l == longest);
+        let (at, lengths) = match even {
+            true => (None, None),
+            false => {
+                let shape = [rows, 1, self.config.kv_heads, self.config.head_dim];
+                let at = positions.reshape(&[-1, 1, 1, 1])?.broadcast_to(&shape)?;
+                (Some(at), Some(ints(held.map(|l| l + 1).collect())?))
+            }
+        };
+        let more = longest + 1 - cache.room();
+        let put = |held: &Tensor, own: &Tensor| match &at {
+            None => Tensor::concat(&[held, own], 1),
+            Some(at) => widened(held, more)?.put_along_axis_owned(at, own, 1),
+        };
         let mut x = self.embed(tokens)?;
         let mut grown = Vec::with_capacity(self.blocks.len());
         for (block, state) in self.blocks.iter().zip(&cache.layers) {
             let [first, second] = state.tensors();
             let held = match state {
-                LayerState::Attention { .. } => Held::Attention(|k: &Tensor, v: &Tensor| {
-                    let keys = Tensor::concat(&[first, k], 1)?;
-                    Ok((keys, Tensor::concat(&[second, v], 1)?))
-                }),
+                LayerState::Attention { .. } => {
+                    Held::Attention(|k: &Tensor, v: &Tensor| Ok((put(first, k)?, put(second, v)?)))
+                }
                 LayerState::Linear { .. } => Held::Linear(first, second),
             };
-            let (out, state) = self.block_step(block, &x, &positions, None, held)?;
+            let (out, state) = self.block_step(block, &x, &positions, lengths.as_ref(), held)?;
             x = out;
             grown.push(state);
         }
         let hidden = self.rms_norm(&x, &self.norm)?;
         cache.layers = grown;
-        cache.len += 1;
+        cache.lengths.iter_mut().for_each(|l| *l += 1);
         Ok(hidden)
     }
 
     /// The state of a decoding step at a fixed capacity, for [`dash_mag::step::Stepper`], which
     /// can record a step and replay it only while its tensors keep their shapes: `tokens` `[B]`
     /// (integer, the next token of each sequence), the positions they are at `[B]` (i32, the
-    /// cache's length), each block's two tensors, which are attention's keys then values
+    /// cache's lengths), each block's two tensors, which are attention's keys then values
     /// `[B, capacity, Hkv, D]` (the cache's, the rest zeros) or linear attention's convolution
     /// state then the rule's (the cache's), and the logits `[B, V]` (zeros, until a step writes
     /// them). A sequence holds at most `capacity` positions, at most the rotation's.
+    ///
+    /// Every tensor's first axis is the sequences', so [`dash_mag::step::Stepper::put`] puts the
+    /// state of a sequence that comes in the row of one that went, with nothing recorded again:
+    /// `step_state` of a cache of that sequence alone, at the same capacity. [`Decoder::cache`] is
+    /// the way back. The number of rows stays what it was recorded with. A row nobody reads costs
+    /// what a row in use does, at every step; it computes on whatever it holds, its position
+    /// stopping at the capacity, and what it does reaches no other row. [`Decoder::empty`] starts
+    /// a batch with no sequence in it.
     pub fn step_state(
         &self,
         cache: &Cache,
         tokens: &Tensor,
         capacity: usize,
     ) -> Result<Vec<Tensor>> {
-        let batch = cache.rows();
-        if tokens.shape() != [batch.unwrap_or(0)] || cache.layers.len() != self.blocks.len() {
+        let rows = cache.rows();
+        if tokens.shape() != [rows] {
             return Err(Error(format!(
-                "step_state: tokens {:?} against a cache of {batch:?} sequences",
+                "step_state: tokens {:?} against a cache of {rows} sequences",
                 tokens.shape()
             )));
         }
-        if capacity <= cache.len || capacity > self.config.max_positions {
+        self.check_cache(cache)?;
+        if capacity <= cache.len() || capacity > self.config.max_positions {
             return Err(Error(format!(
                 "step_state: a capacity of {capacity} for {} positions held, at most {}",
-                cache.len, self.config.max_positions
+                cache.len(),
+                self.config.max_positions
             )));
         }
-        let rows = tokens.shape()[0];
+        let positions: Vec<i32> = cache.lengths.iter().map(|&l| l as i32).collect();
         let mut state = vec![
             tokens.as_dtype(DType::I32)?,
-            Tensor::from_i32(&vec![cache.len as i32; rows], &[rows])?,
+            Tensor::from_i32(&positions, &[rows])?,
         ];
         for layer in &cache.layers {
             for t in layer.tensors() {
                 state.push(match layer {
-                    LayerState::Attention { .. } => t.pad(1, 0, capacity - cache.len, 0.0)?,
+                    LayerState::Attention { .. } => widened(t, capacity - cache.room())?,
                     LayerState::Linear { .. } => t.clone(),
                 });
             }
         }
         state.push(Tensor::zeros(&[rows, self.config.vocab], self.dtype)?);
         Ok(state)
+    }
+
+    /// The sequences at `rows` of a [`Decoder::step_state`], or of what [`Decoder::step_tensors`]
+    /// made of one, as a cache: to take one out before its row is given to another, to go on with
+    /// it elsewhere, or to copy it. Copies, that hold none of the state's buffers. Reads the
+    /// positions to the host. The tokens at `state[0]`, not yet run, are not in it. A sequence
+    /// that ran past the capacity has lost its last place, which nothing here can tell.
+    pub fn cache(&self, state: &[Tensor], rows: &[usize]) -> Result<Cache> {
+        if state.len() != 3 + 2 * self.blocks.len() {
+            return Err(Error(format!(
+                "Decoder::cache: {} tensors, for {} blocks",
+                state.len(),
+                self.blocks.len()
+            )));
+        }
+        let lengths = state[1].to_i32()?.into_iter().map(|p| p.max(0) as usize);
+        let lengths: Vec<usize> = lengths.collect();
+        let longest = lengths.iter().copied().max().unwrap_or(0).max(1);
+        let pairs = self.blocks.iter().zip(state[2..].as_chunks::<2>().0);
+        let layers = pairs.map(|(block, [first, second])| {
+            if !matches!(block.mixer, Mixer::Attention(_)) {
+                let (conv, delta) = (first.clone(), second.clone());
+                return Ok(LayerState::Linear { conv, delta });
+            }
+            Ok(LayerState::Attention {
+                keys: first.slice(1, 0..longest)?,
+                values: second.slice(1, 0..longest)?,
+            })
+        });
+        let whole = Cache {
+            layers: layers.collect::<Result<_>>()?,
+            lengths,
+        };
+        self.check_cache(&whole)?;
+        whole.select(rows)
     }
 
     /// One decoding step from a [`Decoder::step_state`] to the next: each sequence's token run at

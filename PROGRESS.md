@@ -2433,6 +2433,29 @@ On `main`, and re-runnable by anyone who checks it out.
   (`dash_contract::gated_delta::chunk` says what bf16 costs). Its gradients, and an adapter's on it,
   were not held to a reference. `cargo test -p dash-models --test decoder -- --include-ignored`,
   with the snapshot at `DASH_HYBRID_SNAPSHOT`.
+- The decoder family's sequences that come and go (`Decoder::prefill_each`, `extend`, `step`,
+  `step_state`, `cache`; `Cache::select`, `join`; `dash_mag::step::Stepper::put`): prompts of
+  unequal length in one pass, several tokens a sequence from where each stands, and between two
+  steps a sequence added, taken out, put back or copied, both of linear attention's states with it,
+  the others not computed again. A sequence among others is held to the sequence run by itself, on
+  Flex and CUDA (RTX 5070 Ti), not on ROCm or MLX: in f32 the same greedy tokens on the three small
+  models, by the growing cache and by the fixed-capacity step run and replayed (one recording,
+  whoever comes and goes), and on Qwen3.5-0.8B 48 tokens from each of four prompts of 7 to 110, the
+  logits within 5.2e-5 on Flex and 1.0e-4 on CUDA, of 32. In bf16 the small models gave the same
+  bits. Qwen3.5-0.8B's prompts run in one pass changed the bits, and with them the tokens of two
+  sequences of four on Flex, after 13 and 34, and of one on CUDA, after 2, each where the two
+  likeliest were at most one step of bf16 (0.125) apart; with each prompt run by itself and the
+  states put together, CUDA gave every sequence its own bits for the 48 tokens. On Flex the steps
+  move the bits too: two of the four parted, after 27 and 34. On CUDA the decoding kernel divides
+  the keys by the number of rows, so that the bits hold only up to a length: on that card and model
+  a sequence beside 3, 7, 15 and 31 others parted from its own first at 281, 142, 73 and 37 keys,
+  where its rule first makes the blocks of keys longer than 4 (281, 141, 73 and 37); past 32768 keys
+  its logits were up to 0.23 apart, of 35, beside one other (one run each, not kept tests). A prompt
+  of 32768 tokens ran whole in bf16 on the 16 GB card, to the bits of eight pieces; in f32, where
+  CUDA has no kernel for attention and the reference would hold 34 GB of scores, it panicked in
+  CubeCL whole and ran in pieces of 1024. A recorded step keeps its number of rows, and computes an
+  empty one at every step like the others. `cargo test -p dash-models --test decoder --
+  --include-ignored` and `cargo test -p dash-mag --test replay`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the

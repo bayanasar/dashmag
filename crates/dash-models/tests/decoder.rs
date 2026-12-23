@@ -50,7 +50,7 @@ use dash_mag::ops::{LogprobOptions, chosen_logprob};
 use dash_mag::random::Rng;
 use dash_mag::step::{State, StepOptions, Stepper};
 use dash_mag::{DType, Tensor, vjp};
-use dash_models::decoder::{Decoder, DecoderConfig, LayerType, LinearAttentionConfig};
+use dash_models::decoder::{Cache, Decoder, DecoderConfig, LayerType, LinearAttentionConfig};
 
 /// The device, one test at a time: a step being recorded for replay (CUDA's global capture
 /// mode) fails if another thread uses the device meanwhile.
@@ -832,6 +832,353 @@ fn an_adapter_gives_peft_logits_and_gradients() {
     assert!(worst.0 <= 1e-5 * worst.1, "{worst:?}");
 }
 
+/// What a sequence was given so far: the tokens taken greedily, and the logits each was taken
+/// from.
+#[derive(Clone, Default)]
+struct Taken {
+    tokens: Vec<i32>,
+    logits: Vec<Vec<f32>>,
+}
+
+/// Takes the likeliest token after each row of `hidden` `[B, D]` for the sequence `who` names
+/// there, and gives the tokens.
+fn take(model: &Decoder, hidden: &Tensor, who: &[usize], seen: &mut [Taken]) -> Vec<i32> {
+    let logits = model.logits(hidden).unwrap().to_f32().unwrap();
+    let rows = logits.chunks(model.config().vocab).zip(who);
+    let taken = rows.map(|(row, &who)| {
+        let best = |best: usize, i: usize| if row[i] > row[best] { i } else { best };
+        let token = (0..row.len()).fold(0, best) as i32;
+        seen[who].tokens.push(token);
+        seen[who].logits.push(row.to_vec());
+        token
+    });
+    taken.collect()
+}
+
+fn row_of(tokens: &[i32]) -> Tensor {
+    Tensor::from_i32(tokens, &[tokens.len()]).unwrap()
+}
+
+/// The hidden state at each sequence's last token, of `hidden` `[N, D]` over `counts`.
+fn lasts(hidden: &Tensor, counts: &[usize]) -> Tensor {
+    let ends = counts.iter().scan(0, |end, n| {
+        *end += n;
+        Some(*end as i32 - 1)
+    });
+    hidden.take(&row_of(&ends.collect::<Vec<_>>()), 0).unwrap()
+}
+
+/// `n` tokens greedy after `prompt`, the sequence run by itself.
+fn alone(model: &Decoder, prompt: &[i32], n: usize) -> Taken {
+    let mut seen = [Taken::default()];
+    let (hidden, mut cache) = model.prefill(&ids(&[prompt.to_vec()])).unwrap();
+    let hidden = hidden.squeeze(0).unwrap();
+    let mut next = take(model, &lasts(&hidden, &[prompt.len()]), &[0], &mut seen);
+    while seen[0].tokens.len() < n {
+        let hidden = model.step(&row_of(&next), &mut cache).unwrap();
+        next = take(model, &hidden, &[0], &mut seen);
+    }
+    let [seen] = seen;
+    seen
+}
+
+/// Holds `among`, a sequence's tokens and logits from a run with others, to `alone`: one greedy
+/// token after another, and their logits to `bound` of the largest. Where a token differs the two
+/// likeliest must have been closer than the logits are, and nothing after it is compared. Gives
+/// the largest difference, the largest logit, and the tokens that agree.
+fn held_to(what: &str, alone: &Taken, among: &Taken, bound: f32) -> (f32, f32, usize) {
+    assert!(!among.tokens.is_empty() && among.tokens.len() <= alone.tokens.len());
+    let (mut worst, mut scale) = (0f32, 0f32);
+    for (i, token) in among.tokens.iter().enumerate() {
+        let (diff, size) = gap(&among.logits[i], &alone.logits[i]);
+        (worst, scale) = (worst.max(diff), scale.max(size));
+        assert!(
+            worst <= bound * scale.max(1.0),
+            "{what}: {worst:e} of {scale}"
+        );
+        let own = alone.tokens[i];
+        if *token != own {
+            let row = &alone.logits[i];
+            let apart = row[own as usize] - row[*token as usize];
+            eprintln!("{what}: token {i} is {token}, alone {own}, {apart:.3e} apart in its logits");
+            assert!(apart <= 2.0 * diff, "{what}: token {i}, {apart:e} apart");
+            return (worst, scale, i);
+        }
+    }
+    (worst, scale, among.tokens.len())
+}
+
+/// Prompts of unequal length from a small model's recorded ones, one of a single token.
+fn prompts(t: &Tiny) -> Vec<Vec<i32>> {
+    let (a, b) = (&t.ids[0], &t.ids[1]);
+    let n = a.len();
+    vec![
+        a.clone(),
+        b[..1].to_vec(),
+        b[..n - 3].to_vec(),
+        a[2..5].to_vec(),
+    ]
+}
+
+/// The small models by dtype, with the bound a sequence among others is held to.
+const DTYPES: [(DType, f32); 2] = [(DType::F32, 1e-5), (DType::BF16, 3e-2)];
+
+#[test]
+fn a_sequence_among_others_of_other_lengths_is_the_sequence_alone() {
+    let _device = device();
+    for (kind, (dtype, bound)) in KINDS.iter().flat_map(|k| DTYPES.map(|d| (k, d))) {
+        let t = tiny(kind);
+        let model = Decoder::from_safetensors(&t.config, &t.weights, dtype).unwrap();
+        let prompts = prompts(&t);
+        let lengths: Vec<usize> = prompts.iter().map(Vec::len).collect();
+        let packed = row_of(&prompts.concat());
+        let (hidden, mut cache) = model.prefill_each(&packed, &lengths).unwrap();
+        assert_eq!(hidden.shape(), [packed.size(), t.config.hidden]);
+        assert_eq!((cache.lengths(), cache.len()), (&lengths[..], lengths[0]));
+        // Every position's hidden state, not the last alone.
+        let whole = prompts.iter().flat_map(|p| {
+            let alone = model.forward(&ids(std::slice::from_ref(p))).unwrap();
+            alone.to_f32().unwrap()
+        });
+        let (diff, scale) = gap(&hidden.to_f32().unwrap(), &whole.collect::<Vec<_>>());
+        eprintln!("{kind} {dtype:?}: the prompts' hidden states {diff:.3e} of {scale:.3}");
+        assert!(
+            diff <= bound * scale.max(1.0),
+            "{kind}: {diff:e} of {scale}"
+        );
+
+        let who = [0, 1, 2, 3];
+        let mut seen = vec![Taken::default(); 4];
+        let mut next = take(&model, &lasts(&hidden, &lengths), &who, &mut seen);
+        for _ in 0..11 {
+            let hidden = model.step(&row_of(&next), &mut cache).unwrap();
+            next = take(&model, &hidden, &who, &mut seen);
+        }
+        for (i, (prompt, among)) in prompts.iter().zip(&seen).enumerate() {
+            let what = format!("{kind} {dtype:?} {i}");
+            let (diff, scale, n) = held_to(&what, &alone(&model, prompt, 12), among, bound);
+            eprintln!("{what}: {n} tokens the same, logits {diff:.3e} of {scale:.3}");
+            assert!(dtype != DType::F32 || n == 12, "{what}: {n} tokens");
+        }
+    }
+}
+
+#[test]
+fn sequences_join_leave_return_and_are_copied() {
+    let _device = device();
+    for (kind, (dtype, bound)) in KINDS.iter().flat_map(|k| DTYPES.map(|d| (k, d))) {
+        let t = tiny(kind);
+        let model = Decoder::from_safetensors(&t.config, &t.weights, dtype).unwrap();
+        let prompts = prompts(&t);
+        let mut seen = vec![Taken::default(); 5];
+        let begin = |who: usize, seen: &mut [Taken]| {
+            let prompt = &prompts[who];
+            let (hidden, cache) = model.prefill(&ids(std::slice::from_ref(prompt))).unwrap();
+            let last = lasts(&hidden.squeeze(0).unwrap(), &[prompt.len()]);
+            (cache, take(&model, &last, &[who], seen)[0])
+        };
+        let run = |cache: &mut _, next: &mut Vec<i32>, who: &[usize], n, seen: &mut [Taken]| {
+            for _ in 0..n {
+                let hidden = model.step(&row_of(next), cache).unwrap();
+                *next = take(&model, &hidden, who, seen);
+            }
+        };
+        // 0 and 1 together.
+        let ((a, x), (b, y)) = (begin(0, &mut seen), begin(1, &mut seen));
+        let (mut cache, mut next) = (Cache::join(&[&a, &b]).unwrap(), vec![x, y]);
+        run(&mut cache, &mut next, &[0, 1], 2, &mut seen);
+        // 2 comes, between two steps.
+        let (c, z) = begin(2, &mut seen);
+        cache = Cache::join(&[&cache, &c]).unwrap();
+        next.push(z);
+        run(&mut cache, &mut next, &[0, 1, 2], 2, &mut seen);
+        // 0, the longest, goes; its state is kept aside. The keys shrink to the longest left.
+        let (aside, waits) = (cache.select(&[0]).unwrap(), next[0]);
+        cache = cache.select(&[2, 1]).unwrap();
+        assert_eq!(cache.len(), prompts[2].len() + 2, "{kind}");
+        next = vec![next[2], next[1]];
+        run(&mut cache, &mut next, &[2, 1], 2, &mut seen);
+        // 0 comes back, and 1 is copied: the copy goes on as 4 with the tokens 1 has.
+        seen[4] = seen[1].clone();
+        let copied = cache.select(&[1, 0, 1]).unwrap();
+        cache = Cache::join(&[&copied, &aside]).unwrap();
+        next = vec![next[1], next[0], next[1], waits];
+        run(&mut cache, &mut next, &[4, 2, 1, 0], 3, &mut seen);
+        for (i, (prompt, n)) in [(0, 8), (1, 10), (2, 8), (1, 10)].into_iter().enumerate() {
+            let among = &seen[if i == 3 { 4 } else { i }];
+            assert_eq!(among.tokens.len(), n);
+            let what = format!("{kind} {dtype:?} {i}");
+            let own = alone(&model, &prompts[prompt], n);
+            let (diff, scale, same) = held_to(&what, &own, among, bound);
+            eprintln!("{what}: {same} tokens the same, logits {diff:.3e} of {scale:.3}");
+            assert!(dtype != DType::F32 || same == n, "{what}: {same} tokens");
+        }
+        assert!(cache.select(&[]).is_err() && cache.select(&[4]).is_err());
+        assert!(Cache::join(&[]).is_err());
+    }
+    let hybrid = tiny("qwen3_5");
+    let hybrid = Decoder::from_safetensors(&hybrid.config, &hybrid.weights, DType::F32).unwrap();
+    let plain = tiny("llama");
+    let plain = Decoder::from_safetensors(&plain.config, &plain.weights, DType::F32).unwrap();
+    let (a, b) = (hybrid.empty(1).unwrap(), plain.empty(1).unwrap());
+    let why = Cache::join(&[&a, &b]).expect_err("caches of two models").0;
+    assert!(why.contains("different models"), "{why}");
+}
+
+#[test]
+fn a_prompt_runs_on_from_a_state() {
+    let _device = device();
+    for kind in KINDS {
+        let t = tiny(kind);
+        let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+        let (long, other) = (&t.ids[0], &t.ids[1]);
+        let n = long.len();
+        // The long prompt in four pieces, the second row's own beside the first and the third.
+        let mut cache = model.empty(2).unwrap();
+        let mut pieces = Vec::new();
+        let mut piece = |cache: &mut _, long: &[i32], other: &[i32]| {
+            let fed = row_of(&[long, other].concat());
+            let counts = [long.len(), other.len()];
+            let hidden = model.extend(&fed, &counts, cache).unwrap();
+            pieces.extend(hidden.slice(0, 0..long.len()).unwrap().to_f32().unwrap());
+        };
+        piece(&mut cache, &long[..n / 2], &other[..2]);
+        let before = cache.select(&[1]).unwrap();
+        piece(&mut cache, &long[n / 2..n - 2], &[]);
+        assert_eq!(cache.lengths(), [n - 2, 2]);
+        // A row given nothing is as it was, to the bit.
+        let step = |cache: &Cache| {
+            let hidden = model.step(&row_of(&[5]), &mut cache.clone()).unwrap();
+            hidden.to_f32().unwrap()
+        };
+        assert_eq!(step(&cache.select(&[1]).unwrap()), step(&before), "{kind}");
+        piece(&mut cache, &long[n - 2..n - 1], &other[2..5]);
+        piece(&mut cache, &long[n - 1..], &[]);
+        let whole = |row: &[i32]| model.forward(&ids(&[row.to_vec()])).unwrap();
+        let want = whole(long).to_f32().unwrap();
+        let (diff, scale) = gap(&pieces, &want);
+        eprintln!("{kind}: in pieces {diff:.3e} of {scale:.3}");
+        assert!(diff <= 1e-5 * scale.max(1.0), "{kind}: {diff:e} of {scale}");
+        let fed = [&other[..5], &[5]].concat();
+        let want = whole(&fed).slice(1, 5..6).unwrap().to_f32().unwrap();
+        let (diff, scale) = gap(&step(&cache.select(&[1]).unwrap()), &want);
+        assert!(diff <= 1e-5 * scale.max(1.0), "{kind}: {diff:e} of {scale}");
+
+        // What does not fit is refused, and the cache left.
+        let lengths = cache.lengths().to_vec();
+        let one = row_of(&[1]);
+        for counts in [&[1][..], &[1, 1], &[0, 0], &[0, 1, 0]] {
+            assert!(
+                model.extend(&one, counts, &mut cache).is_err(),
+                "{counts:?}"
+            );
+        }
+        let past = vec![1; t.config.max_positions + 1 - n];
+        assert!(
+            model
+                .extend(&row_of(&past), &[past.len(), 0], &mut cache)
+                .is_err()
+        );
+        assert_eq!(cache.lengths(), lengths);
+        assert!(model.empty(0).is_err());
+        assert!(model.prefill_each(&one, &[]).is_err());
+    }
+}
+
+/// `n` steps of `stepper` from `state`, each row's likeliest token taken for the sequence `who`
+/// names there, where it names one.
+fn fixed_steps(
+    model: &Decoder,
+    stepper: &mut Stepper,
+    mut state: State,
+    who: &[Option<usize>],
+    n: usize,
+    seen: &mut [Taken],
+) -> State {
+    let vocab = model.config().vocab;
+    for _ in 0..n {
+        state = stepper.step(state, |s| model.step_tensors(s)).unwrap();
+        let logits = state[state.len() - 1].to_f32().unwrap();
+        let next = logits.chunks(vocab).zip(who).map(|(row, who)| {
+            let best = |best: usize, i: usize| if row[i] > row[best] { i } else { best };
+            let token = (0..vocab).fold(0, best) as i32;
+            if let Some(who) = who {
+                seen[*who].tokens.push(token);
+                seen[*who].logits.push(row.to_vec());
+            }
+            token
+        });
+        state.set(0, row_of(&next.collect::<Vec<_>>()));
+    }
+    state
+}
+
+#[test]
+fn rows_of_a_recorded_step_pass_from_one_sequence_to_another() {
+    let _device = device();
+    for (kind, replay) in KINDS.iter().flat_map(|k| [(k, false), (k, true)]) {
+        let t = tiny(kind);
+        let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+        let prompts = prompts(&t);
+        let capacity = t.ids[0].len() + 25;
+        let mut seen = vec![Taken::default(); 4];
+        let mut stepper = Stepper::new(StepOptions::default().with_replay(replay));
+        // A sequence alone, its prompt run and its first token taken.
+        let begin = |who: usize, seen: &mut [Taken]| {
+            let prompt = &prompts[who];
+            let (hidden, cache) = model.prefill(&ids(std::slice::from_ref(prompt))).unwrap();
+            let last = lasts(&hidden.squeeze(0).unwrap(), &[prompt.len()]);
+            (cache, take(&model, &last, &[who], seen)[0])
+        };
+        let of = |cache: &Cache, next: &[i32]| {
+            let state = model.step_state(cache, &row_of(next), capacity);
+            state.unwrap()
+        };
+        // 1 and 0, of unequal length, and a row that is empty.
+        let ((b, y), (a, x)) = (begin(1, &mut seen), begin(0, &mut seen));
+        let none = model.empty(1).unwrap();
+        let first = Cache::join(&[&b, &a, &none]).unwrap();
+        assert_eq!(first.lengths(), [prompts[1].len(), prompts[0].len(), 0]);
+        let mut state = State::new(of(&first, &[y, x, 0]));
+        let two = [Some(1), Some(0), None];
+        state = fixed_steps(&model, &mut stepper, state, &two, 2, &mut seen);
+        // 2 comes.
+        let (c, z) = begin(2, &mut seen);
+        state = stepper.put(state, 2, &of(&c, &[z])).unwrap();
+        let all = [Some(1), Some(0), Some(2)];
+        state = fixed_steps(&model, &mut stepper, state, &all, 3, &mut seen);
+        // 0 is taken out, and 3 is given its row.
+        let aside = model.cache(state.tensors(), &[1]).unwrap();
+        assert_eq!(aside.lengths(), [prompts[0].len() + 5]);
+        let waits = state[0].to_i32().unwrap()[1];
+        let (d, w) = begin(3, &mut seen);
+        state = stepper.put(state, 1, &of(&d, &[w])).unwrap();
+        let now = [Some(1), Some(3), Some(2)];
+        state = fixed_steps(&model, &mut stepper, state, &now, 2, &mut seen);
+        // 0 comes back, in another row.
+        state = stepper.put(state, 0, &of(&aside, &[waits])).unwrap();
+        let then = [Some(0), Some(3), Some(2)];
+        fixed_steps(&model, &mut stepper, state, &then, 4, &mut seen);
+        let records = usize::from(stepper.replays());
+        assert_eq!(
+            stepper.recorded(),
+            records,
+            "one recording, whoever comes and goes"
+        );
+        if stepper.replays() {
+            assert_eq!(stepper.copied(), 1, "the tokens alone are copied in");
+        }
+        for (i, n) in [10, 8, 10, 7].into_iter().enumerate() {
+            let what = format!("{kind}, replay {replay}, {i}");
+            assert_eq!(seen[i].tokens.len(), n, "{what}");
+            let own = alone(&model, &prompts[i], n);
+            let (diff, scale, same) = held_to(&what, &own, &seen[i], 1e-5);
+            eprintln!("{what}: {same} tokens the same, logits {diff:.3e} of {scale:.3}");
+            assert_eq!(same, n, "{what}");
+        }
+    }
+}
+
 fn checkpoint_dir() -> Option<PathBuf> {
     std::env::var_os("DASH_DECODER_SNAPSHOT").map(PathBuf::from)
 }
@@ -845,6 +1192,17 @@ fn checkpoint_fixtures() -> PathBuf {
                 .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures"))
                 .join("decoder")
         })
+}
+
+/// Qwen3.5-0.8B's configuration, for sequences of up to 512 positions, and its file.
+fn hybrid_checkpoint() -> (DecoderConfig, Vec<u8>) {
+    let snapshot = std::env::var_os("DASH_HYBRID_SNAPSHOT").map(PathBuf::from);
+    let snapshot = snapshot.expect("DASH_HYBRID_SNAPSHOT");
+    let config = std::fs::read_to_string(snapshot.join("config.json")).unwrap();
+    let mut config = DecoderConfig::from_transformers(&config).unwrap();
+    config.max_positions = 512;
+    let shard = "model.safetensors-00001-of-00001.safetensors";
+    (config, std::fs::read(snapshot.join(shard)).unwrap())
 }
 
 /// The logits each of the tokens `chosen` was drawn from after `prompt`, `[n, V]`: by one forward
@@ -870,14 +1228,9 @@ fn whole_and_steps(model: &Decoder, prompt: &[i32], chosen: &[i32]) -> [Vec<f32>
 #[ignore = "needs Qwen3.5-0.8B's snapshot and its record"]
 fn the_published_hybrid_checkpoint_is_transformers() {
     let _device = device();
-    let snapshot = std::env::var_os("DASH_HYBRID_SNAPSHOT").map(PathBuf::from);
-    let snapshot = snapshot.expect("DASH_HYBRID_SNAPSHOT");
+    let (config, weights) = hybrid_checkpoint();
     let record = |name: &str| checkpoint_fixtures().join(format!("qwen3.5-0.8b.{name}"));
     let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
-    let mut config = DecoderConfig::from_transformers(&read(snapshot.join("config.json"))).unwrap();
-    config.max_positions = 512;
-    let shard = "model.safetensors-00001-of-00001.safetensors";
-    let weights = std::fs::read(snapshot.join(shard)).unwrap();
     let tokens = |json: &serde_json::Value| -> Vec<i32> {
         let ids = json.as_array().unwrap().iter();
         ids.map(|x| x.as_i64().unwrap() as i32).collect()
@@ -979,5 +1332,83 @@ fn the_published_checkpoint_is_transformers() {
         // transformers stops at the end-of-turn token; the tokens to it are compared.
         let tokens = greedy(&model, &rows, want.len());
         assert_eq!(tokens[0], want, "{dtype:?} greedy");
+    }
+}
+
+#[test]
+#[ignore = "needs Qwen3.5-0.8B's snapshot and its record"]
+fn the_published_hybrid_checkpoint_runs_a_batch_as_its_sequences_alone() {
+    let _device = device();
+    let (config, weights) = hybrid_checkpoint();
+    let record = std::fs::read_to_string(checkpoint_fixtures().join("qwen3.5-0.8b.prompt.json"));
+    let record: serde_json::Value = serde_json::from_str(&record.unwrap()).unwrap();
+    let whole: Vec<i32> = serde_json::from_value(record["ids"].clone()).unwrap();
+    let n = whole.len();
+    // The recorded prompt and three pieces of it.
+    let prompts = [
+        whole.clone(),
+        whole[..7].to_vec(),
+        whole[n / 3..].to_vec(),
+        whole[n / 2..n / 2 + 40].to_vec(),
+    ];
+    let lengths: Vec<usize> = prompts.iter().map(Vec::len).collect();
+    let taken = 48;
+    for (dtype, bound) in [(DType::F32, 1e-5), (DType::BF16, 5e-2)] {
+        let model = Decoder::from_safetensors(&config, &weights, dtype).unwrap();
+        let own: Vec<Taken> = prompts.iter().map(|p| alone(&model, p, taken)).collect();
+        let report = |way: &str, seen: &[Taken]| {
+            for (i, (own, among)) in own.iter().zip(seen).enumerate() {
+                let what = format!("{dtype:?} {way} {i}");
+                let (diff, scale, same) = held_to(&what, own, among, bound);
+                eprintln!("{what}: {same} of {taken} tokens, logits {diff:.3e} of {scale:.3}");
+                assert!(dtype != DType::F32 || same == taken, "{what}: {same}");
+            }
+        };
+        // Together from the prompts on, run in one pass, through the cache.
+        let packed = row_of(&prompts.concat());
+        let (hidden, mut cache) = model.prefill_each(&packed, &lengths).unwrap();
+        let last = lasts(&hidden, &lengths);
+        let mut seen = vec![Taken::default(); 4];
+        let first = take(&model, &last, &[0, 1, 2, 3], &mut seen);
+        let mut next = first;
+        for _ in 1..taken {
+            let hidden = model.step(&row_of(&next), &mut cache).unwrap();
+            next = take(&model, &hidden, &[0, 1, 2, 3], &mut seen);
+        }
+        report("prompts together", &seen);
+        // Each prompt run by itself, then at a fixed capacity, replayed where the device replays,
+        // each in another row than its own, one row empty, and the third coming when the others
+        // have run 10 steps.
+        let mut seen = vec![Taken::default(); 4];
+        let begun: Vec<_> = (0..4)
+            .map(|i| {
+                let (hidden, cache) = model.prefill(&ids(&prompts[i..i + 1])).unwrap();
+                let last = lasts(&hidden.squeeze(0).unwrap(), &lengths[i..i + 1]);
+                (cache, row_of(&take(&model, &last, &[i], &mut seen)))
+            })
+            .collect();
+        let capacity = n + taken + 3;
+        let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
+        let none = model.empty(5).unwrap();
+        let none = model.step_state(&none, &row_of(&[0; 5]), capacity).unwrap();
+        let mut state = State::new(none);
+        let begin = |i: usize| model.step_state(&begun[i].0, &begun[i].1, capacity);
+        for (row, i) in [(3, 0), (0, 1), (2, 3)] {
+            state = stepper.put(state, row, &begin(i).unwrap()).unwrap();
+        }
+        let who = [Some(1), None, Some(3), Some(0), None];
+        state = fixed_steps(&model, &mut stepper, state, &who, 10, &mut seen);
+        state = stepper.put(state, 1, &begin(2).unwrap()).unwrap();
+        let who = [Some(1), Some(2), Some(3), Some(0), None];
+        let state = fixed_steps(&model, &mut stepper, state, &who, taken - 11, &mut seen);
+        // The third is behind by 10, and goes on alone, out of the batch's state.
+        let mut aside = model.cache(state.tensors(), &[1]).unwrap();
+        let mut next = state[0].to_i32().unwrap()[1..2].to_vec();
+        while seen[2].tokens.len() < taken {
+            let hidden = model.step(&row_of(&next), &mut aside).unwrap();
+            next = take(&model, &hidden, &[2], &mut seen);
+        }
+        report("prompts alone", &seen);
+        assert_eq!(stepper.recorded(), usize::from(stepper.replays()));
     }
 }
