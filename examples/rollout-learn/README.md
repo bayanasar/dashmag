@@ -234,18 +234,19 @@ CUBECL_CUDA_TF32=0 $B standalone $SNAP $TRAIN --steps 10 --prompts 4 --group 8 -
 
 ```sh
 CUBECL_CUDA_TF32=0 $B prepare $RUN/job $SNAP $TRAIN --k 4 --group 8 --steps 100 --max-new 384 \
-    --rate 2e-5 --stale 3
+    --rate 2e-5 --stale 2
 ```
 
 `--stale`, s, has no default: it is set from measured seconds. The pool counts a copy only while
 its T, F, the seconds a version takes to reach it, and L are within s × P together, P being the
 seconds from one version to the next; and the copy beside the learner, which stands still for the
-learner's step, while its T and F are within s × (P - L). M-2 uses 3. With T of 4.9 s on an RTX 5070
-Ti, 4.2 on an R9700 and 6.1 on an Apple M5, and L of 2.5, P is about 7.4 s, and F to the Mac was
-0.9 s. At 2 the Mac's T and F, 7.0 s, are held to 12.3 s and the RTX 5070 Ti's 4.9 s to 9.8; at 3,
-to 19.7 s and 14.7. The rule compares means, so what 3 leaves more is for an item, or a step, that
-other work on a machine makes long. A graph with less than 2 is refused: where the learner's step is
-the period, 1 would leave no time to make a result in.
+learner's step, while its T and F are within s × (P - L). M-2 uses 2, the least a graph may state:
+with T of 4.9 s on an RTX 5070 Ti, 4.2 on an R9700 and 6.1 on an Apple M5, and L of 2.5, P is about
+7.4 s, and F to the Mac was 0.9 s, so the Mac's T and F, 7.0 s, are held to 12.3 s and the RTX 5070
+Ti's 4.9 s to 9.8. On a virtual clock, by the coordinator's own code and at these figures, none of
+20,000 results was too old at 2, their items spread by up to 50%, and the rate was that at 3. A
+graph with less than 2 is refused: where the learner's step is the period, 1 would leave no time to
+make a result in.
 
 `prepare` writes in `$RUN/job` the settings, the adapter's first version, an item for each of the
 400 problems, the graph `rollout-learn.json`, and `submit.args`, the door's arguments that submit
