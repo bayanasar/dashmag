@@ -829,6 +829,42 @@ fn the_pacing_takes_next_to_nothing_of_a_rate_its_copies_bound() {
     }
 }
 
+/// Three devices well within the device rule at a staleness of 2, the slowest at 0.64 of its bound
+/// (M-2's run, `examples/rollout-learn`): no result is too old, though each item may take half as
+/// long again as another, none waits for a second batch, and the rate is the one at 3.
+#[test]
+fn devices_well_within_the_rule_at_two_make_no_result_too_old() {
+    let temp = Temp::new("paced-within");
+    let mut keeper = keeper(&temp);
+    let of = |member, item, lag| CopyOf {
+        member,
+        number: 0,
+        item,
+        lag,
+        up: 0.05,
+    };
+    let mut run = |stale, spread| {
+        let paced = Paced {
+            take: 4,
+            stale,
+            step: 2.49,
+            copies: vec![of(0, 4.94, 0.0), of(1, 4.17, 0.3), of(2, 6.11, 0.9)],
+            beside: Some(0),
+            spread,
+            first: First::Pull(0.001),
+            batches: 200,
+        };
+        let shown = Clock::new(&mut keeper, &paced).run();
+        println!("s {stale}, spread {spread}: {}", shown.said());
+        assert_eq!((shown.stale(), shown.waited().0), (0, 1));
+        shown.period()
+    };
+    for spread in [0.1, 0.5] {
+        let (two, three) = (run(2, spread), run(3, spread));
+        assert!((two / three - 1.0).abs() < 0.01, "{two} s against {three}");
+    }
+}
+
 /// The seconds for which no result of a copy comes that sends none: longer than any run here.
 const NEVER: f64 = 1e6;
 
