@@ -31,6 +31,9 @@ mag-mortar = { path = "crates/mag-mortar", version = "0.0.1" }
 mag-mar = { path = "crates/mag-mar", version = "0.0.1" }
 # Pinned exactly: Burn changes its API and its record format between minor releases, and an
 # upgrade is its own change, checked against the same references.
+# With another version of Burn or CubeCL, run `dash-ops`' tests/held.rs and `dash-models`'
+# tests/memory.rs on a CUDA and on a ROCm card: the sum of a decoder's memory goes by how CubeCL
+# pads rows and cuts tensors, and a run on Flex tells nothing of that.
 burn = { version = "=0.22.1", default-features = false, features = ["std"] }
 # For custom kernels: the CubeCL backend type and the kernel language, at the versions Burn 0.22.1
 # builds with. No default features, so that depending on them adds no feature (fusion, above all)
