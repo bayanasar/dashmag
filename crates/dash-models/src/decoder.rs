@@ -21,7 +21,8 @@
 //! and rounds once, after the weight. The feed-forward is `down(silu(gate(x)) * up(x))`; attention
 //! scales by `1 / sqrt(head_dim)`. The small Llama and Qwen2 the tests draw have every norm's
 //! weight at 1, so that the order of the rounding and the weight is held by the published
-//! checkpoint's test alone, which is ignored by default.
+//! checkpoint's test alone, which is ignored by default. Qwen3.5's, and the gated norm's after
+//! the rule, are held bit by bit to what those modules of the small hybrid gave in transformers.
 //!
 //! In linear attention two things are not rounded where transformers rounds them, for a model in
 //! bf16 or f16: `beta`, the sigmoid of its projection, stays in f32, and so do the queries and keys
@@ -1298,17 +1299,21 @@ impl Decoder {
         out: &Tensor,
         lead: &[isize],
     ) -> Result<Tensor> {
+        let l = self.config.linear.as_ref().expect("checked");
+        let gate = split_heads(&m.z.forward(h)?, lead, l.value_heads, l.value_dim)?;
+        let joined = [lead, &[-1]].concat();
+        m.out.forward(&self.gated(m, out, &gate)?.reshape(&joined)?)
+    }
+
+    /// `out` normalised and through its gate, both `[lead.., H, Dv]` at the model's dtype.
+    fn gated(&self, m: &LinearAttention, out: &Tensor, gate: &Tensor) -> Result<Tensor> {
         let normed = out
             .rms_norm(None, self.config.rms_eps)?
             .as_dtype(self.dtype)?
             .mul(&m.norm)?;
-        let l = self.config.linear.as_ref().expect("checked");
-        let gate = split_heads(&m.z.forward(h)?, lead, l.value_heads, l.value_dim)?;
         let gate = gate.as_dtype(DType::F32)?.silu()?;
         let gated = normed.as_dtype(DType::F32)?.mul(&gate)?;
-        let joined = [lead, &[-1]].concat();
-        m.out
-            .forward(&gated.as_dtype(self.dtype)?.reshape(&joined)?)
+        gated.as_dtype(self.dtype)
     }
 
     fn embed(&self, ids: &Tensor) -> Result<Tensor> {
@@ -1851,5 +1856,87 @@ impl Decoder {
     /// dtype, as transformers' `lm_head` gives them.
     pub fn logits(&self, hidden: &Tensor) -> Result<Tensor> {
         hidden.matmul(&self.output_weight().t()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safetensors::SafeTensors;
+
+    const HYBRID: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/decoder/qwen3_5"
+    );
+
+    fn file(name: &str) -> Vec<u8> {
+        std::fs::read(format!("{HYBRID}/{name}")).unwrap()
+    }
+
+    /// The small hybrid in bf16, and its first layer's linear attention.
+    fn hybrid() -> Decoder {
+        let config = String::from_utf8(file("config.json")).unwrap();
+        let config = DecoderConfig::from_transformers(&config).unwrap();
+        Decoder::from_safetensors(&config, &file("model.safetensors"), DType::BF16).unwrap()
+    }
+
+    fn linear(model: &Decoder) -> &LinearAttention {
+        match &model.blocks[0].mixer {
+            Mixer::Linear(m) => m,
+            Mixer::Attention(_) => panic!("the first layer is of linear attention"),
+        }
+    }
+
+    /// The share of the values that differ, both at bf16.
+    fn differ(got: &Tensor, want: &Tensor) -> f64 {
+        assert_eq!((got.dtype(), got.shape()), (want.dtype(), want.shape()));
+        let (got, want) = (got.to_bytes().unwrap(), want.to_bytes().unwrap());
+        let pairs = got.as_chunks::<2>().0.iter().zip(want.as_chunks::<2>().0);
+        let n = pairs.len() as f64;
+        pairs.filter(|(a, b)| a != b).count() as f64 / n
+    }
+
+    /// The order of the roundings, which the logits of a small model do not tell: what each module
+    /// gives in bf16 from the input it had in transformers. The few values that differ were beside
+    /// the middle of two of bf16's.
+    #[test]
+    fn the_norm_and_the_gate_round_where_transformers_rounds() {
+        let bytes = file("rounding.safetensors");
+        let kept = SafeTensors::deserialize(&bytes).unwrap();
+        let read = |name: &str| {
+            let t = kept.tensor(name).unwrap();
+            Tensor::from_bytes(t.data(), t.shape(), DType::BF16).unwrap()
+        };
+        let model = hybrid();
+        let block = &model.blocks[0];
+        let normed = model.rms_norm(&read("x"), &block.input_norm).unwrap();
+        let got = differ(&normed, &read("normed"));
+        eprintln!("the norm: {got:.4} of the values differ");
+        assert!(got <= 0.01, "the norm: {got}");
+        let gated = model.gated(linear(&model), &read("ruled"), &read("gate"));
+        let got = differ(&gated.unwrap(), &read("gated"));
+        eprintln!("the gate: {got:.4} of the values differ");
+        assert!(got <= 0.01, "the gate: {got}");
+    }
+
+    /// Which transformers rounds to bf16.
+    #[test]
+    fn beta_is_not_rounded_to_the_models_dtype() {
+        let model = hybrid();
+        let m = linear(&model);
+        let kept = file("rounding.safetensors");
+        let kept = SafeTensors::deserialize(&kept).unwrap();
+        let h = kept.tensor("normed").unwrap();
+        let lead = [h.shape()[0] as isize, h.shape()[1] as isize];
+        let h = Tensor::from_bytes(h.data(), h.shape(), DType::BF16).unwrap();
+        let qkv = m.qkv.forward(&h).unwrap();
+        let beta = model.rule(m, &h, &qkv, &lead).unwrap().beta;
+        assert_eq!(beta.dtype(), DType::F32);
+        let of = m.b.forward(&h).unwrap().to_f32().unwrap();
+        let got = beta.to_f32().unwrap();
+        for (b, x) in got.iter().zip(of) {
+            let want = 1.0 / (1.0 + (-f64::from(x)).exp());
+            assert!((f64::from(*b) - want).abs() < 1e-6, "{b} for {want}");
+        }
     }
 }

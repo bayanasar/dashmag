@@ -24,6 +24,9 @@ For each `<kind>`: `<kind>/config.json` and `<kind>/model.safetensors` (f32), an
 
     <kind>/logits.f32         the forward's logits, f32 model, [2, T, vocab], row-major
     <kind>/logits.bf16.f32    the same model cast to bf16, its logits widened to f32
+    qwen3_5/rounding.safetensors    of that model's first layer in bf16, on the first row: the
+                              norm's input and output (`x`, `normed`), and what the gated norm after
+                              the rule takes and gives (`ruled`, `gate`, `gated`)
     <kind>/greedy.json        12 tokens greedy from the f32 model after each row, with the cache
 
 and for `qwen2` a PEFT adapter on every projection and its gradients (see `lora` below). PEFT is
@@ -176,6 +179,8 @@ def tiny(out):
             # `to` converts a module in place: the bf16 run is on a copy.
             bf16 = copy.deepcopy(model).to(torch.bfloat16)
             write_f32(os.path.join(d, "logits.bf16.f32"), bf16(ids).logits)
+            if kind == "qwen3_5":
+                rounding(bf16, ids[:1], os.path.join(d, "rounding.safetensors"))
         for name in ("generation_config.json",):
             path = os.path.join(d, name)
             if os.path.exists(path):
@@ -185,6 +190,30 @@ def tiny(out):
         if kind == "qwen2":
             lora(model, ids, d)
     record(out, {"tiny": list(configs), "lora": "qwen2"})
+
+
+def rounding(model, ids, path):
+    # What goes into two modules of the bf16 model and what comes out, where the order in which
+    # they round is seen: the logits of a small model are as far from another order's.
+    from safetensors.torch import save_file
+
+    layer, kept = model.model.layers[0], {}
+
+    def keep(names):
+        def hook(_, inputs, output):
+            values = [t.detach().contiguous().clone() for t in (*inputs, output)]
+            kept.update(zip(names, values, strict=True))
+        return hook
+
+    hooks = [
+        layer.input_layernorm.register_forward_hook(keep(["x", "normed"])),
+        layer.linear_attn.norm.register_forward_hook(keep(["ruled", "gate", "gated"])),
+    ]
+    model(ids)
+    for hook in hooks:
+        hook.remove()
+    assert all(t.dtype == torch.bfloat16 for t in kept.values())
+    save_file(kept, path)
 
 
 def lora(model, ids, d):
