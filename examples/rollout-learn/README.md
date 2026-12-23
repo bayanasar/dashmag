@@ -270,6 +270,12 @@ The process's own context on a card, some hundreds of MB, is in the card's figur
 command it runs: without a bound it grew by half a GB an item, to 9 GB of footprint after 16
 items and 17 GB as the learner.
 
+A copy or a learner that ends gives its memory back to the device (`give_back` in
+[`pool.rs`](src/pool.rs)), so that a pool runs one job after another on it. Without that the RTX
+5070 Ti still held 10.9 GB over the desktop's after a job; the next took it to its 16 GB with no
+error, and the learner's steps from 2.2 s to 34 s. With it 0.8 GB is left after a job, the
+context's among it, and the next job's second step took 1.7 s.
+
 **3. The pool's certificates and start files**, on the CUDA machine, by the list-of-machines
 recipe's programs ([`three-machines.py`](../machine-list/three-machines.py)). The CUDA machine is
 `workstation` there, the ROCm machine `server` and the Mac `laptop`:

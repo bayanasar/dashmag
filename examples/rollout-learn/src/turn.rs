@@ -40,20 +40,28 @@ pub fn turn() -> Turn {
     }
 }
 
-/// What works on the device, reached in a turn alone, which outlasts the reach.
-pub struct InTurn<T>(T);
+/// What works on the device, reached in a turn alone, which outlasts the reach, until it is let go.
+pub struct InTurn<T>(Option<T>);
+
+/// A unit lets go of what it works with as it is dropped, and does nothing after.
+const LET_GO: &str = "reached after it was let go";
 
 impl<T> InTurn<T> {
     /// `made` in the turn it is given with.
     pub fn new(_: &Turn, made: T) -> InTurn<T> {
-        InTurn(made)
+        InTurn(Some(made))
     }
 
     pub fn get<'a>(&'a self, _: &'a Turn) -> &'a T {
-        &self.0
+        self.0.as_ref().expect(LET_GO)
     }
 
     pub fn get_mut<'a>(&'a mut self, _: &'a Turn) -> &'a mut T {
-        &mut self.0
+        self.0.as_mut().expect(LET_GO)
+    }
+
+    /// Drops it, in its unit's last turn: it is not reached again.
+    pub fn let_go(&mut self, _: &Turn) {
+        self.0 = None;
     }
 }

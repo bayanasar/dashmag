@@ -591,6 +591,17 @@ fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
+/// Lets a unit's policy go, in its last turn, and gives the device back the memory it held. A
+/// runner makes its unit on a thread of its own, and CubeCL keeps what a thread's work freed for
+/// that thread's next, giving no other's back when a card is full: without this a copy made again,
+/// or the pool's next job, finds the card as full as the last one left it.
+fn give_back(turn: &Turn, policy: &mut InTurn<Policy>) {
+    policy.let_go(turn);
+    // Of a device that fails here the next step says so.
+    let _ = dash_mag::synchronize();
+    dash_mag::clear_cache();
+}
+
 /// `rollout-learn.rollout`.
 pub struct Rollout {
     policy: InTurn<Policy>,
@@ -662,6 +673,7 @@ impl Drop for Rollout {
     fn drop(&mut self) {
         let turn = turn();
         self.policy.get_mut(&turn).release();
+        give_back(&turn, &mut self.policy);
     }
 }
 
@@ -980,6 +992,15 @@ impl Learn {
             ));
         }
         Ok(named)
+    }
+}
+
+impl Drop for Learn {
+    /// In its turn, as its steps are: the versions it holds first, then its policy.
+    fn drop(&mut self) {
+        let turn = turn();
+        self.kept.clear();
+        give_back(&turn, &mut self.policy);
     }
 }
 
@@ -1824,16 +1845,45 @@ mod tests {
         other
     }
 
-    /// A copy taken away lets its recorded step go in its turn, not in the middle of another
-    /// unit's work.
+    /// A copy taken away lets its recorded step and its memory go in its turn, not in the middle of
+    /// another unit's work, and so does the learner.
     #[test]
-    fn a_rollout_s_unit_is_let_go_in_its_turn() {
+    fn a_unit_is_let_go_in_its_turn() {
         let files = Files::new("let-go", &small(1e-2));
-        let rollout = files.rollout();
+        let (rollout, learn) = (files.rollout(), files.learner());
         let other = another_s_turn();
         drop(rollout);
         let gone = Instant::now();
         assert!(gone >= other.join().unwrap(), "let go in another's turn");
+        let other = another_s_turn();
+        drop(learn);
+        let gone = Instant::now();
+        assert!(gone >= other.join().unwrap(), "let go in another's turn");
+    }
+
+    /// A unit let go gives the device back all that is free on it, of every thread's work: a copy
+    /// that has recorded its step samples the same after, and a learner that steps on is right.
+    #[test]
+    fn a_unit_let_go_leaves_the_others_as_they_were() {
+        let run = Run {
+            replay: true,
+            ..small(1e-2)
+        };
+        let files = Files::new("others", &run);
+        let (mut stays, mut learn) = (files.rollout(), files.learner());
+        let before = stays.roll(&turn(), 0, seed(0)).unwrap();
+        std::thread::scope(|s| {
+            let gone = s.spawn(|| {
+                let mut goes = files.rollout();
+                goes.roll(&turn(), 1, seed(1)).unwrap()
+            });
+            assert_eq!(gone.join().unwrap().problem, 1);
+            s.spawn(|| drop(files.learner())).join().unwrap();
+        });
+        let after = stays.roll(&turn(), 0, seed(0)).unwrap();
+        assert_eq!(after.samples, before.samples);
+        let (rows, _) = step_on(&mut learn, &[before, after]).unwrap();
+        assert!(rows.iter().all(|r| r.gap_max <= TOLERANCE), "{rows:?}");
     }
 
     /// Each step says what it waited for the device, here another unit's for a second, apart from
