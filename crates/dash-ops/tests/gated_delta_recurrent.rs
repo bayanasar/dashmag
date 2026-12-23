@@ -141,7 +141,7 @@ fn untracked_inputs_on_an_autodiff_device_on_flex() {
 #[cfg(feature = "cubecl")]
 mod cube {
     use super::*;
-    use burn::tensor::{DType, TensorData};
+    use burn::tensor::{DType, Int, TensorData};
     use dash_ops::gated_delta::recurrent::{gated_delta_step_reference, kernel_takes, probe};
     use std::sync::{Mutex, MutexGuard};
 
@@ -429,6 +429,49 @@ mod cube {
                 &what,
                 [F32_OUT, F32_STATE],
             );
+        }
+    }
+
+    /// A state the caller still holds is left as it is, and the new one, in a buffer of its own, is
+    /// the reference's, whatever the width of its rows: an allocation may pad those narrower than
+    /// a power of two. The state lies end to end, as the chunked rule leaves it; one read from the
+    /// host in its four axes may itself be padded, and is then copied and written in place.
+    #[test]
+    fn a_state_still_held_gives_the_references_new_state() {
+        let _turn = serial();
+        type Step = fn(
+            Tensor<3>,
+            Tensor<3>,
+            Tensor<3>,
+            Tensor<2>,
+            Tensor<2>,
+            Tensor<4>,
+            Option<Tensor<1, Int>>,
+            GatedDeltaStepOptions,
+        ) -> (Tensor<3>, Tensor<4>);
+        let device = device();
+        for (dk, dv) in [(8, 12), (16, 24), (20, 50), (16, 128)] {
+            let i = inputs([2, 4, dk, dv], DType::F32, 29, &device);
+            let kernel = takes(&device, DType::F32, [2, 4, dk, dv]);
+            let held = randn(2 * 4 * dk * dv, 34, 0.1);
+            let flat = tensor(held.clone(), [held.len()], DType::F32, &device);
+            let state: Tensor<4> = flat.reshape([2, 4, dk, dv]);
+            let options = GatedDeltaStepOptions::default().with_qk_l2norm(true);
+            let step = |f: Step| {
+                let (q, k, v) = (i.q.clone(), i.k.clone(), i.v.clone());
+                let (g, beta, state) = (i.g.clone(), i.beta.clone(), state.clone());
+                let (out, state) = f(q, k, v, g, beta, state, None, options);
+                (out.into_data(), state.into_data())
+            };
+            let (want, want_state) = step(gated_delta_step_reference);
+            let (out, new_state) = launches_kernel(kernel, 1, || step(gated_delta_step));
+            let what = format!("Dk {dk}, Dv {dv}");
+            let (_, rel) = errors(&out, &want);
+            assert!(rel <= F32_OUT, "{what}, out: relative error {rel:.3e}");
+            let (_, rel) = errors(&new_state, &want_state);
+            assert!(rel <= F32_STATE, "{what}, state: relative error {rel:.3e}");
+            let left = state.into_data().try_to_vec::<f32>().unwrap();
+            assert_eq!(left, held, "{what}: the state held");
         }
     }
 

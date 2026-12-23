@@ -18,7 +18,7 @@ use burn::backend::tensor::FloatTensor;
 use burn::tensor::{DType, Shape};
 use burn_cubecl::CubeBackend;
 use burn_cubecl::kernel::{into_contiguous, untile};
-use burn_cubecl::ops::numeric::empty_device_dtype;
+use burn_cubecl::ops::numeric::{empty_device_contiguous_dtype, empty_device_dtype};
 use cubecl::client::Client;
 use cubecl::prelude::*;
 use std::sync::atomic::Ordering;
@@ -353,10 +353,11 @@ impl GatedDeltaStepBackend for CubeBackend {
             q.dtype,
         );
         let in_place = state.can_mut() && state.is_nonoverlapping();
+        // Contiguous, as the kernel indexes it: an allocation by rows may pad them.
         let new_state = if in_place {
             state.clone()
         } else {
-            empty_device_dtype(client.clone(), device, state.shape(), state.dtype)
+            empty_device_contiguous_dtype(client.clone(), device, state.shape(), state.dtype)
         };
 
         let address = [&q, &k, &v, &g, &beta, &state, &cu_seqlens, &out, &new_state]
