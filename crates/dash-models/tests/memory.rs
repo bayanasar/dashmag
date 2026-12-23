@@ -16,7 +16,9 @@
 //! - in `Call::Extend`, the keys and values gathered for the tokens where the cache held some:
 //!   `prompts_read_end_to_end_…` and `a_short_turn_…`;
 //! - a packed product's partial sums, and its weight unpacked for a prompt: `a_packed_models_…`;
-//! - the partial sums of a decoding step's splits of the cache: `a_step_over_a_long_cache_…`.
+//! - the partial sums of a decoding step's splits of the cache: `a_step_over_a_long_cache_…`;
+//! - rows padded to 512 bytes, which is CubeCL's own: `prompts_read_end_to_end_…`,
+//!   `sequences_put_in_a_batch_…` and `the_weights_are_the_sum_…`.
 //!
 //! How many of these a call makes, dash-ops says and its own `tests/held.rs` holds to the bytes.
 //! The copy of the values in blocks is made on RDNA4 alone, where neither has been run.
@@ -28,7 +30,7 @@
 //! `prompts_read_end_to_end_…`, `a_short_turn_…` and `sequences_put_in_a_batch_…`. On a card with
 //! the kernels none can tell.
 //!
-//! Two are held by none:
+//! Three are held by none:
 //!
 //! - in `Call::Extend`, the keys and values laid end to end (`places`), out of which those are
 //!   gathered. The sum is the same without them: the room it has right after for the copy of the
@@ -38,6 +40,8 @@
 //!   a short one.
 //! - the tensor `Norm::run` adds for a weight taken in f32 (`Norm::Wide`). It is never at the peak:
 //!   over 1350 runs of seven configurations the sum is the same without it.
+//! - the copy CubeCL makes of a part of each row that does not begin at a multiple of 512 bytes
+//!   (`in_place`): without it every test here passes on CUDA.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;

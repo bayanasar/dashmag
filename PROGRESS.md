@@ -2506,16 +2506,18 @@ On `main`, and re-runnable by anyone who checks it out.
   it, for which the tests drop the two highest of 48 sampled peaks. What the kernels hold beside
   their outputs is held on CUDA alone, by a run a person makes, and not by the forge, which runs
   Flex: the gated delta rule's states and prepared inputs, the keys and values that `extend`
-  gathers, a packed product's partial sums and its weight unpacked for a prompt. Each was cut out of
-  the sum there and failed a test, named in the head of `tests/memory.rs`. Two terms are held by no
-  test: the keys and values that `extend` lays end to end, without which the sum is the same, as the
-  room it has next for RDNA4's copy of the values is no less, but for one position's keys at most;
-  and the f32 norm's extra tensor (`Norm::run` for `Norm::Wide`), over 1350 runs of seven
-  configurations never at the peak. Not run on an RDNA4 card or MLX, whose rows are laid out
-  otherwise. For Qwen3.8-27B (`Qwen/Qwen3.8-27B` on Hugging Face at `37561816`, its published
-  configuration) in 4 bits, computed for CUDA and not run: 17.7 GB of weights, and at the peak 24.7
-  GB for eight conversations of 8192 tokens read and 1024 written, their prompts read one at a time
-  in pieces of 1024. `cargo test -p dash-models --test memory`.
+  gathers, a packed product's partial sums, its weight unpacked for a prompt, and rows padded to 512
+  bytes. Each was cut out of the sum there and failed a test, named in the head of
+  `tests/memory.rs`. Three terms are held by no test: the keys and values that `extend` lays end to
+  end, without which the sum is the same, as the room it has next for RDNA4's copy of the values is
+  no less, but for one position's keys at most; the f32 norm's extra tensor (`Norm::run` for
+  `Norm::Wide`), over 1350 runs of seven configurations never at the peak; and the copy CubeCL makes
+  of a part of each row that does not begin at a multiple of 512 bytes, without which every test
+  passes on CUDA. Not run on an RDNA4 card or MLX, whose rows are laid out otherwise. For
+  Qwen3.8-27B (`Qwen/Qwen3.8-27B` on Hugging Face at `37561816`, its published configuration) in 4
+  bits, computed for CUDA and not run: 17.7 GB of weights, and at the peak 24.7 GB for eight
+  conversations of 8192 tokens read and 1024 written, their prompts read one at a time in pieces of
+  1024. `cargo test -p dash-models --test memory`.
 - What the kernels hold beside their outputs, said by the operations: `quant::decoding_runs`,
   `gated_delta::chunk::chunks`, and in `attention` the block of the values' copy and `most_splits`,
   each used by the kernel itself, and reached by the sum above through `dash_mag::kernels`. The
