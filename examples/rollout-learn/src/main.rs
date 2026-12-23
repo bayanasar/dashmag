@@ -214,6 +214,9 @@ fn run(command: &str, s: &Settings) -> Result<(), String> {
             s.max_new
         ));
     }
+    if command == "standalone" && s.group == 1 {
+        return Err("--group 1: a sample alone has no advantage, and nothing is learned".into());
+    }
     let shape = AdapterShape {
         rank: s.rank,
         alpha: s.alpha,

@@ -623,6 +623,19 @@ mod tests {
         assert!(worst <= 1e-5 * size.max(1.0), "{worst:e} of {size}");
     }
 
+    /// A group is drawn from its seed: the same one draws it again, and another draws another.
+    #[test]
+    fn a_group_is_drawn_from_its_seed() {
+        let mut policy = drawn();
+        let mut of = |seed| policy.rollouts(&PROMPT, 4, seed, 12).unwrap();
+        let three = of(3);
+        assert_eq!(of(3), three);
+        assert_ne!(of(4), three);
+        assert_ne!(of(0), three);
+        // The seed's upper half counts too: an item's seed is a hash's 64 bits.
+        assert_ne!(of(3 | 1 << 32), three);
+    }
+
     /// The loss, by a plain reading of its formula in f64 from the log-probabilities `now` and
     /// `old`; the share of tokens whose ratio is outside the clip; and the side each is on.
     fn by_hand(

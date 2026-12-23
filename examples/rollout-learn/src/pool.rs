@@ -1196,12 +1196,12 @@ pub mod tiny {
         std::fs::write(dir.join("tokenizer.json"), tokenizer.to_string()).unwrap();
     }
 
-    /// `n` problems in GSM8K's form, each a word long and its answer 1.
+    /// `n` problems in GSM8K's form, each a word long, their answers 1 and 2 by turns.
     pub fn problems(path: &Path, n: usize) {
         let lines: Vec<String> = (0..n)
             .map(|i| {
-                serde_json::json!({ "question": format!("q{i}?"), "answer": "so\n#### 1" })
-                    .to_string()
+                let answer = format!("so\n#### {}", 1 + i % 2);
+                serde_json::json!({ "question": format!("q{i}?"), "answer": answer }).to_string()
             })
             .collect();
         std::fs::write(path, lines.join("\n") + "\n").unwrap();
@@ -1449,6 +1449,16 @@ mod tests {
         let rolled: Vec<Rolled> = (0..4)
             .map(|i| rollout.roll(&turn(), i, seed(i)).unwrap())
             .collect();
+        // Each group is scored by its own problem's answer: the word of an id of 3 or more holds
+        // \boxed{1} where the id is a multiple of 3 and \boxed{2} where it is one more.
+        for r in &rolled {
+            let answers = |s: &Sampled| {
+                let boxed = s.tokens.iter().rfind(|&&id| id >= 3 && id % 3 != 2);
+                boxed.is_some_and(|id| (id % 3) as u64 == r.problem % 2)
+            };
+            let own: Vec<f32> = r.samples.iter().map(|s| f32::from(answers(s))).collect();
+            assert_eq!(r.rewards, own, "problem {}", r.problem);
+        }
         let worst = |rows: &[Learned]| rows.iter().map(|r| r.gap_max).fold(0f32, f32::max);
         // Step 0, under version 0, as the groups were sampled: each gap from the gradient's
         // forward or a score under the version held.
@@ -1535,6 +1545,41 @@ mod tests {
             names.iter().any(|n| n.ends_with("q_proj.lora_A.weight")),
             "{names:?}"
         );
+    }
+
+    /// The graph says of the job and of each part what it is given: the job's seed, a part's own
+    /// memory, and the tolerance of the run's dtype.
+    #[test]
+    fn a_graph_says_what_it_is_made_of() {
+        let run = small(1e-2);
+        let files = Files::new("graph", &run);
+        let paths = ROLLOUT_WEIGHTS.map(|name| files.dir.join(name));
+        for (dtype, tolerance) in [(DType::F32, "f32"), (DType::BF16, "bf16")] {
+            let parts = Parts {
+                job: "a-job",
+                seed: 7,
+                take: 3,
+                stale: run.stale,
+                layout: files.layout,
+                dtype,
+                weights: std::array::from_fn(|i| paths[i].as_path()),
+                memory: (1000, 2000),
+            };
+            let graph: serde_json::Value = serde_json::from_str(&graph(&parts).unwrap()).unwrap();
+            assert_eq!(graph["job"]["name"], "a-job");
+            assert_eq!(graph["job"]["seed"], 7);
+            for (part, name, memory) in [(0, "rollout", 1000), (1, "learn", 2000)] {
+                let part = &graph["parts"][part];
+                assert_eq!(part["name"], name);
+                assert_eq!(part["memory_bytes"], memory);
+                assert_eq!(part["tolerance"], tolerance);
+            }
+            let edge = &graph["edges"][1];
+            assert_eq!(
+                (&edge["take"], &edge["stale"]),
+                (&json!(3), &json!(run.stale))
+            );
+        }
     }
 
     /// The same adapter and version are the same bytes, whoever writes them: a version's hash is

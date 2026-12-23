@@ -90,8 +90,15 @@ fn flags(rest: &[String]) -> Result<Flags, String> {
         "--stale is the graph's staleness bound, set from measured figures: give it, there is \
          no default",
     )?;
-    if f.take == 0 || f.steps == 0 || f.run.group == 0 || f.run.max_new == 0 {
-        return Err("--k, --steps, --group and --max-new may not be 0".into());
+    if f.take == 0 || f.steps == 0 || f.run.max_new == 0 {
+        return Err("--k, --steps and --max-new may not be 0".into());
+    }
+    if f.run.group < 2 {
+        return Err(format!(
+            "--group {}: a group is 2 samples at least, as a sample alone has no advantage and \
+             nothing is learned",
+            f.run.group
+        ));
     }
     Ok(f)
 }
@@ -396,8 +403,8 @@ mod tests {
             .map(|q| serde_json::json!({ "question": q, "answer": "#### 1" }).to_string());
         std::fs::write(dir.join("train.jsonl"), problems.join("\n")).unwrap();
         let args = format!(
-            "{0}/run {0}/snapshot {0}/train.jsonl --k 2 --stale 2 --steps 2 --group 4 --max-new 8 \
-             --positions 64 --dtype f32 --rank 4 --alpha 8",
+            "{0}/run {0}/snapshot {0}/train.jsonl --k 2 --stale 2 --steps 2 --first 1 --group 4 \
+             --max-new 8 --positions 64 --dtype f32 --rank 4 --alpha 8",
             dir.display()
         );
         let args: Vec<String> = args.split(' ').map(String::from).collect();
@@ -411,6 +418,24 @@ mod tests {
             "run/adapter-0.safetensors",
         ]
         .map(|file| dir.join(file));
+        // Its items are the problems from the second on, and from the first again after the last.
+        let items = [0, 1, 2, 3].map(|i| {
+            let bytes = std::fs::read(dir.join(format!("run/items/problem-{i}.safetensors")));
+            let bytes = bytes.unwrap();
+            let read = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+            let index = read.tensor("problem").unwrap();
+            f32::from_le_bytes(index.data().try_into().unwrap())
+        });
+        assert_eq!(items, [1.0, 2.0, 0.0, 1.0]);
+        // Where the side counts no bytes, each part's memory is twice the checkpoint's file.
+        if dash_mag::memory().is_none() {
+            let graph = std::fs::read_to_string(dir.join("run/rollout-learn.json")).unwrap();
+            let graph: serde_json::Value = serde_json::from_str(&graph).unwrap();
+            let twice = 2 * std::fs::metadata(&paths[0]).unwrap().len();
+            for part in [0, 1] {
+                assert_eq!(graph["parts"][part]["memory_bytes"], twice);
+            }
+        }
         let paths = paths.each_ref().map(|path| path.as_path());
         let mut rollout = unit(&paths, Rollout::new).unwrap();
         let prompts: Vec<(usize, Vec<i32>)> = (0..3)
@@ -427,6 +452,21 @@ mod tests {
             assert!(r.group_learned, "{r:?}");
             assert_eq!(r.under, [Under::Gradient, Under::Older][r.step as usize]);
         }
+    }
+
+    /// A group of one sample has no advantage whatever its reward, so that no step of the run
+    /// would learn: the run is refused before anything is written.
+    #[test]
+    fn a_group_is_two_samples_at_least() {
+        let of = |group: &str| {
+            let args = ["--stale", "2", "--group", group].map(String::from);
+            flags(&args).map(|f| f.run.group)
+        };
+        for group in ["0", "1"] {
+            let why = of(group).unwrap_err();
+            assert!(why.contains("2 samples at least"), "{why}");
+        }
+        assert_eq!(of("2"), Ok(2));
     }
 
     #[test]
