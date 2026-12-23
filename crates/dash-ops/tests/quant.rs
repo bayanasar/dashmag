@@ -5,8 +5,8 @@ mod common;
 
 use burn::tensor::{DType, Device, FloatDType, Int, Tensor, TensorData, f16};
 use dash_ops::quant::{
-    QuantOptions, QuantizedWeight, kernels_take, matrix_runs, matrix_takes, prefill_takes, probe,
-    quantized_linear,
+    QuantFormat, QuantOptions, QuantizedWeight, kernels_take, matrix_runs, matrix_takes,
+    prefill_takes, probe, quantized_linear,
 };
 
 /// SplitMix64.
@@ -71,6 +71,15 @@ fn ints<const D: usize>(values: &[i32], shape: [usize; D], device: &Device) -> T
 }
 
 fn weight(p: &Packed, device: &Device, g_idx: bool) -> Result<QuantizedWeight, String> {
+    weight_in(p, device, g_idx, QuantFormat::Symmetric)
+}
+
+fn weight_in(
+    p: &Packed,
+    device: &Device,
+    g_idx: bool,
+    format: QuantFormat,
+) -> Result<QuantizedWeight, String> {
     let scales = Tensor::<2>::from_data(
         TensorData::new(p.scales.clone(), [p.inp / p.group, p.out]),
         (device, DType::F16),
@@ -84,7 +93,9 @@ fn weight(p: &Packed, device: &Device, g_idx: bool) -> Result<QuantizedWeight, S
         ints(&p.qzeros, [p.inp / p.group, p.out / 8], device),
         scales,
         g,
-        QuantOptions::default().with_group(p.group),
+        QuantOptions::default()
+            .with_group(p.group)
+            .with_format(format),
     )
 }
 
@@ -171,8 +182,13 @@ fn matches_the_definition() {
                 continue;
             }
             // 8 and 9 rows step over the line past which RDNA4's matrix products take the call.
-            for rows in [1, 5, 8, 9, 16, 17, 100] {
-                let p = packed(2, 384, 40, 128);
+            // Groups of 128 at every count; the smaller groups files come in at one count a path.
+            let every = [1, 5, 8, 9, 16, 17, 100].map(|rows| (rows, 128));
+            let smaller = [32, 64]
+                .into_iter()
+                .flat_map(|g| [1, 9, 100].map(|rows| (rows, g)));
+            for (rows, group) in every.into_iter().chain(smaller) {
+                let p = packed(2, 384, 40, group);
                 let takes = kernels_take(&device, dtype, [rows, p.inp, p.out], p.group);
                 let pre = prefill_takes(&device, dtype, [rows, p.inp, p.out], p.group);
                 let mat = matrix_takes(&device, dtype, [rows, p.inp, p.out], p.group);
@@ -222,7 +238,7 @@ fn matches_the_definition() {
                         let bound = allowed(exact, s, p.inp, unit, roundings);
                         assert!(
                             err <= bound,
-                            "{name} {dtype:?} {rows} rows, output ({n}, {o}): off by {err:.3e}, \
+                            "{name} {dtype:?} {rows} rows, group {group}, output ({n}, {o}): off by {err:.3e}, \
                              allowed {bound:.3e}"
                         );
                         worst = worst.max(err);
@@ -231,7 +247,7 @@ fn matches_the_definition() {
                     }
                 }
                 println!(
-                    "{name} {dtype:?} {rows} rows ({}): max abs {worst:.3e}, relative {:.3e}, \
+                    "{name} {dtype:?} {rows} rows, group {group} ({}): max abs {worst:.3e}, relative {:.3e}, \
                      at most {:.2} of what its roundings allow",
                     if takes {
                         "kernels"
@@ -345,12 +361,34 @@ fn matrix_products_whole_inputs() {
     }
 }
 
+/// GPTQ v1 stores the zero less one: read as such, the same packed values and scales are the same
+/// weight, and each convention refuses the other's file by name.
+#[test]
+fn both_stored_conventions_are_one_weight() {
+    for (name, device) in devices() {
+        let p = packed(1, 256, 48, 128);
+        let mut v1 = packed(1, 256, 48, 128);
+        v1.qzeros.fill(0x7777_7777);
+        let values = |w: QuantizedWeight| w.dequantize().into_data().try_to_vec::<f32>().unwrap();
+        let as_stored = values(weight(&p, &device, true).unwrap());
+        let as_v1 = values(weight_in(&v1, &device, true, QuantFormat::SymmetricV1).unwrap());
+        assert_eq!(as_v1, as_stored, "{name}");
+        let err = weight_in(&p, &device, true, QuantFormat::SymmetricV1).unwrap_err();
+        assert!(err.contains("in QuantFormat::Symmetric's"), "{name}: {err}");
+        let err = weight(&v1, &device, true).unwrap_err();
+        assert!(
+            err.contains("in QuantFormat::SymmetricV1's"),
+            "{name}: {err}"
+        );
+    }
+}
+
 #[test]
 fn refuses_what_it_cannot_read() {
     let device = devices().remove(0).1;
     let p = packed(4, 256, 16, 128);
     assert!(weight(&p, &device, true).is_ok());
-    // GPTQ v1's convention: zero - 1 stored.
+    // One word in GPTQ v1's convention, zero - 1.
     let mut v1 = packed(4, 256, 16, 128);
     v1.qzeros[3] = 0x7777_7777;
     let err = weight(&v1, &device, false).unwrap_err();

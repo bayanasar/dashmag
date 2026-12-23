@@ -23,11 +23,18 @@
 //!
 //! # Zero points
 //!
-//! Symmetric quantization (`sym: true`) fixes the zero at `2^(bits - 1)`, 8 for 4 bits, and
-//! [`QuantFormat::Symmetric`] takes it so. `qzeros` is then checked rather than read: every
-//! stored zero must be 8, which is what a published symmetric checkpoint holds (every word
-//! `0x88888888`, not GPTQ v1's `zero - 1`, which would be `0x77777777`); one that is not is
-//! refused, so that a checkpoint in another convention cannot be read one scale step off.
+//! Symmetric quantization (`sym: true`) fixes the zero at `2^(bits - 1)`, 8 for 4 bits, and every
+//! [`QuantFormat`] here takes it so. What a file stores for it comes in two conventions, which its
+//! tensors' names and shapes do not tell apart:
+//!
+//! - the zero itself, every word of `qzeros` `0x88888888` ([`QuantFormat::Symmetric`]);
+//! - GPTQ v1's `zero - 1`, every word `0x77777777` ([`QuantFormat::SymmetricV1`]), which
+//!   GPTQModel, AutoGPTQ and AutoRound write by default and their readers add 1 back to.
+//!
+//! The caller names the one a file is in, and `qzeros` is checked against it rather than read
+//! ([`QuantFormat::check_zeros`]): every stored zero must be that convention's, and a file in the
+//! other is refused with an error that says which it holds. Read one scale step off, every weight
+//! would be wrong by its group's scale.
 //! Asymmetric zeros are not taken yet.
 //!
 //! # Dtypes and rounding
@@ -66,9 +73,55 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum QuantFormat {
     /// GPTQ's symmetric 4-bit format: groups of [`QuantOptions::group`] input rows, the zero fixed
-    /// at 8 and checked against `qzeros`.
+    /// at 8 and stored as 8, checked against `qzeros`.
     #[default]
     Symmetric,
+    /// The same weights, the zero still 8, but stored as GPTQ v1 stores it, one less: every stored
+    /// zero is 7, and checked to be.
+    SymmetricV1,
+}
+
+impl QuantFormat {
+    /// What this convention stores in `qzeros` for the zero 8.
+    pub const fn stored_zero(self) -> u32 {
+        match self {
+            Self::Symmetric => QuantOptions::SYMMETRIC_ZERO,
+            Self::SymmetricV1 => QuantOptions::SYMMETRIC_ZERO - 1,
+        }
+    }
+
+    /// Checks the words of a `qzeros`, eight 4-bit zeros each, against this convention: every one
+    /// is its stored zero, or the error says which convention the words are in instead, or that
+    /// they are in neither.
+    pub fn check_zeros(self, words: &[u32]) -> Result<(), String> {
+        let of = |format: Self| format.stored_zero() * 0x1111_1111;
+        let Some(i) = words.iter().position(|&w| w != of(self)) else {
+            return Ok(());
+        };
+        let other = match self {
+            Self::Symmetric => Self::SymmetricV1,
+            Self::SymmetricV1 => Self::Symmetric,
+        };
+        let wanted = format!(
+            "QuantFormat::{self:?} stores every zero as {}",
+            self.stored_zero()
+        );
+        Err(if words.iter().all(|&w| w == of(other)) {
+            format!(
+                "{wanted}, but every stored zero here is {} ({:#010x}): this file is in \
+                 QuantFormat::{other:?}'s convention",
+                other.stored_zero(),
+                of(other)
+            )
+        } else {
+            format!(
+                "{wanted}, but word {i} of qzeros is {:#010x}, and the words are not all \
+                 QuantFormat::{other:?}'s {:#010x} either: not a symmetric 4-bit weight",
+                words[i],
+                of(other)
+            )
+        })
+    }
 }
 
 /// The arguments of `quantized_linear` that have a usual default.
@@ -95,6 +148,34 @@ impl QuantOptions {
         Self { group, ..self }
     }
 
-    /// The zero point of [`QuantFormat::Symmetric`]: `2^(bits - 1)` for 4 bits.
+    /// The options in the convention `format`.
+    pub fn with_format(self, format: QuantFormat) -> Self {
+        Self { format, ..self }
+    }
+
+    /// The zero point of every [`QuantFormat`]: `2^(bits - 1)` for 4 bits, whatever is stored.
     pub const SYMMETRIC_ZERO: u32 = 8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::QuantFormat::{Symmetric, SymmetricV1};
+
+    #[test]
+    fn every_stored_zero_is_of_the_convention_named() {
+        assert!(Symmetric.check_zeros(&[0x8888_8888; 5]).is_ok());
+        assert!(SymmetricV1.check_zeros(&[0x7777_7777; 5]).is_ok());
+        // The other convention throughout: the error names it.
+        let why = Symmetric.check_zeros(&[0x7777_7777; 5]).unwrap_err();
+        assert!(why.contains("in QuantFormat::SymmetricV1's"), "{why}");
+        let why = SymmetricV1.check_zeros(&[0x8888_8888; 5]).unwrap_err();
+        assert!(why.contains("in QuantFormat::Symmetric's"), "{why}");
+        // One nibble of one word, in either: neither convention, and the word is named.
+        for (format, word) in [(Symmetric, 0x8888_8878), (SymmetricV1, 0x7777_7787)] {
+            let good = format.stored_zero() * 0x1111_1111;
+            let why = format.check_zeros(&[good, good, word]).unwrap_err();
+            assert!(why.contains("word 2"), "{why}");
+            assert!(why.contains("not a symmetric"), "{why}");
+        }
+    }
 }

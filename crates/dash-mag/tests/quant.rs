@@ -109,7 +109,8 @@ fn the_same_bits_as_dash_ops() {
 #[test]
 fn refusals() {
     let err = weight(&[0x7777_7777u32 as i32; 4]).err().unwrap();
-    assert!(format!("{err}").contains("0x77777777"), "{err}");
+    let err = format!("{err}");
+    assert!(err.contains("in QuantFormat::SymmetricV1's"), "{err}");
     let w = weight(&parts().1).unwrap();
     let x = Tensor::from_f32(&vec![0.5; 2 * 128], &[2, 128]).unwrap();
     assert!(quantized_linear(&x, &w, None).is_err(), "in disagrees");

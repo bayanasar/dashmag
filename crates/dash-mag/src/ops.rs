@@ -426,7 +426,7 @@ pub fn low_rank(
 /// the side runs it (on Burn the packed `qweight` and the f16 `scales` as stored, on MLX the words
 /// in MLX's layout and the scales transposed), for [`quantized_linear`]. `dash_contract::quant`
 /// gives the layout and the definition.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct QuantizedWeight {
     qweight: Tensor,
     scales: Tensor,
@@ -439,9 +439,9 @@ impl QuantizedWeight {
     /// The weight from a checkpoint's tensors as stored: `qweight` `[in / 8, out]` and `qzeros`
     /// `[in / group, out / 8]` `i32`, `scales` `[in / group, out]` f16, `g_idx` `[in]` `i32` or
     /// none. Refuses shapes that disagree, `in` not a multiple of the group or `out` of 8, scales
-    /// not f16, a stored zero other than 8 (GPTQ v1's `zero - 1` among them), or a `g_idx` other
-    /// than `i / group`, and on MLX a group other than 128. Reads `qzeros` and `g_idx` to the host
-    /// once.
+    /// not f16, a stored zero other than the format's ([`QuantFormat::check_zeros`]), or a `g_idx`
+    /// other than `i / group`, and on MLX a group other than 128. Reads `qzeros` and `g_idx` to the
+    /// host once.
     pub fn from_gptq(
         qweight: &Tensor,
         qzeros: &Tensor,
@@ -475,18 +475,9 @@ impl QuantizedWeight {
         if scales.dtype() != DType::F16 {
             return refuse(format!("{op}: scales are f16, got {:?}", scales.dtype()));
         }
-        let QuantFormat::Symmetric = options.format;
-        let zero = QuantOptions::SYMMETRIC_ZERO as i32;
-        let words = qzeros.to_i32()?;
-        if let Some(i) = words
-            .iter()
-            .position(|&w| (0..8).any(|j| (w >> (4 * j)) & 15 != zero))
-        {
-            return refuse(format!(
-                "{op}: a symmetric weight's stored zeros are all {zero}, but word {i} of qzeros \
-                 is {:#010x} (GPTQ v1 stores zero - 1, 0x77777777)",
-                words[i] as u32
-            ));
+        let words: Vec<u32> = qzeros.to_i32()?.iter().map(|&w| w as u32).collect();
+        if let Err(why) = options.format.check_zeros(&words) {
+            return refuse(format!("{op}: {why}"));
         }
         if let Some(g_idx) = g_idx {
             if g_idx.shape() != [inp] {

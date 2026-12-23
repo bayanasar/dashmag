@@ -340,8 +340,8 @@ impl QuantizedWeight {
     /// `qweight` `[in / 8, out]` and `qzeros` `[in / group, out / 8]`, `i32`; `scales`
     /// `[in / group, out]`, f16; `g_idx` `[in]`, `i32`, or none. Refused, with what does not
     /// hold: shapes that disagree, `in` not a multiple of the group or `out` of 8, `scales` not
-    /// f16, a stored zero other than the format's ([`QuantOptions::SYMMETRIC_ZERO`]), or a
-    /// `g_idx` other than `i / group`. Reads `qzeros` and `g_idx` back to the host once.
+    /// f16, a stored zero other than the format's ([`QuantFormat::check_zeros`]), or a `g_idx`
+    /// other than `i / group`. Reads `qzeros` and `g_idx` back to the host once.
     pub fn from_gptq(
         qweight: Tensor<2, Int>,
         qzeros: Tensor<2, Int>,
@@ -371,19 +371,11 @@ impl QuantizedWeight {
         if scales.dtype() != DType::F16 {
             return Err(format!("{op}: scales are f16, got {:?}", scales.dtype()));
         }
-        let QuantFormat::Symmetric = options.format;
-        let zero = QuantOptions::SYMMETRIC_ZERO as i64;
-        let words = host_ints(qzeros);
-        if let Some(i) = words
-            .iter()
-            .position(|&w| (0..8).any(|j| ((w >> (4 * j)) & 15) != zero))
-        {
-            return Err(format!(
-                "{op}: a symmetric weight's stored zeros are all {zero}, but word {i} of qzeros \
-                 is {:#010x} (GPTQ v1 stores zero - 1, 0x77777777)",
-                words[i] as u32
-            ));
-        }
+        let words: Vec<u32> = host_ints(qzeros).iter().map(|&w| w as u32).collect();
+        options
+            .format
+            .check_zeros(&words)
+            .map_err(|why| format!("{op}: {why}"))?;
         if let Some(g_idx) = g_idx {
             if g_idx.dims() != [inp] {
                 return Err(format!("{op}: g_idx is [{inp}], got {:?}", g_idx.dims()));
