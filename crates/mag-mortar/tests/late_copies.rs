@@ -372,25 +372,31 @@ fn a_loop_with_a_copy_beside_its_learner_runs_at_what_it_is_rated_at() {
 /// step of 4 s, with four copies of 2 s elsewhere and K = 4, a period is 4.3 s, and leaves it 0.3
 /// s. Within the others' bound, two periods less the step, it is past its own and is taken off:
 /// kept, it holds one of the K places through steps of the learner's, half its results come too
-/// old, and the loop runs at 0.8 items a second for 1.
+/// old, and the loop runs at 0.8 items a second for 1. At a staleness of 3 the learner's steps
+/// take as large a part of each period: it has 0.9 s, and not the 4.9 s that three periods less
+/// two steps are.
 #[test]
 fn a_copy_the_learner_leaves_no_time_is_late_within_the_others_bound() {
-    let of = Loop {
-        take: 4,
-        stale: 2,
-        learner: 4.0,
-        version: 1 << 20,
-        spread: 0.1,
-        seed: 1,
-    };
-    let mut rollers = vec![roller("l", 3.0, None)];
-    rollers.extend(["m", "n", "o", "p"].map(|m| roller(m, 2.0, None)));
-    let r = run(of, &rollers, 200);
-    assert_eq!(rollouts(&r.pool), ["m", "n", "o", "p"], "{:?}", r.moves);
-    assert_eq!(r.moves.len(), 2, "{:?}", r.moves);
-    // Four of 2 s make K in a step, which is then the period, 1 item a second, but for the steps
-    // before the copy is taken off.
-    assert!(r.rate(of) > 0.9, "{} items a second", r.rate(of));
+    for stale in [2, 3] {
+        let of = Loop {
+            take: 4,
+            stale,
+            learner: 4.0,
+            version: 1 << 20,
+            spread: 0.1,
+            seed: 1,
+        };
+        let mut rollers = vec![roller("l", 3.0, None)];
+        rollers.extend(["m", "n", "o", "p"].map(|m| roller(m, 2.0, None)));
+        let r = run(of, &rollers, 200);
+        let left = rollouts(&r.pool);
+        assert_eq!(left, ["m", "n", "o", "p"], "stale {stale}: {:?}", r.moves);
+        assert_eq!(r.moves.len(), 2, "stale {stale}: {:?}", r.moves);
+        // Four of 2 s make K in a step, which is then the period, 1 item a second, but for the
+        // steps before the copy is taken off.
+        let rate = r.rate(of);
+        assert!(rate > 0.9, "stale {stale}: {rate} items a second");
+    }
 }
 
 // The pool told steps one by one.
@@ -479,8 +485,9 @@ fn late(record: &Record) -> Vec<&str> {
 }
 
 /// The last copy stays whatever its figure: placed at the offers' figures or a slow member's, and
-/// kept once its own are settled past the bound. A loop with none would hold its learner's device
-/// and wait for ever.
+/// kept once its own are settled past the bound, which its version's lag alone can put it: the
+/// period is no shorter than its item. A loop with none would hold its learner's device and wait
+/// for ever.
 #[test]
 fn the_last_copy_is_placed_and_stays_past_the_bound() {
     for stated in [1.0, 0.4] {
@@ -493,7 +500,8 @@ fn the_last_copy_is_placed_and_stays_past_the_bound() {
         assert_eq!(rollouts(&pool), ["a"]);
     }
 
-    // Versions of 100 MB to members that fetch 20 MB/s: a lag of 10 s for an item of 3 s.
+    // Versions of 300 MB to members that fetch 20 MB/s: a lag of 30 s for an item of 3 s, where
+    // two periods of 12 s less the learner's step are 23.5 s.
     let mut pool = rated(0.5, &[("a", 3.0)]);
     for m in ["l", "a"] {
         let slow = Member {
@@ -514,8 +522,14 @@ fn the_last_copy_is_placed_and_stays_past_the_bound() {
         .unwrap();
     }
     let mut g = looped(4, 2);
-    g.parts[0].weights[0].bytes = 100_000_000;
+    g.parts[0].weights[0].bytes = 300_000_000;
     pool.apply(submit_items(g, 400), 0.0).unwrap();
+    assert_eq!(rollouts(&pool), ["a"]);
+    let mut at = 0.0;
+    settle(&mut pool, 0.5, &[("a", 3.0)], &mut at);
+    let aged = pool.aged("rl");
+    assert!(aged[0].share() > 1.0, "past the bound: {aged:?}");
+    assert_eq!(ticks(&mut pool, 20, &mut at), (0, 0));
     assert_eq!(rollouts(&pool), ["a"]);
 
     // Two copies, both past the bound: the slower goes, the other stays.
@@ -545,8 +559,9 @@ fn a_copy_is_judged_late_against_settled_figures_alone() {
         assert_eq!(rollouts(&pool), ["a", "b"], "`b` measured at {takes} s");
     }
 
-    // The learner's step is said to take 0.1 s and takes 3 s: the period is 3 s and not 1.3 s.
-    let two = [("a", 1.0), ("b", 2.0)];
+    // The learner's step is said to take 0.1 s and takes 5 s: the period is 5 s and not 1.6 s,
+    // two of which less the step `b` would be past.
+    let two = [("a", 1.0), ("b", 3.5)];
     let mut pool = rated(0.1, &two);
     pool.apply(submit_items(looped(2, 2), 4000), 0.0).unwrap();
     let mut at = 0.0;
@@ -557,7 +572,7 @@ fn a_copy_is_judged_late_against_settled_figures_alone() {
         }
     }
     assert_eq!(ticks(&mut pool, 3, &mut at), (0, 0));
-    settle(&mut pool, 3.0, &two, &mut at);
+    settle(&mut pool, 5.0, &two, &mut at);
     assert_eq!(ticks(&mut pool, 3, &mut at), (0, 0));
     assert_eq!(rollouts(&pool), ["a", "b"]);
 }
