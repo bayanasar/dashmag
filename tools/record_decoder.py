@@ -46,10 +46,17 @@ no GPTQ kernel, and none of this repository's code. It writes what `checkpoint` 
 packed snapshot's directory name, and `<stem>.moved.json`: how far the last logits of the unpacked
 weights are from the float snapshot's, both in f32, which is what the quantization itself does.
 
-`tiny-gptq`: a small Qwen2-shaped model drawn from seed 0 and packed the same way, in two shards
-with their index (`qwen2-gptq/`): groups of 128, the zero 8 stored as 7, `k_proj` left dense as
-some published files leave a part of the projections. Each weight is rounded to its group's nearest
-of 16 values, which is not GPTQ's choice of them; the format is. With its logits as `tiny` has them.
+`tiny-gptq`: two small models drawn from seed 0 and packed the same way, each in two shards with
+their index: groups of 128, the zero 8 stored as 7, `k_proj` left dense as some published files
+leave a part of the projections. Each weight is rounded to its group's nearest of 16 values, which
+is not GPTQ's choice of them; the format is. With their logits as `tiny` has them.
+
+    qwen2-gptq     Qwen2-shaped
+    qwen3_5-gptq   a layer of the gated delta rule and one of gated attention, as a model that also
+                   sees images is published: the text part under `model.language_model.`, its
+                   configuration inside the whole's, a tensor of a vision part (`model.visual.`) and
+                   one of multi-token prediction (`mtp.`) beside it; `in_proj_a` and `in_proj_b`,
+                   whose outputs are too few to pack, are dense too
 
 torch runs on one thread, in eager attention, so the sums are in one order.
 """
@@ -125,6 +132,27 @@ def greedy(model, ids, n):
     return out[:, ids.shape[1]:].tolist()
 
 
+def draw(model, hybrid):
+    # Biases drawn too, which transformers starts at 0, so that each is checked; and all of the
+    # hybrid's weights: at transformers' 0.02 the layers add little to the embedding and the greedy
+    # tokens repeat, and at sizes that keep a layer's output as large as its input the model
+    # multiplies rounding, transformers' own f32 5e-6 of the logits from an f64 run.
+    with torch.no_grad():
+        for name, p in model.named_parameters():
+            if name.endswith(".bias"):
+                p.normal_(0, 0.1)
+            elif hybrid and "norm" in name:
+                p.add_(torch.randn_like(p) * 0.3)
+            elif name.endswith("dt_bias"):
+                p.normal_(0, 1)
+            elif name.endswith("A_log"):
+                # Slow decays, as trained models have. transformers starts them so fast that a
+                # state holds one token, whose output the norm after it divides by nearly 0.
+                p.normal_(-2, 1)
+            elif hybrid and p.dim() > 1:
+                p.normal_(0, 0.25 * p[0].numel() ** -0.5)
+
+
 def tiny(out):
     configs = {
         "qwen2": Qwen2Config(**TINY, tie_word_embeddings=True),
@@ -138,24 +166,7 @@ def tiny(out):
         torch.manual_seed(0)
         config._attn_implementation = "eager"
         model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
-        # Biases drawn too, which transformers starts at 0, so that each is checked; and all of the
-        # hybrid's weights: at transformers' 0.02 the layers add little to the embedding and the
-        # greedy tokens repeat, and at sizes that keep a layer's output as large as its input the
-        # model multiplies rounding, transformers' own f32 5e-6 of the logits from an f64 run.
-        with torch.no_grad():
-            for name, p in model.named_parameters():
-                if name.endswith(".bias"):
-                    p.normal_(0, 0.1)
-                elif kind == "qwen3_5" and "norm" in name:
-                    p.add_(torch.randn_like(p) * 0.3)
-                elif name.endswith("dt_bias"):
-                    p.normal_(0, 1)
-                elif name.endswith("A_log"):
-                    # Slow decays, as trained models have. transformers starts them so fast that a
-                    # state holds one token, whose output the norm after it divides by nearly 0.
-                    p.normal_(-2, 1)
-                elif kind == "qwen3_5" and p.dim() > 1:
-                    p.normal_(0, 0.25 * p[0].numel() ** -0.5)
+        draw(model, kind == "qwen3_5")
         d = os.path.join(out, kind)
         os.makedirs(d, exist_ok=True)
         model.save_pretrained(d, safe_serialization=True)
@@ -314,28 +325,36 @@ def pack(w, group):
 
 
 def tiny_gptq(out):
+    wide = dict(vocab_size=64, hidden_size=128, intermediate_size=128, head_dim=32)
+    configs = {
+        "qwen2-gptq": Qwen2Config(**{**TINY, **wide, "tie_word_embeddings": True}),
+        "qwen3_5-gptq": Qwen3_5TextConfig(**{
+            **HYBRID,
+            **wide,
+            "num_hidden_layers": 2,
+            "layer_types": ["linear_attention", "full_attention"],
+            "linear_key_head_dim": 16,
+            "linear_value_head_dim": 32,
+        }),
+    }
+    for kind, config in configs.items():
+        config._attn_implementation = "eager"
+        torch.manual_seed(0)
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
+        draw(model, kind.startswith("qwen3_5"))
+        write_packed(os.path.join(out, kind), config, model)
+
+
+def write_packed(d, config, model):
     from safetensors.torch import save_file
 
-    kind = "qwen2-gptq"
-    config = Qwen2Config(**{
-        **TINY,
-        "vocab_size": 64,
-        "hidden_size": 128,
-        "intermediate_size": 128,
-        "head_dim": 32,
-        "tie_word_embeddings": True,
-    })
-    config._attn_implementation = "eager"
-    torch.manual_seed(0)
-    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
+    hybrid = config.model_type == "qwen3_5_text"
     shards = [{}, {}]
     with torch.no_grad():
         for name, p in model.named_parameters():
-            if name.endswith(".bias"):
-                p.normal_(0, 0.1)
             shard = shards[1 if ".layers.1." in name else 0]
             path = name.removesuffix(".weight")
-            if not path.endswith("_proj") or path.endswith("k_proj"):
+            if ".layers." not in name or p.dim() != 2 or path.endswith(("k_proj", "_a", "_b")):
                 shard[name] = p.detach().to(torch.float16).contiguous()
                 continue
             qweight, qzeros, scales = pack(p, 128)
@@ -343,7 +362,14 @@ def tiny_gptq(out):
             shard[path + ".qzeros"] = qzeros
             shard[path + ".scales"] = scales
             shard[path + ".g_idx"] = (torch.arange(p.shape[1]) // 128).to(torch.int32)
-    d = os.path.join(out, kind)
+    tensors = {**shards[0], **shards[1]}
+    if hybrid:
+        shards = [
+            {n.replace("model.", "model.language_model.", 1): t for n, t in shard.items()}
+            for shard in shards
+        ]
+        shards[0]["model.visual.patch_embed.proj.weight"] = torch.zeros(8, 3, 2, 4, 4)
+        shards[1]["mtp.layers.0.mlp.up_proj.weight"] = torch.zeros(8, 8)
     os.makedirs(d, exist_ok=True)
     names = [f"model-0000{i + 1}-of-00002.safetensors" for i in range(2)]
     for name, shard in zip(names, shards):
@@ -352,6 +378,13 @@ def tiny_gptq(out):
         weight_map = {t: name for name, shard in zip(names, shards) for t in sorted(shard)}
         json.dump({"metadata": {}, "weight_map": weight_map}, f, indent=1)
     written = config.to_dict()
+    if hybrid:
+        written = {
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "text_config": written,
+            "tie_word_embeddings": config.tie_word_embeddings,
+        }
     written["quantization_config"] = {
         "quant_method": "gptq",
         "bits": 4,
@@ -365,8 +398,7 @@ def tiny_gptq(out):
     with open(os.path.join(d, "config.json"), "w") as f:
         json.dump(written, f, indent=1)
     gen = torch.Generator().manual_seed(1)
-    ids = torch.randint(0, 64, (2, 7), generator=gen)
-    tensors = {**shards[0], **shards[1]}
+    ids = torch.randint(0, 64, (2, 70 if hybrid else 7), generator=gen)
     with torch.no_grad():
         exact = unpacked_model(config, tensors, torch.float32, 128, 1)
         write_f32(os.path.join(d, "logits.f32"), exact(ids).logits)

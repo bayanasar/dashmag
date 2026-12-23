@@ -3,7 +3,9 @@
 //! transformers over the weights torch unpacks from the same file.
 //!
 //! `tests/fixtures/decoder/qwen2-gptq` is a small Qwen2-shaped model packed as GPTQ stores it, in
-//! two shards, `k_proj` left dense, by `tools/record_decoder.py tiny-gptq`. The published
+//! two shards, `k_proj` left dense, by `tools/record_decoder.py tiny-gptq`; `qwen3_5-gptq` is one
+//! with a layer of linear attention and one of gated attention, as a model that also sees images is
+//! published, tensors of the parts the loader passes over among its own. The published
 //! checkpoints' tests are ignored by default. They need a directory of
 //! Qwen2.5-0.5B-Instruct-GPTQ-Int4 (revision c34a4a91629f09f73a285f32dbd26106b033c654) at
 //! `DASH_DECODER_GPTQ`, of the float model at `DASH_DECODER_SNAPSHOT`, and the records of
@@ -217,8 +219,20 @@ fn a_checkpoint_that_is_not_whole_is_refused() {
 
 #[test]
 fn a_packed_decoder_is_transformers_over_the_unpacked_weights() {
+    // What each file holds dense stays so; every other projection is packed.
+    let qwen2 = [0, 1].map(|i| format!("model.layers.{i}.self_attn.k_proj"));
+    packed_as_unpacked("qwen2-gptq", &qwen2);
+    let hybrid = [
+        "model.layers.0.linear_attn.in_proj_b",
+        "model.layers.0.linear_attn.in_proj_a",
+        "model.layers.1.self_attn.k_proj",
+    ];
+    packed_as_unpacked("qwen3_5-gptq", &hybrid.map(String::from));
+}
+
+fn packed_as_unpacked(kind: &str, left: &[String]) {
     let _device = device();
-    let dir = fixtures("qwen2-gptq");
+    let dir = fixtures(kind);
     let record = json(dir.join("greedy.json"));
     let (prompt, tokens) = (rows(&record["ids"]), rows(&record["greedy"]));
     let options = gptq_options(&text(dir.join("config.json")), QuantFormat::SymmetricV1)
@@ -231,22 +245,18 @@ fn a_packed_decoder_is_transformers_over_the_unpacked_weights() {
         (DType::BF16, "logits.bf16.f32", 3e-2),
     ] {
         let model = Decoder::from_checkpoint(&config, &files, dtype).unwrap();
-        // `k_proj` is dense in the file and stays so; every other projection is packed.
         let dense: Vec<String> = model.linears().into_iter().map(|(n, _)| n).collect();
-        assert_eq!(
-            dense,
-            [0, 1].map(|i| format!("model.layers.{i}.self_attn.k_proj"))
-        );
+        assert_eq!(dense, left, "{kind}");
         let hidden = model.forward(&ids(&prompt)).unwrap();
         let got = model.logits(&hidden).unwrap().to_f32().unwrap();
         let (diff, scale) = gap(&got, &f32s(dir.join(file)));
-        eprintln!("{dtype:?}: {diff:.3e} of {scale:.3}");
+        eprintln!("{kind} {dtype:?}: {diff:.3e} of {scale:.3}");
         assert!(
             diff <= bound * scale.max(1.0),
-            "{dtype:?}: {diff:e} of {scale}"
+            "{kind} {dtype:?}: {diff:e} of {scale}"
         );
         if dtype == DType::F32 {
-            assert_eq!(greedy(&model, &prompt, tokens[0].len()).0, tokens);
+            assert_eq!(greedy(&model, &prompt, tokens[0].len()).0, tokens, "{kind}");
         }
     }
 }
