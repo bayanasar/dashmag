@@ -152,6 +152,12 @@ mod wmma;
 #[cfg(feature = "cubecl")]
 mod wmma_backward;
 
+/// Keys to a block of the copy of the values that the forward on RDNA4's products reads
+/// ([`wmma_forward_takes`] tells where that runs), `[B, H, blocks, D, 16]` in the inputs' dtype: a
+/// block is `D` columns of 16 keys, each column two 16-byte vectors of eight. Its blocks come in
+/// pairs, so the keys are rounded up to 32. For a caller that sums what a call holds.
+pub const KEY_BLOCK: usize = 16;
+
 /// Counters tests read to tell which path ran, and a switch they set to run each. Not part of
 /// the API.
 #[doc(hidden)]

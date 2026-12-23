@@ -14,13 +14,11 @@ use super::kernels::{
     BLOCK_KV, BLOCK_Q, backward_kernel, decode_merge_kernel, decode_split_kernel, delta_kernel,
     dq_kernel, finish_kernel, forward_kernel,
 };
-use super::wmma::{
-    KEY_BLOCK, blocked_kernel, forward_shape, forward_wmma_kernel, key_blocks, score_bytes,
-};
+use super::wmma::{blocked_kernel, forward_shape, forward_wmma_kernel, key_blocks, score_bytes};
 use super::wmma_backward::{dkdv_shape, dkdv_wmma_kernel, dq_shape, dq_wmma_kernel, partial_bytes};
 use super::{
-    AttentionBackend, AttentionMaskPrimitive, AttentionOptions, CacheLengths, MaskShape, Reach,
-    check_decode_shapes, check_shapes, probe, reference,
+    AttentionBackend, AttentionMaskPrimitive, AttentionOptions, CacheLengths, KEY_BLOCK, MaskShape,
+    Reach, check_decode_shapes, check_shapes, probe, reference,
 };
 use crate::cube::Requirements;
 use burn::backend::cubecl::{dtype_to_elem_type, dtype_to_storage_type};

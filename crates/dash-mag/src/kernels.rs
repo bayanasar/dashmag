@@ -52,3 +52,8 @@ pub const CHUNK: usize = <Selected as Arm>::CHUNK;
 pub fn chunks(tokens: usize, sequences: usize) -> usize {
     Selected::chunks(tokens, sequences)
 }
+
+/// The keys to a block of the transposed copy of the values that
+/// [`attention`](crate::ops::attention) makes where the device's matrix products ask for one, as
+/// RDNA4's do: the copy is of whole blocks, in the inputs' dtype.
+pub const KEY_BLOCK: usize = <Selected as Arm>::KEY_BLOCK;

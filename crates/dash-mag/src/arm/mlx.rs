@@ -129,6 +129,8 @@ impl Arm for Mlx {
     const LORA_AS_ROWS: bool = false;
     const QUANTIZED_BACKWARD: bool = true;
     const CHUNK: usize = dash_mlx::gated_delta::chunk::CHUNK_SIZE as usize;
+    /// dash-ops' figure: MLX makes no such copy here.
+    const KEY_BLOCK: usize = 16;
 
     // What dash-ops' kernels are written for and split by, and not what MLX does.
     fn attention_runs_a_kernel(dtype: DType, [.., hq, hkv, d]: [usize; 6]) -> bool {

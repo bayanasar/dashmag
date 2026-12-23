@@ -124,6 +124,8 @@ pub(crate) trait Arm {
     const QUANTIZED_BACKWARD: bool = false;
     /// [`crate::kernels::CHUNK`].
     const CHUNK: usize;
+    /// [`crate::kernels::KEY_BLOCK`].
+    const KEY_BLOCK: usize;
 
     /// [`crate::kernels::attention`].
     fn attention_runs_a_kernel(dtype: DType, dims: [usize; 6]) -> bool;

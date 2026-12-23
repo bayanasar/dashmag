@@ -5,6 +5,8 @@
 //!
 //! - `quant::decoding_runs`: a packed product's partial sums.
 //! - `gated_delta::chunk::chunks`: the states and the working rows of a prompt's chunks.
+//! - `attention::KEY_BLOCK`: the copy of the values that the forward on RDNA4's products reads.
+//!   Elsewhere the test holds that there is none.
 
 use dash_ops::gated_delta::chunk::{CHUNK_SIZE, chunks};
 use dash_ops::quant::decoding_runs;
@@ -60,6 +62,9 @@ mod common;
 mod on_the_device {
     use super::common::{cube_device, on_cuda};
     use burn::tensor::{DType, Device, Int, Tensor, TensorData};
+    use dash_ops::attention::{
+        AttentionMask, AttentionOptions, KEY_BLOCK, attention, kernels_take, wmma_forward_takes,
+    };
     use dash_ops::gated_delta::chunk::{
         self, CHUNK_SIZE, ChunkGatedDeltaOptions, chunk_gated_delta_rule, chunks,
     };
@@ -220,6 +225,40 @@ mod on_the_device {
                     None,
                     ends.clone(),
                     ChunkGatedDeltaOptions::default(),
+                )
+            });
+        }
+    }
+
+    /// The copy of the values RDNA4's products read, whole pairs of blocks of keys; no such copy
+    /// where other kernels run.
+    #[test]
+    fn a_pass_holds_the_values_in_blocks_where_its_products_ask_it() {
+        let _alone = alone();
+        let device = cube_device();
+        let [b, tq, hq, hkv, d] = [2, 64, 8, 8, 128];
+        for tk in [2048, 2049] {
+            let dims = [b, tq, tk, hq, hkv, d];
+            if !kernels_take(&device, DType::BF16, dims)[0] {
+                elsewhere(&device, &format!("{dims:?}"));
+                continue;
+            }
+            let q = zeros([b, tq, hq, d], DType::BF16, &device);
+            let k = zeros([b, tk, hkv, d], DType::BF16, &device);
+            let v = zeros([b, tk, hkv, d], DType::BF16, &device);
+            let copy = match wmma_forward_takes(&device, DType::BF16, dims) {
+                true => b * tk.next_multiple_of(2 * KEY_BLOCK) * hkv * d * 2,
+                false => 0,
+            };
+            let said = b * tq * hq * d * 2 + b * tq * hq * 4 + copy;
+            holds(&device, &format!("{dims:?}"), said, || {
+                let options = AttentionOptions::default();
+                attention(
+                    q.clone(),
+                    k.clone(),
+                    v.clone(),
+                    AttentionMask::None,
+                    options,
                 )
             });
         }

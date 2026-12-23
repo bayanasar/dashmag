@@ -553,6 +553,7 @@ impl Arm for Burn {
 
     const QUANTIZED_BACKWARD: bool = true;
     const CHUNK: usize = dash_ops::gated_delta::chunk::CHUNK_SIZE;
+    const KEY_BLOCK: usize = dash_ops::attention::KEY_BLOCK;
 
     fn attention_runs_a_kernel(dtype: DType, dims: [usize; 6]) -> bool {
         let takes = |dtype| dash_ops::attention::kernels_take(device(), dtype, dims)[0];
