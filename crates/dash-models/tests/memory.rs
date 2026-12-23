@@ -1066,3 +1066,44 @@ fn reading_fewer_prompts_together_takes_less() {
     assert_eq!(at_once.step, in_turn.step);
     assert!(in_turn.prefill < at_once.prefill, "{in_turn:?} {at_once:?}");
 }
+
+/// Past the states, steps that grow leave only what CubeCL keeps of shapes it had not seen: as much
+/// for a model of eight layers as of two, there when the states are gone, and nothing more when the
+/// same steps are taken again.
+#[test]
+fn steps_that_grow_leave_no_more_than_their_shapes() {
+    let _alone = alone();
+    if on_flex() {
+        eprintln!("skipped: Flex launches no kernels");
+        return;
+    }
+    let (rows, tokens, answer, dtype) = (3, 32, 64, DType::BF16);
+    let next = prompt(rows, 1).reshape(&[-1]).unwrap();
+    // What is held past the summed states after the steps, and once the states are gone.
+    let left = |layers| {
+        let config = DecoderConfig {
+            layers,
+            layer_types: vec![LayerType::FullAttention; layers],
+            ..small(true)
+        };
+        let model = Decoder::init(&config, &mut Rng::new(1), dtype).unwrap();
+        let run = Run::new(rows, tokens, answer).with_stepping(Stepping::Growing);
+        let state = sum(&config, dtype, run).state;
+        let start = held();
+        let (logits, mut cache) = read(&model, rows, tokens);
+        drop(logits);
+        for _ in 0..answer {
+            let hidden = model.step(&next, &mut cache).unwrap();
+            drop(model.logits(&hidden).unwrap());
+        }
+        let past = held() - start - state as usize;
+        drop(cache);
+        (past, held() - start)
+    };
+    let (past, after) = left(2);
+    println!("{past} bytes past the states after {answer} steps, {after} once they are gone");
+    assert_eq!(past, after);
+    assert!(past <= 2048 * 16 * answer, "{past} bytes");
+    assert_eq!(left(2), (0, 0), "the same steps again");
+    assert_eq!(left(8), (0, 0), "the same steps, of more layers");
+}

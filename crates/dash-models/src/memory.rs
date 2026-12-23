@@ -67,6 +67,12 @@
 //!   and 2 to 23 for one of 0.8 with linear attention. What a dropped sequence held is the
 //!   process's to use again at once; [`dash_mag::clear_cache`] gives the card back only the pages
 //!   nothing is left in.
+//! - What CubeCL keeps of each new shape a kernel is launched with: a buffer of its sizes, strides
+//!   and numbers, of 2 KiB at most, for the next launch with the same. Steps that grow have new
+//!   shapes at every length, so that this grows with the positions stepped over, the first time,
+//!   and not with the model or the sequences: about 600 bytes a step on a Radeon 890M, whether 2
+//!   layers or 8, 512 wide or 2048. It outlives the states. CubeCL keeps 4096 of them a stream, 8
+//!   MiB at the most, and beside those what a recording holds.
 //! - What each recording keeps reserved for itself. The figures above are of one batch at most
 //!   recorded; with four batches of one sequence, each recorded by a stepper of its own, CubeCL
 //!   reserved 3.2 and 1.7 times [`Need::peak`] for the models of 0.5 and 0.8 billion parameters.
@@ -108,8 +114,9 @@
 //! - Flex: the small models in f32, every byte counted, with what the last section says that the
 //!   sum leaves out allowed for: the products' buffers and the projection the convolution read.
 //! - ROCm on an integrated GPU of RDNA 3.5 (a Radeon 890M), which runs attention's definition to
-//!   read prompts: the small models of the tests are within the sum, but for the states after
-//!   steps that grow them, which were up to 20 KB past. No published model was run there.
+//!   read prompts: the small models of the tests are within the sum, but for what CubeCL
+//!   keeps of new shapes (above), up to 20 KB of it after 16 steps. No published model was run
+//!   there.
 //! - ROCm on an RDNA4 card, which has attention's kernels: not run. The sum pads each row as CubeCL
 //!   does on CUDA, which held on the integrated GPU and was not looked at on this one.
 //! - MLX: not measured. It pads nothing, and what its operations hold beside their outputs is not
