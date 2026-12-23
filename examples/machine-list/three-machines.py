@@ -5,11 +5,12 @@ the README's commands cannot say in bash. It takes the helpers of `three-contain
     three-machines.py check DIR ITEMS MEMBER    the results, and the ledger, MEMBER taken back
     three-machines.py chain DIR ADDRESS CAP     start files for the chain's run (M-6): the
                                                 workstation and the server, each offer CAP bytes
-    three-machines.py loop DIR ADDRESS GRAPH workstation=T,L server=T laptop=T
-                                                start files and pool for a loop's run (M-2), GRAPH
-                                                its graph: a copy on each machine, the learner on
-                                                the workstation; T and L the seconds of a copy's
-                                                step and of the learner's, measured there
+    three-machines.py loop DIR ADDRESS GRAPH.. workstation=T,L server=T laptop=T
+                                                start files and pool for a loop's runs (M-2), one
+                                                after the other, each GRAPH one's graph: a copy on
+                                                each machine, the learner on the workstation; T
+                                                and L the seconds of a copy's step and of the
+                                                learner's, measured there
 
 `write` takes the address the coordinator, the workstation, answers at, as every other machine
 dials it, and the certificates `certs new DIR/certs workstation server laptop` made. It writes a
@@ -370,25 +371,33 @@ def chain(dir, address, cap):
     start_files(dir, pool_of(offers), address)
 
 
-def loop(dir, address, graph, seconds):
-    """Start files for a loop's run on the three machines, and its pool as DIR/pool.json, for
-    `mag plan` before a member runs. `graph` is a loop's graph (M-2): the part whose copies make
-    the results, and the learner that takes them.
+def loop(dir, address, graphs, seconds):
+    """Start files for a loop's runs on the three machines, and its pool as DIR/pool.json, for
+    `mag plan` before a member runs. `graphs` are the graphs (M-2) of the runs the pool is given,
+    one after the other: in each the part whose copies make the results, and the learner that takes
+    them, the same two units in all.
 
     The offers' memory places the loop: one copy's on each machine, and on the workstation the
-    learner's too, so that the learner has room there alone and no machine has room for a second
-    copy. `seconds` has each machine's measured seconds a step, the copy's and then, on the
-    workstation, the learner's: by them the pool sets how much each copy does, and which would
-    make its results too old. A copy's step may take half as long again as stated, since samples
-    end early or late, and the learner's twice as long.
+    learner's too, each the most that a graph says of it, so that the learner has room there alone
+    and no machine has room for a second copy. `seconds` has each machine's measured seconds a
+    step, the copy's and then, on the workstation, the learner's: by them the pool sets how much
+    each copy does, and which would make its results too old. A copy's step may take half as long
+    again as stated, since samples end early or late, and the learner's twice as long.
 
     A member told to leave has 30 s, longer than any step of M-2's run, so that it ends the one
     it is in.
     """
-    with open(graph) as f:
-        parts = json.load(f)["parts"]
-    (copy,) = [p for p in parts if p["mark"] == "replicable"]
-    (learner,) = [p for p in parts if p["mark"] == "atomic"]
+    marked = {"replicable": [], "atomic": []}
+    for graph in graphs:
+        with open(graph) as f:
+            parts = json.load(f)["parts"]
+        for mark, found in marked.items():
+            (part,) = [p for p in parts if p["mark"] == mark]
+            found.append(part)
+    for found in marked.values():
+        if any(p["unit"] != found[0]["unit"] for p in found):
+            sys.exit(f"not one loop's graphs: {[p['unit']['name'] for p in found]}")
+    copy, learner = (max(found, key=lambda p: p["memory_bytes"]) for found in marked.values())
     offers = []
     for m in sorted(MEMBERS):
         on = [copy, learner] if m == "workstation" else [copy]
@@ -412,7 +421,9 @@ if __name__ == "__main__":
     elif command == "chain":
         chain(args[0], args[1], int(args[2]))
     elif command == "loop":
-        named = [arg.split("=") for arg in args[3:]]
-        loop(args[0], args[1], args[2], {m: [float(s) for s in v.split(",")] for m, v in named})
+        machines = tuple(f"{m}=" for m in MEMBERS)
+        named = [arg.split("=") for arg in args[2:] if arg.startswith(machines)]
+        graphs = [arg for arg in args[2:] if not arg.startswith(machines)]
+        loop(args[0], args[1], graphs, {m: [float(s) for s in v.split(",")] for m, v in named})
     else:
         sys.exit(__doc__)

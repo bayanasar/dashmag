@@ -283,6 +283,10 @@ cargo run --locked -q -p mag-mortar --features files --example mag -- \
     plan $RUN/pool.json $RUN/job/rollout-learn.json
 ```
 
+Where the pool is to run a second job after the first (step 6), give its graph after the first's:
+an offer's memory is the most that any of them states, and a job whose graph states a byte more
+than the offers have waits for ever.
+
 ADDRESS is the CUDA machine's, as the other two dial it, and after each name goes its T, on the
 CUDA machine with L after a comma: those here are of the three cards above. `loop` writes a
 directory for each member, `$RUN/workstation`, `$RUN/server` and `$RUN/laptop`, with its
