@@ -6,6 +6,20 @@
 //! of it, so that the peaks inside a call are seen: this holds the sum to the decoder's code. On
 //! CUDA and ROCm the bytes in use are CubeCL's ([`dash_mag::memory`]), read between calls, and the
 //! peak is the most of them a thread sees that reads them throughout the call.
+//!
+//! What the kernels hold beside their outputs is on a card alone, so that a run on Flex holds none
+//! of these terms; cut out of the sum on CUDA, each fails the tests named:
+//!
+//! - the gated delta rule's state for every 64 tokens, and its inputs as prepared for all of them:
+//!   `prompts_and_steps_…`, `prompts_read_end_to_end_…` and `sequences_put_in_a_batch_…`, and the
+//!   second `a_packed_models_…` too;
+//! - in `Call::Extend`, the keys and values laid end to end (`places`), and those gathered out of
+//!   them for the tokens where the cache held some: `prompts_read_end_to_end_…` and
+//!   `a_short_turn_…`;
+//! - a packed product's partial sums: `a_packed_models_…`.
+//!
+//! One is held by none: the tensor `Norm::run` adds for a weight taken in f32 (`Norm::Wide`). It
+//! is never at the peak: over 1350 runs of seven configurations the sum is the same without it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
@@ -672,6 +686,48 @@ fn turns_added_to_conversations_of_unequal_lengths_stay_within_the_sum() {
             // As if all held what the one that gets the most does, it would not have been.
             assert!(got as u64 > summed(256 - tokens), "{what}: {got}");
         }
+    }
+}
+
+/// A few tokens to long conversations, on a model of one narrow layer: at the peak is what joining
+/// the keys and the values to the tokens' own holds, and little beside. The keys and values that
+/// the tokens see, gathered out of those end to end, are as large as the state before.
+#[test]
+fn a_short_turn_of_long_conversations_stays_within_the_sum() {
+    let _alone = alone();
+    if on_flex() {
+        eprintln!("skipped: the definition of attention holds more than joining does");
+        return;
+    }
+    let (rows, held_each, tokens) = (2, 2040, 8);
+    let config = DecoderConfig {
+        vocab: 256,
+        hidden: 64,
+        layers: 1,
+        heads: 4,
+        kv_heads: 4,
+        intermediate: 64,
+        max_positions: 2048,
+        layer_types: vec![LayerType::FullAttention],
+        ..small(true)
+    };
+    for dtype in [DType::BF16, DType::F16] {
+        let model = Decoder::init(&config, &mut Rng::new(1), dtype).unwrap();
+        let run = Run::new(rows, held_each + tokens, 0).with_stepping(Stepping::Growing);
+        let run = run.with_reading(Reading::Extend {
+            tokens,
+            held: held_each,
+        });
+        let summed = sum(&config, dtype, run).prefill;
+        let start = held();
+        let counts = vec![held_each; rows];
+        let (hidden, cache) = model.prefill_each(&end_to_end(&counts), &counts).unwrap();
+        drop(hidden);
+        let from = held() - start;
+        let turn = vec![tokens; rows];
+        let ids = end_to_end(&turn);
+        let got = from + most(|| model.extend(&ids, &turn, &mut cache.clone()).unwrap());
+        holds(&format!("{dtype:?}, a short turn"), summed, got, 0, 0.6);
     }
 }
 

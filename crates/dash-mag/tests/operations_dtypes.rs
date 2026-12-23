@@ -79,6 +79,10 @@ fn options_no_row_is_drawn_by_are_refused() {
         assert!(sample(&logits, &options).unwrap_err().0.contains(why));
         assert!(options.check(4).unwrap_err().contains(why));
     }
+    for rows in [0, 1, 3] {
+        let refused = sample_each(&logits, &vec![good.clone(); rows]).unwrap_err();
+        assert!(refused.0.contains(&format!("{rows} rows")), "{refused:?}");
+    }
     let nothing = Tensor::zeros(&[2, 0], DType::F32).unwrap();
     assert!(sample(&nothing, &good).is_err());
     assert!(sample_each(&nothing, &[good.clone(), good.clone()]).is_err());

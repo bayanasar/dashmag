@@ -82,6 +82,21 @@
 //!   definitions alone, in f32, beside working buffers of its products, and the state of a prompt
 //!   just read by linear attention holds there, until a step has replaced it, the whole projection
 //!   the convolution read.
+//!
+//! # What it was held to
+//!
+//! [`Need::within`] promises only as much as was measured of the device it is asked about:
+//!
+//! - CUDA (an RTX 5070 Ti): the most bytes in use were 0.91 to 1.00 of [`Need::peak`] for Qwen2.5
+//!   of 0.5 and 1.5 billion parameters, dense and packed, and 0.80 to 1.00 for Qwen3.5 of 0.8,
+//!   prompts of 512 to 32768 tokens and 1 to 8 sequences. No larger model was run. The small
+//!   models of the tests are within the sum there, whichever way they read and step.
+//! - Flex: the small models in f32, every byte counted, with what the last section says that the
+//!   sum leaves out allowed for: the products' buffers and the projection the convolution read.
+//! - ROCm: not measured. The sum pads each row as CubeCL does on CUDA; a ROCm card has an
+//!   alignment of its own.
+//! - MLX: not measured. It pads nothing, and what its operations hold beside their outputs is not
+//!   what is summed here.
 
 use dash_mag::ops::QuantOptions;
 use dash_mag::{DType, Error, Result};
