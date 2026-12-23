@@ -2424,12 +2424,15 @@ On `main`, and re-runnable by anyone who checks it out.
   chunk of the rule, of 30.7: in f32 within 3.5e-5 on Flex and 7.0e-5 on CUDA of transformers', by
   one forward and by steps from the prompt's state, the two within 3.4e-5 and 5.7e-5 of each other;
   in bf16 at an rms from transformers' f32 of at most 3.3e-2 on both, against 3.3e-2 for
-  transformers' own bf16; greedy tokens transformers' in both dtypes. The 2B, 4B, 9B and 27B are
-  read by the same code. Their weights were not run: a model of each one's published configuration
-  with its widths narrowed, whose text tensors have the published file's names, was drawn and gave
-  transformers' f32 logits within 2.8e-5 (24 layers) to 1.1e-3 (64) of about 1 on Flex and CUDA,
-  where transformers' f32 is 2.2e-5 to 9.2e-4 from its own f64 (a check, not a kept test). A whole
-  sequence goes through the rule in f32 whatever the model's dtype
+  transformers' own bf16; greedy tokens transformers' in both dtypes. Where bf16 is rounded is told
+  by modules and not by logits: the norm and the gated norm after the rule give every bit
+  transformers' modules gave from the same inputs on Flex, and with either order turned round 26 to
+  37% of the values differ; `beta` is held to stay in f32, which transformers rounds. The 2B, 4B, 9B
+  and 27B are read by the same code. Their weights were not run: a model of each one's published
+  configuration with its widths narrowed, whose text tensors have the published file's names, was
+  drawn and gave transformers' f32 logits within 2.8e-5 (24 layers) to 1.1e-3 (64) of about 1 on
+  Flex and CUDA, where transformers' f32 is 2.2e-5 to 9.2e-4 from its own f64 (a check, not a kept
+  test). A whole sequence goes through the rule in f32 whatever the model's dtype
   (`dash_contract::gated_delta::chunk` says what bf16 costs). Its gradients, and an adapter's on it,
   were not held to a reference. `cargo test -p dash-models --test decoder -- --include-ignored`,
   with the snapshot at `DASH_HYBRID_SNAPSHOT`.
@@ -2479,19 +2482,25 @@ On `main`, and re-runnable by anyone who checks it out.
   held to it. Loading the 1.5B took 1,325 MiB of host memory at the most, where the whole file in
   memory took 3,821. FP8, AWQ and GGUF are not read. `cargo test -p dash-models --test checkpoint`.
 - What a decoder needs of the device's memory, summed before anything is allocated
-  (`dash_models::memory`): the weights, the states, and the most held while loading, reading
-  prompts and stepping. On CUDA the bytes in use at the peak were 0.91 to 1.00 of the sum for
-  Qwen2.5-0.5B and 1.5B, dense and packed, and 0.80 to 1.00 for Qwen3.5-0.8B in bf16 and f32,
-  prompts of 512 to 32768 tokens, 1 to 8 sequences; on Flex every byte is counted by the test's
-  allocator. A packed model's step holds the partial sums of its products, which the sum has since
-  a review measured it 3% past; conversations of unequal lengths that take their turns in one call
-  hold up to the longest's length each, which the caller states. Outside the sum: the allocator's pools (2 to 29% past the peak on those models), and,
-  in about one read in a thousand on CUDA, a tensor or two in use past it, for which the tests drop
-  the two highest of 48 sampled peaks. Two terms of the sum are held by no kept test: the f32
-  norm's extra tensor and the end-to-end keys in `extend`. For Qwen3.8-27B in 4 bits, computed and
-  not run: 17.7 GB of weights, and at the peak 24.7 GB for eight conversations of 8192 tokens read
-  and 1024 written, their prompts read one at a time in pieces of 1024. `cargo test -p dash-models
-  --test memory`.
+  (`dash_models::memory`): the weights, the states, and the most held while loading, reading prompts
+  and stepping. On CUDA the bytes in use at the peak were 0.91 to 1.00 of the sum for Qwen2.5-0.5B
+  and 1.5B, dense and packed, and 0.80 to 1.00 for Qwen3.5-0.8B in bf16 and f32, prompts of 512 to
+  32768 tokens, 1 to 8 sequences; on Flex every byte is counted by the test's allocator. A packed
+  model's step holds the partial sums of its products, which the sum has since a review measured it
+  3% past; conversations of unequal lengths that take their turns in one call hold up to the
+  longest's length each, which the caller states. Outside the sum: the allocator's pools (2 to 29%
+  past the peak on those models), and, in about one read in a thousand on CUDA, a tensor or two in
+  use past it, for which the tests drop the two highest of 48 sampled peaks. What the kernels hold
+  beside their outputs is held on CUDA alone, by a run a person makes, and not by the forge, which
+  runs Flex: the gated delta rule's states and prepared inputs, the keys and values that `extend`
+  lays end to end and gathers, a packed product's partial sums. Each was cut out of the sum there
+  and failed a test, named in the head of `tests/memory.rs`. One term is held by no test, the f32
+  norm's extra tensor (`Norm::run` for `Norm::Wide`): over 1350 runs of seven configurations it was
+  never at the peak. Not measured on ROCm or MLX, whose rows are laid out otherwise. For Qwen3.8-27B
+  (`Qwen/Qwen3.8-27B` on Hugging Face at `37561816`, its published configuration) in 4 bits,
+  computed and not run: 17.7 GB of weights, and at the peak 24.7 GB for eight conversations of 8192
+  tokens read and 1024 written, their prompts read one at a time in pieces of 1024. `cargo test -p
+  dash-models --test memory`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the
