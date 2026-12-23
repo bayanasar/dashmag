@@ -719,6 +719,72 @@ fn factors_are_set_whole_or_not_at_all() {
     }
 }
 
+/// Counts of a file that no memory holds are errors, and not the end of the process.
+#[test]
+fn a_configuration_past_any_memory_is_refused() {
+    let _device = device();
+    for kind in KINDS {
+        let text = std::fs::read_to_string(fixtures().join(kind).join("config.json")).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        // The hybrid's file as the text part's alone, and its layers' kinds left to be made.
+        if let Some(part) = json.get("text_config") {
+            json = part.clone();
+        }
+        json.as_object_mut().unwrap().remove("layer_types");
+        for layers in [1_000_000_000_000_000u64, u64::MAX] {
+            let mut json = json.clone();
+            json["num_hidden_layers"] = layers.into();
+            let read = DecoderConfig::from_transformers(&json.to_string());
+            assert!(read.unwrap_err().0.contains("layers"), "{kind}");
+        }
+        for positions in [1_000_000_000_000_000u64, u64::MAX] {
+            let mut json = json.clone();
+            json["max_position_embeddings"] = positions.into();
+            let config = DecoderConfig::from_transformers(&json.to_string()).unwrap();
+            // MLX rotates without a table, and holds nothing for the positions.
+            if !cfg!(target_os = "macos") {
+                let t = tiny(kind);
+                let read = Decoder::from_safetensors(&config, &t.weights, DType::F32);
+                assert!(read.unwrap_err().0.contains("Rope: no memory"), "{kind}");
+            }
+        }
+    }
+}
+
+/// What a caller may get wrong is an error at every way in, and leaves the cache as it was.
+#[test]
+fn a_cache_counts_and_tokens_that_do_not_fit_are_refused() {
+    let _device = device();
+    for kind in KINDS {
+        let t = tiny(kind);
+        let read = |dtype| Decoder::from_safetensors(&t.config, &t.weights, dtype).unwrap();
+        let (model, other) = (read(DType::F32), read(DType::BF16));
+        let row = |v: &[i32]| Tensor::from_i32(v, &[v.len()]).unwrap();
+        let (_, mut cache) = model.prefill_each(&row(&[1, 2, 3]), &[2, 1]).unwrap();
+        let next = row(&[1, 2]);
+        // A model of another dtype, whose layers are not these. Linear attention's states are f32
+        // in both, so that the hybrid is refused by its attention's.
+        assert!(other.extend(&next, &[1, 1], &mut cache).is_err());
+        assert!(other.step_state(&cache, &next, 8).is_err());
+        let state = model.step_state(&cache, &next, 8).unwrap();
+        assert!(other.cache(&state, &[0]).is_err());
+        // Counts that are none, that wrap round to the tokens given, and of another batch.
+        for counts in [&[0, 0][..], &[usize::MAX, 3], &[2], &[1, 1, 0]] {
+            assert!(
+                model.extend(&next, counts, &mut cache).is_err(),
+                "{counts:?}"
+            );
+        }
+        assert!(model.extend(&row(&[]), &[0, 0], &mut cache).is_err());
+        assert_eq!(cache.lengths(), [2, 1]);
+        let mut state = state;
+        state[0] = Tensor::from_i32(&[1], &[]).unwrap();
+        assert!(model.step_tensors(state).is_err());
+        model.extend(&next, &[1, 1], &mut cache).unwrap();
+        assert_eq!(cache.lengths(), [3, 2]);
+    }
+}
+
 #[test]
 fn a_configuration_with_nothing_in_it_is_refused() {
     let _device = device();
@@ -740,6 +806,19 @@ fn a_configuration_with_nothing_in_it_is_refused() {
             Decoder::init(&c, &mut Rng::new(1), DType::F32).is_err(),
             "count {i}"
         );
+    }
+    let numberless: [fn(&mut DecoderConfig); 5] = [
+        |c| c.rope_theta = 0.0,
+        |c| c.rope_theta = -1.0,
+        |c| c.rope_theta = f32::INFINITY,
+        |c| c.rms_eps = -1.0,
+        |c| c.rms_eps = f64::NAN,
+    ];
+    for (i, spoil) in numberless.iter().enumerate() {
+        let mut c = good.clone();
+        spoil(&mut c);
+        let refused = Decoder::init(&c, &mut Rng::new(1), DType::F32);
+        assert!(refused.is_err(), "number {i}");
     }
     let mut ragged = good.clone();
     ragged.head_dim = 7;

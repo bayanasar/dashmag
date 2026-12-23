@@ -174,6 +174,8 @@ pub enum AttentionMask<Mask, Offsets> {
     /// Packed variable-length sequences, `B = 1`: the cumulative offsets of the queries and of
     /// the keys, `[S + 1]` each, sequence `s` holding queries
     /// `cu_seqlens_q[s]..cu_seqlens_q[s + 1]` and keys `cu_seqlens_k[s]..cu_seqlens_k[s + 1]`.
+    /// The other sequences' keys have a probability of 0, and their values may still be multiplied
+    /// by it: values that are not finite in one sequence may give NaN in another.
     Packed {
         /// The queries' offsets, `[S + 1]`.
         cu_seqlens_q: Offsets,

@@ -262,10 +262,17 @@ impl Rope {
                 layout,
             });
         }
+        let (mut cos, mut sin) = (Vec::new(), Vec::new());
+        let room = len.checked_mul(dim);
+        if !room
+            .is_some_and(|n| cos.try_reserve_exact(n).is_ok() && sin.try_reserve_exact(n).is_ok())
+        {
+            return refuse(format!(
+                "Rope: no memory for {len} positions of {dim} features"
+            ));
+        }
         let (frequencies, attention) = frequencies(dim, base, options.scaling, len);
         let half = dim / 2;
-        let mut cos = Vec::with_capacity(len * dim);
-        let mut sin = Vec::with_capacity(len * dim);
         for position in 0..len {
             for j in 0..dim {
                 let i = match layout {

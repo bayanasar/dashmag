@@ -259,6 +259,9 @@ fn read_layer_types(json: &serde_json::Value, layers: usize) -> Result<Vec<Layer
         .collect()
 }
 
+/// Past any decoder of this family: a file that says more is refused before a list is made of them.
+const MOST_LAYERS: usize = 1 << 16;
+
 impl DecoderConfig {
     /// A configuration from transformers' `config.json` of a `llama`, `qwen2` or `qwen3_5`
     /// checkpoint; of the last, its `text_config`, or a file that is the text part's alone
@@ -341,6 +344,9 @@ impl DecoderConfig {
         };
         let attention_bias = flag(&json, "attention_bias", false)?;
         let layers = count(&json, "num_hidden_layers")?;
+        if layers > MOST_LAYERS {
+            return Err(Error(format!("config.json: {layers} layers")));
+        }
         let mut layer_types = vec![LayerType::FullAttention; layers];
         let mut linear = None;
         let mut rotary_dim = head_dim;
@@ -414,6 +420,14 @@ impl DecoderConfig {
         ];
         if let Some((name, _)) = counts.iter().find(|(_, n)| *n == 0) {
             return Err(Error(format!("decoder: {name} is 0")));
+        }
+        if !(self.rope_theta.is_finite() && self.rope_theta > 0.0)
+            || !(self.rms_eps.is_finite() && self.rms_eps >= 0.0)
+        {
+            return Err(Error(format!(
+                "decoder: a rotation of base {} and norms with {} added give no numbers",
+                self.rope_theta, self.rms_eps
+            )));
         }
         if !self.heads.is_multiple_of(self.kv_heads) || !self.head_dim.is_multiple_of(2) {
             return Err(Error(format!(
@@ -1305,7 +1319,7 @@ impl Decoder {
     /// Prompts of any lengths in one run, with no padding computed: `ids` `[N]` (integer) holds
     /// them end to end, `lengths[b]` tokens of row `b`, none in a row to be filled later. The
     /// hidden states `[N, D]`, in the tokens' order, and the cache. [`Decoder::extend`] from
-    /// [`Decoder::empty`].
+    /// [`Decoder::empty`], whose words on token ids and on numbers past the dtype hold here.
     pub fn prefill_each(&self, ids: &Tensor, lengths: &[usize]) -> Result<(Tensor, Cache)> {
         let mut cache = self.empty(lengths.len())?;
         let hidden = self.extend(ids, lengths, &mut cache)?;
@@ -1345,23 +1359,31 @@ impl Decoder {
     /// end, `counts[b]` of row `b` of the cache, which may be none (the row is then left as it
     /// is). The hidden states `[N, D]`, in the tokens' order; the cache holds the tokens after. A
     /// sequence's new prompt after a copied prefix, or a long prompt a piece at a time between the
-    /// other sequences' steps. The cache is changed only once the run is through.
+    /// other sequences' steps. The cache is changed only once the run is through. As for
+    /// [`Decoder::forward`], no token id is read to check it.
+    ///
+    /// The sequences of one call are apart as long as their numbers are finite. One whose
+    /// activations pass the dtype's largest (f16's is 65504; bf16 reaches as far as f32) gives
+    /// the others of the call NaN too, in their states as in their hidden states: attention
+    /// multiplies the packed sequences' values together, another's by a probability of 0, and 0
+    /// times infinity is NaN. A sequence read by itself, and then joined, is out of its reach.
     ///
     /// Where attention has no kernel for the dtype (f32 on CUDA; every dtype on Flex) it holds the
     /// scores of each head for every token of the run against every key: a long prompt then goes a
     /// piece at a time. In bf16 on CUDA a prompt of 32768 tokens runs whole on a card of 16 GB, to
     /// the same bits as in pieces of 4096.
     pub fn extend(&self, ids: &Tensor, counts: &[usize], cache: &mut Cache) -> Result<Tensor> {
-        let tokens: usize = counts.iter().sum();
-        if counts.len() != cache.rows() || tokens == 0 || ids.shape() != [tokens] {
+        let tokens = counts.iter().try_fold(0usize, |all, &n| all.checked_add(n));
+        let tokens = tokens.filter(|&n| n > 0 && ids.shape() == [n]);
+        let Some(tokens) = tokens.filter(|_| counts.len() == cache.rows()) else {
             return Err(Error(format!(
-                "decoder: token ids {:?} for {tokens} tokens of {} sequences, against a cache of \
-                 {}",
+                "decoder: token ids {:?} for {counts:?} tokens of {} sequences, against a cache \
+                 of {}",
                 ids.shape(),
                 counts.len(),
                 cache.rows()
             )));
-        }
+        };
         self.check_cache(cache)?;
         let lengths = cache.lengths.iter().zip(counts).map(|(l, n)| l + n);
         let lengths: Vec<usize> = lengths.collect();
@@ -1572,7 +1594,8 @@ impl Decoder {
     /// One token a sequence, `tokens` `[B]` (integer), each at its own sequence's next position:
     /// its hidden state after the last norm, `[B, D]`, and each layer's state in the cache moved on
     /// by it: its keys and values added, linear attention's states replaced. The cache is changed
-    /// only once the step has run: one that errs leaves it as it was.
+    /// only once the step has run: one that errs leaves it as it was. As for
+    /// [`Decoder::forward`], no token id is read to check it.
     pub fn step(&self, tokens: &Tensor, cache: &mut Cache) -> Result<Tensor> {
         let rows = cache.rows();
         if tokens.shape() != [rows] {
@@ -1754,7 +1777,12 @@ impl Decoder {
         let mut state = state.into_iter();
         let tokens = state.next().expect("counted");
         let positions = state.next().expect("counted");
-        let rows = tokens.shape()[0];
+        let [rows] = tokens.shape()[..] else {
+            return Err(Error(format!(
+                "step_tensors: tokens {:?}, one a sequence",
+                tokens.shape()
+            )));
+        };
         let b = rows as isize;
         let c = &self.config;
         // Each position held from 0 to the capacity's last: a sequence run past its capacity
