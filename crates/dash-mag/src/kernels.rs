@@ -1,6 +1,8 @@
-//! Whether attention runs a kernel on the device in use, or its definition: for a caller that sums
-//! what a run holds of the device's memory, as the definition holds every score, in f32, and the
-//! kernels none.
+//! What a caller that sums what a run holds of the device's memory asks of the operations' kernels.
+//!
+//! Whether attention runs a kernel on the device in use, or its definition, which holds every
+//! score, in f32, where the kernels hold none; and how far the kernels split their work, which is
+//! what they hold beside their outputs.
 //!
 //! On Burn the operations themselves ask the same: dash-ops' kernels go by the dtype, the shape
 //! and what the device has, and Flex runs the definitions alone. Asking fixes the device, as
@@ -8,6 +10,11 @@
 //! question runs a kernel of a few bytes, which reads how its matrix products lay out registers. On
 //! MLX, whose own kernels these are not, the answer is by dtype and shape: what dash-ops' kernels
 //! are written for.
+//!
+//! The splits are the same whatever the device, and asking for them fixes none. On Burn they are
+//! dash-ops', by which its kernels allocate; Flex runs none of those. On MLX they are the same
+//! figures written out again, which nothing holds to dash-ops', so that a sum comes to the same
+//! there: what MLX holds was not measured.
 
 use crate::DType;
 use crate::arm::{Arm, Selected};
@@ -24,4 +31,12 @@ pub fn attention(dtype: DType, dims: [usize; 6]) -> bool {
 /// [`attention`].
 pub fn attention_decode(dtype: DType, dims: [usize; 5]) -> bool {
     Selected::decoding_runs_a_kernel(dtype, dims)
+}
+
+/// The runs a product with a packed weight ([`quantized_linear`](crate::ops::quantized_linear)) is
+/// added up in, for `rows` rows of inputs, `groups` groups of them and `out` outputs: each run's
+/// sums are held beside the output, f32 `[runs, rows, out]`. `None` where the weight is unpacked
+/// first instead.
+pub fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
+    Selected::packed_runs(rows, groups, out)
 }

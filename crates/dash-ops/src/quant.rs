@@ -36,6 +36,33 @@ mod wmma;
 
 pub use dash_contract::quant::{QuantFormat, QuantOptions};
 
+/// The most rows the decoding kernels take; more take the prefill path. Their products are f32
+/// multiply-adds, so past a few rows they are bound by those rather than by reading the weight:
+/// at 32 rows of [5120 x 17408] they take 0.34 ms on an RTX 5070 Ti, where the prefill path
+/// would take about 0.55, and 1.89 ms on a Radeon AI PRO R9700, where it would take about 0.8.
+/// 16 rows is where both cards are close (2026-11-13).
+const MAX_ROWS: usize = 16;
+/// Units the decoding kernels aim to spread a product over, beyond which the inputs are not split
+/// further.
+const TARGET_UNITS: usize = 1 << 16;
+
+/// `(runs, run)`: the input groups split into `runs` runs of `run` groups each.
+fn split(groups: usize, out: usize) -> (usize, usize) {
+    let wanted = TARGET_UNITS.div_ceil(out).clamp(1, groups);
+    let run = groups.div_ceil(wanted);
+    (groups.div_ceil(run), run)
+}
+
+/// The runs the decoding kernels split a weight's `groups` groups of inputs into, for `x` of
+/// `rows` rows and `out` outputs: beside its output such a product holds each run's sums, f32
+/// `[runs, rows, out]`. `None` past the rows those kernels take, where the weight is unpacked to
+/// `x`'s dtype first, `[in, out]`, and multiplied by. For a caller that sums what a call holds;
+/// the kernels split by the same rule. The kernel on RDNA4's matrix products, which takes calls of
+/// more than 8 rows there, splits by the device and not by this.
+pub fn decoding_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
+    (rows <= MAX_ROWS).then(|| split(groups.max(1), out.max(1)).0)
+}
+
 /// Counters a test reads to tell which code ran. Not part of the API.
 #[doc(hidden)]
 pub mod probe {

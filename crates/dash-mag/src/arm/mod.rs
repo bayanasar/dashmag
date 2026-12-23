@@ -127,6 +127,8 @@ pub(crate) trait Arm {
     fn attention_runs_a_kernel(dtype: DType, dims: [usize; 6]) -> bool;
     /// [`crate::kernels::attention_decode`].
     fn decoding_runs_a_kernel(dtype: DType, dims: [usize; 5]) -> bool;
+    /// [`crate::kernels::packed_runs`].
+    fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize>;
 
     fn describe() -> String;
     fn clear_cache();

@@ -16,7 +16,7 @@
 //! So each output is the same bits whatever the launch, for given runs.
 
 use super::wmma::{BLOCK_K, BLOCK_N, UNITS, block_m, matrix_kernel};
-use super::{QuantBackend, probe, reference};
+use super::{MAX_ROWS, QuantBackend, probe, reference, split};
 use crate::cube::Requirements;
 use crate::lowrank::MaybeTensor;
 use burn::backend::DType;
@@ -31,12 +31,6 @@ use cubecl::client::Client;
 use cubecl::prelude::*;
 use std::sync::atomic::Ordering;
 
-/// The most rows the decoding kernels take; more take the prefill path. Their products are f32
-/// multiply-adds, so past a few rows they are bound by those rather than by reading the weight:
-/// at 32 rows of [5120 x 17408] they take 0.34 ms on an RTX 5070 Ti, where the prefill path
-/// would take about 0.55, and 1.89 ms on a Radeon AI PRO R9700, where it would take about 0.8.
-/// 16 rows is where both cards are close (2026-11-13).
-pub(crate) const MAX_ROWS: usize = 16;
 /// The most rows the decoding kernels take where the kernel on RDNA4's matrix products takes the
 /// call: past 8, the decoding kernels' cost is that of 16 (their rows' variants are powers of
 /// two). On a Radeon AI PRO R9700 (2026-11-15 UTC), at 10 to 16 rows the decoding kernels took
@@ -46,8 +40,6 @@ pub(crate) const MAX_ROWS: usize = 16;
 pub(crate) const MATRIX_ROWS_FROM: usize = 8;
 /// Units per cube.
 const CUBE: usize = 256;
-/// Units the kernels aim to spread a product over, beyond which the inputs are not split further.
-const TARGET_UNITS: usize = 1 << 16;
 
 #[cube(launch_unchecked, address_type = "dynamic")]
 #[allow(clippy::too_many_arguments)]
@@ -178,13 +170,6 @@ fn dequant_kernel<E: Float, S: Float>(
 /// The rows' comptime count: `n` rounded up to a power of two, so that few variants compile.
 fn rows_variant(n: usize) -> usize {
     n.next_power_of_two()
-}
-
-/// `(runs, run)`: the input groups split into `runs` runs of `run` groups each.
-fn split(groups: usize, out: usize) -> (usize, usize) {
-    let wanted = TARGET_UNITS.div_ceil(out).clamp(1, groups);
-    let run = groups.div_ceil(wanted);
-    (groups.div_ceil(run), run)
 }
 
 fn requirements(rows: usize, groups: usize, out: usize, group: usize) -> Requirements {

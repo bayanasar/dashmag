@@ -366,15 +366,12 @@ impl Projection {
     fn run(&self, live: &mut Live, tokens: usize, size: usize) {
         let out = rows(&[tokens], self.out, size);
         if let Some(group) = self.packed {
-            // Past 16 rows the weight is unpacked to the activations' dtype first. To 16 the
-            // kernel reads it packed, the inputs split into runs of groups until 65536 units are
-            // at work, and adds up the runs' f32 sums after.
-            let beside = if tokens > 16 {
-                rows(&[self.inp], self.out, size).max(rows(&[self.out], self.inp, size))
-            } else {
-                let groups = (self.inp / group).max(1);
-                let run = groups.div_ceil((1usize << 16).div_ceil(self.out).clamp(1, groups));
-                bytes(&[groups.div_ceil(run), tokens, self.out, 4])
+            // A few rows' kernel reads it packed, the inputs split into runs of groups, and adds
+            // up the runs' f32 sums after. For more the weight is unpacked to the activations'
+            // dtype first.
+            let beside = match kernels::packed_runs(tokens, self.inp / group, self.out) {
+                Some(runs) => bytes(&[runs, tokens, self.out, 4]),
+                None => rows(&[self.inp], self.out, size).max(rows(&[self.out], self.inp, size)),
             };
             live.pass(out.saturating_add(beside));
             if self.bias {

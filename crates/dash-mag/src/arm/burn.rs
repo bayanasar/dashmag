@@ -563,6 +563,10 @@ impl Arm for Burn {
         burn_dtype(dtype).is_ok_and(takes)
     }
 
+    fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
+        dash_ops::quant::decoding_runs(rows, groups, out)
+    }
+
     fn describe() -> String {
         format!("Burn, {:?}", device())
     }

@@ -129,7 +129,7 @@ impl Arm for Mlx {
     const LORA_AS_ROWS: bool = false;
     const QUANTIZED_BACKWARD: bool = true;
 
-    // What dash-ops' kernels are written for, and not what MLX does.
+    // What dash-ops' kernels are written for and split by, and not what MLX does.
     fn attention_runs_a_kernel(dtype: DType, [.., hq, hkv, d]: [usize; 6]) -> bool {
         Self::decoding_runs_a_kernel(dtype, [1, 1, hq, hkv, d])
     }
@@ -138,6 +138,12 @@ impl Arm for Mlx {
         matches!(dtype, DType::BF16 | DType::F16)
             && matches!(d, 64 | 128 | 256)
             && hq / hkv.max(1) <= 16
+    }
+
+    fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
+        let groups = groups.max(1);
+        let run = groups.div_ceil((1usize << 16).div_ceil(out.max(1)).clamp(1, groups));
+        (rows <= 16).then(|| groups.div_ceil(run))
     }
 
     fn describe() -> String {
