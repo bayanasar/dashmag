@@ -1400,7 +1400,11 @@ On `main`, and re-runnable by anyone who checks it out.
     the entropy 1.08e-6;
   - cross-entropy fused with the output layer: loss and log-probabilities within 1.43e-7 of PyTorch
     in float64, the entropy 7.37e-7 and the hidden states' and the weight's gradients 3.59e-6 in
-    f32; 4.86e-3 for the gradients from bf16 inputs;
+    f32; 4.86e-3 for the gradients from bf16 inputs. At a width of 1024 from bf16 the matrix
+    instructions add towards zero, on CUDA (RTX 5070 Ti) and on ROCm (Radeon 890M) alike: 84% and
+    83% of 71,423 logits are nearer 0 than their sum in f64, where the f32 kernels of both have 50%.
+    The log-probabilities are then within 4.5e-7 and 6.0e-7 of Flex's, 0.6% of what the roundings of
+    independent products allow, which logits rounded to bf16 exceed;
   - causal depthwise conv1d of widths 1 to 8, with and without a bias and SiLU: the output within
     1.41e-7 of PyTorch in float64 (the decoding step's 2.18e-7) and the gradients within 6.02e-7 in
     f32, and over a thousand steps of 1544 channels the devices within 2.36e-6 of Flex for the

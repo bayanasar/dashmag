@@ -30,7 +30,8 @@
 //! bf16 inputs on CUDA has none: there autotune picks the kernel of the logits' matmul by timing,
 //! anew in every process that begins without its table, and with it the order in which the products
 //! are added, so no run measures the largest error. Each row's is held to what its roundings allow
-//! instead (`Case::entropy_allowed`).
+//! instead (`Case::entropy_allowed`). Against the reference path so are the loss and each row's
+//! log-probability, on every device, and on CUDA to the measured tolerance as well.
 //!
 //!   cargo test --release -p dash-ops --test loss
 //!   CUBECL_CUDA_TF32=0 cargo test --release -p dash-ops --features cuda --test loss
@@ -184,6 +185,10 @@ struct Outputs {
     loss_sum: f64,
     /// The reference's: what each row's entropy may be off by ([`Case::entropy_allowed`]).
     entropy_allowed: Vec<f64>,
+    /// Flex's, where it is the reference: what the loss and each row's log-probability may differ
+    /// by ([`Case::paths_allowed`]); empty elsewhere.
+    loss_allowed: Vec<f64>,
+    logprob_allowed: Vec<f64>,
 }
 
 fn f32s(bytes: &[u8], key: &str) -> Vec<f32> {
@@ -289,6 +294,8 @@ impl Case {
             grad_weight: grad("grad_weight"),
             loss_sum: self.loss_sum(variant),
             entropy_allowed: self.entropy_allowed(precision, variant),
+            loss_allowed: vec![],
+            logprob_allowed: vec![],
         }
     }
 
@@ -310,9 +317,10 @@ impl Case {
     /// order in `u = 2^-24`, with `gamma(n) = n u / (1 - n u)`:
     ///
     /// - A logit is a sum of `d` products in any order, off by at most `gamma(d) sum_k |h_k w_k|`
-    ///   (`gamma(d - 1)` from bf16 inputs, whose products are exact in f32); its distance from the
-    ///   maximum is rounded too, by at most `u (m - z)` over all chunks. An error in one logit
-    ///   moves the entropy by `p (m - z - a)` times itself.
+    ///   (`2 gamma(d - 1)` from bf16 inputs, whose products are exact in f32, and which a matrix
+    ///   instruction adds towards zero: [`TRUNCATED`]); its distance from the maximum is rounded
+    ///   too, by at most `u (m - z)` over all chunks. An error in one logit moves the entropy by
+    ///   `p (m - z - a)` times itself.
     /// - On its way into either sum a term takes at most `chunk + 7 chunks` roundings: 4 for its
     ///   exponential (within 2 units in the last place, CUDA's bound for `expf`), 1 for its product
     ///   with the distance, `chunk` for the sum over its chunk, in any order, and into the running
@@ -322,15 +330,13 @@ impl Case {
     /// - The logarithm (within 1 unit in the last place), the quotient, the sum of the two terms,
     ///   and the reference, stored as f32.
     ///
-    /// Every other operation is taken to round to nearest; an accumulator that truncates could be
-    /// off by twice the logits' part.
+    /// Every other operation is taken to round to nearest.
     fn entropy_allowed(&self, precision: Precision, variant: &str) -> Vec<f64> {
         let options = self.options(variant);
         let u = 2f64.powi(-24);
-        let gamma = |n: usize| n as f64 * u / (1.0 - n as f64 * u);
         let logit = match precision {
-            Precision::F32 => self.d,
-            Precision::Bf16 => self.d - 1,
+            Precision::F32 => gamma(self.d),
+            Precision::Bf16 => TRUNCATED * gamma(self.d - 1),
         };
         let chunk = options.chunks.vocab_chunk;
         let term = chunk + 7 * self.v.div_ceil(chunk);
@@ -354,13 +360,98 @@ impl Case {
             let a: f64 = z.iter().map(|&(z, _)| p(z) * (m - z)).sum();
             let logits: f64 = z
                 .iter()
-                .map(|&(z, size)| p(z) * (m - z - a).abs() * (gamma(logit) * size + u * (m - z)))
+                .map(|&(z, size)| p(z) * (m - z - a).abs() * (logit * size + u * (m - z)))
                 .sum();
             logits + gamma(term) * (1.0 + 2.0 * a) + u * (4.0 * s.ln() + 3.0 * a)
         };
         hidden.chunks(self.d).zip(&self.targets).map(row).collect()
     }
+
+    /// What two paths may differ by in the loss, reduced to its sum, and in each row's
+    /// log-probability, both forming them in f32 from this case's values: Flex's and a device's,
+    /// whose matrix instructions may add towards zero ([`TRUNCATED`]). For a [`random_case`] alone,
+    /// whose hidden states and weight are drawn around 0. In the terms of [`Case::entropy_allowed`],
+    /// with `l = m + ln s`, `t` the target, `eps` the smoothing over the `K` unmasked tokens and
+    /// `lambda` the z-loss:
+    ///
+    /// - A logit's `d` products are independent and centred on 0, so that its partial sums are a
+    ///   random walk in whatever order they are added: after `k` of them of size `sqrt(k)` times the
+    ///   products' root mean square `r`. The roundings, each at most `u` times the partial sum, come
+    ///   to `2/3 u r d^1.5` for a walk of that size, and three times it is allowed, `2 u r d^1.5`.
+    ///   The bound that holds for any products, `gamma(d) sum_k |h_k w_k|`, is seven times that at
+    ///   1024 of them, and would let logits rounded to bf16 pass.
+    /// - An error in logit `j` moves `z_t - l` by `[j = t] - p` times itself, and the loss
+    ///   `(1 - eps) (l - z_t) + eps (l - mean z) + lambda l^2` by
+    ///   `p (1 + 2 lambda l) - (1 - eps) [j = t] - eps / K`.
+    /// - `l` is off by the roundings of the distances, `u a`, of the terms and their sum,
+    ///   `gamma(term)`, of the logarithm, `2 u ln s`, and of its own sum, `u |l|`.
+    /// - The sum of the logits takes at most `K` roundings, and what is left of a row's loss at most
+    ///   8 on any of its terms; the rows' losses are all `>= 0`, and their sum takes `n`.
+    #[cfg(all(feature = "cubecl", feature = "flex"))]
+    fn paths_allowed(&self, options: &CrossEntropyOptions) -> (Vec<f64>, Vec<f64>) {
+        assert_eq!(options.reduction, Reduction::Sum);
+        let u = 2f64.powi(-24);
+        let (eps, lambda) = (options.label_smoothing as f64, options.z_loss as f64);
+        let rows = blocks(self.n, options.chunks)[0];
+        let chunk = options.chunks.vocab_chunk_for(rows).min(self.v);
+        let term = gamma(chunk + 7 * self.v.div_ceil(chunk));
+        // Of both paths: the logits' roundings, and all the others'.
+        let (logit, paths) = ((1.0 + TRUNCATED) * 2.0 * u * self.d as f64, 2.0);
+        let (mut loss, mut allowed, mut logprob) = (0.0, 0.0, vec![]);
+        for (h, &target) in self.hidden.chunks(self.d).zip(&self.targets) {
+            // Ignored, or masked, which has no probability and the loss no finite value: exact.
+            if target == options.ignore_index || options.masked.contains(&(target as u32)) {
+                logprob.push(0.0);
+                continue;
+            }
+            let ids = (0..self.v as u32).filter(|id| !options.masked.contains(id));
+            // Each unmasked token's: whether it is the target, its logit, and `r sqrt(d)`.
+            let z: Vec<(f64, f64, f64)> = ids
+                .map(|id| {
+                    let w = &self.weight[id as usize * self.d..][..self.d];
+                    let x = h.iter().zip(w).map(|(&h, &w)| h as f64 * w as f64);
+                    let (z, size) = x.fold((0.0, 0.0), |(z, size), x| (z + x, size + x * x));
+                    ((id as i64 == target) as u32 as f64, z, size.sqrt())
+                })
+                .collect();
+            let k = z.len() as f64;
+            let m = z.iter().fold(f64::NEG_INFINITY, |m, &(_, z, _)| m.max(z));
+            let s: f64 = z.iter().map(|&(_, z, _)| (z - m).exp()).sum();
+            let p = |z: f64| (z - m).exp() / s;
+            let a: f64 = z.iter().map(|&(_, z, _)| p(z) * (m - z)).sum();
+            let zt: f64 = z.iter().map(|&(t, z, _)| t * z).sum();
+            let (mean, size) = z.iter().fold((0.0, 0.0), |(mean, size), &(_, z, _)| {
+                (mean + z / k, size + z.abs() / k)
+            });
+            let l = m + s.ln();
+            let l_off = u * a + term + u * (2.0 * s.ln() + l.abs());
+            let moved = |by: &dyn Fn(f64, f64) -> f64| -> f64 {
+                let logits = z.iter().map(|&(t, z, size)| by(t, p(z)).abs() * size);
+                logit * logits.sum::<f64>()
+            };
+            let off = moved(&|t, p| t - p) + paths * (l_off + u * (zt - l).abs());
+            logprob.push(off);
+            let slope = 1.0 + 2.0 * lambda * l;
+            let terms = (1.0 - eps) * (l - zt) + eps * (l.abs() + size) + lambda * l * l;
+            allowed += moved(&|t, p| p * slope - (1.0 - eps) * t - eps / k)
+                + paths * (slope.abs() * l_off + eps * gamma(z.len()) * size + 8.0 * u * terms);
+            loss += (1.0 - eps) * (l - zt) + eps * (l - mean) + lambda * l * l;
+        }
+        (vec![allowed + paths * gamma(self.n) * loss], logprob)
+    }
 }
+
+/// `n` roundings to nearest in f32, to first order: `n u / (1 - n u)`, `u = 2^-24`.
+fn gamma(n: usize) -> f64 {
+    let nu = n as f64 * 2f64.powi(-24);
+    nu / (1.0 - nu)
+}
+
+/// A matrix instruction adds its products of bf16 towards zero, so that a rounding of its is up to
+/// twice one to nearest, and all of them pull one way. Of 71,423 logits of 1024 products each, 84%
+/// were nearer 0 than the sum in f64 on an RTX 5070 Ti and 83% on a Radeon 890M, where the f32
+/// kernels of both, rounding to nearest, had 50%.
+const TRUNCATED: f64 = 2.0;
 
 /// Which inputs require a gradient, and which terms the objective sums.
 #[derive(Clone, Copy, Debug)]
@@ -431,6 +522,8 @@ fn run(
         grad_weight: vec![],
         loss_sum: 0.0,
         entropy_allowed: vec![],
+        loss_allowed: vec![],
+        logprob_allowed: vec![],
     };
     if !(setup.hidden || setup.weight) {
         assert_launches(device, dtypes, [n, v], options.chunks, before);
@@ -508,20 +601,23 @@ fn error(what: &str, got: &[f32], want: &[f32]) -> (f64, f64) {
 /// top, [`Case::loss_sum`]), logprob, entropy, grad_hidden, grad_weight.
 type Tolerance = [f64; 5];
 
-/// In the entropy's place among the tolerances: each row's is held to what its roundings allow
-/// ([`Case::entropy_allowed`]).
+/// In an output's place among the tolerances: each row's is held to what its roundings allow alone
+/// ([`Case::entropy_allowed`], [`Case::paths_allowed`]).
 const BY_ROW: f64 = f64::INFINITY;
 
-/// Asserts that no row's entropy is further from the reference than `allowed` says, and returns the
-/// largest share of its allowance a row takes.
+/// Asserts that no row is further from the reference than `allowed` says, and returns the largest
+/// share of its allowance a row takes.
 fn check_rows(label: &str, got: &[f32], want: &[f32], allowed: &[f64]) -> f64 {
     assert_eq!(allowed.len(), want.len(), "{label}: one allowance a row");
     let mut share = 0.0f64;
     for (i, ((&g, &w), &allowed)) in got.iter().zip(want).zip(allowed).enumerate() {
+        if g == w {
+            continue; // An infinity too.
+        }
         let off = (g as f64 - w as f64).abs();
         assert!(
             off <= allowed,
-            "{label} entropy[{i}]: off by {off:.3e}, allowed {allowed:.3e}"
+            "{label}[{i}]: off by {off:.3e}, allowed {allowed:.3e}"
         );
         if allowed > 0.0 {
             share = share.max(off / allowed);
@@ -530,32 +626,31 @@ fn check_rows(label: &str, got: &[f32], want: &[f32], allowed: &[f64]) -> f64 {
     share
 }
 
-/// Asserts each output's relative error is within its tolerance, and prints the measured ones;
-/// an empty `got` is not checked (not computed in that run).
+/// Asserts each output's relative error is within its tolerance, and each row's within what the
+/// reference says it is allowed, if it does; and prints the measured ones. An empty `got` is not checked (not computed in that run).
 fn check(label: &str, got: &Outputs, want: &Outputs, mut tolerance: Tolerance) {
     tolerance[0] += want.loss_sum;
-    let allowed = &want.entropy_allowed;
-    for ((what, got, want), tolerance) in [
-        ("loss", &got.loss, &want.loss),
-        ("logprob", &got.logprob, &want.logprob),
-        ("entropy", &got.entropy, &want.entropy),
-        ("grad_hidden", &got.grad_hidden, &want.grad_hidden),
-        ("grad_weight", &got.grad_weight, &want.grad_weight),
-    ]
-    .into_iter()
-    .zip(tolerance)
-    {
+    let none = &vec![];
+    #[rustfmt::skip]
+    let outputs = [
+        ("loss", &got.loss, &want.loss, &want.loss_allowed),
+        ("logprob", &got.logprob, &want.logprob, &want.logprob_allowed),
+        ("entropy", &got.entropy, &want.entropy, &want.entropy_allowed),
+        ("grad_hidden", &got.grad_hidden, &want.grad_hidden, none),
+        ("grad_weight", &got.grad_weight, &want.grad_weight, none),
+    ];
+    for ((what, got, want, allowed), tolerance) in outputs.into_iter().zip(tolerance) {
         if got.is_empty() {
             continue;
         }
         let (abs, rel) = error(what, got, want);
-        let held_to = match tolerance == BY_ROW {
-            true => {
-                let share = check_rows(label, got, want, allowed);
-                format!("at most {share:.3} of a row's allowance")
-            }
-            false => format!("tolerance {tolerance:.0e}"),
-        };
+        let mut held_to = format!("tolerance {tolerance:.0e}");
+        if !allowed.is_empty() {
+            let share = check_rows(&format!("{label} {what}"), got, want, allowed);
+            held_to += &format!(", at most {share:.4} of a row's allowance");
+        } else {
+            assert!(tolerance < BY_ROW, "{label} {what}: held to nothing");
+        }
         println!("{label:34} {what:12} max abs {abs:9.3e}  relative {rel:9.3e}  ({held_to})");
         assert!(
             rel <= tolerance,
@@ -1105,7 +1200,10 @@ mod cube {
     const CUBE_F32: Tolerance = [2e-7, 2e-7, 1e-6, 4e-6, 4e-6];
     /// bf16 on the device against f32 on Flex on the same values, both gradients rounded to
     /// bf16, the kernels' also through the logits' gradient in bf16. Measured: 2.0e-7, 4.5e-7,
-    /// 5.8e-7, 4.6e-3, 4.5e-3 (the largest at D = 1024 and in 1800 rows).
+    /// 5.8e-7, 4.6e-3, 4.5e-3 (the largest at D = 1024 and in 1800 rows). The first two are of
+    /// CUDA alone: they are of the order each card's matrix instruction adds in, towards zero
+    /// ([`TRUNCATED`]), and a Radeon 890M's has 6.0e-7 in the second. On every device both are held
+    /// to what the roundings allow ([`Case::paths_allowed`]).
     #[cfg(feature = "flex")]
     const CUBE_VS_FLEX: Tolerance = [3e-7, 5e-7, 1e-6, 5e-3, 5e-3];
     /// bf16 inputs on the other CubeCL runtimes, where the reference runs. Measured on CubeCL's
@@ -1288,6 +1386,12 @@ mod cube {
         let flex = Device::flex().autodiff();
         let want = run(&flex, case, Precision::F32, DType::F32, &options, ALL);
         let got = run(&device(), case, Precision::F32, dtype, &options, ALL);
+        let (loss_allowed, logprob_allowed) = case.paths_allowed(&options);
+        let want = Outputs {
+            loss_allowed,
+            logprob_allowed,
+            ..want
+        };
         // Flex rounds its f32 gradients to bf16 too, for a like-for-like comparison.
         let want = match dtype {
             DType::BF16 => Outputs {
@@ -1297,7 +1401,11 @@ mod cube {
             },
             _ => want,
         };
-        check(&format!("{label} {dtype:?}"), &got, &want, CUBE_VS_FLEX);
+        let mut tolerance = CUBE_VS_FLEX;
+        if !common::on_cuda(&device()) {
+            (tolerance[0], tolerance[1]) = (BY_ROW, BY_ROW);
+        }
+        check(&format!("{label} {dtype:?}"), &got, &want, tolerance);
     }
 
     /// At a hidden width of 1024: several row blocks, chunks and a partial last chunk, then the
@@ -1316,6 +1424,8 @@ mod cube {
     }
 
     /// Large row blocks: 1800 rows in one block and in two.
+    /// Some of their targets are masked, so that the summed loss is infinite on both paths, and what
+    /// is compared is each row's log-probability and entropy, and the gradients.
     #[cfg(feature = "flex")]
     #[test]
     fn agrees_with_flex_with_large_row_blocks() {
