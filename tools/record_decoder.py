@@ -9,16 +9,18 @@ Requires torch and transformers (the CPU builds are enough; 5.15 wrote the fixtu
 The default out dir is `crates/dash-models/tests/fixtures/decoder` for `tiny`, and `decoder/` in
 `$DASH_FIXTURES` (default `fixtures/`) for `checkpoint`.
 
-`tiny`: two small models drawn from seed 0, one of each kind the family reads, small enough to
+`tiny`: three small models drawn from seed 0, one of each kind the family reads, small enough to
 keep in the repository:
 
-    qwen2   a bias on q, k and v, the embeddings tied
-    llama   attention_bias (a bias on q, k, v and o), the output layer its own
+    qwen2     a bias on q, k and v, the embeddings tied
+    llama     attention_bias (a bias on q, k, v and o), the output layer its own
+    qwen3_5   three layers of the gated delta rule, two value heads to a key head, then one of
+              gated attention that rotates a quarter of a head's features; the output layer its own
 
 For each `<kind>`: `<kind>/config.json` and `<kind>/model.safetensors` (f32), and, on token ids
-`ids` [2, 7] from seed 1:
+`ids` from seed 1, [2, 7], or [2, 70] for `qwen3_5`, past the 64 tokens of a chunk of its rule:
 
-    <kind>/logits.f32         the forward's logits, f32 model, [2, 7, vocab], row-major
+    <kind>/logits.f32         the forward's logits, f32 model, [2, T, vocab], row-major
     <kind>/logits.bf16.f32    the same model cast to bf16, its logits widened to f32
     <kind>/greedy.json        12 tokens greedy from the f32 model after each row, with the cache
 
@@ -28,9 +30,12 @@ needed for it (0.20 wrote the fixtures).
 `checkpoint`: a published checkpoint of the family (a transformers snapshot directory), on one
 prompt, `prompt.json` holding its ids: the last position's logits in f32 and in bf16
 (`<stem>.last.f32`, `<stem>.last.bf16.f32`, [vocab]), and up to 32 tokens greedy in each, to
-the end-of-turn token (`<stem>.greedy.json`). Greedy is by the scores alone, with none of the
-checkpoint's generation settings. `<stem>` names the checkpoint. `record.json` says what wrote
-them.
+the end-of-turn token (`<stem>.greedy.json`). For a `qwen3_5` checkpoint the prompt is longer than
+a chunk, its ids are in `<stem>.prompt.json`, and the logits each greedy token was taken from are
+kept too, by transformers' steps through its cache (`<stem>.steps.f32`, `<stem>.steps.bf16.f32`,
+[n, vocab], about 1 MB a token), the f32 run's tokens fed in both. Greedy is by the scores
+alone, with none of the checkpoint's generation settings. `<stem>` names the checkpoint.
+`record.json` says what wrote them.
 
 torch runs on one thread, in eager attention, so the sums are in one order.
 """
@@ -41,7 +46,14 @@ import sys
 
 import torch
 import transformers
-from transformers import AutoModelForCausalLM, GenerationConfig, LlamaConfig, Qwen2Config
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    GenerationConfig,
+    LlamaConfig,
+    Qwen2Config,
+    Qwen3_5TextConfig,
+)
 
 torch.set_num_threads(1)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,6 +67,23 @@ TINY = dict(
     max_position_embeddings=64,
     rms_norm_eps=1e-6,
     rope_theta=10000.0,
+)
+HYBRID = dict(
+    vocab_size=64,
+    hidden_size=32,
+    intermediate_size=48,
+    num_hidden_layers=4,
+    num_attention_heads=4,
+    num_key_value_heads=2,
+    head_dim=16,
+    max_position_embeddings=128,
+    rms_norm_eps=1e-6,
+    tie_word_embeddings=False,
+    linear_num_key_heads=2,
+    linear_num_value_heads=4,
+    linear_key_head_dim=8,
+    linear_value_head_dim=12,
+    rope_parameters={"rope_type": "default", "rope_theta": 1e4, "partial_rotary_factor": 0.25},
 )
 
 
@@ -76,7 +105,9 @@ def greedy(model, ids, n):
         eos_token_id=model.generation_config.eos_token_id,
     )
     with torch.no_grad():
-        out = model.generate(ids, generation_config=config)
+        # Every token counts: without a mask, `generate` takes those of the padding's id out.
+        mask = torch.ones_like(ids)
+        out = model.generate(ids, attention_mask=mask, generation_config=config)
     return out[:, ids.shape[1]:].tolist()
 
 
@@ -84,18 +115,33 @@ def tiny(out):
     configs = {
         "qwen2": Qwen2Config(**TINY, tie_word_embeddings=True),
         "llama": LlamaConfig(**TINY, tie_word_embeddings=False, attention_bias=True),
+        "qwen3_5": Qwen3_5TextConfig(**HYBRID),
     }
-    gen = torch.Generator().manual_seed(1)
-    ids = torch.randint(0, TINY["vocab_size"], (2, 7), generator=gen)
     for kind, config in configs.items():
+        gen = torch.Generator().manual_seed(1)
+        length = 70 if kind == "qwen3_5" else 7
+        ids = torch.randint(0, config.vocab_size, (2, length), generator=gen)
         torch.manual_seed(0)
         config._attn_implementation = "eager"
         model = AutoModelForCausalLM.from_config(config, dtype=torch.float32).eval()
-        # Biases drawn too, which transformers starts at 0, so that each is checked.
+        # Biases drawn too, which transformers starts at 0, so that each is checked; and all of the
+        # hybrid's weights: at transformers' 0.02 the layers add little to the embedding and the
+        # greedy tokens repeat, and at sizes that keep a layer's output as large as its input the
+        # model multiplies rounding, transformers' own f32 5e-6 of the logits from an f64 run.
         with torch.no_grad():
             for name, p in model.named_parameters():
                 if name.endswith(".bias"):
                     p.normal_(0, 0.1)
+                elif kind == "qwen3_5" and "norm" in name:
+                    p.add_(torch.randn_like(p) * 0.3)
+                elif name.endswith("dt_bias"):
+                    p.normal_(0, 1)
+                elif name.endswith("A_log"):
+                    # Slow decays, as trained models have. transformers starts them so fast that a
+                    # state holds one token, whose output the norm after it divides by nearly 0.
+                    p.normal_(-2, 1)
+                elif kind == "qwen3_5" and p.dim() > 1:
+                    p.normal_(0, 0.25 * p[0].numel() ** -0.5)
         d = os.path.join(out, kind)
         os.makedirs(d, exist_ok=True)
         model.save_pretrained(d, safe_serialization=True)
@@ -153,11 +199,35 @@ def lora(model, ids, d):
         json.dump({"loss": loss.item()}, f)
 
 
+SHORT = "What is 17 times 23? Answer with the number."
+LONG = (
+    "A library lends each reader at most four books for three weeks. A reader who returns a book "
+    "late pays ten cents a day for it, and no more than two euros a book. Anna took four books on "
+    "the first of March, returned two of them on the twentieth, one on the thirtieth, and the last "
+    "on the twentieth of April. Which books were late, by how many days, and what does Anna pay "
+    "in all? Explain each step before you give the sum."
+)
+
+
+def steps(model, ids, chosen):
+    """The logits each of the tokens `chosen` was taken from, or would have been, after `ids`, by
+    the prompt's pass and then a token a step through the cache: [n, vocab]."""
+    with torch.no_grad():
+        out = model(ids, use_cache=True)
+        rows = [out.logits[0, -1]]
+        for token in chosen[:-1]:
+            step = torch.tensor([[token]])
+            out = model(step, past_key_values=out.past_key_values, use_cache=True)
+            rows.append(out.logits[0, -1])
+    return torch.stack(rows)
+
+
 def checkpoint(snapshot, out):
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(snapshot)
-    messages = [{"role": "user", "content": "What is 17 times 23? Answer with the number."}]
+    hybrid = AutoConfig.from_pretrained(snapshot).model_type.startswith("qwen3_5")
+    messages = [{"role": "user", "content": LONG if hybrid else SHORT}]
     text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     ids = torch.tensor([tok(text)["input_ids"]])
     os.makedirs(out, exist_ok=True)
@@ -173,8 +243,12 @@ def checkpoint(snapshot, out):
         with torch.no_grad():
             write_f32(os.path.join(out, f"{stem}.last{suffix}.f32"), model(ids).logits[0, -1])
         result[f"greedy{suffix}"] = greedy(model, ids, 32)[0]
+        if hybrid:
+            write_f32(os.path.join(out, f"{stem}.steps{suffix}.f32"),
+                      steps(model, ids, result["greedy"]))
         del model
-    with open(os.path.join(out, "prompt.json"), "w") as f:
+    prompt = f"{stem}.prompt.json" if hybrid else "prompt.json"
+    with open(os.path.join(out, prompt), "w") as f:
         json.dump({"text": text, "ids": result["ids"]}, f)
     with open(os.path.join(out, f"{stem}.greedy.json"), "w") as f:
         json.dump(result, f)

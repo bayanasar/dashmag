@@ -1,14 +1,16 @@
 //! The decoder family against transformers 5.15 (torch 2.13, CPU, one thread, eager attention):
-//! two small models drawn by `tools/record_decoder.py tiny`, one Qwen2-shaped (a bias on q, k and
-//! v, the embeddings tied) and one Llama-shaped (`attention_bias`, its own output layer), in
-//! `tests/fixtures/decoder`. Each gives transformers' logits in f32 and in bf16, and its greedy
-//! tokens through the cache; the cache gives the hidden states of the forward over the whole
-//! sequence.
+//! three small models drawn by `tools/record_decoder.py tiny`, one Qwen2-shaped (a bias on q, k
+//! and v, the embeddings tied), one Llama-shaped (`attention_bias`, its own output layer) and one
+//! Qwen3.5-shaped (the hybrid: linear attention in three layers of four, gated attention with
+//! norms on the queries and keys in the fourth), in `tests/fixtures/decoder`. Each gives
+//! transformers' logits in f32 and in bf16, and its greedy tokens through the cache; the cache
+//! gives the hidden states of the forward over the whole sequence.
 //!
-//! The published checkpoint's test is ignored by default: it needs a transformers snapshot of
-//! Qwen2.5-0.5B-Instruct at `DASH_DECODER_SNAPSHOT` and its record from
-//! `tools/record_decoder.py checkpoint` at `DASH_DECODER_FIXTURES` (default `decoder/` in
-//! `DASH_FIXTURES`, itself by default the repository's `fixtures/`):
+//! The published checkpoints' tests are ignored by default: they need transformers snapshots, of
+//! Qwen2.5-0.5B-Instruct at `DASH_DECODER_SNAPSHOT` and of Qwen3.5-0.8B at
+//! `DASH_HYBRID_SNAPSHOT`, and their records from `tools/record_decoder.py checkpoint` at
+//! `DASH_DECODER_FIXTURES` (default `decoder/` in `DASH_FIXTURES`, itself by default the
+//! repository's `fixtures/`):
 //!   cargo test --release -p dash-models --test decoder -- --include-ignored
 //!
 //! The model runs on the device the build has: Flex, or with `--features dash-mag/cuda` (and
@@ -23,11 +25,23 @@
 //! 0.096). Greedy decoding through the cache gives transformers' tokens to the end of the turn in
 //! both dtypes.
 //!
-//! Held to the same bounds, set before they ran, every test passes on ROCm on a Radeon 890M
-//! (gfx1150) and on MLX on an Apple M5, the tests added after review included. The small models'
-//! f32 logits are within 7.5e-8 and 1.0e-7 of 0.55. The checkpoint's last logits are within
-//! 8.6e-5 and 3.7e-5 of transformers' in f32, and in bf16 at an rms of 0.099 and 0.084 from
-//! transformers' f32 (its own bf16: 0.096).
+//! The hybrid's small model is held to 1e-5 of its logits' size in f32 too (measured 1.3e-6 of
+//! 1.01 on Flex and on CUDA), and its steps to the whole forward as much (at most 4.8e-6 of 4.3).
+//! Its layers add as much as the embedding, so in bf16 it is held as the checkpoints are, by its
+//! distance from transformers' f32, to 1.5 times that of transformers' own bf16 (an rms of 4.4e-3
+//! on both, against 4.5e-3). Qwen3.5-0.8B is held at the 32 tokens greedy after a prompt longer
+//! than a chunk of the gated delta rule, each run fed transformers' f32 tokens. In f32 the logits
+//! of the whole forward and of the steps are within 1e-5 of their size of transformers' steps and
+//! of each other (measured 3.5e-5, 3.3e-5 and 3.4e-5 of 30.7 on Flex; 6.9e-5, 7.0e-5 and 5.7e-5 on
+//! CUDA). In bf16 both are at an rms of 3.1e-2 to 3.3e-2 from transformers' f32 on both devices,
+//! against 3.3e-2 for its own bf16 (the bound twice that), and 3.7e-2 and 3.5e-2 from each other.
+//! The 32 greedy tokens are transformers' in both dtypes.
+//!
+//! Held to the same bounds, set before they ran, every test of the Llama and the Qwen2 shape passes
+//! on ROCm on a Radeon 890M (gfx1150) and on MLX on an Apple M5, the tests added after review
+//! included. The small models' f32 logits are within 7.5e-8 and 1.0e-7 of 0.55. The checkpoint's
+//! last logits are within 8.6e-5 and 3.7e-5 of transformers' in f32, and in bf16 at an rms of 0.099
+//! and 0.084 from transformers' f32 (its own bf16: 0.096). The hybrid has run on neither.
 
 use std::path::{Path, PathBuf};
 
@@ -36,7 +50,7 @@ use dash_mag::ops::{LogprobOptions, chosen_logprob};
 use dash_mag::random::Rng;
 use dash_mag::step::{State, StepOptions, Stepper};
 use dash_mag::{DType, Tensor, vjp};
-use dash_models::decoder::{Decoder, DecoderConfig};
+use dash_models::decoder::{Decoder, DecoderConfig, LayerType, LinearAttentionConfig};
 
 /// The device, one test at a time: a step being recorded for replay (CUDA's global capture
 /// mode) fails if another thread uses the device meanwhile.
@@ -58,6 +72,9 @@ fn f32s(path: &Path) -> Vec<f32> {
         .map(|b| f32::from_le_bytes(*b))
         .collect()
 }
+
+/// The small models recorded, by their directories.
+const KINDS: [&str; 3] = ["qwen2", "llama", "qwen3_5"];
 
 struct Tiny {
     config: DecoderConfig,
@@ -191,9 +208,132 @@ fn configurations_read_as_transformers_writes_them() {
 }
 
 #[test]
+fn a_hybrid_configuration_reads_as_published() {
+    let _device = device();
+    let c = tiny("qwen3_5").config;
+    use LayerType::{FullAttention, LinearAttention};
+    let kinds = [
+        LinearAttention,
+        LinearAttention,
+        LinearAttention,
+        FullAttention,
+    ];
+    assert_eq!(c.layer_types, kinds);
+    assert_eq!((c.head_dim, c.rotary_dim), (16, 4));
+    assert!(c.qk_norm && c.attention_gate && c.norm_from_one && !c.tie_embeddings);
+    // As the 4B's file has it: the text part nested, a vision part beside it.
+    let published = r#"{"model_type": "qwen3_5", "tie_word_embeddings": true,
+        "vision_config": {"model_type": "qwen3_5", "depth": 24}, "text_config": {
+        "model_type": "qwen3_5_text", "attention_bias": false, "attn_output_gate": true,
+        "full_attention_interval": 4, "head_dim": 256, "hidden_act": "silu", "hidden_size": 2560,
+        "intermediate_size": 9216, "layer_types": ["linear_attention", "linear_attention",
+        "linear_attention", "full_attention"], "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+        "linear_value_head_dim": 128, "max_position_embeddings": 262144,
+        "num_attention_heads": 16, "num_hidden_layers": 4, "num_key_value_heads": 4,
+        "rms_norm_eps": 1e-06, "rope_parameters": {"mrope_interleaved": true,
+        "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000,
+        "rope_type": "default"}, "vocab_size": 248320}}"#;
+    let c = DecoderConfig::from_transformers(published).unwrap();
+    let linear = LinearAttentionConfig {
+        key_heads: 16,
+        value_heads: 32,
+        key_dim: 128,
+        value_dim: 128,
+        conv_kernel: 4,
+    };
+    assert_eq!(c.linear, Some(linear));
+    assert_eq!((c.hidden, c.heads, c.kv_heads), (2560, 16, 4));
+    assert_eq!((c.head_dim, c.rotary_dim, c.rope_theta), (256, 64, 1e7));
+    assert!(c.tie_embeddings, "said outside the text part alone");
+    assert!(!c.qkv_bias && !c.o_bias);
+    let list = r#""layer_types": ["linear_attention", "linear_attention",
+        "linear_attention", "full_attention"], "#;
+    let filled = published.replace(list, "");
+    assert_ne!(filled, published);
+    let filled = DecoderConfig::from_transformers(&filled).unwrap();
+    assert_eq!(filled, c, "layer_types from the interval");
+    for (from, to) in [
+        (r#""text_config""#, r#""other_config""#),
+        (r#""full_attention"]"#, r#""sliding_attention"]"#),
+        (r#""num_hidden_layers": 4"#, r#""num_hidden_layers": 5"#),
+        (
+            r#""attn_output_gate": true"#,
+            r#""attn_output_gate": false"#,
+        ),
+        (
+            r#""attn_output_gate": true"#,
+            r#""output_gate_type": "tanh""#,
+        ),
+        (
+            r#""linear_num_key_heads": 16"#,
+            r#""linear_num_key_heads": 24"#,
+        ),
+        (
+            r#""linear_conv_kernel_dim": 4"#,
+            r#""linear_conv_kernel_dim": 1"#,
+        ),
+        (
+            r#""partial_rotary_factor": 0.25"#,
+            r#""partial_rotary_factor": 1.5"#,
+        ),
+    ] {
+        let changed = published.replace(from, to);
+        assert_ne!(changed, published, "{from} is in the text");
+        assert!(DecoderConfig::from_transformers(&changed).is_err(), "{to}");
+    }
+}
+
+/// `file`'s tensors under the names `rename` gives them, with `more` beside them.
+fn renamed(file: &[u8], rename: impl Fn(&str) -> String, more: &[&str]) -> Vec<u8> {
+    use safetensors::tensor::{Dtype, TensorView, serialize};
+    let file = safetensors::SafeTensors::deserialize(file).unwrap();
+    let kept = file.tensors().into_iter().map(|(n, v)| (rename(&n), v));
+    let one = 1f32.to_le_bytes();
+    let more = more.iter().map(|n| {
+        let view = TensorView::new(Dtype::F32, vec![1], &one).unwrap();
+        (n.to_string(), view)
+    });
+    serialize(kept.chain(more).collect::<Vec<_>>(), None).unwrap()
+}
+
+#[test]
+fn a_model_that_also_sees_images_is_read_for_its_text() {
+    let _device = device();
+    let t = tiny("qwen3_5");
+    // The published names: the text part's inside the whole model's, the output layer's outside.
+    let nested = |n: &str| match n.strip_prefix("model.") {
+        Some(rest) => format!("model.language_model.{rest}"),
+        None => n.to_string(),
+    };
+    let left = ["model.visual.blocks.0.norm1.weight", "mtp.norm.weight"];
+    let whole = renamed(&t.weights, nested, &left);
+    let model = Decoder::from_safetensors(&t.config, &whole, DType::F32).unwrap();
+    let plain = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    let run = |m: &Decoder| m.forward(&ids(&t.ids)).unwrap().to_f32().unwrap();
+    assert_eq!(run(&model), run(&plain));
+    assert_eq!(
+        model.linears()[0].0,
+        "model.layers.0.linear_attn.in_proj_qkv"
+    );
+    // Anything else that names no parameter is refused still.
+    for other in [
+        "model.audio.norm.weight",
+        "model.language_model.extra.weight",
+    ] {
+        let more = renamed(&t.weights, nested, &[left[0], other]);
+        let why = Decoder::from_safetensors(&t.config, &more, DType::F32).unwrap_err();
+        assert!(
+            why.0.contains(other) && !why.0.contains("visual"),
+            "{why:?}"
+        );
+    }
+}
+
+#[test]
 fn logits_are_transformers_in_f32_and_bf16() {
     let _device = device();
-    for kind in ["qwen2", "llama"] {
+    for kind in KINDS {
         let t = tiny(kind);
         let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
         let hidden = model.forward(&ids(&t.ids)).unwrap();
@@ -209,11 +349,16 @@ fn logits_are_transformers_in_f32_and_bf16() {
         let hidden = model.forward(&ids(&t.ids)).unwrap();
         let got = model.logits(&hidden).unwrap().to_f32().unwrap();
         let (diff, scale) = gap(&got, &t.logits_bf16);
-        eprintln!("{kind} bf16: {diff:.3e} of {scale:.3}");
-        assert!(
-            diff <= 3e-2 * scale.max(1.0),
-            "{kind} bf16: {diff:e} of {scale}"
+        let (here, there) = (rms(&got, &t.logits), rms(&t.logits_bf16, &t.logits));
+        eprintln!(
+            "{kind} bf16: {diff:.3e} of {scale:.3}; from transformers' f32, rms {here:.3e} here, \
+             {there:.3e} in its bf16"
         );
+        match kind {
+            // Its layers add as much as the embedding, so that bf16's roundings go further.
+            "qwen3_5" => assert!(here <= 1.5 * there, "{here:e} against {there:e}"),
+            _ => assert!(diff <= 3e-2 * scale.max(1.0), "{kind}: {diff:e} of {scale}"),
+        }
     }
 }
 
@@ -241,7 +386,7 @@ fn greedy(model: &Decoder, prompt: &[Vec<i32>], n: usize) -> Vec<Vec<i32>> {
 #[test]
 fn greedy_through_the_cache_is_transformers() {
     let _device = device();
-    for kind in ["qwen2", "llama"] {
+    for kind in KINDS {
         let t = tiny(kind);
         let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
         assert_eq!(
@@ -284,6 +429,22 @@ fn the_cache_gives_the_whole_forward() {
         let (diff, scale) = cache_against_forward(&model, &t.ids, 3);
         assert!(diff <= 1e-5 * scale.max(1.0), "{name}: {diff:e} of {scale}");
     }
+    // The hybrid, from a prompt shorter than the convolution's kernel, within a chunk of the gated
+    // delta rule, and past one; and in bf16, whose steps round where the whole forward does not.
+    let t = tiny("qwen3_5");
+    let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    for split in [1, 40, 66] {
+        let (diff, scale) = cache_against_forward(&model, &t.ids, split);
+        eprintln!("the hybrid from {split}: {diff:.3e} of {scale:.3}");
+        assert!(
+            diff <= 1e-5 * scale.max(1.0),
+            "{split}: {diff:e} of {scale}"
+        );
+    }
+    let model = Decoder::from_safetensors(&t.config, &t.weights, DType::BF16).unwrap();
+    let (diff, scale) = cache_against_forward(&model, &t.ids, 40);
+    eprintln!("the hybrid in bf16: {diff:.3e} of {scale:.3}");
+    assert!(diff <= 3e-2 * scale.max(1.0), "bf16: {diff:e} of {scale}");
 }
 
 /// Greedy from the prompt through [`Decoder::step_tensors`] at `capacity`, with `stepper`, and
@@ -332,13 +493,14 @@ fn greedy_fixed(
 #[test]
 fn a_fixed_capacity_step_decodes_as_the_cache_does() {
     let _device = device();
-    for kind in ["qwen2", "llama"] {
+    for kind in KINDS {
         let t = tiny(kind);
         let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
         let n = t.greedy[0].len();
+        let capacity = t.ids[0].len() + 25;
         for replay in [false, true] {
             let mut stepper = Stepper::new(StepOptions::default().with_replay(replay));
-            let (got, diff, scale) = greedy_fixed(&model, &t.ids, n, 32, &mut stepper);
+            let (got, diff, scale) = greedy_fixed(&model, &t.ids, n, capacity, &mut stepper);
             assert_eq!(got, t.greedy, "{kind}, replay {replay}");
             // The tokens of a small drawn model survive a wrong attention; its logits do not.
             eprintln!("{kind}, replay {replay}: the step's logits {diff:.3e} of {scale:.3}");
@@ -482,6 +644,34 @@ fn every_projection_is_named_as_peft_names_it() {
     assert_eq!(names[13], "model.layers.1.mlp.down_proj");
     let read: Vec<String> = model.linears().into_iter().map(|(n, _)| n).collect();
     assert_eq!(read, names);
+}
+
+#[test]
+fn a_hybrid_layers_projections_are_named_as_its_modules_are() {
+    let _device = device();
+    let t = tiny("qwen3_5");
+    let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+    let names: Vec<String> = model.linears().into_iter().map(|(n, _)| n).collect();
+    let of = |i: usize| -> Vec<&str> {
+        let at = format!("model.layers.{i}.");
+        names.iter().filter_map(|n| n.strip_prefix(&at)).collect()
+    };
+    let mlp = ["mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"];
+    let linear = [
+        "in_proj_qkv",
+        "in_proj_z",
+        "in_proj_b",
+        "in_proj_a",
+        "out_proj",
+    ];
+    let full = ["q_proj", "k_proj", "v_proj", "o_proj"];
+    let named = |under: &str, own: &[&str]| -> Vec<String> {
+        let own = own.iter().map(|n| format!("{under}.{n}"));
+        own.chain(mlp.map(str::to_string)).collect()
+    };
+    assert_eq!(of(2), named("linear_attn", &linear));
+    assert_eq!(of(3), named("self_attn", &full));
+    assert_eq!(names.len(), 3 * 8 + 7);
 }
 
 /// The Qwen2-shaped model with PEFT's adapter on every projection, chosen.
@@ -655,6 +845,81 @@ fn checkpoint_fixtures() -> PathBuf {
                 .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures"))
                 .join("decoder")
         })
+}
+
+/// The logits each of the tokens `chosen` was drawn from after `prompt`, `[n, V]`: by one forward
+/// over all of them, and by the prompt's prefill and a step a token.
+fn whole_and_steps(model: &Decoder, prompt: &[i32], chosen: &[i32]) -> [Vec<f32>; 2] {
+    let (p, n) = (prompt.len(), chosen.len());
+    let fed: Vec<i32> = [prompt, &chosen[..n - 1]].concat();
+    let whole = model.forward(&ids(&[fed])).unwrap();
+    let whole = whole.slice(1, p - 1..p + n - 1).unwrap();
+    let whole = model.logits(&whole).unwrap().to_f32().unwrap();
+    let (hidden, mut cache) = model.prefill(&ids(&[prompt.to_vec()])).unwrap();
+    let last = hidden.slice(1, p - 1..p).unwrap().squeeze(1).unwrap();
+    let mut steps = model.logits(&last).unwrap().to_f32().unwrap();
+    for &token in &chosen[..n - 1] {
+        let token = Tensor::from_i32(&[token], &[1]).unwrap();
+        let hidden = model.step(&token, &mut cache).unwrap();
+        steps.extend(model.logits(&hidden).unwrap().to_f32().unwrap());
+    }
+    [whole, steps]
+}
+
+#[test]
+#[ignore = "needs Qwen3.5-0.8B's snapshot and its record"]
+fn the_published_hybrid_checkpoint_is_transformers() {
+    let _device = device();
+    let snapshot = std::env::var_os("DASH_HYBRID_SNAPSHOT").map(PathBuf::from);
+    let snapshot = snapshot.expect("DASH_HYBRID_SNAPSHOT");
+    let record = |name: &str| checkpoint_fixtures().join(format!("qwen3.5-0.8b.{name}"));
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+    let mut config = DecoderConfig::from_transformers(&read(snapshot.join("config.json"))).unwrap();
+    config.max_positions = 512;
+    let shard = "model.safetensors-00001-of-00001.safetensors";
+    let weights = std::fs::read(snapshot.join(shard)).unwrap();
+    let tokens = |json: &serde_json::Value| -> Vec<i32> {
+        let ids = json.as_array().unwrap().iter();
+        ids.map(|x| x.as_i64().unwrap() as i32).collect()
+    };
+    let json =
+        |name: &str| -> serde_json::Value { serde_json::from_str(&read(record(name))).unwrap() };
+    let prompt = tokens(&json("prompt.json")["ids"]);
+    assert!(prompt.len() > 64, "past a chunk of the gated delta rule");
+    let greedy_record = json("greedy.json");
+    // The f32 run's tokens are fed in every run, so that the logits answer the same sequence.
+    let chosen = tokens(&greedy_record["greedy"]);
+    let exact = f32s(&record("steps.f32"));
+    for (dtype, suffix) in [(DType::F32, ""), (DType::BF16, ".bf16")] {
+        let model = Decoder::from_safetensors(&config, &weights, dtype).unwrap();
+        let want = f32s(&record(&format!("steps{suffix}.f32")));
+        let there = rms(&want, &exact);
+        let runs = whole_and_steps(&model, &prompt, &chosen);
+        for (way, got) in ["whole", "by steps"].iter().zip(&runs) {
+            let (diff, scale) = gap(got, &want);
+            let here = rms(got, &exact);
+            eprintln!(
+                "{dtype:?} {way}: {diff:.3e} from transformers' steps (of {scale:.3}); from its \
+                 f32, rms {here:.3e} here, {there:.3e} in transformers at this dtype"
+            );
+            match dtype {
+                DType::F32 => assert!(diff <= 1e-5 * scale, "{way}: {diff:e} of {scale}"),
+                _ => assert!(here <= 2.0 * there, "{way}: {here:e} against {there:e}"),
+            }
+        }
+        let (diff, scale) = gap(&runs[1], &runs[0]);
+        let apart = rms(&runs[1], &runs[0]);
+        eprintln!(
+            "{dtype:?}: steps from the whole forward {diff:.3e} of {scale:.3}, rms {apart:.3e}"
+        );
+        match dtype {
+            DType::F32 => assert!(diff <= 1e-5 * scale, "{diff:e} of {scale}"),
+            _ => assert!(apart <= 2.0 * there, "{apart:e} against {there:e}"),
+        }
+        let want = tokens(&greedy_record[format!("greedy{suffix}")]);
+        let got = greedy(&model, std::slice::from_ref(&prompt), want.len());
+        assert_eq!(got[0], want, "{dtype:?} greedy");
+    }
 }
 
 #[test]

@@ -54,6 +54,14 @@ impl<'a> Reader<'a> {
         self.file.names()
     }
 
+    /// Counts every tensor under one of `prefixes` as read: a part of the file's model that is not
+    /// built here.
+    pub(crate) fn pass_over(&mut self, prefixes: &[&str]) {
+        let names = self.file.names().into_iter();
+        let passed = names.filter(|n| prefixes.iter().any(|p| n.starts_with(p)));
+        self.taken.extend(passed.map(str::to_string));
+    }
+
     /// Refuses a file that misses a tensor the architecture names, or holds one it does not.
     pub(crate) fn finish(self) -> Result<()> {
         if !self.missing.is_empty() {

@@ -2414,6 +2414,25 @@ On `main`, and re-runnable by anyone who checks it out.
   `cargo test -p dash-models --test decoder -- --include-ignored`, with the checkpoint and its
   record (`tools/record_decoder.py checkpoint`) at `DASH_DECODER_SNAPSHOT` and
   `DASH_DECODER_FIXTURES`. Sealed with M-2.
+- The decoder family's hybrid, transformers' `qwen3_5` read for its text part: linear attention (a
+  causal convolution, then the gated delta rule) in the layers `layer_types` says and, in the
+  others, attention with norms on its queries and keys, a gate on its output and a quarter of a
+  head's features rotated. Held to transformers 5.15.1 (torch 2.13, CPU) on Flex and CUDA (RTX 5070
+  Ti); not run on ROCm or MLX. A small drawn model's logits in f32 are within 1.3e-6 of 1.01; in
+  bf16 their rms from transformers' f32 is 4.4e-3 on both, against 4.5e-3 for transformers' own bf16
+  (the bound 1.5 times that). Qwen3.5-0.8B's logits at 32 greedy tokens after a prompt longer than a
+  chunk of the rule, of 30.7: in f32 within 3.5e-5 on Flex and 7.0e-5 on CUDA of transformers', by
+  one forward and by steps from the prompt's state, the two within 3.4e-5 and 5.7e-5 of each other;
+  in bf16 at an rms from transformers' f32 of at most 3.3e-2 on both, against 3.3e-2 for
+  transformers' own bf16; greedy tokens transformers' in both dtypes. The 2B, 4B, 9B and 27B are
+  read by the same code. Their weights were not run: a model of each one's published configuration
+  with its widths narrowed, whose text tensors have the published file's names, was drawn and gave
+  transformers' f32 logits within 2.8e-5 (24 layers) to 1.1e-3 (64) of about 1 on Flex and CUDA,
+  where transformers' f32 is 2.2e-5 to 9.2e-4 from its own f64 (a check, not a kept test). A whole
+  sequence goes through the rule in f32 whatever the model's dtype
+  (`dash_contract::gated_delta::chunk` says what bf16 costs). Its gradients, and an adapter's on it,
+  were not held to a reference. `cargo test -p dash-models --test decoder -- --include-ignored`,
+  with the snapshot at `DASH_HYBRID_SNAPSHOT`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the

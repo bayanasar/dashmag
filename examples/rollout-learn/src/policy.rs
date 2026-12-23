@@ -421,6 +421,8 @@ pub fn seconds(start: Instant) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use dash_models::decoder::LayerType;
+
     use super::*;
 
     /// The learner's log-probabilities of a group's sampled tokens are the rollouts' own, within
@@ -444,6 +446,12 @@ mod tests {
             tie_embeddings: true,
             qkv_bias: true,
             o_bias: false,
+            layer_types: vec![LayerType::FullAttention; 2],
+            linear: None,
+            rotary_dim: 8,
+            qk_norm: false,
+            attention_gate: false,
+            norm_from_one: false,
         };
         let model = Decoder::init(&config, &mut Rng::new(11), DType::F32).unwrap();
         // A tenth of the vocabulary ends a turn, so that the samples end at different lengths.

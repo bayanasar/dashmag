@@ -2,12 +2,13 @@
  "what": {
   "tiny": [
    "qwen2",
-   "llama"
+   "llama",
+   "qwen3_5"
   ],
   "lora": "qwen2"
  },
- "torch": "2.13.0+cu130",
- "transformers": "5.15.0",
+ "torch": "2.13.0+cpu",
+ "transformers": "5.15.1",
  "peft": "0.20.0",
  "threads": 1
 }
