@@ -372,31 +372,11 @@ pub fn sample(logits: &Array, options: &SampleOptions) -> Result<Sampled> {
             logits.dtype()
         )));
     }
+    options.check(v as usize).map_err(contract)?;
     let temperature = options.temperature;
-    if !(temperature.is_finite() && temperature >= 0.0) {
-        return Err(contract(format!(
-            "the temperature must be finite and >= 0, got {temperature}"
-        )));
-    }
-    if !(0.0..=1.0).contains(&options.top_p) {
-        return Err(contract(format!(
-            "top_p must be within 0..=1, got {}",
-            options.top_p
-        )));
-    }
     let mut masked = options.masked.clone();
     masked.sort_unstable();
     masked.dedup();
-    if let Some(&last) = masked.last() {
-        if last as i64 >= v as i64 {
-            return Err(contract(format!(
-                "masked token id {last} is outside the vocabulary of {v}"
-            )));
-        }
-        if masked.len() >= v as usize {
-            return Err(contract("every token of the vocabulary is masked".into()));
-        }
-    }
     let empty = || zeros::<f32>(&[0]);
     if b == 0 {
         return Ok(Sampled {

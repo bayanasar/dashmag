@@ -1583,7 +1583,7 @@ fn requirements(client: &Client, b: usize, vector: usize) -> Option<Requirements
         shared_bytes: shared_bytes(capacity),
         vector_size: vector,
         min_plane_width: Some(units / SLOTS as u32),
-        ..Requirements::new((units, 1), (b, 1), 6)
+        ..Requirements::new((units, 1), (b, 1), 7)
     })
 }
 

@@ -5,7 +5,7 @@ use dash_mag::ops::{
     AttentionMask, AttentionOptions, CausalConv1dOptions, CausalConv1dStepOptions,
     ChunkGatedDeltaOptions, GatedDeltaStepOptions, LogprobOptions, LowRankOptions, SampleOptions,
     attention, attention_decode, causal_conv1d, causal_conv1d_update, chosen_logprob,
-    chunk_gated_delta_rule, gated_delta_step, low_rank, sample,
+    chunk_gated_delta_rule, gated_delta_step, low_rank, sample, sample_each,
 };
 use dash_mag::{DType, Tensor};
 
@@ -49,4 +49,40 @@ fn f64_is_refused_on_every_side() {
 #[test]
 fn integers_are_refused_on_every_side() {
     every_operation_refuses(DType::I32);
+}
+
+/// One row's options that nothing can be drawn by are an error that names the row, on every side,
+/// and not the end of the others' draws.
+#[test]
+fn options_no_row_is_drawn_by_are_refused() {
+    let logits = Tensor::zeros(&[2, 4], DType::F32).unwrap();
+    let good = SampleOptions::default();
+    let bad = |spoil: fn(&mut SampleOptions)| {
+        let mut options = good.clone();
+        spoil(&mut options);
+        options
+    };
+    for (options, why) in [
+        (bad(|o| o.temperature = f32::NAN), "temperature"),
+        (bad(|o| o.temperature = -1.0), "temperature"),
+        (bad(|o| o.temperature = f32::INFINITY), "temperature"),
+        (bad(|o| o.top_p = 1.5), "top_p"),
+        (bad(|o| o.top_p = f32::NAN), "top_p"),
+        (bad(|o| o.masked = vec![4]), "masked token id 4"),
+        (bad(|o| o.masked = vec![3, 0, 1, 2, 0]), "every token"),
+    ] {
+        let refused = sample_each(&logits, &[good.clone(), options.clone()]).unwrap_err();
+        assert!(
+            refused.0.contains("row 1") && refused.0.contains(why),
+            "{refused:?}"
+        );
+        assert!(sample(&logits, &options).unwrap_err().0.contains(why));
+        assert!(options.check(4).unwrap_err().contains(why));
+    }
+    let nothing = Tensor::zeros(&[2, 0], DType::F32).unwrap();
+    assert!(sample(&nothing, &good).is_err());
+    assert!(sample_each(&nothing, &[good.clone(), good.clone()]).is_err());
+    let but_one = bad(|o| o.masked = vec![0, 1, 3, 3]);
+    let drawn = sample_each(&logits, &[good, but_one]).unwrap();
+    assert_eq!(drawn.tokens.to_i32().unwrap()[1], 2);
 }

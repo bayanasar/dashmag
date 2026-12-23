@@ -392,28 +392,7 @@ pub fn gumbel_variates(device: &Device, words: &[u32]) -> (Vec<f32>, Option<Vec<
 
 /// The options' checks against a vocabulary of `v`.
 fn check(v: usize, options: &SampleOptions) {
-    assert!(v > 0, "sample: the vocabulary is empty");
-    assert!(
-        options.temperature.is_finite() && options.temperature >= 0.0,
-        "sample: the temperature must be finite and >= 0, got {}",
-        options.temperature
-    );
-    assert!(
-        (0.0..=1.0).contains(&options.top_p),
-        "sample: top_p must be within 0..=1, got {}",
-        options.top_p
-    );
-    let mut masked = options.masked.clone();
-    masked.sort_unstable();
-    masked.dedup();
-    if let Some(&last) = masked.last() {
-        assert!(
-            (last as usize) < v,
-            "sample: masked token id {last} is outside the vocabulary of {v}"
-        );
-        assert!(
-            masked.len() < v,
-            "sample: every token of the vocabulary is masked"
-        );
+    if let Err(why) = options.check(v) {
+        panic!("sample: {why}");
     }
 }

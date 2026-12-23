@@ -365,6 +365,9 @@ pub struct Sampled {
 pub fn sample(logits: &Tensor, options: &SampleOptions) -> Result<Sampled> {
     rank("sample", "logits", logits, 2)?;
     contract_dtypes("sample", [("logits", logits)])?;
+    if let Err(why) = options.check(logits.shape()[1]) {
+        return refuse(format!("sample: {why}"));
+    }
     Ok(sampled(Selected::sample(&logits.0, options)?))
 }
 
@@ -372,7 +375,9 @@ pub fn sample(logits: &Tensor, options: &SampleOptions) -> Result<Sampled> {
 /// [`sample`] draws for that row alone, whatever its place in the batch and its neighbours. With a
 /// seed of each sequence's own, and the position of the token drawn for the offset, a sequence
 /// draws the same tokens from the same logits wherever it runs and however often it is taken up
-/// again.
+/// again. Options no row can be drawn by are refused, the row named, and nothing is drawn: a
+/// caller whose rows are of several requests asks each one's
+/// [`check`](SampleOptions::check) as the request comes.
 pub fn sample_each(logits: &Tensor, options: &[SampleOptions]) -> Result<Sampled> {
     rank("sample_each", "logits", logits, 2)?;
     contract_dtypes("sample_each", [("logits", logits)])?;
@@ -382,6 +387,11 @@ pub fn sample_each(logits: &Tensor, options: &[SampleOptions]) -> Result<Sampled
             options.len(),
             logits.shape()
         ));
+    }
+    for (row, options) in options.iter().enumerate() {
+        if let Err(why) = options.check(logits.shape()[1]) {
+            return refuse(format!("sample_each: row {row}: {why}"));
+        }
     }
     Ok(sampled(Selected::sample_each(&logits.0, options)?))
 }

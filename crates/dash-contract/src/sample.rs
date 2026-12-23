@@ -154,6 +154,34 @@ impl SampleOptions {
         }
     }
 
+    /// Whether a row of `vocab` logits can be drawn from as these say; if not, why.
+    pub fn check(&self, vocab: usize) -> Result<(), String> {
+        if vocab == 0 {
+            return Err("the vocabulary is empty".into());
+        }
+        if !(self.temperature.is_finite() && self.temperature >= 0.0) {
+            return Err(format!(
+                "the temperature must be finite and >= 0, got {}",
+                self.temperature
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.top_p) {
+            return Err(format!("top_p must be within 0..=1, got {}", self.top_p));
+        }
+        let mut masked = self.masked.clone();
+        masked.sort_unstable();
+        masked.dedup();
+        match masked.last() {
+            Some(&last) if last as usize >= vocab => Err(format!(
+                "masked token id {last} is outside the vocabulary of {vocab}"
+            )),
+            Some(_) if masked.len() >= vocab => {
+                Err("every token of the vocabulary is masked".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Whether these options decode greedily.
     pub fn is_greedy(&self) -> bool {
         self.temperature == 0.0
