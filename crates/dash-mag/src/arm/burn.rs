@@ -573,6 +573,10 @@ impl Arm for Burn {
         dash_ops::gated_delta::chunk::chunks(tokens, sequences)
     }
 
+    fn decode_splits(batch: usize, keys: usize, kv_heads: usize) -> usize {
+        dash_ops::attention::most_splits(batch, keys, kv_heads)
+    }
+
     fn describe() -> String {
         format!("Burn, {:?}", device())
     }

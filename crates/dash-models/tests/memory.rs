@@ -15,7 +15,11 @@
 //!   second `a_packed_models_…` too;
 //! - in `Call::Extend`, the keys and values gathered for the tokens where the cache held some:
 //!   `prompts_read_end_to_end_…` and `a_short_turn_…`;
-//! - a packed product's partial sums, and its weight unpacked for a prompt: `a_packed_models_…`.
+//! - a packed product's partial sums, and its weight unpacked for a prompt: `a_packed_models_…`;
+//! - the partial sums of a decoding step's splits of the cache: `a_step_over_a_long_cache_…`.
+//!
+//! How many of these a call makes, dash-ops says and its own `tests/held.rs` holds to the bytes.
+//! The copy of the values in blocks is made on RDNA4 alone, where neither has been run.
 //!
 //! What attention's definition holds, its scores above all, is in the sum where the device runs it:
 //! in f32 on every device, in bf16 and f16 on Flex and, to read prompts, on a card without the
@@ -609,6 +613,21 @@ fn most<T>(f: impl Fn() -> T) -> usize {
     peaks[45]
 }
 
+/// As [`most`], of 48 steps in place that each go on from the last.
+fn most_of_steps(model: &Decoder, state: Vec<Tensor>) -> usize {
+    let mut state = Some(state);
+    let mut peaks: Vec<_> = (0..48)
+        .map(|_| {
+            let taken = state.take().unwrap();
+            let (after, most) = peak(|| model.step_tensors(taken).unwrap());
+            state = Some(after);
+            most
+        })
+        .collect();
+    peaks.sort_unstable();
+    peaks[45]
+}
+
 /// Tokens for sequences of these counts, end to end.
 fn end_to_end(counts: &[usize]) -> Tensor {
     let tokens = counts.iter().sum();
@@ -786,20 +805,44 @@ fn a_packed_models_prompts_and_steps_stay_within_the_sum() {
         let cache = read(&model, rows, tokens).1;
         let state = model.step_state(&cache, &next, run.positions()).unwrap();
         drop(cache);
-        let mut state = Some(state);
         let from = held() - start;
-        // As `most`, of steps that each go on from the last.
-        let mut peaks: Vec<_> = (0..48)
-            .map(|_| {
-                let taken = state.take().unwrap();
-                let (after, most) = peak(|| model.step_tensors(taken).unwrap());
-                state = Some(after);
-                most
-            })
-            .collect();
-        peaks.sort_unstable();
+        let got = from + most_of_steps(&model, state);
         let what = format!("{}, packed, a step", kind(&config));
-        holds(&what, summed(run).step, from + peaks[45], 0, 0.6);
+        holds(&what, summed(run).step, got, 0, 0.6);
+    }
+}
+
+/// Many query heads of one key-value head over a long cache, in a narrow model of one layer: at the
+/// peak of a step is what attention's kernel sums of each split of the cache, and little but the
+/// states beside.
+#[test]
+fn a_step_over_a_long_cache_stays_within_the_sum() {
+    let _alone = alone();
+    let config = DecoderConfig {
+        vocab: 256,
+        hidden: 64,
+        layers: 1,
+        heads: 16,
+        kv_heads: 1,
+        head_dim: 256,
+        rotary_dim: 256,
+        intermediate: 64,
+        max_positions: 1120,
+        layer_types: vec![LayerType::FullAttention],
+        ..small(true)
+    };
+    let (tokens, next) = (1056, end_to_end(&[1]));
+    for &dtype in dtypes() {
+        let model = Decoder::init(&config, &mut Rng::new(1), dtype).unwrap();
+        let run = Run::new(1, tokens, config.max_positions - tokens);
+        let start = held();
+        let cache = read(&model, 1, tokens).1;
+        let state = model.step_state(&cache, &next, run.positions()).unwrap();
+        drop(cache);
+        let from = held() - start;
+        let got = from + most_of_steps(&model, state);
+        let what = format!("{dtype:?}, a step over a long cache");
+        holds(&what, sum(&config, dtype, run).step, got, 0, 0.6);
     }
 }
 

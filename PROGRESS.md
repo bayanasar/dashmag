@@ -2514,6 +2514,12 @@ On `main`, and re-runnable by anyone who checks it out.
   `37561816`, its published configuration) in 4 bits, computed for CUDA and not run: 17.7 GB of
   weights, and at the peak 24.7 GB for eight conversations of 8192 tokens read and 1024 written,
   their prompts read one at a time in pieces of 1024. `cargo test -p dash-models --test memory`.
+- What the kernels hold beside their outputs, said by the operations: `quant::decoding_runs`,
+  `gated_delta::chunk::chunks`, and in `attention` the block of the values' copy and `most_splits`,
+  each used by the kernel itself, and reached by the sum above through `dash_mag::kernels`. The
+  rules run on every build; the bytes of a call are held to them on CUDA (RTX 5070 Ti), all but the
+  values' copy, which RDNA4 alone makes: not run there. On MLX the figures but the chunk's are
+  written out again, held to nothing. `cargo test -p dash-ops --features cuda --test held`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the

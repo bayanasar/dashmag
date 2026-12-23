@@ -7,6 +7,8 @@
 //! - `gated_delta::chunk::chunks`: the states and the working rows of a prompt's chunks.
 //! - `attention::KEY_BLOCK`: the copy of the values that the forward on RDNA4's products reads.
 //!   Elsewhere the test holds that there is none.
+//! - `attention::most_splits`: a decoding step's partial sums, whole splits of them and no more
+//!   than this. That no size of device makes more, a test of the module holds on every build.
 
 use dash_ops::gated_delta::chunk::{CHUNK_SIZE, chunks};
 use dash_ops::quant::decoding_runs;
@@ -63,7 +65,8 @@ mod on_the_device {
     use super::common::{cube_device, on_cuda};
     use burn::tensor::{DType, Device, Int, Tensor, TensorData};
     use dash_ops::attention::{
-        AttentionMask, AttentionOptions, KEY_BLOCK, attention, kernels_take, wmma_forward_takes,
+        AttentionMask, AttentionOptions, KEY_BLOCK, attention, attention_decode,
+        decode_kernels_take, kernels_take, most_splits, wmma_forward_takes,
     };
     use dash_ops::gated_delta::chunk::{
         self, CHUNK_SIZE, ChunkGatedDeltaOptions, chunk_gated_delta_rule, chunks,
@@ -261,6 +264,47 @@ mod on_the_device {
                     options,
                 )
             });
+        }
+    }
+
+    #[test]
+    fn a_decoding_step_holds_no_more_than_the_most_splits() {
+        let _alone = alone();
+        let device = cube_device();
+        for [b, s, hq, hkv, d] in [
+            [1, 8192, 8, 2, 256],
+            [4, 8192, 32, 8, 128],
+            [32, 2048, 16, 4, 64],
+            [64, 512, 16, 16, 64],
+        ] {
+            if !decode_kernels_take(&device, DType::BF16, [b, s, hq, hkv, d]) {
+                elsewhere(&device, &format!("[{b}, {s}, {hq}, {hkv}, {d}]"));
+                continue;
+            }
+            let q = zeros([b, hq, d], DType::BF16, &device);
+            let k = zeros([b, s, hkv, d], DType::BF16, &device);
+            let v = zeros([b, s, hkv, d], DType::BF16, &device);
+            let output = b * hq * d * 2;
+            // Whole splits' sums and nothing else, however many the device's processors make.
+            let split = b * hq * (d + 1) * 4;
+            let most_of_them = most_splits(b, s, hkv);
+            // Not so before the output is allocated, where a reading can fall.
+            let whole = |got| got >= output + split && (got - output) % split <= 4096;
+            let got = most(
+                &device,
+                |got| whole(got as usize),
+                || {
+                    let options = AttentionOptions::default();
+                    attention_decode(q.clone(), k.clone(), v.clone(), None, options)
+                },
+            ) as usize;
+            let what = format!("[{b}, {s}, {hq}, {hkv}, {d}]");
+            println!("{what}: {got}, {output} and {split} a split, {most_of_them} at most");
+            assert!(whole(got), "{what}: {got} is not of whole splits");
+            assert!(
+                got <= output + most_of_them * split + 4096,
+                "{what}: {got} held"
+            );
         }
     }
 }

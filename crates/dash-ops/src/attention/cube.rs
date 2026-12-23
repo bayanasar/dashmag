@@ -18,7 +18,7 @@ use super::wmma::{blocked_kernel, forward_shape, forward_wmma_kernel, key_blocks
 use super::wmma_backward::{dkdv_shape, dkdv_wmma_kernel, dq_shape, dq_wmma_kernel, partial_bytes};
 use super::{
     AttentionBackend, AttentionMaskPrimitive, AttentionOptions, CacheLengths, KEY_BLOCK, MaskShape,
-    Reach, check_decode_shapes, check_shapes, probe, reference,
+    Reach, check_decode_shapes, check_shapes, key_slots, probe, reference, splits_on,
 };
 use crate::cube::Requirements;
 use burn::backend::cubecl::{dtype_to_elem_type, dtype_to_storage_type};
@@ -383,7 +383,7 @@ fn elements(shape: &[usize]) -> usize {
 fn decode_requirements([b, _, hq, hkv, d]: [usize; 5], splits: usize) -> Requirements {
     let group = hq / hkv;
     let chunks = d / VECTOR;
-    let slots = 4 * (32 / chunks);
+    let slots = key_slots(d);
     let split = Requirements {
         shared_bytes: slots * group * (2 * 4 + chunks * 32),
         vector_size: VECTOR,
@@ -394,20 +394,15 @@ fn decode_requirements([b, _, hq, hkv, d]: [usize; 5], splits: usize) -> Require
     split.max(merge)
 }
 
-/// How decoding splits the cache, for `[B, S, Hq, Hkv, D]` and a window reaching `left` keys
-/// before the query: about eight cubes per multiprocessor, each split a whole number of the first
-/// pass's key slots long, over the keys a query can see at most. Returns `(split_len, splits)`.
-fn decode_splits(client: &Client, [b, s, _, hkv, d]: [usize; 5], left: usize) -> (usize, usize) {
-    let slots = 4 * (32 / (d / VECTOR));
-    let span = s.min(left.saturating_add(1)).max(1);
+/// How decoding splits the cache on the device `client` serves: [`splits_on`] its
+/// multiprocessors.
+fn decode_splits(client: &Client, dims: [usize; 5], left: usize) -> (usize, usize) {
     let processors = client
         .properties()
         .hardware
         .num_streaming_multiprocessors
         .unwrap_or(64) as usize;
-    let wanted = (8 * processors).div_ceil(b * hkv).max(1);
-    let split_len = span.div_ceil(wanted).max(slots).next_multiple_of(slots);
-    (split_len, span.div_ceil(split_len))
+    splits_on(processors, dims, left)
 }
 
 /// Whether the decoding kernels take a step over inputs of `dtype` and dimensions

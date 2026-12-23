@@ -158,6 +158,42 @@ mod wmma_backward;
 /// pairs, so the keys are rounded up to 32. For a caller that sums what a call holds.
 pub const KEY_BLOCK: usize = 16;
 
+/// The decoding kernels' cubes for each of the device's multiprocessors.
+const CUBES_PER_PROCESSOR: usize = 8;
+
+/// The multiprocessors [`most_splits`] takes a device to have at most.
+const MOST_PROCESSORS: usize = 256;
+
+/// The keys the decoding kernels' first pass reads at once, of heads of `d` features: fewest of
+/// the widest head they take, 256.
+const fn key_slots(d: usize) -> usize {
+    4 * (32 / (d / 8))
+}
+
+/// How decoding splits the cache on a device of `processors` multiprocessors, for
+/// `[B, S, Hq, Hkv, D]` and a window reaching `left` keys before the query: about
+/// [`CUBES_PER_PROCESSOR`] cubes each, each split a whole number of the first pass's key slots
+/// long, over the keys a query can see at most. Returns `(split_len, splits)`.
+#[cfg(any(feature = "cubecl", test))]
+fn splits_on(processors: usize, [b, s, _, hkv, d]: [usize; 5], left: usize) -> (usize, usize) {
+    let slots = key_slots(d);
+    let span = s.min(left.saturating_add(1)).max(1);
+    let wanted = (CUBES_PER_PROCESSOR * processors).div_ceil(b * hkv).max(1);
+    let split_len = span.div_ceil(wanted).max(slots).next_multiple_of(slots);
+    (split_len, span.div_ceil(split_len))
+}
+
+/// The most splits a decoding step reads a cache of `keys` keys in, for `batch` sequences and
+/// `kv_heads` key-value heads, on any device of up to 256 multiprocessors: beside its output the
+/// step holds each split's sums, f32 `[batch, query heads, splits, D]`, and their log-sum-exps,
+/// f32 `[batch, query heads, splits]`. For a caller that sums what a step holds; the kernels split
+/// by the device's own number, into no more.
+pub fn most_splits(batch: usize, keys: usize, kv_heads: usize) -> usize {
+    let cubes = batch.saturating_mul(kv_heads).max(1);
+    let wanted = CUBES_PER_PROCESSOR * MOST_PROCESSORS / cubes + 1;
+    wanted.min(keys.div_ceil(key_slots(256)))
+}
+
 /// Counters tests read to tell which path ran, and a switch they set to run each. Not part of
 /// the API.
 #[doc(hidden)]
@@ -866,4 +902,33 @@ pub fn decode_kernels_take(device: &Device, dtype: DType, dims: [usize; 5]) -> b
     }
     let _ = (device, dtype, dims);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [`most_splits`] is stated for a caller with no device: what the kernels do on one of any
+    /// number of multiprocessors is within it, and it is reached.
+    #[test]
+    fn no_device_splits_a_cache_into_more_than_is_said() {
+        let mut reached = 0;
+        for processors in 1..=MOST_PROCESSORS {
+            for (b, hkv) in [(1, 1), (1, 2), (3, 2), (8, 4), (32, 4), (64, 16), (700, 3)] {
+                for s in [1, 3, 4, 5, 31, 64, 257, 1024, 6144, 32768] {
+                    let most = most_splits(b, s, hkv);
+                    for d in [64, 128, 256] {
+                        for left in [usize::MAX, 0, 100] {
+                            let (len, splits) = splits_on(processors, [b, s, hkv, hkv, d], left);
+                            assert!(len * splits >= s.min(left.saturating_add(1)));
+                            let at = (processors, b, hkv, s, d, left);
+                            assert!(splits <= most, "{at:?}: {splits} splits, {most} said");
+                            reached += usize::from(splits == most);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(reached > 0);
+    }
 }

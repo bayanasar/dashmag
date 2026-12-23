@@ -650,11 +650,8 @@ impl Attention {
             let keys = batch.saturating_mul(seen.saturating_add(kernels::KEY_BLOCK - 1));
             bytes(&[tokens, self.heads, 4]).saturating_add(rows(&[keys, self.kv_heads], d, size))
         } else {
-            // The partial sums of the pieces each sequence and key-value head's cache is read in,
-            // of 4 positions at least and, over the batch, eight for each of the device's
-            // multiprocessors, taken as 256 of those.
-            let pieces = 2048 / batch.saturating_mul(self.kv_heads).max(1) + 1;
-            let pieces = pieces.min(seen.div_ceil(4));
+            // The partial sums of the pieces each sequence and key-value head's cache is read in.
+            let pieces = kernels::decode_splits(batch, seen, self.kv_heads);
             rows(&[batch, self.heads, pieces], d, 4).saturating_add(rows(
                 &[batch, self.heads],
                 pieces,

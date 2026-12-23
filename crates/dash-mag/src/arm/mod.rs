@@ -135,6 +135,8 @@ pub(crate) trait Arm {
     fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize>;
     /// [`crate::kernels::chunks`].
     fn chunks(tokens: usize, sequences: usize) -> usize;
+    /// [`crate::kernels::decode_splits`].
+    fn decode_splits(batch: usize, keys: usize, kv_heads: usize) -> usize;
 
     fn describe() -> String;
     fn clear_cache();

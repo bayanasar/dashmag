@@ -155,6 +155,10 @@ impl Arm for Mlx {
             .saturating_add(sequences.saturating_sub(1))
     }
 
+    fn decode_splits(batch: usize, keys: usize, kv_heads: usize) -> usize {
+        (2048 / batch.saturating_mul(kv_heads).max(1) + 1).min(keys.div_ceil(4))
+    }
+
     fn describe() -> String {
         format!("MLX {}, Metal", version().unwrap_or_default())
     }

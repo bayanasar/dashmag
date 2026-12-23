@@ -57,3 +57,12 @@ pub fn chunks(tokens: usize, sequences: usize) -> usize {
 /// [`attention`](crate::ops::attention) makes where the device's matrix products ask for one, as
 /// RDNA4's do: the copy is of whole blocks, in the inputs' dtype.
 pub const KEY_BLOCK: usize = <Selected as Arm>::KEY_BLOCK;
+
+/// The most splits a decoding step ([`attention_decode`](crate::ops::attention_decode)) reads a
+/// cache of `keys` keys in, for `batch` sequences and `kv_heads` key-value heads: each split's
+/// sums, f32 `[batch, query heads, splits, D]`, and their log-sum-exps, f32
+/// `[batch, query heads, splits]`, are held beside the output. A device of fewer multiprocessors
+/// than the largest makes fewer.
+pub fn decode_splits(batch: usize, keys: usize, kv_heads: usize) -> usize {
+    Selected::decode_splits(batch, keys, kv_heads)
+}
