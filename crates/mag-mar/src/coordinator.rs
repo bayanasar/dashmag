@@ -9748,7 +9748,8 @@ mod tests {
     /// The phone, which runs a copy and not the learner, says a pull and a step of the learner's
     /// part. The learner's own pull is held as it was, and given the batch once it is whole; and
     /// the step is not written, nor its batch taken as read: the learner's member, joining again,
-    /// is given it again.
+    /// is given it again. Nor does a pull of the phone's that names no step end the job, as the
+    /// learner's own would that had lost those it ran.
     #[test]
     fn a_pull_or_a_step_of_the_learner_s_said_by_another_member_changes_nothing() {
         let mut l = Looped::new("not-the-learner", 4, 2, true);
@@ -9756,11 +9757,55 @@ mod tests {
         l.pulls("learn", PHONE, &[]);
         l.runs(LAPTOP, 0, 0);
         l.runs(LAPTOP, 1, 0);
+        let to = |(_, word): &(_, Control)| match word {
+            Control::Given { device, .. } => device.member.clone(),
+            other => panic!("{other:?}"),
+        };
+        let given = &l.keeper.rollouts.given;
+        assert_eq!(Vec::from_iter(given.iter().map(to)), ["server"]);
         assert_eq!(l.batches(), [[0, 1]]);
         let entries = l.keeper.len();
         l.learned_on(PHONE, 0);
         assert_eq!(l.keeper.len(), entries);
         assert_eq!(l.learner_pulls(), [[0, 1]]);
+        l.learned(0);
+        l.pulls("learn", PHONE, &[]);
+        assert!(l.keeper.runs.contains_key("loop"));
+        assert_eq!(l.batches(), Vec::<Vec<u64>>::new());
+    }
+
+    /// The learner's results are released to `outside`, and its state, computed from data kept at
+    /// `owner` and released by nothing, is kept at `owner`.
+    #[test]
+    fn a_learner_s_state_is_kept_at_its_own_level_beside_a_released_result() {
+        let mut l = Looped::new("state-level", 2, 2, false);
+        let data = l.keeper.data.get_mut("loop").unwrap();
+        let graph = data.graph.as_mut().unwrap();
+        let result = (0..graph.edges.len())
+            .find(|&k| {
+                let edge = &graph.edges[k];
+                edge.from == "learn" && edge.to.is_none() && !graph.is_state(k)
+            })
+            .unwrap();
+        graph.edges[result].release = Some(Trust::Outside);
+        l.runs(LAPTOP, 0, 0);
+        l.runs(LAPTOP, 1, 0);
+        assert_eq!(l.learner_pulls(), [[0, 1]]);
+        l.learned(0);
+        let tensor = |step, dtype, bytes| mag_by::Tensor {
+            from: "learn".into(),
+            to: None,
+            step,
+            arrangement: 0,
+            dtype,
+            shape: vec![1],
+            bytes,
+        };
+        l.comes("server", tensor(0, Dtype::F32, 4), vec![7; 4]);
+        l.comes("server", tensor(1, Dtype::Bytes, 1), vec![9]);
+        let level = |bytes: &[u8]| l.keeper.levels.get(&crate::store::hash_of(bytes)).copied();
+        assert_eq!(level(&[7; 4]), Some(Trust::Outside));
+        assert_eq!(level(&[9]), Some(Trust::Owner));
     }
 
     /// The learner's member read a batch, and is then trusted below what the results in it are
