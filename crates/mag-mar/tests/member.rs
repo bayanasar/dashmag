@@ -6878,7 +6878,9 @@ struct Relay {
     at: String,
     held: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
-    /// When it last passed anything on, just before it did: to the member, and to the coordinator.
+    /// When it last passed anything on over the member's control channel, just before it did: to
+    /// the member, and to the coordinator. That channel is the first the member dials; one it
+    /// fetches a blob on may say its last word after it, and no silence counts from that.
     passed: [Arc<Mutex<Instant>>; 2],
 }
 
@@ -6892,18 +6894,19 @@ impl Relay {
         let passed = [(); 2].map(|()| Arc::new(Mutex::new(Instant::now())));
         let [to_member, to_coordinator] = passed.clone();
         thread::spawn(move || {
-            for member in listener.incoming() {
+            for (i, member) in listener.incoming().enumerate() {
                 let Ok(member) = member else { return };
                 let Ok(to) = TcpStream::connect(&coordinator) else {
                     continue;
                 };
+                let kept = |passed: &Arc<Mutex<Instant>>| (i == 0).then(|| passed.clone());
                 relay(
                     member.try_clone().unwrap(),
                     to.try_clone().unwrap(),
                     m.clone(),
-                    to_coordinator.clone(),
+                    kept(&to_coordinator),
                 );
-                relay(to, member, h.clone(), to_member.clone());
+                relay(to, member, h.clone(), kept(&to_member));
             }
         });
         Relay {
@@ -6927,12 +6930,12 @@ impl Relay {
 }
 
 /// Copies what `from` says to `to`, on a thread of its own, each piece waiting while `held` is,
-/// the time kept in `passed` just before it goes.
+/// the time kept in `passed`, if it is given one, just before it goes.
 fn relay(
     mut from: TcpStream,
     mut to: TcpStream,
     held: Arc<AtomicBool>,
-    passed: Arc<Mutex<Instant>>,
+    passed: Option<Arc<Mutex<Instant>>>,
 ) {
     thread::spawn(move || {
         let mut bytes = [0; 1 << 14];
@@ -6940,7 +6943,9 @@ fn relay(
             while held.load(std::sync::atomic::Ordering::SeqCst) {
                 thread::sleep(Duration::from_millis(10));
             }
-            *passed.lock().unwrap() = Instant::now();
+            if let Some(passed) = &passed {
+                *passed.lock().unwrap() = Instant::now();
+            }
             if to.write_all(&bytes[..n]).is_err() {
                 break;
             }
