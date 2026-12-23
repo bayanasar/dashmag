@@ -491,6 +491,11 @@ mod tests {
         let state = other.put(state, 1, &row).unwrap();
         assert_eq!(state[0].to_f32().unwrap(), [1.0, 9.0]);
         let returned = state.from == Some(first);
+        assert!(!returned);
+        // MLX, which records nothing, never brings a state in: it cannot tell a buffer held once.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         let (slots, copied) = bring(slots, state, returned).unwrap();
         assert_eq!(slots[0].to_f32().unwrap(), [1.0, 9.0]);
         assert_eq!(copied, 1);
