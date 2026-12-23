@@ -13,10 +13,9 @@
 //! - the gated delta rule's state for every 64 tokens, and its inputs as prepared for all of them:
 //!   `prompts_and_steps_…`, `prompts_read_end_to_end_…` and `sequences_put_in_a_batch_…`, and the
 //!   second `a_packed_models_…` too;
-//! - in `Call::Extend`, the keys and values laid end to end (`places`), and those gathered out of
-//!   them for the tokens where the cache held some: `prompts_read_end_to_end_…` and
-//!   `a_short_turn_…`;
-//! - a packed product's partial sums: `a_packed_models_…`.
+//! - in `Call::Extend`, the keys and values gathered for the tokens where the cache held some:
+//!   `prompts_read_end_to_end_…` and `a_short_turn_…`;
+//! - a packed product's partial sums, and its weight unpacked for a prompt: `a_packed_models_…`.
 //!
 //! What attention's definition holds, its scores above all, is in the sum where the device runs it:
 //! in f32 on every device, in bf16 and f16 on Flex and, to read prompts, on a card without the
@@ -25,8 +24,14 @@
 //! `prompts_read_end_to_end_…`, `a_short_turn_…` and `sequences_put_in_a_batch_…`. On a card with
 //! the kernels none can tell.
 //!
-//! One is held by none: the tensor `Norm::run` adds for a weight taken in f32 (`Norm::Wide`). It
-//! is never at the peak: over 1350 runs of seven configurations the sum is the same without it.
+//! Two are held by none:
+//!
+//! - in `Call::Extend`, the keys and values laid end to end (`places`), out of which those are
+//!   gathered. The sum is the same without them: the room it has right after for the copy of the
+//!   values that RDNA4's products read is no less. CUDA makes no such copy, and has these at its
+//!   peak: with both cut out, `a_short_turn_…` failed in 4 runs of 10, the peak being a short one.
+//! - the tensor `Norm::run` adds for a weight taken in f32 (`Norm::Wide`). It is never at the peak:
+//!   over 1350 runs of seven configurations the sum is the same without it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
@@ -753,7 +758,19 @@ fn a_packed_models_prompts_and_steps_stay_within_the_sum() {
         return;
     }
     let (rows, tokens, answer) = (3, 128, 16);
-    for config in [small(true), hybrid(true)] {
+    // One whose feed-forward is so wide that unpacking it is the peak of reading a prompt, and its
+    // products' partial sums that of a step.
+    let wide = DecoderConfig {
+        vocab: 256,
+        hidden: 2048,
+        layers: 1,
+        heads: 2,
+        kv_heads: 2,
+        intermediate: 8192,
+        layer_types: vec![LayerType::FullAttention],
+        ..small(true)
+    };
+    for config in [small(true), hybrid(true), wide] {
         let dir = write(&config, DType::BF16, true);
         let files = open(&dir);
         let model = Decoder::from_checkpoint(&config, &files, DType::BF16).unwrap();
