@@ -2508,7 +2508,8 @@ On `main`, and re-runnable by anyone who checks it out.
   product's partial sums and its weight unpacked for a prompt. Each was cut out of the sum there and
   failed a test, named in the head of `tests/memory.rs`. Two terms are held by no test: the keys and
   values that `extend` lays end to end, without which the sum is the same, as the room it has next
-  for RDNA4's copy of the values is no less; and the f32 norm's extra tensor (`Norm::run` for
+  for RDNA4's copy of the values is no less, but for one position's keys at most; and the f32
+  norm's extra tensor (`Norm::run` for
   `Norm::Wide`), over 1350 runs of seven configurations never at the peak. Not run on an RDNA4 card
   or MLX, whose rows are laid out otherwise. For Qwen3.8-27B (`Qwen/Qwen3.8-27B` on Hugging Face at
   `37561816`, its published configuration) in 4 bits, computed for CUDA and not run: 17.7 GB of

@@ -5,11 +5,12 @@
 //!
 //! - `quant::decoding_runs`: a packed product's partial sums.
 //! - `gated_delta::chunk::chunks`: the states and the working rows of a prompt's chunks.
-//! - `attention::KEY_BLOCK`: the copy of the values that the forward on RDNA4's products reads.
+//! - `attention::blocked_keys`: the copy of the values that the forward on RDNA4's products reads.
 //!   Elsewhere the test holds that there is none.
 //! - `attention::most_splits`: a decoding step's partial sums, whole splits of them and no more
 //!   than this. That no size of device makes more, a test of the module holds on every build.
 
+use dash_ops::attention::blocked_keys;
 use dash_ops::gated_delta::chunk::{CHUNK_SIZE, chunks};
 use dash_ops::quant::decoding_runs;
 
@@ -57,6 +58,18 @@ fn runs_are_of_whole_groups() {
     assert_eq!(decoding_runs(17, 32, 4096), None);
 }
 
+/// The values' copy has room for every key, in whole pairs of blocks, and no pair more.
+#[test]
+fn a_copy_in_blocks_has_room_for_every_key() {
+    for keys in 0..200 {
+        let room = blocked_keys(keys);
+        assert!(
+            room >= keys && room < keys + 32 && room.is_multiple_of(32),
+            "{keys}: {room}"
+        );
+    }
+}
+
 #[cfg(feature = "cubecl")]
 mod common;
 
@@ -65,7 +78,7 @@ mod on_the_device {
     use super::common::{cube_device, on_cuda};
     use burn::tensor::{DType, Device, Int, Tensor, TensorData};
     use dash_ops::attention::{
-        AttentionMask, AttentionOptions, KEY_BLOCK, attention, attention_decode,
+        AttentionMask, AttentionOptions, attention, attention_decode, blocked_keys,
         decode_kernels_take, kernels_take, most_splits, wmma_forward_takes,
     };
     use dash_ops::gated_delta::chunk::{
@@ -250,7 +263,7 @@ mod on_the_device {
             let k = zeros([b, tk, hkv, d], DType::BF16, &device);
             let v = zeros([b, tk, hkv, d], DType::BF16, &device);
             let copy = match wmma_forward_takes(&device, DType::BF16, dims) {
-                true => b * tk.next_multiple_of(2 * KEY_BLOCK) * hkv * d * 2,
+                true => b * blocked_keys(tk) * hkv * d * 2,
                 false => 0,
             };
             let said = b * tq * hq * d * 2 + b * tq * hq * 4 + copy;

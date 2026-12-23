@@ -32,8 +32,10 @@
 //!
 //! - in `Call::Extend`, the keys and values laid end to end (`places`), out of which those are
 //!   gathered. The sum is the same without them: the room it has right after for the copy of the
-//!   values that RDNA4's products read is no less. CUDA makes no such copy, and has these at its
-//!   peak: with both cut out, `a_short_turn_…` failed in 4 runs of 10, the peak being a short one.
+//!   values that RDNA4's products read is no less, but for one position's keys at most where the
+//!   longest sequence gets no token and holds a multiple of 32. CUDA makes no such copy, and has
+//!   these at its peak: with both cut out, `a_short_turn_…` failed in 4 runs of 10, the peak being
+//!   a short one.
 //! - the tensor `Norm::run` adds for a weight taken in f32 (`Norm::Wide`). It is never at the peak:
 //!   over 1350 runs of seven configurations the sum is the same without it.
 

@@ -124,8 +124,6 @@ pub(crate) trait Arm {
     const QUANTIZED_BACKWARD: bool = false;
     /// [`crate::kernels::CHUNK`].
     const CHUNK: usize;
-    /// [`crate::kernels::KEY_BLOCK`].
-    const KEY_BLOCK: usize;
 
     /// [`crate::kernels::attention`].
     fn attention_runs_a_kernel(dtype: DType, dims: [usize; 6]) -> bool;
@@ -135,6 +133,8 @@ pub(crate) trait Arm {
     fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize>;
     /// [`crate::kernels::chunks`].
     fn chunks(tokens: usize, sequences: usize) -> usize;
+    /// [`crate::kernels::blocked_keys`].
+    fn blocked_keys(keys: usize) -> usize;
     /// [`crate::kernels::decode_splits`].
     fn decode_splits(batch: usize, keys: usize, kv_heads: usize) -> usize;
 

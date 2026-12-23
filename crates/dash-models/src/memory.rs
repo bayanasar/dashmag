@@ -647,7 +647,7 @@ impl Attention {
         } else if pass.reads() {
             // A log-sum-exp a query and, on devices whose matrix products want the values
             // transposed, a copy of them, in blocks of positions.
-            let keys = batch.saturating_mul(seen.saturating_add(kernels::KEY_BLOCK - 1));
+            let keys = batch.saturating_mul(kernels::blocked_keys(seen));
             bytes(&[tokens, self.heads, 4]).saturating_add(rows(&[keys, self.kv_heads], d, size))
         } else {
             // The partial sums of the pieces each sequence and key-value head's cache is read in.

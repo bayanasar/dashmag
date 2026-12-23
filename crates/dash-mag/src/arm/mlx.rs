@@ -129,8 +129,6 @@ impl Arm for Mlx {
     const LORA_AS_ROWS: bool = false;
     const QUANTIZED_BACKWARD: bool = true;
     const CHUNK: usize = dash_mlx::gated_delta::chunk::CHUNK_SIZE as usize;
-    /// dash-ops' figure: MLX makes no such copy here.
-    const KEY_BLOCK: usize = 16;
 
     // What dash-ops' kernels are written for and split by, and not what MLX does.
     fn attention_runs_a_kernel(dtype: DType, [.., hq, hkv, d]: [usize; 6]) -> bool {
@@ -153,6 +151,10 @@ impl Arm for Mlx {
         tokens
             .div_ceil(Self::CHUNK)
             .saturating_add(sequences.saturating_sub(1))
+    }
+
+    fn blocked_keys(keys: usize) -> usize {
+        keys.div_ceil(32).saturating_mul(32)
     }
 
     fn decode_splits(batch: usize, keys: usize, kv_heads: usize) -> usize {

@@ -152,11 +152,17 @@ mod wmma;
 #[cfg(feature = "cubecl")]
 mod wmma_backward;
 
-/// Keys to a block of the copy of the values that the forward on RDNA4's products reads
-/// ([`wmma_forward_takes`] tells where that runs), `[B, H, blocks, D, 16]` in the inputs' dtype: a
-/// block is `D` columns of 16 keys, each column two 16-byte vectors of eight. Its blocks come in
-/// pairs, so the keys are rounded up to 32. For a caller that sums what a call holds.
-pub const KEY_BLOCK: usize = 16;
+/// Keys to a block of the copy of the values that the forward on RDNA4's products reads,
+/// `[B, H, blocks, D, 16]`: a block is `D` columns of 16 keys, each column two 16-byte vectors of
+/// eight.
+const KEY_BLOCK: usize = 16;
+
+/// The keys that copy ([`wmma_forward_takes`] tells where it is made) has room for, of `keys`: its
+/// blocks of 16 come in pairs, the most a kernel's step reads. It is in the inputs' dtype. For a
+/// caller that sums what a call holds; the kernels allocate by the same.
+pub fn blocked_keys(keys: usize) -> usize {
+    keys.div_ceil(2 * KEY_BLOCK).saturating_mul(2 * KEY_BLOCK)
+}
 
 /// The decoding kernels' cubes for each of the device's multiprocessors.
 const CUBES_PER_PROCESSOR: usize = 8;

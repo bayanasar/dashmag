@@ -53,10 +53,12 @@ pub fn chunks(tokens: usize, sequences: usize) -> usize {
     Selected::chunks(tokens, sequences)
 }
 
-/// The keys to a block of the transposed copy of the values that
-/// [`attention`](crate::ops::attention) makes where the device's matrix products ask for one, as
-/// RDNA4's do: the copy is of whole blocks, in the inputs' dtype.
-pub const KEY_BLOCK: usize = <Selected as Arm>::KEY_BLOCK;
+/// The keys that the transposed copy of the values has room for, of `keys`: the copy
+/// [`attention`](crate::ops::attention) makes, in the inputs' dtype, where the device's matrix
+/// products ask for one, as RDNA4's do.
+pub fn blocked_keys(keys: usize) -> usize {
+    Selected::blocked_keys(keys)
+}
 
 /// The most splits a decoding step ([`attention_decode`](crate::ops::attention_decode)) reads a
 /// cache of `keys` keys in, for `batch` sequences and `kv_heads` key-value heads: each split's

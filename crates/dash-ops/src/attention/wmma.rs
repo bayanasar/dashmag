@@ -56,8 +56,8 @@
     clippy::collapsible_if
 )]
 
-use super::KEY_BLOCK;
 use super::kernels::{V8, fetch_padding, row_bounds, swizzle};
+use super::{KEY_BLOCK, blocked_keys};
 use cubecl::cmma::MmaDefinition;
 use cubecl::prelude::*;
 
@@ -230,7 +230,7 @@ fn load_vt_item<E: Float>(
 /// Blocks of [`KEY_BLOCK`] keys [`blocked_kernel()`] writes for `t` keys: the keys rounded up to
 /// 32, the most a kernel's step reads, so that a step past the last key reads zeros.
 pub(crate) fn key_blocks(t: usize) -> usize {
-    t.div_ceil(2 * KEY_BLOCK) * 2
+    blocked_keys(t) / KEY_BLOCK
 }
 
 /// Copies `src`, `[B, T, H, D]` (strides in 8-element vectors, viewed two elements a vector),
