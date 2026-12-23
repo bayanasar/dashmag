@@ -11,6 +11,11 @@
 //! or predicts several tokens at once is read for its text alone: the tensors of its vision part
 //! (`model.visual.`) and of its multi-token prediction (`mtp.`) are left in the file.
 //!
+//! What is called Qwen3.5 here is every checkpoint whose `model_type` is `qwen3_5`, by whatever
+//! name it was published: Qwen3.5 of 0.8, 2, 4, 9 and 27 billion parameters, and Qwen3.6-27B and
+//! Qwen3.8-27B, which have Qwen3.5-27B's text configuration and names of tensors. The mixtures of
+//! experts published beside them (`qwen3_5_moe`) are refused.
+//!
 //! Every projection is a [`LoraLinear`], its weight frozen at the dtype the model was loaded in,
 //! so that an adapter in PEFT's format goes on any of them by its module path
 //! (`model.layers.0.self_attn.q_proj`), and a step trains the adapter alone; or, where the

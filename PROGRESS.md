@@ -2427,12 +2427,13 @@ On `main`, and re-runnable by anyone who checks it out.
   transformers' own bf16; greedy tokens transformers' in both dtypes. Where bf16 is rounded is told
   by modules and not by logits: the norm and the gated norm after the rule give every bit
   transformers' modules gave from the same inputs on Flex, and with either order turned round 26 to
-  37% of the values differ; `beta` is held to stay in f32, which transformers rounds. The 2B, 4B, 9B
-  and 27B are read by the same code. Their weights were not run: a model of each one's published
-  configuration with its widths narrowed, whose text tensors have the published file's names, was
-  drawn and gave transformers' f32 logits within 2.8e-5 (24 layers) to 1.1e-3 (64) of about 1 on
-  Flex and CUDA, where transformers' f32 is 2.2e-5 to 9.2e-4 from its own f64 (a check, not a kept
-  test). A whole sequence goes through the rule in f32 whatever the model's dtype
+  37% of the values differ; `beta` is held to stay in f32, which transformers rounds. Qwen3.5's 2B,
+  4B, 9B and 27B are read by the same code, and so are Qwen3.6-27B and Qwen3.8-27B: published as
+  `qwen3_5` too, with Qwen3.5-27B's text configuration and tensor names. Their weights were not run:
+  a model of each configuration with its widths narrowed, whose text tensors have the published
+  file's names, was drawn and gave transformers' f32 logits within 2.8e-5 (24 layers) to 1.1e-3 (64)
+  of about 1 on Flex and CUDA, where transformers' f32 is 2.2e-5 to 9.2e-4 from its own f64 (a
+  check, not a kept test). A whole sequence goes through the rule in f32 whatever the model's dtype
   (`dash_contract::gated_delta::chunk` says what bf16 costs). Its gradients, and an adapter's on it,
   were not held to a reference. `cargo test -p dash-models --test decoder -- --include-ignored`,
   with the snapshot at `DASH_HYBRID_SNAPSHOT`.
