@@ -409,10 +409,26 @@ pub fn patient(mut pool: Description) -> Description {
 }
 
 /// A loopback address whose port no one listened on a moment ago: one a coordinator started again
-/// takes again, so that its members dial it where they dialled it before.
+/// takes again, so that its members dial it where they dialled it before. The port is below those
+/// Linux and macOS give a socket that asks for any (from 32768 and from 49152), which another
+/// test, or any connection made on the machine, could be given before the coordinator takes it.
 pub fn free_address() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("127.0.0.1:{}", listener.local_addr().unwrap().port())
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const PORTS: std::ops::Range<u32> = 20_000..32_000;
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in PORTS {
+        let nth = std::process::id()
+            .wrapping_mul(97)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::SeqCst));
+        let at = format!(
+            "127.0.0.1:{}",
+            PORTS.start + nth % (PORTS.end - PORTS.start)
+        );
+        if std::net::TcpListener::bind(&at).is_ok() {
+            return at;
+        }
+    }
+    panic!("no port of {PORTS:?} is free");
 }
 
 /// An address on loopback that passes each connection on to `to`, the coordinator's, byte for

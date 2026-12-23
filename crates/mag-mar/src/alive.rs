@@ -137,7 +137,8 @@ impl Sender for Speaking {
 /// runner started while it is cut off has its stop raised at once.
 pub(crate) struct Heard {
     began: Instant,
-    /// When it last heard a word, in milliseconds from `began`; 0 before it first did.
+    /// When it last heard a word, in milliseconds from `began`, rounded up, so that its silence
+    /// is never taken for out before it is; 0 before it first did.
     at: AtomicU64,
     /// Whether a control channel is open, its thread hearing on it.
     open: AtomicBool,
@@ -175,7 +176,7 @@ impl Heard {
 
     /// A word came from the coordinator: it is not cut off.
     pub(crate) fn heard(&self) {
-        let ms = self.began.elapsed().as_millis().max(1);
+        let ms = self.began.elapsed().as_nanos().div_ceil(1_000_000).max(1);
         self.at
             .store(u64::try_from(ms).unwrap_or(u64::MAX), Ordering::SeqCst);
         self.raised.store(false, Ordering::SeqCst);
@@ -276,6 +277,20 @@ mod tests {
         assert_eq!(silence(Duration::ZERO), Duration::from_millis(2500));
         // Alive comes five times within the least silence.
         assert_eq!(silence(Duration::ZERO), ALIVE * 5);
+    }
+
+    /// A word's time is kept in whole milliseconds, never before the word came: else a member
+    /// would take itself for cut up to a millisecond before its silence is out.
+    #[test]
+    fn a_word_is_not_put_before_it_came() {
+        let heard = Heard::new(Duration::from_millis(200));
+        for _ in 0..20 {
+            let came = heard.began.elapsed();
+            heard.heard();
+            let kept = Duration::from_millis(heard.at.load(Ordering::SeqCst));
+            assert!(kept >= came, "{kept:?} for a word at {came:?}");
+            thread::sleep(Duration::from_micros(300));
+        }
     }
 
     #[test]
