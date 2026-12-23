@@ -372,6 +372,12 @@
 //! never waits and gives no idle copy an item; and up to 33% long with K copies alike, whose
 //! items come to end together between two of the learner's steps.
 //!
+//! Nor does it know a copy's share: a coordinator lets one copy of several have (s − 1) × K items
+//! out over the copies, and two at least, an item being out until its result is there. A copy so
+//! held, as where its results are long on their way, is rated as if it never waited, by its steps'
+//! seconds alone, so a loop with one may run slower than it is rated; and it is neither late nor
+//! raised for its wait, which no figure here is of.
+//!
 //! Where the edge states a staleness s ([`mag_by::Edge::stale`]), a copy on device d is counted and
 //! placed only while its item's seconds T_d and its version's lag F_d are within s less a result's
 //! wait in the queue ([`QUEUE_PERIODS`]) periods, the period worked with d counted:
@@ -1619,7 +1625,9 @@ struct OnTrial {
 impl Live {
     /// The seconds of a step of part `p` on `d`, told at `at` as `seconds`, that were the part's
     /// own. A copy beside its learner stands still while that steps, and its step is told from its
-    /// beginning to its end: what of the learner's steps lies between the two is taken off.
+    /// beginning to its end: what of the learner's steps lies between the two is taken off. There
+    /// is one such copy at most, so that its step takes them all: a device's copies are raised
+    /// only where it holds no other part ([`Pool::raisable`]), and a learner is not moved.
     fn own_seconds(&mut self, p: usize, d: &DeviceId, seconds: f64, at: f64) -> f64 {
         for e in self.graph.edges.iter().filter(|e| e.take.is_some()) {
             if e.to.as_ref() == Some(&self.graph.parts[p].name)

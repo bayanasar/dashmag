@@ -569,6 +569,27 @@ fn rollout_copies_alone_on_a_device_are_raised() {
     assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]);
 }
 
+/// The copy beside the learner is not raised, with room there for more and its steps measured, and
+/// though the loop would run faster so: what of the learner's steps lies in a copy's step is taken
+/// off the one copy's.
+#[test]
+fn a_rollout_copy_beside_the_learner_is_not_raised() {
+    let mut pool = Pool::new(
+        vec![member("l", Owner)],
+        vec![offer(device("l", 0), Backend::Cuda, 64, &COSTS)],
+    );
+    pool.apply(submit_items(looped("rl"), 400), 0.0).unwrap();
+    assert_eq!(places(&pool, "rl"), [copies(&["l"]), on("l")]);
+    let mut at = 0.0;
+    for item in 0..4 * (TRIAL_STEPS + SHARE_STEPS) {
+        at += 1.0;
+        step(&mut pool, "rollout", device("l", 0), item, 1.0, at);
+        assert!(!pool.raise_due());
+        pool.apply(Change::Tick, at + 0.1).unwrap();
+        assert_eq!(pool.arrangement("rl").unwrap().counts, []);
+    }
+}
+
 fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }

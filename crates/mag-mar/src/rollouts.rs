@@ -452,12 +452,15 @@ struct Runs {
     /// and where two versions made the same bytes, one may be given to the learner as made under
     /// the version of the run before its own.
     ///
-    /// That leaves one case open. Of an item in this doubt, a result slower to come than the whole
-    /// run of it after its own is judged by that run's step, so as newer than it is, and its batch
-    /// tells the learner that version. It takes a channel that ended between a result's coming and
-    /// its count: the result is then sent again, on another, and one of a later run is still on its
-    /// way. The doubt alone takes none, as each copy of a member sends on a channel of its own: two
-    /// may make the same bytes of an item, the one after the other, and then none is to come.
+    /// It takes the same result on a second channel to be in doubt at all: one sent again, its
+    /// channel cut before its count came back, or one that another copy on that member made the
+    /// same in a later run, as each copy of another member sends on a channel of its own. The
+    /// results of the coordinator's own copies all come on channel 0, and none is ever in doubt.
+    ///
+    /// That leaves one case open, and only where a channel was cut. Of an item in this doubt, a
+    /// result slower to come than the whole run of it after its own is judged by that run's step,
+    /// so as newer than it is, and its batch tells the learner that version. Where another copy
+    /// made the same bytes, no result is still to come.
     doubts: usize,
 }
 
