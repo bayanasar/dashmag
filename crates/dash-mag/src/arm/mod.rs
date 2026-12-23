@@ -390,6 +390,13 @@ pub(crate) trait Arm {
     fn assign(_: Self::Array, values: &Self::Array) -> Result<Self::Array> {
         Ok(values.clone())
     }
+    /// `values` written over `a`'s rows from `at` on, in `a`'s buffer where nothing else holds it:
+    /// one dtype and one shape but for the first axis, within `a`'s, checked by the caller.
+    fn assign_rows(a: Self::Array, at: usize, values: &Self::Array) -> Result<Self::Array> {
+        let (rows, end) = (Self::shape(&a)[0], at + Self::shape(values)[0]);
+        let (before, after) = (Self::slice(&a, 0, 0, at)?, Self::slice(&a, 0, end, rows)?);
+        Self::concat(&[&before, values, &after], 0)
+    }
 
     /// What [`Arm::record_end`] returns.
     type Recording;

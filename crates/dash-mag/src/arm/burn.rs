@@ -1203,7 +1203,13 @@ impl Arm for Burn {
 
     fn assign(a: Array, values: &Array) -> Result<Array> {
         let (kind, rank, scalar) = (a.kind, a.rank(), a.scalar);
-        let raw = kinded!(kind, rank, assign_to; a.raw, values);
+        let raw = kinded!(kind, rank, assign_to; a.raw, values, 0);
+        Ok(Array::new(raw, kind, scalar))
+    }
+
+    fn assign_rows(a: Array, at: usize, values: &Array) -> Result<Array> {
+        let (kind, rank, scalar) = (a.kind, a.rank(), a.scalar);
+        let raw = kinded!(kind, rank, assign_to; a.raw, values, at);
         Ok(Array::new(raw, kind, scalar))
     }
 }
@@ -1230,17 +1236,15 @@ fn copy_of<const D: usize, K: Kindly>(raw: &Raw) -> Raw {
         .into_dispatch()
 }
 
-/// `values` written over all of `raw`: in `raw`'s buffer when nothing else holds it, as Burn's
-/// slice assignment does on every backend that tracks its buffers.
-fn assign_to<const D: usize, K: Kindly>(raw: Raw, values: &Array) -> Raw {
+/// `values` written over `raw`'s rows from `at` on, as many as it has: in `raw`'s buffer when
+/// nothing else holds it, as Burn's slice assignment does on every backend that tracks its buffers.
+fn assign_to<const D: usize, K: Kindly>(raw: Raw, values: &Array, at: usize) -> Raw {
     let t = Tensor::<D, K>::from_dispatch(raw);
-    let dims = t.dims();
-    if dims.contains(&0) {
+    let values = Tensor::<D, K>::from_dispatch(values.raw.clone());
+    let mut place = whole(values.dims());
+    if values.dims().contains(&0) {
         return t.into_dispatch();
     }
-    t.slice_assign(
-        whole(dims),
-        Tensor::<D, K>::from_dispatch(values.raw.clone()),
-    )
-    .into_dispatch()
+    place[0] = at..at + place[0].end;
+    t.slice_assign(place, values).into_dispatch()
 }

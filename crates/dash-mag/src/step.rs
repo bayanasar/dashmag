@@ -45,6 +45,11 @@
 //! held elsewhere when the next step comes makes that step refuse, rather than change it under
 //! its holder. A tensor put into the state with [`State::set`], and every tensor of a state the
 //! recording did not return, is copied into the recording's buffers before the replay.
+//!
+//! A batch whose sequences come and go keeps its number of rows, so that nothing is recorded
+//! again: [`Stepper::put`] writes the state of the sequence that comes over the row of one that
+//! went, in the recording's own buffers. A row that no sequence is in still takes its share of
+//! every step, as the recording runs all of them.
 
 use crate::arm::{Arm, Selected};
 use crate::{DType, Result, Tensor, refuse};
@@ -197,6 +202,79 @@ impl Stepper {
     /// reads besides its state, a weight above all.
     pub fn reset(&mut self) {
         self.recorded.clear();
+    }
+
+    /// `state` with `rows` written over its rows from `at` on: `rows` holds as many tensors as the
+    /// state, each of its counterpart's dtype and shape but for the first axis, the rows'. Written
+    /// into the state's own buffers where nothing else holds them, a replay's among them, so that
+    /// it costs the rows' own size and no copy of the others, and the next step finds the shapes
+    /// it recorded. Another tensor made from the state must be let go first, as before a step:
+    /// one that shares a replay's buffer makes this refuse. A refusal gives no state back.
+    pub fn put(&mut self, state: State, at: usize, rows: &[Tensor]) -> Result<State> {
+        let fits = |(t, r): (&Tensor, &Tensor)| {
+            let (whole, part) = (t.shape(), r.shape());
+            t.dtype() == r.dtype()
+                && !whole.is_empty()
+                && whole.len() == part.len()
+                && whole[1..] == part[1..]
+                && at + part[0] <= whole[0]
+        };
+        if rows.len() != state.len() {
+            return refuse(format!(
+                "step: rows of {} tensors for a state of {}",
+                rows.len(),
+                state.len()
+            ));
+        }
+        if let Some(i) = state.tensors.iter().zip(rows).position(|p| !fits(p)) {
+            let (whole, part) = (&state.tensors[i], &rows[i]);
+            return refuse(format!(
+                "step: rows {:?} {:?} from row {at} of state {i}, which is {:?} {:?}",
+                part.dtype(),
+                part.shape(),
+                whole.dtype(),
+                whole.shape()
+            ));
+        }
+        let State { tensors, from, set } = state;
+        let write = |whole: Tensor, part: &Tensor| -> Result<Tensor> {
+            Ok(Tensor(Selected::assign_rows(whole.0, at, &part.0)?))
+        };
+        let of_a_recording = |r: &Recorded| from == Some((self.id, r.serial));
+        let Some(index) = self.recorded.iter().position(of_a_recording) else {
+            let tensors = tensors.into_iter().zip(rows);
+            let tensors = tensors.map(|(t, r)| write(t, r)).collect::<Result<_>>()?;
+            return Ok(State { tensors, from, set });
+        };
+        // The state's own handles on the recording's buffers go first.
+        let own: Vec<Option<Tensor>> = tensors
+            .into_iter()
+            .zip(&set)
+            .map(|(t, &set)| set.then_some(t))
+            .collect();
+        let mut slots = self.recorded[index].slots.iter().zip(&set);
+        if let Some(i) = slots.position(|(slot, &set)| !set && !Selected::unique(&slot.0)) {
+            return refuse(format!(
+                "step: state {i}, which the last replay returned, is still held elsewhere, and \
+                 rows put in it would change it; copy what is kept"
+            ));
+        }
+        let held = std::mem::take(&mut self.recorded[index].slots);
+        let parts = held.into_iter().zip(own).zip(rows);
+        let written = parts.map(|((slot, own), part)| match own {
+            Some(t) => Ok((slot, write(t, part)?)),
+            None => write(slot, part).map(|slot| (slot.clone(), slot)),
+        });
+        let (slots, tensors) = match written.collect::<Result<Vec<_>>>() {
+            Ok(written) => written.into_iter().unzip(),
+            Err(why) => {
+                // The recording's buffers went with the refusal: record again next time.
+                self.recorded.remove(index);
+                return Err(why);
+            }
+        };
+        self.recorded[index].slots = slots;
+        Ok(State { tensors, from, set })
     }
 
     /// The state after one step of `f` from `state` (see the [module](self)).

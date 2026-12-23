@@ -99,6 +99,10 @@ device, and the application turns it on from its own configuration. What a repla
 keep to is in the module's documentation; the figures are in `PROGRESS.md` and
 `examples/decode_bench.rs`.
 
+A recording holds one number of rows, so a batch whose sequences come and go keeps its rows:
+`Stepper::put` writes the state of the sequence that comes over the row of the one that went, in the
+recording's own buffers. Every step computes every row, one with no sequence in it like the others.
+
 ## Which device
 
 A build runs on one side and, in one process, on one device: `dash_mag::use_device(index)` chooses

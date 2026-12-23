@@ -511,3 +511,115 @@ fn a_state_another_stepper_returned_is_copied_in() {
     assert_eq!(bytes(got.tensors()), want);
     assert_eq!(second.copied(), if second.replays() { 1 } else { 0 });
 }
+
+/// `state` with `part` in place of its rows from `at` on, tensor by tensor, in new buffers.
+fn replaced(state: &[Tensor], at: usize, part: &[Tensor]) -> Vec<Tensor> {
+    let pairs = state.iter().zip(part);
+    pairs
+        .map(|(t, p)| {
+            let (rows, end) = (t.shape()[0], at + p.shape()[0]);
+            let before = t.slice(0, 0..at).unwrap();
+            let after = t.slice(0, end..rows).unwrap();
+            Tensor::concat(&[&before, p, &after], 0).unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn rows_put_in_a_state_replace_those_and_no_other() {
+    let _alone = alone();
+    let weights = Weights::new();
+    for replay in [false, true] {
+        let mut stepper = Stepper::new(StepOptions::default().with_replay(replay));
+        let mut direct = start(4);
+        // Before any step, on a state no replay returned: rows 5 and 6 of a larger one.
+        let larger = start(7);
+        let rows = |from: usize, n: usize| -> Vec<Tensor> {
+            let part = larger.iter().map(|t| t.slice(0, from..from + n));
+            part.collect::<Result<_>>().unwrap()
+        };
+        let kept = direct.clone();
+        let mut state = stepper
+            .put(State::new(direct.clone()), 1, &rows(5, 2))
+            .unwrap();
+        assert_eq!(bytes(&kept), bytes(&direct), "the state the caller holds");
+        direct = replaced(&direct, 1, &rows(5, 2));
+        assert_eq!(bytes(state.tensors()), bytes(&direct));
+        for i in 0..6 {
+            if i == 2 {
+                // Into the replay's own buffers, the first row and the last.
+                state = stepper.put(state, 0, &rows(4, 1)).unwrap();
+                state = stepper.put(state, 3, &rows(6, 1)).unwrap();
+                direct = replaced(&replaced(&direct, 0, &rows(4, 1)), 3, &rows(6, 1));
+                assert_eq!(bytes(state.tensors()), bytes(&direct));
+            }
+            if i == 4 {
+                // Beside a tensor the caller has set, which takes its rows too.
+                state.set(0, tokens(4, 3));
+                direct[0] = tokens(4, 3);
+                state = stepper.put(state, 2, &rows(5, 1)).unwrap();
+                direct = replaced(&direct, 2, &rows(5, 1));
+            }
+            state = stepper.step(state, |s| weights.step(s)).unwrap();
+            direct = weights.step(direct).unwrap();
+            assert_eq!(bytes(state.tensors()), bytes(&direct), "step {i}");
+            let copied = match i {
+                _ if !stepper.replays() => 0,
+                0 => 7,
+                4 => 1,
+                _ => 0,
+            };
+            assert_eq!(stepper.copied(), copied, "step {i}");
+        }
+        assert_eq!(stepper.recorded(), usize::from(stepper.replays()));
+        assert_eq!(bytes(&larger), bytes(&start(7)), "the rows given");
+    }
+}
+
+#[test]
+fn rows_that_do_not_fit_a_state_are_refused() {
+    let _alone = alone();
+    let weights = Weights::new();
+    let mut stepper = Stepper::new(StepOptions::default().with_replay(true));
+    let part = start(2);
+    let mut other_dtype = part.clone();
+    other_dtype[4] = other_dtype[4].as_dtype(DType::F32).unwrap();
+    let mut narrower = part.clone();
+    narrower[2] = narrower[2].slice(1, 0..KERNEL - 2).unwrap();
+    for (at, rows, why) in [
+        (
+            2,
+            &part,
+            "rows I32 [2] from row 2 of state 0, which is I32 [3]",
+        ),
+        (0, &other_dtype, "from row 0 of state 4"),
+        (0, &narrower, "from row 0 of state 2"),
+        (0, &part[..6].to_vec(), "rows of 6 tensors for a state of 7"),
+    ] {
+        let refused = stepper.put(State::new(start(3)), at, rows);
+        let got = refused.expect_err(why).0;
+        assert!(got.contains(why), "{got}");
+    }
+    if !stepper.replays() {
+        return;
+    }
+    // A tensor of a replayed state that is held elsewhere is not written over; what was recorded
+    // goes on.
+    let state = stepper
+        .step(State::new(start(3)), |s| weights.step(s))
+        .unwrap();
+    let kept = state[4].clone();
+    let before = kept.to_bytes().unwrap();
+    let why = stepper.put(state, 0, &part).expect_err("held").0;
+    assert!(why.starts_with("step: state 4, which the last"), "{why}");
+    assert_eq!(kept.to_bytes().unwrap(), before);
+    drop(kept);
+    let again = stepper
+        .step(State::new(start(3)), |s| weights.step(s))
+        .unwrap();
+    assert_eq!(
+        bytes(again.tensors()),
+        bytes(&weights.step(start(3)).unwrap())
+    );
+    assert_eq!(stepper.recorded(), 1);
+}
