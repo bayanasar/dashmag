@@ -51,6 +51,7 @@ use dash_mag::random::Rng;
 use dash_mag::step::{State, StepOptions, Stepper};
 use dash_mag::{DType, Tensor, vjp};
 use dash_models::decoder::{Cache, Decoder, DecoderConfig, LayerType, LinearAttentionConfig};
+use dash_models::memory::{Run, Weights, need};
 
 /// The device, one test at a time: a step being recorded for replay (CUDA's global capture
 /// mode) fails if another thread uses the device meanwhile.
@@ -737,6 +738,45 @@ fn a_configuration_past_any_memory_is_refused() {
             let read = DecoderConfig::from_transformers(&json.to_string());
             assert!(read.unwrap_err().0.contains("layers"), "{kind}");
         }
+        // Widths whose products wrap, to nothing and to a little.
+        let linear = json.get("linear_num_key_heads").is_some();
+        let wide = [
+            (vec![("vocab_size", 1u64 << 40)], true),
+            (vec![("hidden_size", 1 << 62)], true),
+            (vec![("intermediate_size", u64::MAX)], true),
+            (vec![("head_dim", 1 << 62)], true),
+            (vec![("linear_key_head_dim", 1 << 62)], linear),
+            (vec![("linear_value_head_dim", 1 << 62)], linear),
+            (vec![("linear_conv_kernel_dim", 1 << 62)], linear),
+            (
+                vec![
+                    ("linear_num_value_heads", 1 << 62),
+                    ("linear_num_key_heads", 1 << 62),
+                    ("linear_key_head_dim", 8),
+                    ("linear_value_head_dim", 8),
+                ],
+                linear,
+            ),
+        ];
+        for (fields, _) in wide.into_iter().filter(|(_, reads)| *reads) {
+            let mut json = json.clone();
+            for (name, n) in &fields {
+                json[*name] = (*n).into();
+            }
+            let read = DecoderConfig::from_transformers(&json.to_string());
+            let said = read.unwrap_err().0;
+            assert!(said.contains("of a token"), "{kind}, {fields:?}: {said}");
+        }
+        // The same of a configuration no file gave.
+        let t = tiny(kind);
+        let config = DecoderConfig {
+            head_dim: 1 << 62,
+            ..t.config.clone()
+        };
+        let read = Decoder::from_safetensors(&config, &t.weights, DType::F32);
+        assert!(read.unwrap_err().0.contains("of a token"), "{kind}");
+        let summed = need(&config, DType::F32, &Weights::Dense, &Run::new(1, 1, 1));
+        assert!(summed.unwrap_err().0.contains("of a token"), "{kind}");
         for positions in [1_000_000_000_000_000u64, u64::MAX] {
             let mut json = json.clone();
             json["max_position_embeddings"] = positions.into();

@@ -261,6 +261,9 @@ fn read_layer_types(json: &serde_json::Value, layers: usize) -> Result<Vec<Layer
 
 /// Past any decoder of this family: a file that says more is refused before a list is made of them.
 const MOST_LAYERS: usize = 1 << 16;
+/// The most features of a token a projection reads or writes, and the largest vocabulary: the
+/// elements of a matrix between two such, and their bytes, do not wrap.
+const MOST_FEATURES: usize = 1 << 30;
 
 impl DecoderConfig {
     /// A configuration from transformers' `config.json` of a `llama`, `qwen2` or `qwen3_5`
@@ -449,6 +452,11 @@ impl DecoderConfig {
                 self.layers
             )));
         }
+        for width in [self.vocab, self.hidden, self.intermediate] {
+            fit(width, &[])?;
+        }
+        // The queries and, in one projection with them, the gate.
+        fit(0, &[(self.heads, self.head_dim, 2)])?;
         let Some(l) = &self.linear else {
             return match self.layer_types.contains(&LayerType::LinearAttention) {
                 true => Err(Error("decoder: linear attention with no widths".into())),
@@ -462,7 +470,25 @@ impl DecoderConfig {
                  the key heads dividing the value heads evenly"
             )));
         }
-        Ok(())
+        let products = [(l.key_heads, l.key_dim, 2), (l.value_heads, l.value_dim, 1)];
+        fit(l.conv_kernel, &products)
+    }
+}
+
+/// Refuses features of a token that no memory holds: `alone` of them, or the sum of the products
+/// `(heads, features, times)`, past [`MOST_FEATURES`].
+fn fit(alone: usize, products: &[(usize, usize, usize)]) -> Result<()> {
+    let product = |&(heads, features, times): &(usize, usize, usize)| {
+        heads.checked_mul(features)?.checked_mul(times)
+    };
+    let mut sum = products.iter().map(product);
+    let sum = sum.try_fold(0usize, |all, n| all.checked_add(n?));
+    match sum {
+        Some(sum) if alone.max(sum) <= MOST_FEATURES => Ok(()),
+        _ => Err(Error(format!(
+            "decoder: {alone} features, or heads by features {products:?}: more than \
+             {MOST_FEATURES} of a token"
+        ))),
     }
 }
 
