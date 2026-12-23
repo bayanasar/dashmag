@@ -125,6 +125,33 @@ pub(crate) fn sample<B: Backend>(
     )
 }
 
+/// [`sample`] of each row alone, under its own options.
+pub(crate) fn sample_each<B: Backend>(
+    logits: FloatTensor<B>,
+    options: &[SampleOptions],
+    out_dtype: IntDType,
+) -> (IntTensor<B>, FloatTensor<B>, FloatTensor<B>, FloatTensor<B>) {
+    if options.is_empty() {
+        return sample::<B>(logits, &SampleOptions::default(), out_dtype);
+    }
+    let (mut tokens, mut logprob) = (Vec::new(), Vec::new());
+    let (mut tempered, mut sampling) = (Vec::new(), Vec::new());
+    for (row, options) in options.iter().enumerate() {
+        let alone = B::float_slice(logits.clone(), &[Slice::from(row..row + 1), Slice::full()]);
+        let (t, l, u, p) = sample::<B>(alone, options, out_dtype);
+        tokens.push(t);
+        logprob.push(l);
+        tempered.push(u);
+        sampling.push(p);
+    }
+    (
+        B::int_cat(tokens, 0),
+        B::float_cat(logprob, 0),
+        B::float_cat(tempered, 0),
+        B::float_cat(sampling, 0),
+    )
+}
+
 /// The tokens top-k and top-p keep, `[B, V]` (`P` in the definition), or `None` when
 /// neither cuts: every unmasked token. `zm` is the row with the masked logits at `-inf`, `m` its
 /// maximum `[B, 1]`.

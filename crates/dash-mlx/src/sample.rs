@@ -318,6 +318,39 @@ pub fn top_p_cut(logits: &Array, options: &SampleOptions, sum: CutSum) -> Result
     }
 }
 
+/// Draws one token per row of `logits` `[B, V]`, row `b` as `options[b]` say: [`sample`] of each
+/// row alone, a graph a row, so that what a row draws depends on neither its place nor its
+/// neighbours. Errors if `options` are not one a row, and as [`sample`] does for each.
+pub fn sample_each(logits: &Array, options: &[SampleOptions]) -> Result<Sampled> {
+    let rows = match logits.shape() {
+        [b, _] if *b as usize == options.len() => *b,
+        shape => {
+            return Err(contract(format!(
+                "options for {} rows of logits {shape:?}",
+                options.len()
+            )));
+        }
+    };
+    if rows == 0 {
+        return sample(logits, &SampleOptions::default());
+    }
+    let (mut tokens, mut logprob) = (Vec::new(), Vec::new());
+    let (mut tempered, mut sampling) = (Vec::new(), Vec::new());
+    for (row, options) in (0..rows).zip(options) {
+        let alone = sample(&logits.try_index((row..row + 1, ..))?, options)?;
+        tokens.push(alone.tokens);
+        logprob.push(alone.logprob);
+        tempered.push(alone.tempered_logprob);
+        sampling.push(alone.sampling_logprob);
+    }
+    Ok(Sampled {
+        tokens: concatenate(&tokens, 0)?,
+        logprob: concatenate(&logprob, 0)?,
+        tempered_logprob: concatenate(&tempered, 0)?,
+        sampling_logprob: concatenate(&sampling, 0)?,
+    })
+}
+
 /// Draws one token per row of `logits` `[B, V]` (f32, bf16 or f16), as `options` say; dash-ops'
 /// definition and random numbers ([module](self)). No gradient flows through it.
 ///

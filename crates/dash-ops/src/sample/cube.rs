@@ -1,4 +1,5 @@
-//! The kernel: one launch per call, a cube of up to 1024 units per row, which finds the cuts with
+//! The kernel: one launch per call (where the rows have options of their own, one for each kind of
+//! them, over the rows of that kind), a cube of up to 1024 units per row, which finds the cuts with
 //! no sort of the row and no host round trip. Every pass below reads the row once, in vectors
 //! along it, four vectors in flight per unit; each unit takes the vectors `unit, unit + units,
 //! ...`, so it meets its tokens in increasing id.
@@ -100,14 +101,14 @@ fn band_of(s: f32) -> u32 {
     min((u32::reinterpret(1.0f32 - s) >> 22u32) - 254u32, 7u32)
 }
 
-/// The mask bits of the vector whose first token is `first_id` (bit `e` for its element `e`): one
-/// word, since a vector of `n` tokens starts at a multiple of `n` and `n` divides 32. 0 without a
-/// mask.
+/// The mask bits of the vector whose first token is `first_id` (bit `e` for its element `e`), in
+/// the row's words, which start at `base`: one word, since a vector of `n` tokens starts at a
+/// multiple of `n` and `n` divides 32. 0 without a mask.
 #[cube]
-fn mask_word(bits: &Tensor<u32>, first_id: u32, #[comptime] has_mask: bool) -> u32 {
+fn mask_word(bits: &Tensor<u32>, base: u32, first_id: u32, #[comptime] has_mask: bool) -> u32 {
     let mut word = 0u32;
     if has_mask {
-        word = bits[(first_id >> 5u32) as usize] >> (first_id & 31u32);
+        word = bits[(base + (first_id >> 5u32)) as usize] >> (first_id & 31u32);
     }
     word
 }
@@ -205,21 +206,22 @@ pub(crate) fn gumbel_variates(client: &Client, words: &[u32]) -> Vec<f32> {
         .collect()
 }
 
-/// The generator's key and counter halves.
+/// The generator's key and the counter's words but the first.
 #[derive(CubeType, Clone, Copy)]
 struct Draw {
+    row: u32,
     key_lo: u32,
     key_hi: u32,
     offset_lo: u32,
     offset_hi: u32,
 }
 
-/// The Gumbel variate of token `i` of row `row`.
+/// The Gumbel variate of token `i`.
 #[cube]
-fn token_gumbel(i: u32, row: u32, draw: &Draw) -> f32 {
+fn token_gumbel(i: u32, draw: &Draw) -> f32 {
     let (w0, w1, w2, w3) = philox(
         i >> 2u32,
-        row,
+        draw.row,
         draw.offset_lo,
         draw.offset_hi,
         draw.key_lo,
@@ -441,8 +443,8 @@ struct Row {
     base: usize,
     /// Its vectors.
     vecs: usize,
-    /// Its index.
-    index: u32,
+    /// Its first mask word.
+    mask: u32,
     /// Its largest unmasked logit.
     m: f32,
     /// The inverse temperature.
@@ -545,7 +547,7 @@ fn gather<E: Float, N: Size>(
         #[unroll]
         for u in 0..UNROLL {
             let q = q0 + u * units;
-            let word = mask_word(bits, (q * n) as u32, has_mask);
+            let word = mask_word(bits, row.mask, (q * n) as u32, has_mask);
             #[unroll]
             for e in 0..n {
                 let z = f32::cast_from(vectors[u].extract(e));
@@ -654,7 +656,7 @@ fn draw_candidates(smem: &mut Smem, row: &Row, draw: &Draw, n: u32, neg_inf: f32
     while j < n {
         let i = smem.ids[j as usize];
         let s = (value_of(smem.keys[j as usize]) - row.m) * row.tau;
-        let score = s + token_gumbel(i, row.index, draw);
+        let score = s + token_gumbel(i, draw);
         if score > best || (score == best && i < best_at) {
             best = score;
             best_at = i;
@@ -888,7 +890,7 @@ fn radix<E: Float, N: Size>(
             }
             #[unroll]
             for u in 0..UNROLL {
-                let word = mask_word(bits, ((q + u * units) * n) as u32, has_mask);
+                let word = mask_word(bits, row.mask, ((q + u * units) * n) as u32, has_mask);
                 radix_vector(
                     vectors[u],
                     word,
@@ -906,7 +908,7 @@ fn radix<E: Float, N: Size>(
             q += UNROLL * units;
         }
         while q < row.vecs {
-            let word = mask_word(bits, (q * n) as u32, has_mask);
+            let word = mask_word(bits, row.mask, (q * n) as u32, has_mask);
             radix_vector(
                 logits[row.base + q],
                 word,
@@ -1091,7 +1093,7 @@ fn gumbel_vector<E: Float, N: Size>(
             if top + 23.0f32 >= best.score {
                 let (w0, w1, w2, w3) = philox(
                     i0 >> 2u32,
-                    row.index,
+                    draw.row,
                     draw.offset_lo,
                     draw.offset_hi,
                     draw.key_lo,
@@ -1124,7 +1126,7 @@ fn gumbel_vector<E: Float, N: Size>(
                 let st = (z - row.m) * row.tau;
                 best.total += st.exp();
                 if st + 23.0f32 >= best.score {
-                    let score = st + token_gumbel(i, row.index, draw);
+                    let score = st + token_gumbel(i, draw);
                     if score > best.score || (score == best.score && i < best.at) {
                         best.score = score;
                         best.at = i;
@@ -1153,7 +1155,7 @@ fn gumbel_pass<E: Float, N: Size>(
     let n = logits.vector_size();
     let units = CUBE_DIM_X as usize;
     let mut best = Best {
-        score: token_gumbel(top, row.index, draw),
+        score: token_gumbel(top, draw),
         at: top,
         total: 0.0f32,
     };
@@ -1167,14 +1169,14 @@ fn gumbel_pass<E: Float, N: Size>(
         #[unroll]
         for u in 0..UNROLL {
             let first_id = ((q + u * units) * n) as u32;
-            let word = mask_word(bits, first_id, has_mask);
+            let word = mask_word(bits, row.mask, first_id, has_mask);
             gumbel_vector(vectors[u], first_id, word, row, draw, floor, &mut best);
         }
         q += UNROLL * units;
     }
     while q < row.vecs {
         let first_id = (q * n) as u32;
-        let word = mask_word(bits, first_id, has_mask);
+        let word = mask_word(bits, row.mask, first_id, has_mask);
         gumbel_vector(
             logits[row.base + q],
             first_id,
@@ -1191,9 +1193,15 @@ fn gumbel_pass<E: Float, N: Size>(
     (token, total)
 }
 
-/// One cube per row of `logits` `[B, V / N]` (vectors of `N` along the contiguous rows): the
-/// token, its log-probability under the model, under the model at the temperature and under the
-/// distribution drawn from. `with_w` asks step 1 for the tempered sum over `U`.
+/// The words of a row's own the kernel reads, [`sample_kernel`]'s `rows`: which row of the logits,
+/// the counter's row, the key, the offset, the tokens not masked, `k`, the bits of `p` and of the
+/// inverse temperature, and the row's first mask word.
+const ROW_WORDS: usize = 11;
+
+/// One cube per row that `rows` (`[R, ROW_WORDS]`) names, of `logits` `[B, V / N]` (vectors of `N`
+/// along the contiguous rows): the token, its log-probability under the model, under the model at
+/// the temperature and under the distribution drawn from. `with_w` asks step 1 for the tempered sum
+/// over `U`.
 #[cube(launch_unchecked)]
 #[allow(
     clippy::too_many_arguments,
@@ -1203,18 +1211,11 @@ fn gumbel_pass<E: Float, N: Size>(
 fn sample_kernel<E: Float, I: Int, N: Size>(
     logits: &Tensor<Vector<E, N>>,
     bits: &Tensor<u32>,
+    rows: &Tensor<u32>,
     tokens: &mut Tensor<I>,
     logprob: &mut Tensor<f32>,
     tempered: &mut Tensor<f32>,
     sampling: &mut Tensor<f32>,
-    key_lo: u32,
-    key_hi: u32,
-    offset_lo: u32,
-    offset_hi: u32,
-    unmasked: u32,
-    top_k: u32,
-    top_p: f32,
-    tau: f32,
     neg_inf: f32,
     nan: f32,
     #[comptime] greedy: bool,
@@ -1228,16 +1229,23 @@ fn sample_kernel<E: Float, I: Int, N: Size>(
     let n = logits.vector_size();
     let units = CUBE_DIM_X as usize;
     let unit = UNIT_POS_X;
-    let index = CUBE_POS_X;
+    let own = CUBE_POS_X as usize * ROW_WORDS;
+    let index = rows[own];
+    let draw = Draw {
+        row: rows[own + 1],
+        key_lo: rows[own + 2],
+        key_hi: rows[own + 3],
+        offset_lo: rows[own + 4],
+        offset_hi: rows[own + 5],
+    };
+    let unmasked = rows[own + 6];
+    let top_k = rows[own + 7];
+    let top_p = f32::reinterpret(rows[own + 8]);
+    let tau = f32::reinterpret(rows[own + 9]);
+    let mask = rows[own + 10];
     let vecs = logits.shape(1) / n;
     let base = index as usize * (logits.stride(0) / n);
     let mut smem = Smem::new(capacity);
-    let draw = Draw {
-        key_lo,
-        key_hi,
-        offset_lo,
-        offset_hi,
-    };
 
     // 1. Statistics.
     let mut st = Stats {
@@ -1257,7 +1265,7 @@ fn sample_kernel<E: Float, I: Int, N: Size>(
         #[unroll]
         for u in 0..UNROLL {
             let first_id = ((q + u * units) * n) as u32;
-            let word = mask_word(bits, first_id, has_mask);
+            let word = mask_word(bits, mask, first_id, has_mask);
             stats_vector(
                 vectors[u], first_id, word, &mut st, tau, neg_inf, has_mask, with_w,
             );
@@ -1266,7 +1274,7 @@ fn sample_kernel<E: Float, I: Int, N: Size>(
     }
     while q < vecs {
         let first_id = (q * n) as u32;
-        let word = mask_word(bits, first_id, has_mask);
+        let word = mask_word(bits, mask, first_id, has_mask);
         stats_vector(
             logits[base + q],
             first_id,
@@ -1290,7 +1298,7 @@ fn sample_kernel<E: Float, I: Int, N: Size>(
     let row = Row {
         base,
         vecs,
-        index,
+        mask,
         m,
         tau,
     };
@@ -1589,6 +1597,167 @@ pub(crate) fn kernel_takes(client: &Client, dtype: DType, int: DType, [b, v]: [u
             .is_some_and(|r| r.met_on(client, &[dtype, int, DType::U32, DType::F32]))
 }
 
+/// The options the kernel is compiled for: rows whose kinds agree share a launch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Kind {
+    greedy: bool,
+    cut_k: bool,
+    cut_p: bool,
+    has_mask: bool,
+    with_w: bool,
+}
+
+impl Kind {
+    fn of(options: &SampleOptions, v: usize) -> Self {
+        let greedy = options.is_greedy();
+        let unmasked = v - options.masked.len();
+        let cut_k = !greedy && options.top_k_cut(unmasked).is_some();
+        let cut_p = !greedy && options.top_p_cut().is_some();
+        Self {
+            greedy,
+            cut_k,
+            cut_p,
+            has_mask: !options.masked.is_empty(),
+            // The tempered sum over U in step 1: top-p alone compares it, and where a cut leaves P
+            // short of U `tempered_logprob` takes it, but at tau = 1, where it is `logprob`.
+            with_w: (cut_p && !cut_k) || ((cut_k || cut_p) && options.inverse_temperature() != 1.0),
+        }
+    }
+}
+
+type Outputs = (
+    IntTensor<CubeBackend>,
+    FloatTensor<CubeBackend>,
+    FloatTensor<CubeBackend>,
+    FloatTensor<CubeBackend>,
+);
+
+/// The sample of every row of `logits` `[B, V]`, `rows` holding each row's word of the counter and
+/// its options, a launch for each kind of them; `None` where the kernel does not run.
+fn sample_rows(
+    logits: FloatTensor<CubeBackend>,
+    rows: &[(u32, &SampleOptions)],
+    out_dtype: IntDType,
+) -> Option<Outputs> {
+    let shape = logits.shape();
+    assert_eq!(
+        shape.num_dims(),
+        2,
+        "sample: logits must be [B, V], got {shape:?}"
+    );
+    let [b, v] = shape.dims::<2>();
+    let client = logits.client.clone();
+    if !kernel_takes(&client, logits.dtype, out_dtype.into(), [b, v]) {
+        return None;
+    }
+    let device = logits.device.clone();
+    let empty = |shape: Shape, dtype: DType| {
+        empty_device_contiguous_dtype(client.clone(), device.clone(), shape, dtype)
+    };
+    let tokens = empty(Shape::new([b]), out_dtype.into());
+    let logprob = empty(Shape::new([b]), DType::F32);
+    let tempered = empty(Shape::new([b]), DType::F32);
+    let sampling = empty(Shape::new([b]), DType::F32);
+    if b == 0 {
+        return Some((tokens, logprob, tempered, sampling));
+    }
+    let logits = into_contiguous(logits);
+    let dtype = logits.dtype;
+    let vector = tensor_vector_size_parallel(
+        client.io_optimized_vector_sizes(dtype.size()),
+        logits.meta.shape(),
+        logits.meta.strides(),
+        1,
+    );
+    let requirements = requirements(&client, b, vector).expect("the kernel takes it");
+    if !requirements.met_on(&client, &[dtype, out_dtype.into(), DType::U32, DType::F32]) {
+        return None;
+    }
+    let units = units(&client);
+    let capacity = capacity(&client);
+    // The masks end to end, rows that share one sharing its words.
+    let mut masks: Vec<(&[u32], usize)> = Vec::new();
+    let mut words = vec![0u32];
+    let mut kinds: Vec<(Kind, Vec<u32>)> = Vec::new();
+    for (index, &(counter, options)) in rows.iter().enumerate() {
+        let known = masks.iter().find(|(masked, _)| *masked == options.masked);
+        let mask = match known {
+            Some(&(_, at)) => at,
+            None if options.masked.is_empty() => 0,
+            None => {
+                let at = words.len();
+                words.resize(at + v.div_ceil(32), 0);
+                for &id in &options.masked {
+                    words[at + id as usize / 32] |= 1 << (id % 32);
+                }
+                masks.push((&options.masked, at));
+                at
+            }
+        };
+        let kind = Kind::of(options, v);
+        let (key, offset) = super::philox::key_and_offset(options.seed, options.offset);
+        let row: [u32; ROW_WORDS] = [
+            index as u32,
+            counter,
+            key[0],
+            key[1],
+            offset[0],
+            offset[1],
+            (v - options.masked.len()) as u32,
+            options.top_k.min(u32::MAX as usize) as u32,
+            options.top_p.to_bits(),
+            options.inverse_temperature().to_bits(),
+            mask as u32,
+        ];
+        match kinds.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, rows)) => rows.extend(row),
+            None => kinds.push((kind, row.to_vec())),
+        }
+    }
+    let on_device = |words: Vec<u32>| {
+        let len = words.len();
+        CubeBackend::int_from_data(TensorData::new(words, [len]), &device)
+    };
+    let bits = on_device(words);
+    for (kind, rows) in kinds {
+        let count = rows.len() / ROW_WORDS;
+        let rows = on_device(rows);
+        probe::KERNEL_LAUNCHES.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: each cube reads its own `ROW_WORDS` words of `rows`, the vectors below `V / N`
+        // of the row they name (below `B`; the logits are contiguous and `N` divides `V`), that
+        // row's `ceil(V / 32)` mask words (only with a mask), and candidate slots below the
+        // capacity, and writes its row's four outputs; the shapes come from the tensors.
+        unsafe {
+            sample_kernel::launch_unchecked(
+                &client,
+                CubeCount::Static(count as u32, 1, 1),
+                CubeDim::new_1d(units),
+                vector,
+                logits.clone().into_tensor_arg(),
+                bits.clone().into_tensor_arg(),
+                rows.into_tensor_arg(),
+                tokens.clone().into_tensor_arg(),
+                logprob.clone().into_tensor_arg(),
+                tempered.clone().into_tensor_arg(),
+                sampling.clone().into_tensor_arg(),
+                f32::NEG_INFINITY,
+                f32::NAN,
+                kind.greedy,
+                kind.cut_k,
+                kind.cut_p,
+                kind.has_mask,
+                kind.with_w,
+                capacity,
+                [
+                    dtype_to_storage_type(dtype),
+                    dtype_to_storage_type(out_dtype.into()),
+                ],
+            );
+        }
+    }
+    Some((tokens, logprob, tempered, sampling))
+}
+
 impl SampleBackend for CubeBackend {
     fn sample(
         logits: FloatTensor<Self>,
@@ -1600,96 +1769,27 @@ impl SampleBackend for CubeBackend {
         FloatTensor<Self>,
         FloatTensor<Self>,
     ) {
-        let shape = logits.shape();
-        assert_eq!(
-            shape.num_dims(),
-            2,
-            "sample: logits must be [B, V], got {shape:?}"
-        );
-        let [b, v] = shape.dims::<2>();
-        let client = logits.client.clone();
-        if !kernel_takes(&client, logits.dtype, out_dtype.into(), [b, v]) {
-            return super::reference::sample::<Self>(logits, &options, out_dtype);
-        }
-        let device = logits.device.clone();
-        let empty = |shape: Shape, dtype: DType| {
-            empty_device_contiguous_dtype(client.clone(), device.clone(), shape, dtype)
-        };
-        let tokens = empty(Shape::new([b]), out_dtype.into());
-        let logprob = empty(Shape::new([b]), DType::F32);
-        let tempered = empty(Shape::new([b]), DType::F32);
-        let sampling = empty(Shape::new([b]), DType::F32);
-        if b == 0 {
-            return (tokens, logprob, tempered, sampling);
-        }
-        let logits = into_contiguous(logits);
-        let dtype = logits.dtype;
-        let vector = tensor_vector_size_parallel(
-            client.io_optimized_vector_sizes(dtype.size()),
-            logits.meta.shape(),
-            logits.meta.strides(),
-            1,
-        );
-        let requirements = requirements(&client, b, vector).expect("the kernel takes it");
-        if !requirements.met_on(&client, &[dtype, out_dtype.into(), DType::U32, DType::F32]) {
-            return super::reference::sample::<Self>(logits, &options, out_dtype);
-        }
-        let units = units(&client);
-        let capacity = capacity(&client);
-        let has_mask = !options.masked.is_empty();
-        let mut words = vec![0u32; if has_mask { v.div_ceil(32) } else { 1 }];
-        for &id in &options.masked {
-            words[id as usize / 32] |= 1 << (id % 32);
-        }
-        let bits =
-            CubeBackend::int_from_data(TensorData::new(words.clone(), [words.len()]), &device);
-        let unmasked = v - options.masked.len();
-        let greedy = options.is_greedy();
-        let cut_k = !greedy && options.top_k_cut(unmasked).is_some();
-        let cut_p = !greedy && options.top_p_cut().is_some();
-        let tau = options.inverse_temperature();
-        // The tempered sum over U in step 1: top-p alone compares it, and where a cut leaves P
-        // short of U `tempered_logprob` takes it, but at tau = 1, where it is `logprob`.
-        let with_w = (cut_p && !cut_k) || ((cut_k || cut_p) && tau != 1.0);
-        let (key, offset) = super::philox::key_and_offset(options.seed, options.offset);
-        probe::KERNEL_LAUNCHES.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: each cube reads its row's vectors below `V / N` (the logits are contiguous and
-        // `N` divides `V`), mask words below `ceil(V / 32)` (only with a mask), candidate slots
-        // below the capacity, and writes its row's four outputs; the shapes come from the tensors.
-        unsafe {
-            sample_kernel::launch_unchecked(
-                &client,
-                CubeCount::Static(b as u32, 1, 1),
-                CubeDim::new_1d(units),
-                vector,
-                logits.into_tensor_arg(),
-                bits.into_tensor_arg(),
-                tokens.clone().into_tensor_arg(),
-                logprob.clone().into_tensor_arg(),
-                tempered.clone().into_tensor_arg(),
-                sampling.clone().into_tensor_arg(),
-                key[0],
-                key[1],
-                offset[0],
-                offset[1],
-                unmasked as u32,
-                options.top_k.min(u32::MAX as usize) as u32,
-                options.top_p,
-                tau,
-                f32::NEG_INFINITY,
-                f32::NAN,
-                greedy,
-                cut_k,
-                cut_p,
-                has_mask,
-                with_w,
-                capacity,
-                [
-                    dtype_to_storage_type(dtype),
-                    dtype_to_storage_type(out_dtype.into()),
-                ],
-            );
-        }
-        (tokens, logprob, tempered, sampling)
+        // The row's index in the counter: independent numbers under one seed and offset.
+        let rows: Vec<_> = (0..logits.shape()[0] as u32)
+            .map(|row| (row, &options))
+            .collect();
+        sample_rows(logits.clone(), &rows, out_dtype)
+            .unwrap_or_else(|| super::reference::sample::<Self>(logits, &options, out_dtype))
+    }
+
+    fn sample_each(
+        logits: FloatTensor<Self>,
+        options: Vec<SampleOptions>,
+        out_dtype: IntDType,
+    ) -> (
+        IntTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        // Every row as the first of a batch of one.
+        let rows: Vec<_> = options.iter().map(|options| (0, options)).collect();
+        sample_rows(logits.clone(), &rows, out_dtype)
+            .unwrap_or_else(|| super::reference::sample_each::<Self>(logits, &options, out_dtype))
     }
 }

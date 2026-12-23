@@ -12,7 +12,7 @@ pub use dash_contract::lowrank::LowRankOptions;
 pub use dash_contract::quant::{QuantFormat, QuantOptions};
 pub use dash_contract::sample::SampleOptions;
 
-use crate::arm::{Arm, Mask, Selected};
+use crate::arm::{Arm, Drawn, Mask, Selected};
 use crate::tensor::Tensor;
 use crate::{DType, Result, refuse};
 
@@ -365,13 +365,34 @@ pub struct Sampled {
 pub fn sample(logits: &Tensor, options: &SampleOptions) -> Result<Sampled> {
     rank("sample", "logits", logits, 2)?;
     contract_dtypes("sample", [("logits", logits)])?;
-    let drawn = Selected::sample(&logits.0, options)?;
-    Ok(Sampled {
+    Ok(sampled(Selected::sample(&logits.0, options)?))
+}
+
+/// The next token of each row, `logits` `[B, V]`, row `b` drawn as `options[b]` say: what
+/// [`sample`] draws for that row alone, whatever its place in the batch and its neighbours. With a
+/// seed of each sequence's own, and the position of the token drawn for the offset, a sequence
+/// draws the same tokens from the same logits wherever it runs and however often it is taken up
+/// again.
+pub fn sample_each(logits: &Tensor, options: &[SampleOptions]) -> Result<Sampled> {
+    rank("sample_each", "logits", logits, 2)?;
+    contract_dtypes("sample_each", [("logits", logits)])?;
+    if logits.shape()[0] != options.len() {
+        return refuse(format!(
+            "sample_each: options for {} rows, logits {:?}",
+            options.len(),
+            logits.shape()
+        ));
+    }
+    Ok(sampled(Selected::sample_each(&logits.0, options)?))
+}
+
+fn sampled(drawn: Drawn<<Selected as Arm>::Array>) -> Sampled {
+    Sampled {
         tokens: Tensor(drawn.tokens),
         logprob: Tensor(drawn.logprob),
         tempered_logprob: Tensor(drawn.tempered_logprob),
         sampling_logprob: Tensor(drawn.sampling_logprob),
-    })
+    }
 }
 
 /// `base + scale · (x U) V`, the sum rounded once to the base's dtype; without a base, the term in

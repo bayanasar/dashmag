@@ -314,6 +314,8 @@ pub(crate) trait Arm {
         options: LogprobOptions,
     ) -> Result<(Self::Array, Self::Array)>;
     fn sample(logits: &Self::Array, options: &SampleOptions) -> Result<Drawn<Self::Array>>;
+    /// Options of each row's own, one a row.
+    fn sample_each(logits: &Self::Array, options: &[SampleOptions]) -> Result<Drawn<Self::Array>>;
     /// `u` `[in, r]`, `v` `[r, out]`, `x` and `base` of rank 2 or more.
     fn low_rank(
         x: &Self::Array,

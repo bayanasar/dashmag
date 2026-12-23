@@ -2456,6 +2456,19 @@ On `main`, and re-runnable by anyone who checks it out.
   CubeCL whole and ran in pieces of 1024. A recorded step keeps its number of rows, and computes an
   empty one at every step like the others. `cargo test -p dash-models --test decoder --
   --include-ignored` and `cargo test -p dash-mag --test replay`.
+- Sampling with options of each row's own (`sample_each` in dash-ops, dash-mag and dash-mlx):
+  temperature, top-k, top-p, masked ids, seed and offset a row, each row the bits `sample` gives it
+  alone, whatever its place and its neighbours. Held to `sample` a row at a time and to the
+  reference's tokens on Flex and CUDA (RTX 5070 Ti), 12 kinds of options in f32, bf16 and f16, in
+  three orders; dash-mlx's was written and neither built nor run, and ROCm was not run. `sample`
+  gives the bits it gave before the kernel took a row's options from a buffer: 207 cases on Flex and
+  on CUDA, one hash of every output each, from the two builds. Its speed was not measured. With a
+  request's seed and the token's position for the offset, requests on small drawn models draw their
+  own tokens in any row, among others and taken up again by a prompt run (f32). On Qwen3.5-0.8B on
+  CUDA (top-p 0.95, temperatures 0.6 to 1; one run, not a kept test), 16 requests of 96 tokens did
+  in f32; in bf16, where rounding moves the logits (the entry above), 5 of 16 parted from their own
+  among the others, the first after 15 tokens, and 7 taken up again after 32. `cargo test -p
+  dash-ops --test sample` and `cargo test -p dash-models --test decoder`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the

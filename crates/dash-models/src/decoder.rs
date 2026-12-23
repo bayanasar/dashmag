@@ -50,6 +50,7 @@
 //! fixed, and a sequence takes the row of one that went.
 //!
 //! ```
+//! use dash_mag::ops::{SampleOptions, sample_each};
 //! use dash_mag::random::Rng;
 //! use dash_mag::{DType, Tensor};
 //! use dash_models::decoder::{Cache, Decoder, DecoderConfig};
@@ -65,8 +66,21 @@
 //! // Two prompts, of three tokens and of one, and the hidden state at the last token of each.
 //! let (hidden, mut cache) = model.prefill_each(&ints(&[5, 9, 2, 7])?, &[3, 1])?;
 //! let mut last = hidden.take(&ints(&[2, 3])?, 0)?;
+//! // Each draws with a seed of its own, at the position of the token drawn.
+//! let mut seeds = vec![11, 12];
+//! let draw = |last: &Tensor, cache: &Cache, seeds: &[u64]| {
+//!     let rows = seeds.iter().zip(cache.lengths());
+//!     let options = rows.map(|(&seed, &at)| SampleOptions {
+//!         temperature: 0.7,
+//!         seed,
+//!         offset: at as u64,
+//!         ..SampleOptions::default()
+//!     });
+//!     let options: Vec<_> = options.collect();
+//!     Ok::<_, dash_mag::Error>(sample_each(&model.logits(last)?, &options)?.tokens)
+//! };
 //! for _ in 0..2 {
-//!     let next = model.logits(&last)?.argmax(-1, false)?;
+//!     let next = draw(&last, &cache, &seeds)?;
 //!     last = model.step(&next, &mut cache)?;
 //! }
 //! assert_eq!(cache.lengths(), [5, 3]);
@@ -74,7 +88,8 @@
 //! let (hidden, new) = model.prefill_each(&ints(&[1, 2, 3, 4])?, &[4])?;
 //! cache = Cache::join(&[&cache.select(&[1])?, &new])?;
 //! last = Tensor::concat(&[&last.slice(0, 1..2)?, &hidden.slice(0, 3..4)?], 0)?;
-//! let next = model.logits(&last)?.argmax(-1, false)?;
+//! seeds = vec![12, 13];
+//! let next = draw(&last, &cache, &seeds)?;
 //! model.step(&next, &mut cache)?;
 //! assert_eq!(cache.lengths(), [4, 5]);
 //! # Ok(())
@@ -92,7 +107,11 @@
 //! prompt run by itself and the states put together, the 48 steps gave the bits the four have
 //! alone. The other is attention's decoding kernel, which divides the keys by the number of rows:
 //! on an RTX 5070 Ti a sequence of that model beside 3, 7, 15 and 31 others kept its own bits up to
-//! 280, 141, 72 and 36 keys, and no further. On Flex the steps move them at any length.
+//! 280, 141, 72 and 36 keys, and no further. On Flex the steps move them at any length. What a
+//! request draws with a seed of its own depends on its seed and position alone, but it draws over
+//! those logits: in f32 on CUDA 16 requests drew the tokens they draw alone, 96 each, among one
+//! another and taken up again after 32 by a prompt run; in bf16 5 of them parted among the others,
+//! the first after 15 tokens, and 7 when taken up again.
 
 use dash_mag::lora::LoraLinear;
 use dash_mag::ops::{

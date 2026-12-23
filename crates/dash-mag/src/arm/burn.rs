@@ -22,7 +22,7 @@ use dash_ops::gated_delta::recurrent::gated_delta_step;
 use dash_ops::logprob::chosen_logprob;
 use dash_ops::lowrank::{MaybeTensor, low_rank};
 use dash_ops::quant::QuantBackend;
-use dash_ops::sample::sample;
+use dash_ops::sample::{sample, sample_each};
 
 use super::{Arm, Binary, Compare, Drawn, Logical, Mask, Reduce, Unary, VjpFn, VjpOut};
 use crate::ops::{
@@ -1117,17 +1117,11 @@ impl Arm for Burn {
     }
 
     fn sample(logits: &Array, options: &SampleOptions) -> Result<Drawn<Array>> {
-        let out = sample(logits.t::<2>(), options);
-        Ok(Drawn {
-            tokens: Array::new(
-                out.tokens.cast(IntDType::I32).into_dispatch(),
-                Kind::Int,
-                false,
-            ),
-            logprob: wrap(out.logprob),
-            tempered_logprob: wrap(out.tempered_logprob),
-            sampling_logprob: wrap(out.sampling_logprob),
-        })
+        Ok(drawn(sample(logits.t::<2>(), options)))
+    }
+
+    fn sample_each(logits: &Array, options: &[SampleOptions]) -> Result<Drawn<Array>> {
+        Ok(drawn(sample_each(logits.t::<2>(), options)))
     }
 
     fn low_rank(
@@ -1211,6 +1205,19 @@ impl Arm for Burn {
         let (kind, rank, scalar) = (a.kind, a.rank(), a.scalar);
         let raw = kinded!(kind, rank, assign_to; a.raw, values, at);
         Ok(Array::new(raw, kind, scalar))
+    }
+}
+
+fn drawn(out: dash_ops::sample::Sampled) -> Drawn<Array> {
+    Drawn {
+        tokens: Array::new(
+            out.tokens.cast(IntDType::I32).into_dispatch(),
+            Kind::Int,
+            false,
+        ),
+        logprob: wrap(out.logprob),
+        tempered_logprob: wrap(out.tempered_logprob),
+        sampling_logprob: wrap(out.sampling_logprob),
     }
 }
 

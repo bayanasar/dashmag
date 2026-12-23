@@ -46,7 +46,7 @@
 use std::path::{Path, PathBuf};
 
 use dash_mag::lora::{DEFAULT_ADAPTER, PeftAdapter, set_adapter};
-use dash_mag::ops::{LogprobOptions, chosen_logprob};
+use dash_mag::ops::{LogprobOptions, SampleOptions, chosen_logprob, sample_each};
 use dash_mag::random::Rng;
 use dash_mag::step::{State, StepOptions, Stepper};
 use dash_mag::{DType, Tensor, vjp};
@@ -1175,6 +1175,111 @@ fn rows_of_a_recorded_step_pass_from_one_sequence_to_another() {
             let (diff, scale, same) = held_to(&what, &own, &seen[i], 1e-5);
             eprintln!("{what}: {same} tokens the same, logits {diff:.3e} of {scale:.3}");
             assert_eq!(same, n, "{what}");
+        }
+    }
+}
+
+/// A request: its prompt, and how its tokens are drawn. The offset is the position of the token
+/// drawn, so that a draw depends on the request's own seed and position alone.
+struct Request {
+    prompt: Vec<i32>,
+    options: SampleOptions,
+}
+
+impl Request {
+    fn at(&self, position: usize) -> SampleOptions {
+        SampleOptions {
+            offset: position as u64,
+            ..self.options.clone()
+        }
+    }
+}
+
+/// The tokens drawn for the requests `who` names, a row each, after `hidden` `[B, D]`, the next of
+/// each at the cache's length there.
+fn draw(
+    model: &Decoder,
+    hidden: &Tensor,
+    lengths: &[usize],
+    requests: &[Request],
+    who: &[usize],
+) -> Vec<i32> {
+    let logits = model.logits(hidden).unwrap();
+    let rows = who.iter().zip(lengths);
+    let options: Vec<_> = rows.map(|(&r, &at)| requests[r].at(at)).collect();
+    sample_each(&logits, &options)
+        .unwrap()
+        .tokens
+        .to_i32()
+        .unwrap()
+}
+
+#[test]
+fn a_request_draws_the_same_tokens_among_others_and_taken_up_again() {
+    let _device = device();
+    for kind in KINDS {
+        let t = tiny(kind);
+        let model = Decoder::from_safetensors(&t.config, &t.weights, DType::F32).unwrap();
+        let settings = [(1.0, 0, 1.0), (0.7, 20, 1.0), (1.3, 0, 0.9), (0.0, 0, 1.0)];
+        let prompts = prompts(&t).into_iter().zip(settings).enumerate();
+        let requests: Vec<Request> = prompts
+            .map(|(i, (prompt, (temperature, top_k, top_p)))| Request {
+                prompt,
+                options: SampleOptions {
+                    temperature,
+                    top_k,
+                    top_p,
+                    seed: 100 + i as u64,
+                    ..SampleOptions::default()
+                },
+            })
+            .collect();
+        // Request `r` alone, `sent` of its tokens drawn before, until it has `n`.
+        let alone = |r: usize, sent: &[i32], n: usize| -> Vec<i32> {
+            let fed = [&requests[r].prompt[..], sent].concat();
+            let (hidden, mut cache) = model.prefill_each(&row_of(&fed), &[fed.len()]).unwrap();
+            let mut out = sent.to_vec();
+            let mut last = lasts(&hidden, &[fed.len()]);
+            loop {
+                let next = draw(&model, &last, cache.lengths(), &requests, &[r]);
+                out.push(next[0]);
+                if out.len() == n {
+                    return out;
+                }
+                last = model.step(&row_of(&next), &mut cache).unwrap();
+            }
+        };
+        let n = 16;
+        let want: Vec<Vec<i32>> = (0..4).map(|r| alone(r, &[], n)).collect();
+        // Broken off after 5 and taken up again from the prompt and the tokens sent.
+        for (r, want) in want.iter().enumerate() {
+            assert_eq!(&alone(r, &want[..5], n), want, "{kind} {r}, taken up again");
+        }
+        // Together, in one order and then in another, with the first gone halfway.
+        for order in [[0, 1, 2, 3], [3, 2, 0, 1]] {
+            let mut who = order.to_vec();
+            let fed: Vec<i32> = who
+                .iter()
+                .flat_map(|&r| requests[r].prompt.clone())
+                .collect();
+            let counts: Vec<usize> = who.iter().map(|&r| requests[r].prompt.len()).collect();
+            let (hidden, mut cache) = model.prefill_each(&row_of(&fed), &counts).unwrap();
+            let mut last = lasts(&hidden, &counts);
+            let mut got = vec![Vec::new(); 4];
+            for i in 0..n {
+                let mut next = draw(&model, &last, cache.lengths(), &requests, &who);
+                who.iter().zip(&next).for_each(|(&r, &id)| got[r].push(id));
+                if i == n / 2 {
+                    who.remove(0);
+                    next.remove(0);
+                    cache = cache.select(&[1, 2, 3]).unwrap();
+                }
+                last = model.step(&row_of(&next), &mut cache).unwrap();
+            }
+            for (r, got) in got.iter().enumerate() {
+                let sent = if r == order[0] { n / 2 + 1 } else { n };
+                assert_eq!(got[..], want[r][..sent], "{kind} {r} in {order:?}");
+            }
         }
     }
 }

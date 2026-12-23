@@ -657,13 +657,11 @@ impl Arm for Mlx {
     }
 
     fn sample(logits: &Array, options: &SampleOptions) -> Result<Drawn<Array>> {
-        let out = dash_mlx::sample::sample(logits, options)?;
-        Ok(Drawn {
-            tokens: out.tokens,
-            logprob: out.logprob,
-            tempered_logprob: out.tempered_logprob,
-            sampling_logprob: out.sampling_logprob,
-        })
+        Ok(drawn(dash_mlx::sample::sample(logits, options)?))
+    }
+
+    fn sample_each(logits: &Array, options: &[SampleOptions]) -> Result<Drawn<Array>> {
+        Ok(drawn(dash_mlx::sample::sample_each(logits, options)?))
     }
 
     fn low_rank(
@@ -708,6 +706,15 @@ impl Arm for Mlx {
             dash_mlx::quantized::quantized_linear
         };
         Ok(linear(x, qweight, scales, bias.as_ref())?)
+    }
+}
+
+fn drawn(out: dash_mlx::sample::Sampled) -> Drawn<Array> {
+    Drawn {
+        tokens: out.tokens,
+        logprob: out.logprob,
+        tempered_logprob: out.tempered_logprob,
+        sampling_logprob: out.sampling_logprob,
     }
 }
 

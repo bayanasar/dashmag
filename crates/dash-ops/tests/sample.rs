@@ -32,7 +32,8 @@ mod common;
 use burn::backend::DType;
 use burn::tensor::{Device, Tensor, TensorData};
 use dash_ops::sample::{
-    SampleOptions, Sampled, gumbel_variates, kernel_takes, probe, sample, sample_reference,
+    SampleOptions, Sampled, gumbel_variates, kernel_takes, probe, sample, sample_each,
+    sample_reference,
 };
 use std::sync::Mutex;
 
@@ -784,6 +785,131 @@ fn draws_are_reproducible_on_flex() {
     reproducible(&Device::flex());
 }
 
+/// Options of a row's own, of every kind the kernel is compiled for, for a vocabulary of `v`: no
+/// two rows alike, some of one kind, two with one mask and one with another.
+fn requests(v: usize) -> Vec<SampleOptions> {
+    let of = |temperature, top_k, top_p, masked: &[u32]| SampleOptions {
+        temperature,
+        top_k,
+        top_p,
+        masked: masked.to_vec(),
+        ..SampleOptions::default()
+    };
+    let (some, other) = ([5, 1, 40, 5], [v as u32 - 1]);
+    let mut rows = vec![
+        of(0.0, 0, 1.0, &[]),
+        of(1.0, 0, 1.0, &[]),
+        of(0.7, 0, 1.0, &[]),
+        of(1.0, 50, 1.0, &[]),
+        of(0.8, 20, 1.0, &[]),
+        of(1.3, 0, 0.9, &[]),
+        of(0.6, 0, 0.95, &[]),
+        of(1.0, 40, 0.8, &[]),
+        of(0.9, 1500, 0.9, &[]),
+        of(0.0, 0, 1.0, &some),
+        of(1.0, 0, 1.0, &other),
+        of(0.7, 30, 0.9, &some),
+    ];
+    for (i, options) in rows.iter_mut().enumerate() {
+        options.seed = (1 << 40) + 17 * i as u64;
+        options.offset = 1000 * i as u64 + (i as u64 % 3) * (1 << 33);
+    }
+    rows
+}
+
+/// `sample_each` gives each row the bits `sample` gives that row alone, in whatever row it lies
+/// and whoever its neighbours are.
+fn each_row_as_alone(device: &Device) {
+    let _serial = serial();
+    for (dtype, v) in [(DType::F32, 5000), (DType::BF16, 5003), (DType::F16, 70)] {
+        let rows = requests(v);
+        let b = rows.len();
+        let values = random_logits(31, [b, v], 3.0, 4.0);
+        let row = |i: usize| &values[i * v..(i + 1) * v];
+        let alone: Vec<Out> = (0..b)
+            .map(|i| run(device, row(i), [1, v], dtype, &rows[i]))
+            .collect();
+        // The reference draws the same, under offsets past a word too.
+        for (i, alone) in alone.iter().enumerate() {
+            let given = logits(row(i), [1, v], dtype, device);
+            let reference = Out::of(sample_reference(given, &rows[i]));
+            assert_eq!(alone.tokens, reference.tokens, "{dtype:?}, options {i}");
+        }
+        // In order; the other way round; and every other row, so that neighbours go too.
+        let orders: [Vec<usize>; 3] = [
+            (0..b).collect(),
+            (0..b).rev().collect(),
+            (1..b).step_by(2).collect(),
+        ];
+        for order in orders {
+            let given: Vec<f32> = order.iter().flat_map(|&i| row(i).to_vec()).collect();
+            let options: Vec<SampleOptions> = order.iter().map(|&i| rows[i].clone()).collect();
+            let given = logits(&given, [order.len(), v], dtype, device);
+            let launches = probe::kernel_launches();
+            let out = Out::of(sample_each(given, &options));
+            let launches = probe::kernel_launches() - launches;
+            let takes = kernel_takes(device, dtype, [b, v]);
+            assert!(
+                launches <= 10 && (launches > 0) == takes,
+                "{launches} launches"
+            );
+            for (at, &i) in order.iter().enumerate() {
+                let got = Out {
+                    tokens: vec![out.tokens[at]],
+                    logprob: vec![out.logprob[at]],
+                    tempered: vec![out.tempered[at]],
+                    sampling: vec![out.sampling[at]],
+                };
+                let options = &rows[i];
+                assert!(
+                    got.same_bits(&alone[i]),
+                    "{dtype:?}, row {at}: {got:?}, alone {:?}, under {options:?}",
+                    alone[i]
+                );
+            }
+        }
+    }
+    // A sequence's own seed and position are all that moves its draw: a row repeated under them
+    // draws one token, and under the next positions others.
+    let dims = [64, 5000];
+    let row = random_logits(33, [1, 5000], 1.0, 0.0);
+    let repeated: Vec<f32> = (0..64).flat_map(|_| row.iter().copied()).collect();
+    let distinct = |step: u64| {
+        let options: Vec<SampleOptions> = (0..64)
+            .map(|i| SampleOptions {
+                seed: 9,
+                offset: 100 + step * i,
+                ..SampleOptions::default()
+            })
+            .collect();
+        let given = logits(&repeated, dims, DType::F32, device);
+        let mut tokens = Out::of(sample_each(given, &options)).tokens;
+        tokens.sort_unstable();
+        tokens.dedup();
+        tokens.len()
+    };
+    assert_eq!(distinct(0), 1);
+    let apart = distinct(1);
+    assert!(apart >= 56, "64 positions drew only {apart} tokens");
+    // No row, no token.
+    let none = sample_each(logits(&[], [0, 7], DType::F32, device), &[]);
+    assert_eq!(none.tokens.dims(), [0]);
+}
+
+#[cfg(feature = "flex")]
+#[test]
+fn each_row_draws_as_it_does_alone_on_flex() {
+    each_row_as_alone(&Device::flex());
+}
+
+#[cfg(feature = "flex")]
+#[test]
+#[should_panic(expected = "options for 1 rows of 2")]
+fn options_for_another_number_of_rows_are_refused() {
+    let given = logits(&[0.0; 6], [2, 3], DType::F32, &Device::flex());
+    sample_each(given, &[SampleOptions::default()]);
+}
+
 /// Edges: one row; a vocabulary of one; every token but one masked; huge and tiny logits; `-inf`
 /// logits; a temperature near 0 against 0; a row with no finite logit.
 fn edges(device: &Device, reference: bool) {
@@ -1489,6 +1615,11 @@ mod cube {
     #[test]
     fn draws_are_reproducible_on_cubecl() {
         reproducible(&device());
+    }
+
+    #[test]
+    fn each_row_draws_as_it_does_alone_on_cubecl() {
+        each_row_as_alone(&device());
     }
 
     #[test]

@@ -19,7 +19,7 @@ them; an implementation on another framework implements the same contract with t
 | `conv2d` | 2-D convolution of images, torch's `F.conv2d`, with stride, padding, dilation, groups and an optional bias, in torch's NCHW layout |
 | `lowrank` | low-rank products `base + scale · (x U) V`, as LoRA's term |
 | `lora` | PEFT's default adapter name, and how an adapter read in PEFT's format is given to a model's layers |
-| `sample` | sampling the next token from a decoding step's logits: greedy, or drawn at a temperature with top-k, top-p and masked ids from a counter-based generator, with the token's log-probabilities |
+| `sample` | sampling the next token from a decoding step's logits: greedy, or drawn at a temperature with top-k, top-p and masked ids from a counter-based generator, with the token's log-probabilities; one set of options for the batch, or one a row |
 | `clip` | gradients clipped by their global norm, as `torch.nn.utils.clip_grad_norm_` clips them |
 | `regression` | the losses of heads that output continuous values: L1, MSE and Huber as torch's, and binned regression, a cross-entropy over bins plus a regression term on the softmax's expectation, masked per head |
 

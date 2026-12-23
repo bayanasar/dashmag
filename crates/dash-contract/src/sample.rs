@@ -98,6 +98,16 @@
 //! offset every step; the rows of one call draw independent numbers (the row is in the counter),
 //! and so do calls with different offsets.
 //!
+//! # A row's own options
+//!
+//! `sample_each` takes one [`SampleOptions`] a row, for sequences that share a batch and nothing
+//! else: row `b` is what `sample` gives for that row's logits alone, `[1, V]`, under its own
+//! options, bit for bit on one device and build. The counter's row is then 0 in every row, so
+//! that what a row draws depends on its own seed, offset and logits and on neither its place in
+//! the batch nor its neighbours. With a seed of the sequence's own and the token's position in it
+//! for the offset, a sequence draws the same numbers wherever it runs, and one that broke off goes
+//! on with those it would have drawn. Rows that share a seed and an offset draw the same numbers.
+//!
 //! The sample is not differentiable.
 
 /// How `sample` draws. The defaults draw from the model's distribution as it is: temperature
@@ -114,7 +124,8 @@ pub struct SampleOptions {
     pub top_p: f32,
     /// The generator's key.
     pub seed: u64,
-    /// The generator's counter: advance it every step, keeping the seed.
+    /// The generator's counter: advance it every step, keeping the seed. The position of the token
+    /// drawn, in a sequence that keeps a seed of its own.
     pub offset: u64,
     /// Token ids taken out of the distribution, in any order, each `< V`: never drawn, and in no
     /// sum or count (as [`crate::logprob`]'s).

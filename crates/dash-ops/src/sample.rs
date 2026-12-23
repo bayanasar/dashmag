@@ -135,6 +135,23 @@ pub trait SampleBackend: Backend {
     ) {
         reference::sample::<Self>(logits, &options, out_dtype)
     }
+
+    /// [`SampleBackend::sample`] with options of each row's own, `options[b]` for row `b`, each as
+    /// there: every row what `sample` gives for it alone. The default body asks the reference a
+    /// row at a time.
+    #[fusion(meta = fusion_meta::sample_each)]
+    fn sample_each(
+        logits: FloatTensor<Self>,
+        options: Vec<SampleOptions>,
+        out_dtype: IntDType,
+    ) -> (
+        IntTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        reference::sample_each::<Self>(logits, &options, out_dtype)
+    }
 }
 
 #[cfg(feature = "flex")]
@@ -146,6 +163,14 @@ mod fusion_meta {
     use super::SampleOptions;
     use burn::backend::fusion::custom::TensorSpec;
     use burn::backend::{DType, IntDType, Shape};
+
+    pub(super) fn sample_each(
+        logits: &TensorSpec,
+        _options: &Vec<SampleOptions>,
+        out_dtype: &IntDType,
+    ) -> (TensorSpec, TensorSpec, TensorSpec, TensorSpec) {
+        sample(logits, &SampleOptions::default(), out_dtype)
+    }
 
     pub(super) fn sample(
         logits: &TensorSpec,
@@ -170,7 +195,8 @@ pub mod probe {
 
     pub(super) static KERNEL_LAUNCHES: AtomicUsize = AtomicUsize::new(0);
 
-    /// Launches of the sampling kernel: one per call it takes, none where the reference runs.
+    /// Launches of the sampling kernel: one per call it takes (for `sample_each` one per kind of
+    /// options among the rows), none where the reference runs.
     pub fn kernel_launches() -> usize {
         KERNEL_LAUNCHES.load(Ordering::SeqCst)
     }
@@ -229,6 +255,26 @@ impl<B: Backend + SampleBackend, C: CheckpointStrategy> SampleBackend for Autodi
             <Self as AutodiffBackend>::from_inner(sampling),
         )
     }
+
+    fn sample_each(
+        logits: FloatTensor<Self>,
+        options: Vec<SampleOptions>,
+        out_dtype: IntDType,
+    ) -> (
+        IntTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        let (tokens, logprob, tempered, sampling) =
+            B::sample_each(<Self as AutodiffBackend>::inner(logits), options, out_dtype);
+        (
+            tokens,
+            <Self as AutodiffBackend>::from_inner(logprob),
+            <Self as AutodiffBackend>::from_inner(tempered),
+            <Self as AutodiffBackend>::from_inner(sampling),
+        )
+    }
 }
 
 /// What [`sample`] returns, each `[B]`: the token and its log-probability under three
@@ -266,6 +312,37 @@ pub fn sample(logits: Tensor<2>, options: &SampleOptions) -> Sampled {
     let out_dtype = get_or_init_device_settings::<Dispatch>(device.as_dispatch()).int_dtype;
     let (tokens, logprob, tempered, sampling) =
         <Dispatch as SampleBackend>::sample(logits.into_dispatch(), normalised(options), out_dtype);
+    Sampled {
+        tokens: Tensor::from_dispatch(tokens),
+        logprob: Tensor::from_dispatch(logprob),
+        tempered_logprob: Tensor::from_dispatch(tempered),
+        sampling_logprob: Tensor::from_dispatch(sampling),
+    }
+}
+
+/// Draws one token per row of `logits` `[B, V]` (f32, bf16 or f16), row `b` as `options[b]` say:
+/// each row what [`sample`] draws for it alone, whatever its place and its neighbours; see
+/// [`dash_contract::sample`]. No gradient flows through it. On a device with the kernel, a launch
+/// for each kind of options among the rows (greedy; which of top-k and top-p cut; masked ids or
+/// none; a temperature of 1 or another under a cut), so at most a few however many the rows;
+/// elsewhere the reference, a row at a time.
+///
+/// # Panics
+///
+/// If `options` are not one a row, and as [`sample`] does for each.
+pub fn sample_each(logits: Tensor<2>, options: &[SampleOptions]) -> Sampled {
+    let [b, v] = logits.dims();
+    assert!(
+        options.len() == b,
+        "sample: options for {} rows of {b}",
+        options.len()
+    );
+    options.iter().for_each(|options| check(v, options));
+    let device = logits.device();
+    let out_dtype = get_or_init_device_settings::<Dispatch>(device.as_dispatch()).int_dtype;
+    let options = options.iter().map(normalised).collect();
+    let (tokens, logprob, tempered, sampling) =
+        <Dispatch as SampleBackend>::sample_each(logits.into_dispatch(), options, out_dtype);
     Sampled {
         tokens: Tensor::from_dispatch(tokens),
         logprob: Tensor::from_dispatch(logprob),
