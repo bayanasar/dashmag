@@ -1797,10 +1797,11 @@ struct Run {
     states_of: u64,
     /// Each part's steps: how many, and their seconds in all. A step run again counts again.
     steps: BTreeMap<String, (u64, f64)>,
-    /// Each step heard, by its part, item, copy, arrangement and the bits of its seconds: one
-    /// said again, the same word, as a member says again what it was not told is recorded, is
-    /// taken once.
-    recorded: BTreeSet<(String, u64, CopyAt, u64, u64)>,
+    /// Each step heard, by its part, item, copy, arrangement, the bits of its seconds and the
+    /// version it began under: one said again, the same word, as a member says again what it was
+    /// not told is recorded, is taken once. A result let go as too old has its item run again, by
+    /// the same copy under the same arrangement it may be, but not under the same version.
+    recorded: BTreeSet<(String, u64, CopyAt, u64, u64, u64)>,
     /// The seconds of the last [`STEPS_MEANT`] steps of each part by each member: a copy's step
     /// time, which sizes the batches it is given ([`crate::queue::batch`]).
     recent: BTreeMap<(String, String), VecDeque<f64>>,
@@ -2658,6 +2659,7 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                 arrangement,
                 seconds,
                 copy,
+                version,
                 ..
             } => {
                 if let Some(run) = runs.get_mut(job) {
@@ -2670,6 +2672,7 @@ fn runs_of(ledger: &Ledger) -> (BTreeMap<String, Run>, BTreeMap<String, Run>) {
                         (device.clone(), *copy),
                         *arrangement,
                         seconds.to_bits(),
+                        *version,
                     ));
                     run.timed(part, &device.member, *seconds);
                 }
@@ -3755,6 +3758,7 @@ impl Keeper {
             (device.clone(), copy),
             arrangement,
             seconds.to_bits(),
+            version,
         )) {
             say(
                 &self.name,
@@ -4768,8 +4772,9 @@ impl Keeper {
 
     /// Takes its word that it gave `member` every byte of the blob `hash` for `job`
     /// ([`Event::Gave`]): for a version of a loop's weight, written each time
-    /// ([`Change::WeightsGiven`]), so that one given it twice is seen to be. Any other blob
-    /// changes nothing.
+    /// ([`Change::WeightsGiven`]), so that one given it twice is seen to be. Where versions are
+    /// the same bytes it names the latest: a blob has one hash, and is given once for them all, so
+    /// the earlier have no line of their own. Any other blob changes nothing.
     fn gave(&mut self, member: &str, job: &str, hash: &str) {
         let Some(graph) = self.data.get(job).and_then(|d| d.graph.as_ref()) else {
             return;
@@ -9886,6 +9891,54 @@ mod tests {
             Vec::from_iter(given),
             [("phone", 2), ("laptop", 1), ("phone", 2)]
         );
+    }
+
+    /// An item run again under a later version is another step, though the same copy ran it under
+    /// the same arrangement in the same seconds; and one said again is not.
+    #[test]
+    fn a_step_run_again_under_a_later_version_is_recorded_again() {
+        let mut l = Looped::new("again-later", 2, 1, true);
+        l.at_version(1);
+        for version in [0, 1, 1] {
+            let word = Control::Stepped {
+                job: "loop".into(),
+                part: "rollout".into(),
+                item: 0,
+                device: Looped::device(PHONE),
+                arrangement: l.arrangement(),
+                seconds: 0.5,
+                settled: true,
+                copy: 0,
+                sent: 0,
+                version,
+            };
+            l.keeper.stepped("phone", word).unwrap();
+        }
+        let steps = l.written().filter_map(|c| match c {
+            Change::Step { version, .. } => Some(*version),
+            _ => None,
+        });
+        assert_eq!(Vec::from_iter(steps), [0, 1]);
+        // Taken up from the ledger, both are known.
+        let (runs, _) = runs_of(l.keeper.pool.ledger());
+        assert_eq!(runs["loop"].recorded.len(), 2);
+    }
+
+    /// Of two versions that are the same bytes, and so one blob, a give of it names the later.
+    #[test]
+    fn a_blob_that_is_two_versions_is_given_as_the_later() {
+        let mut l = Looped::new("one-blob-two-versions", 2, 1, true);
+        l.at_version(2);
+        let first = l.keeper.runs["loop"].rollouts.versions[1].clone();
+        let bytes = 1u64.to_le_bytes().to_vec();
+        l.keeper.take_version("loop", "server", 2, bytes).unwrap();
+        assert_eq!(l.keeper.runs["loop"].rollouts.versions[3], first);
+        l.keeper.gave("phone", "loop", &first);
+        let given = l.written().filter_map(|c| match c {
+            Change::WeightsGiven { version, .. } => Some(*version),
+            _ => None,
+        });
+        assert_eq!(Vec::from_iter(given), [3]);
     }
 
     /// A member forgets the versions of a job once another of its name is placed on it, or none.

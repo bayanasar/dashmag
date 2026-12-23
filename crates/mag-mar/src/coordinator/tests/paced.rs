@@ -768,6 +768,25 @@ fn a_device_raised_to_more_copies_makes_no_result_wait_for_the_step_after_the_ne
     }
 }
 
+/// The items one copy may have out: its part of the (s − 1) × K a batch may leave, and 2 at least.
+/// None is set for a copy alone, which holds no other up, nor where no staleness is stated.
+#[test]
+fn a_copys_share_is_of_what_a_batch_may_leave() {
+    let of = |take, stale, copies| {
+        let graph = graph(take, stale);
+        share(&Shape::of(&graph).unwrap(), &graph, copies)
+    };
+    assert_eq!(
+        [1, 2, 3, 4, 12].map(|n| of(4, Some(3), n)),
+        [None, Some(4), Some(2), Some(2), Some(2)]
+    );
+    assert_eq!(
+        [1, 2, 3].map(|n| of(8, Some(2), n)),
+        [None, Some(4), Some(2)]
+    );
+    assert_eq!([1, 2].map(|n| of(4, None, n)), [None, None]);
+}
+
 /// What the pacing costs a loop that its copies bound: next to nothing of its rate, with fewer
 /// copies than K, one of them slow and one beside the learner, and with three times as many as K.
 /// Held to K while the learner waits as well, a copy would stand idle for as long as the slowest

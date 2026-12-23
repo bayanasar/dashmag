@@ -453,7 +453,11 @@ struct Runs {
     /// the version of the run before its own.
     ///
     /// That leaves one case open. Of an item in this doubt, a result slower to come than the whole
-    /// run of it after its own is judged by that run's step, so as newer than it is.
+    /// run of it after its own is judged by that run's step, so as newer than it is, and its batch
+    /// tells the learner that version. It takes a channel that ended between a result's coming and
+    /// its count: the result is then sent again, on another, and one of a later run is still on its
+    /// way. The doubt alone takes none, as each copy of a member sends on a channel of its own: two
+    /// may make the same bytes of an item, the one after the other, and then none is to come.
     doubts: usize,
 }
 
