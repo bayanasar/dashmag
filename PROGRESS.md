@@ -2418,9 +2418,10 @@ On `main`, and re-runnable by anyone who checks it out.
   causal convolution, then the gated delta rule) in the layers `layer_types` says and, in the
   others, attention with norms on its queries and keys, a gate on its output and a quarter of a
   head's features rotated. Held to transformers 5.15.1 (torch 2.13, CPU) on Flex and CUDA (RTX 5070
-  Ti); not run on ROCm or MLX. A small drawn model's logits in f32 are within 1.3e-6 of 1.01; in
-  bf16 their rms from transformers' f32 is 4.4e-3 on both, against 4.5e-3 for transformers' own bf16
-  (the bound 1.5 times that). Qwen3.5-0.8B's logits at 32 greedy tokens after a prompt longer than a
+  Ti), the small models on ROCm (a Radeon 890M) and MLX (an Apple M5) too; not run on an RDNA4 card.
+  A small drawn model's logits in f32 are within 1.4e-6 of 1.01; in bf16 their rms from
+  transformers' f32 is 4.2e-3 to 4.4e-3 on the four, against 4.5e-3 for transformers' own bf16 (the
+  bound 1.5 times that). Qwen3.5-0.8B's logits at 32 greedy tokens after a prompt longer than a
   chunk of the rule, of 30.7: in f32 within 3.5e-5 on Flex and 7.0e-5 on CUDA of transformers', by
   one forward and by steps from the prompt's state, the two within 3.4e-5 and 5.7e-5 of each other;
   in bf16 at an rms from transformers' f32 of at most 3.3e-2 on both, against 3.3e-2 for
@@ -2442,46 +2443,49 @@ On `main`, and re-runnable by anyone who checks it out.
   unequal length in one pass, several tokens a sequence from where each stands, and between two
   steps a sequence added, taken out, put back or copied, both of linear attention's states with it,
   the others not computed again. A sequence among others is held to the sequence run by itself, on
-  Flex and CUDA (RTX 5070 Ti), not on ROCm or MLX: in f32 the same greedy tokens on the three small
-  models, by the growing cache and by the fixed-capacity step run and replayed (one recording,
-  whoever comes and goes), and on Qwen3.5-0.8B 48 tokens from each of four prompts of 7 to 110, the
-  logits within 5.2e-5 on Flex and 1.0e-4 on CUDA, of 32. In bf16 the small models gave the same
-  bits. Qwen3.5-0.8B's prompts run in one pass changed the bits, and with them the tokens of two
-  sequences of four on Flex, after 13 and 34, and of one on CUDA, after 2, each where the two
-  likeliest were at most one step of bf16 (0.125) apart; with each prompt run by itself and the
-  states put together, CUDA gave every sequence its own bits for the 48 tokens. On Flex the steps
-  move the bits too: two of the four parted, after 27 and 34. On CUDA the decoding kernel divides
-  the keys by the number of rows, so that the bits hold only up to a length: on that card and model
-  a sequence beside 3, 7, 15 and 31 others parted from its own first at 281, 142, 73 and 37 keys,
-  where its rule first makes the blocks of keys longer than 4 (281, 141, 73 and 37); past 32768 keys
-  its logits were up to 0.23 apart, of 35, beside one other (one run each, not kept tests). A prompt
-  of 32768 tokens ran whole in bf16 on the 16 GB card, to the bits of eight pieces; in f32, where
-  CUDA has no kernel for attention and the reference would hold 34 GB of scores, it panicked in
-  CubeCL whole and ran in pieces of 1024. A recorded step keeps its number of rows, and computes an
-  empty one at every step like the others. `cargo test -p dash-models --test decoder --
-  --include-ignored` and `cargo test -p dash-mag --test replay`.
+  Flex and CUDA (RTX 5070 Ti), the small models on ROCm (a Radeon 890M) and MLX (an Apple M5, which
+  records nothing) too: in f32 the same greedy tokens on the three small models, by the growing
+  cache and by the fixed-capacity step run and replayed (one recording, whoever comes and goes), and
+  on Qwen3.5-0.8B 48 tokens from each of four prompts of 7 to 110, the logits within 5.2e-5 on Flex
+  and 1.0e-4 on CUDA, of 32. In bf16 the small models gave the same bits. Qwen3.5-0.8B's prompts run
+  in one pass changed the bits, and with them the tokens of two sequences of four on Flex, after 13
+  and 34, and of one on CUDA, after 2, each where the two likeliest were at most one step of bf16
+  (0.125) apart; with each prompt run by itself and the states put together, CUDA gave every
+  sequence its own bits for the 48 tokens. On Flex the steps move the bits too: two of the four
+  parted, after 27 and 34. On CUDA the decoding kernel divides the keys by the number of rows, so
+  that the bits hold only up to a length: on that card and model a sequence beside 3, 7, 15 and 31
+  others parted from its own first at 281, 142, 73 and 37 keys, where its rule first makes the
+  blocks of keys longer than 4 (281, 141, 73 and 37); past 32768 keys its logits were up to 0.23
+  apart, of 35, beside one other (one run each, not kept tests). A prompt of 32768 tokens ran whole
+  in bf16 on the 16 GB card, to the bits of eight pieces; in f32, where CUDA has no kernel for
+  attention and the reference would hold 34 GB of scores, it panicked in CubeCL whole and ran in
+  pieces of 1024. A recorded step keeps its number of rows, and computes an empty one at every step
+  like the others. `cargo test -p dash-models --test decoder -- --include-ignored` and `cargo test
+  -p dash-mag --test replay`.
 - Sampling with options of each row's own (`sample_each` in dash-ops, dash-mag and dash-mlx):
   temperature, top-k, top-p, masked ids, seed and offset a row, each row the bits `sample` gives it
   alone, whatever its place and its neighbours. Held to `sample` a row at a time and to the
-  reference's tokens on Flex and CUDA (RTX 5070 Ti), 12 kinds of options in f32, bf16 and f16, in
-  three orders; dash-mlx's was written and neither built nor run, and ROCm was not run. `sample`
-  gives the bits it gave before the kernel took a row's options from a buffer: 207 cases on Flex and
-  on CUDA, one hash of every output each, from the two builds. Its speed was not measured. With a
-  request's seed and the token's position for the offset, requests on small drawn models draw their
-  own tokens in any row, among others and taken up again by a prompt run (f32). On Qwen3.5-0.8B on
-  CUDA (top-p 0.95, temperatures 0.6 to 1; one run, not a kept test), 16 requests of 96 tokens did
-  in f32; in bf16, where rounding moves the logits (the entry above), 5 of 16 parted from their own
-  among the others, the first after 15 tokens, and 7 taken up again after 32. `cargo test -p
-  dash-ops --test sample` and `cargo test -p dash-models --test decoder`.
+  reference's tokens on Flex, CUDA (RTX 5070 Ti) and ROCm (a Radeon 890M), 12 kinds of options in
+  f32, bf16 and f16, in three orders; dash-mlx's was run on an Apple M5 by the decoder's test
+  alone, and not held to `sample` there. `sample` gives the bits it gave before the kernel took a
+  row's options from a buffer: 207 cases on Flex, on CUDA and on ROCm, one hash of every output
+  each, from the two builds. Its speed was not measured. With a request's seed and the token's
+  position for the offset, requests on small drawn models draw their own tokens in any row, among
+  others and taken up again by a prompt run (f32). On Qwen3.5-0.8B on CUDA (top-p 0.95, temperatures
+  0.6 to 1; one run, not a kept test), 16 requests of 96 tokens did in f32; in bf16, where rounding
+  moves the logits (the entry above), 5 of 16 parted from their own among the others, the first
+  after 15 tokens, and 7 taken up again after 32. `cargo test -p dash-ops --test sample` and `cargo
+  test -p dash-models --test decoder`.
 - The decoder family loaded from disk a tensor at a time, its projections in 4 bits
-  (`dash_models::Checkpoint`, `Decoder::from_checkpoint`): a folder of safetensors, in shards or
-  one file, and GPTQ's symmetric groups of 128 kept packed as they run, dense projections beside
-  packed ones. Held to transformers over the unpacked weights on Flex and CUDA (RTX 5070 Ti), not
-  on ROCm or MLX: a small Qwen2-shaped and a small Qwen3.5-shaped model, the latter's logits within
-  5.8e-7 of 1.06 in f32 and 1.3e-2 in bf16, the greedy tokens transformers'. GPTQ files store a
-  symmetric group's zero as 8 or as 7 (its v1); the caller names which, and every stored zero is
-  held to it. Loading the 1.5B took 1,325 MiB of host memory at the most, where the whole file in
-  memory took 3,821. FP8, AWQ and GGUF are not read. `cargo test -p dash-models --test checkpoint`.
+  (`dash_models::Checkpoint`, `Decoder::from_checkpoint`): a folder of safetensors, in shards or one
+  file, and GPTQ's symmetric groups of 128 kept packed as they run, dense projections beside packed
+  ones. Held to transformers over the unpacked weights on Flex, CUDA (RTX 5070 Ti), ROCm (a Radeon
+  890M) and MLX (an Apple M5): a small Qwen2-shaped and a small Qwen3.5-shaped model, the latter's
+  logits within 5.8e-7 of 1.06 in f32 and 1.5e-2 in bf16, the greedy tokens transformers'. GPTQ
+  files store a symmetric group's zero as 8 or as 7 (its v1); the caller names which, and every
+  stored zero is held to it. Loading the 1.5B took 1,325 MiB of host memory at the most, where the
+  whole file in memory took 3,821. FP8, AWQ and GGUF are not read. `cargo test -p dash-models --test
+  checkpoint`.
 - What a decoder needs of the device's memory, summed before anything is allocated
   (`dash_models::memory`): the weights, the states, and the most held while loading, reading prompts
   and stepping. On CUDA the bytes in use at the peak were 0.91 to 1.00 of the sum for Qwen2.5-0.5B
@@ -2492,20 +2496,23 @@ On `main`, and re-runnable by anyone who checks it out.
   longest's length each, which the caller states. Whether attention runs a kernel or its definition,
   which holds every score in f32, is asked of the device in use, for reading and for a step apart
   (`dash_mag::kernels`), so that a sum is of the device it is made on: a Radeon 890M (RDNA 3.5,
-  ROCm) has a kernel for the step alone. Flex runs the definition in every dtype, where one test
-  holds the sum in bf16 and f16 too and fails if the device is not asked. Outside the sum: the
-  allocator's pools (2 to 29% past the peak on those models), and, in about one read in a thousand
-  on CUDA, a tensor or two in use past it, for which the tests drop the two highest of 48 sampled
-  peaks. What the kernels hold beside their outputs is held on CUDA alone, by a run a person makes,
-  and not by the forge, which runs Flex: the gated delta rule's states and prepared inputs, the keys
-  and values that `extend` lays end to end and gathers, a packed product's partial sums. Each was
-  cut out of the sum there and failed a test, named in the head of `tests/memory.rs`. One term is
-  held by no test, the f32 norm's extra tensor (`Norm::run` for `Norm::Wide`): over 1350 runs of
-  seven configurations it was never at the peak. Not run on an RDNA4 card or MLX, whose rows are
-  laid out otherwise. For Qwen3.8-27B (`Qwen/Qwen3.8-27B` on Hugging Face at `37561816`, its
-  published configuration) in 4 bits, computed for CUDA and not run: 17.7 GB of weights, and at the
-  peak 24.7 GB for eight conversations of 8192 tokens read and 1024 written, their prompts read one
-  at a time in pieces of 1024. `cargo test -p dash-models --test memory`.
+  ROCm) has a kernel for the step alone. Before the sum asked, prompts read there in bf16 held up to
+  1.79 times it; now the small models of the tests are within it there, padded as on CUDA, but for
+  the states after steps that grow them, up to 20 KB past. No published model was run there. Flex
+  runs the definition in every dtype, where one test holds the sum in bf16 and f16 too and fails if
+  the device is not asked. Outside the sum: the allocator's pools (2 to 29% past the peak on those
+  models), and, in about one read in a thousand on CUDA, a tensor or two in use past it, for which
+  the tests drop the two highest of 48 sampled peaks. What the kernels hold beside their outputs is
+  held on CUDA alone, by a run a person makes, and not by the forge, which runs Flex: the gated
+  delta rule's states and prepared inputs, the keys and values that `extend` lays end to end and
+  gathers, a packed product's partial sums. Each was cut out of the sum there and failed a test,
+  named in the head of `tests/memory.rs`. One term is held by no test, the f32 norm's extra tensor
+  (`Norm::run` for `Norm::Wide`): over 1350 runs of seven configurations it was never at the peak.
+  Not run on an RDNA4 card or MLX, whose rows are laid out otherwise. For Qwen3.8-27B
+  (`Qwen/Qwen3.8-27B` on Hugging Face at `37561816`, its published configuration) in 4 bits,
+  computed for CUDA and not run: 17.7 GB of weights, and at the peak 24.7 GB for eight conversations
+  of 8192 tokens read and 1024 written, their prompts read one at a time in pieces of 1024. `cargo
+  test -p dash-models --test memory`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the

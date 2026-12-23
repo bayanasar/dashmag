@@ -106,8 +106,11 @@
 //!   models of the tests are within the sum there, whichever way they read and step.
 //! - Flex: the small models in f32, every byte counted, with what the last section says that the
 //!   sum leaves out allowed for: the products' buffers and the projection the convolution read.
-//! - ROCm on an RDNA4 card, which has attention's kernels: not run there. The sum pads each row as
-//!   CubeCL does on CUDA; a ROCm device has an alignment of its own.
+//! - ROCm on an integrated GPU of RDNA 3.5 (a Radeon 890M), which runs attention's definition to
+//!   read prompts: the small models of the tests are within the sum, but for the states after
+//!   steps that grow them, which were up to 20 KB past. No published model was run there.
+//! - ROCm on an RDNA4 card, which has attention's kernels: not run. The sum pads each row as CubeCL
+//!   does on CUDA, which held on the integrated GPU and was not looked at on this one.
 //! - MLX: not measured. It pads nothing, and what its operations hold beside their outputs is not
 //!   what is summed here.
 
