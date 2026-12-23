@@ -217,7 +217,7 @@ impl Stepper {
                 && !whole.is_empty()
                 && whole.len() == part.len()
                 && whole[1..] == part[1..]
-                && at + part[0] <= whole[0]
+                && at.checked_add(part[0]).is_some_and(|end| end <= whole[0])
         };
         if rows.len() != state.len() {
             return refuse(format!(
@@ -244,7 +244,9 @@ impl Stepper {
         let Some(index) = self.recorded.iter().position(of_a_recording) else {
             let tensors = tensors.into_iter().zip(rows);
             let tensors = tensors.map(|(t, r)| write(t, r)).collect::<Result<_>>()?;
-            return Ok(State { tensors, from, set });
+            // Not another stepper's replay's any more: it would step from its own buffers, which
+            // these rows are not in.
+            return Ok(State::new(tensors));
         };
         // The state's own handles on the recording's buffers go first.
         let own: Vec<Option<Tensor>> = tensors
@@ -467,4 +469,30 @@ where
         recording: recording?,
         slots,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A state one stepper's replay returned, given a row by another, and taken back by the first:
+    /// it holds the row, where the first's own buffers do not.
+    #[test]
+    fn rows_put_by_another_stepper_are_brought_in() {
+        let slots = vec![Tensor::from_f32(&[1.0, 2.0], &[2, 1]).unwrap()];
+        let mut other = Stepper::new(StepOptions::default());
+        let first = (other.id + 1, 1);
+        let state = State {
+            tensors: slots.clone(),
+            from: Some(first),
+            set: vec![false],
+        };
+        let row = [Tensor::from_f32(&[9.0], &[1, 1]).unwrap()];
+        let state = other.put(state, 1, &row).unwrap();
+        assert_eq!(state[0].to_f32().unwrap(), [1.0, 9.0]);
+        let returned = state.from == Some(first);
+        let (slots, copied) = bring(slots, state, returned).unwrap();
+        assert_eq!(slots[0].to_f32().unwrap(), [1.0, 9.0]);
+        assert_eq!(copied, 1);
+    }
 }

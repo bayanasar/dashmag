@@ -512,6 +512,20 @@ fn a_state_another_stepper_returned_is_copied_in() {
     assert_eq!(second.copied(), if second.replays() { 1 } else { 0 });
 }
 
+#[test]
+fn rows_another_stepper_put_in_a_state_are_stepped_from() {
+    let _alone = alone();
+    let plus = |s: Vec<Tensor>| Ok(vec![s[0].add(&Tensor::from_f32(&[1.0], &[1])?)?]);
+    let mut first = Stepper::new(StepOptions::default().with_replay(true));
+    let mut second = Stepper::new(StepOptions::default());
+    let state = first.step(State::new(vec![square()]), plus).unwrap();
+    let nines = [Tensor::from_f32(&[9.0; 4], &[1, 4]).unwrap()];
+    let want = plus(replaced(state.tensors(), 1, &nines)).unwrap();
+    let state = second.put(state, 1, &nines).unwrap();
+    let got = first.step(state, plus).unwrap();
+    assert_eq!(bytes(got.tensors()), bytes(&want));
+}
+
 /// `state` with `part` in place of its rows from `at` on, tensor by tensor, in new buffers.
 fn replaced(state: &[Tensor], at: usize, part: &[Tensor]) -> Vec<Tensor> {
     let pairs = state.iter().zip(part);
@@ -594,6 +608,7 @@ fn rows_that_do_not_fit_a_state_are_refused() {
         ),
         (0, &other_dtype, "from row 0 of state 4"),
         (0, &narrower, "from row 0 of state 2"),
+        (usize::MAX, &part, "rows I32 [2] from row"),
         (0, &part[..6].to_vec(), "rows of 6 tensors for a state of 7"),
     ] {
         let refused = stepper.put(State::new(start(3)), at, rows);
