@@ -36,6 +36,7 @@ pub mod checkpoint;
 pub mod decoder;
 pub mod face_mesh;
 pub mod layers;
+pub mod memory;
 pub mod mobilenet_v3;
 #[cfg(feature = "pytorch")]
 pub mod pytorch;

@@ -70,7 +70,8 @@ struct Entry {
 }
 
 /// A safetensors checkpoint on disk, its headers read and its tensors not: what
-/// [`crate::Decoder::from_checkpoint`] loads from. The files must stay as they are while it is open.
+/// [`crate::Decoder::from_checkpoint`] loads from, and what [`crate::memory`] sums before anything
+/// is loaded. The files must stay as they are while it is open.
 #[derive(Debug)]
 pub struct Checkpoint {
     files: Vec<(PathBuf, Mutex<File>)>,

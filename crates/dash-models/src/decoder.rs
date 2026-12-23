@@ -154,7 +154,7 @@ pub struct LinearAttentionConfig {
 
 impl LinearAttentionConfig {
     /// The convolution's channels: the queries, the keys and the values of every head.
-    fn channels(&self) -> usize {
+    pub(crate) fn channels(&self) -> usize {
         2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim
     }
 }
@@ -400,7 +400,7 @@ impl DecoderConfig {
         Ok(config)
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         let counts = [
             ("vocab", self.vocab),
             ("hidden", self.hidden),
