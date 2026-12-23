@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 
 use mag_by::{Description, DeviceId, Graph, Ledger, Place};
-use mag_mortar::{Pool, VERSION};
+use mag_mortar::{Aged, Pool, VERSION};
 
 use super::run::line;
 
@@ -25,11 +25,21 @@ pub struct Placed {
     pub copies: BTreeMap<DeviceId, u32>,
 }
 
+/// What the pool's device rule weighed of a device's copies while the job ran.
+pub struct Weighed {
+    /// The last of it, and the index of the entry it is of.
+    pub last: (usize, Aged),
+    /// The largest share of its bound it had ([`Aged::share`]), and that entry's index.
+    pub most: (usize, f64),
+}
+
 /// Where the copies were, from the job's submission to its end.
 #[derive(Default)]
 pub struct Places {
     /// Each change of them, in the ledger's order.
     pub changes: Vec<Placed>,
+    /// What the pool's device rule weighed of each device that had a settled figure there.
+    pub weighed: BTreeMap<DeviceId, Weighed>,
     /// Why it is not known of the whole of that time, if it is not.
     pub unknown: Option<String>,
 }
@@ -84,8 +94,21 @@ impl Places {
                 at: e.at,
                 copies: (on.iter().map(|d| (d.clone(), a.copies(part, d)))).collect(),
             });
+            for aged in pool.aged(&graph.job.name) {
+                places.weigh(index, aged);
+            }
         }
         places
+    }
+
+    /// The device rule weighs `aged` with the entry of index `index`.
+    fn weigh(&mut self, index: usize, aged: Aged) {
+        let share = aged.share();
+        let before = self.weighed.get(&aged.device).map(|w| w.most);
+        let most = before.filter(|b| b.1 >= share).unwrap_or((index, share));
+        let device = aged.device.clone();
+        let last = (index, aged);
+        self.weighed.insert(device, Weighed { last, most });
     }
 
     /// The copies are as `placed` has them from its entry on.

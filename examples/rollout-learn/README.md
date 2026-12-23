@@ -433,7 +433,10 @@ one run or two.
   item's seed and a version written before it; none was taken over `stale` versions old; and each
   batch was made after the version its step began under, so that its results' ages were judged by
   that one. An item that ran more than once has a line, `again`, with each of its steps and what
-  became of it.
+  became of it. Results thrown away as too old break nothing, and are counted: `stale` has them for
+  each device, beside how much of its bound the pool's device rule had the device at by its settled
+  figures, (T + F + L) / (s × P), at the end and at the most. The rule compares means, so a device
+  near its bound loses some; `mag-mortar`'s doc says how many to expect at which share.
 - **2, each version once**: counted a membership, and no member runs under a version it was not
   given; the coordinator's own has each as it is written, given or not. A member that left and
   joined again may be given a version it had before, and its `weights_given` line says `before`. A

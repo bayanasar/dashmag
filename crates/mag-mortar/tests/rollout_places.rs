@@ -355,10 +355,69 @@ fn a_copy_exactly_at_its_bound_is_in_time_and_stays() {
         let in_time = settled(&mut pool, graph, (&both, rate), &steps);
         assert_eq!(in_time, stays, "`b` at {seconds} s");
         match stays {
-            true => assert_eq!(places(&pool, "rl"), both),
+            true => {
+                assert_eq!(places(&pool, "rl"), both);
+                // What the rule weighed: 1 + 1.5 + 1 and 1 + 2 + 1 of 2 × 2.
+                let aged = pool.aged("rl");
+                let figures: Vec<_> = (aged.iter())
+                    .map(|a| {
+                        (
+                            &*a.device.member,
+                            a.item,
+                            a.lag,
+                            a.learner,
+                            a.period,
+                            a.share(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    figures,
+                    [
+                        ("a", 1.0, 1.5, 1.0, 2.0, 0.875),
+                        ("b", 1.0, 2.0, 1.0, 2.0, 1.0)
+                    ]
+                );
+            }
             false => assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]),
         }
     }
+}
+
+/// What the rule weighs is told of settled figures alone, as it judges by them: none before the
+/// learner's step has settled, and then of a copy whose own has, its period of those copies alone:
+/// `a`'s of 1 s makes K = 4 in 4 s, and in 2 s once `b`'s has settled too.
+#[test]
+fn what_the_device_rule_weighs_is_told_of_settled_figures_alone() {
+    let mut pool = fetching(&[
+        ("a", 2, &[("roll", 1.0)], 0.5),
+        ("b", 2, &[("roll", 1.0)], 1.0),
+        ("l", 6, &[("learn", 1.0)], 1.0),
+    ]);
+    let graph = rollout_and_learn("rl", (4, 2), (2, 6));
+    told(&mut pool, submit_items(graph, 4000), 0.0);
+    let mut at = 0.0;
+    let after = [
+        ("rollout", "a", vec![]),
+        ("learn", "l", vec![("a", 4.0)]),
+        ("rollout", "b", vec![("a", 2.0), ("b", 2.0)]),
+    ];
+    for (part, member, periods) in after {
+        steps(
+            &mut pool,
+            part,
+            &device(member, 0),
+            TRIAL_STEPS,
+            1.0,
+            &mut at,
+        );
+        let aged = pool.aged("rl");
+        let told: Vec<_> = (aged.iter())
+            .map(|a| (&*a.device.member, a.period))
+            .collect();
+        assert_eq!(told, periods, "after `{part}` on `{member}`");
+    }
+    assert_eq!(pool.aged("another"), []);
 }
 
 /// So is one beside the learner at the bound of its own, the staleness in periods less the
@@ -383,7 +442,21 @@ fn a_copy_beside_the_learner_exactly_at_its_own_bound_is_in_time_and_stays() {
         let in_time = settled(&mut pool, graph, (&both, rate), &steps);
         assert_eq!(in_time, stays, "beside the learner at {seconds} s");
         match stays {
-            true => assert_eq!(places(&pool, "rl"), both),
+            true => {
+                assert_eq!(places(&pool, "rl"), both);
+                // Beside the learner 2 + 2 of 2 × (3 - 1), and `a`'s 1 + 1.5 + 1 of 2 × 3.
+                let aged = pool.aged("rl");
+                let figures: Vec<_> = (aged.iter())
+                    .map(|a| (&*a.device.member, a.beside, a.item, a.period, a.share()))
+                    .collect();
+                assert_eq!(
+                    figures,
+                    [
+                        ("a", false, 1.0, 3.0, 3.5 / 6.0),
+                        ("l", true, 2.0, 3.0, 1.0)
+                    ]
+                );
+            }
             false => assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]),
         }
     }

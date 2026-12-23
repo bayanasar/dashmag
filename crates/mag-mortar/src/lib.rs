@@ -1557,6 +1557,59 @@ impl Taking {
             })
             .collect()
     }
+
+    /// The figures [`Taking::late`] judges by, of each device whose own is settled.
+    fn aged(&self, part: &str) -> Vec<Aged> {
+        let Some(stale) = self.stale.filter(|_| self.learner_settled) else {
+            return Vec::new();
+        };
+        let (counted, _) = self.judged(|c| c.settled);
+        (self.copies.iter().filter(|c| c.settled))
+            .map(|c| Aged {
+                part: part.to_string(),
+                device: c.device.clone(),
+                item: c.seconds,
+                lag: c.lag,
+                learner: self.learner_seconds,
+                period: self.period(&|d| *d == c.device || counted.contains(d)),
+                stale,
+                beside: c.device == self.device,
+            })
+            .collect()
+    }
+}
+
+/// What the device rule weighs of the copies on one device whose figures are settled
+/// ([`Pool::aged`]), in seconds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aged {
+    /// The part whose copies they are, a learner's source.
+    pub part: String,
+    pub device: DeviceId,
+    /// An item of a copy there, T: its own seconds, none of the learner's among them.
+    pub item: f64,
+    /// Its version's lag, F: the way from the learner's member to the coordinator and on.
+    pub lag: f64,
+    /// The learner's step, L.
+    pub learner: f64,
+    /// The version period, P, with this device's copies counted beside those the rule counts.
+    pub period: f64,
+    /// The edge's staleness, s.
+    pub stale: f64,
+    /// Whether the learner is on this device.
+    pub beside: bool,
+}
+
+impl Aged {
+    /// How much of its bound the copy takes, over 1 where it is late: T + F + L over s × P; and
+    /// beside the learner, T + F over s × (P − L).
+    pub fn share(&self) -> f64 {
+        let own = self.item + self.lag;
+        match self.beside {
+            true => own / (self.stale * (self.period - self.learner)),
+            false => (own + self.learner) / (self.stale * self.period),
+        }
+    }
 }
 
 /// A running job a share's trial slowed: its name, its rate alone there before and its band,
@@ -6539,6 +6592,19 @@ impl Pool {
     pub fn late_due(&self) -> bool {
         (0..self.jobs.len()).any(|k| !self.late_now(k).is_empty())
             || !self.counted_again().is_empty()
+    }
+
+    /// What the device rule weighs of the copies of the job `name` as it is placed now, by their
+    /// device: of those whose own figures are settled, once the learner's is. A report of a run
+    /// sets it beside the results of each device that came too old. None of a job that is not
+    /// placed, or whose learner states no staleness.
+    pub fn aged(&self, name: &str) -> Vec<Aged> {
+        let Some(k) = self.jobs.iter().position(|j| j.graph.job.name == name) else {
+            return Vec::new();
+        };
+        (self.takings_now(k).iter())
+            .flat_map(|t| t.aged(&self.jobs[k].graph.parts[t.source].name))
+            .collect()
     }
 
     /// The late copies of job `k` as it is placed ([`Pool::late_copies`]) that have run past their

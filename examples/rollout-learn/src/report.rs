@@ -52,7 +52,13 @@
 //!   ways of computing differ by there, before any other device's arithmetic.
 //! - `throughput`, each device in the pool and `total`, and `nothing_ran`, each second or more in
 //!   which no device ran anything: see [`rate`].
-//! - `stale`, each device that rolled out: its steps, and those whose results were too old.
+//! - `stale`, each device that rolled out: its steps, and those whose results were too old; and,
+//!   as `device_rule`, what the pool's device rule last weighed of it, by settled figures: an
+//!   item's seconds T, its version's lag F, the learner's step L and the version period P, and the
+//!   share of its bound they take, (T + F + L) / (s × P), or beside the learner (T + F) / (s × (P −
+//!   L)), with the largest share it had. It is `null` where no figure of the device settled, or
+//!   from the line on where the ledger does not replay ([`places`]). Results do come too old near a
+//!   share of 1, as the rule compares means: `mag-mortar`'s doc says how many to expect.
 //! - `went`, each member that left, was taken back or came back while the job ran: see [`leaves`].
 //! - `learner`, each step of the learner: its device, the items it took, its seconds, those it
 //!   waited for its device and worked, its loss, or none where no group had an advantage, its
@@ -77,6 +83,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use mag_by::DeviceId;
 use serde_json::{Value, json};
 
 use crate::pool::{Learned, Under};
@@ -831,14 +838,30 @@ fn throughput(
         kind: Kind::Learner,
     });
     let work: Vec<Work<'_>> = rolls.chain(learner).collect();
-    let mut stale: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut stale: BTreeMap<&DeviceId, (usize, usize)> = BTreeMap::new();
     for (r, fate) in run.rolls.iter().zip(fates) {
-        let of = stale.entry(name(&r.device)).or_default();
+        let of = stale.entry(&r.device).or_default();
         of.0 += 1;
         of.1 += usize::from(matches!(fate, Fate::Stale(_)));
     }
     for (device, (steps, stale)) in stale {
-        out.push(json!({ "stale": { "device": device, "steps": steps, "stale": stale } }));
+        let weighed = run.places.weighed.get(device).map(|w| {
+            let (index, a) = &w.last;
+            json!({
+                "line": line(*index),
+                "item": number(a.item),
+                "lag": number(a.lag),
+                "learner": number(a.learner),
+                "period": number(a.period),
+                "beside_the_learner": a.beside,
+                "share_of_its_bound": number(a.share()),
+                "most": number(w.most.1),
+                "most_line": line(w.most.0),
+            })
+        });
+        out.push(json!({ "stale": {
+            "device": name(device), "steps": steps, "stale": stale, "device_rule": weighed,
+        }}));
     }
     let Some(rate) = rate::rate(&work, &run.present, &asked.standalone) else {
         judged.not_judged(check, "no rollout was taken");
@@ -1010,10 +1033,12 @@ pub fn table(lines: &[Value]) -> String {
         }
         if let Some(s) = l.get("stale") {
             t += &format!(
-                "stale {}: {} of {} rollouts\n",
+                "stale {}: {} of {} rollouts, at {} of the device rule's bound, {} at the most\n",
                 text(&s["device"]),
                 s["stale"],
-                s["steps"]
+                s["steps"],
+                share(&s["device_rule"]["share_of_its_bound"]),
+                share(&s["device_rule"]["most"]),
             );
         }
         if let Some(w) = l.get("went") {

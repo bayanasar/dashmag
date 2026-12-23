@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::super::leaves::free_since;
 use super::super::places::{Placed, Places};
-use super::super::run::{Run, line};
+use super::super::run::{Run, line, name};
 use super::super::{report, table};
 use super::{Asked, Check, Dir, K, LEARN, SEED, STALE, member, of, offer, submit, verdict};
 
@@ -494,6 +494,102 @@ fn a_member_whose_copy_was_taken_off_as_late_before_it_left_held_nothing() {
         why.starts_with("not tried, as far as the ledger shows"),
         "{why}"
     );
+}
+
+/// The mean seconds of the rollout's settled steps on `device` among `entries`, less what of the
+/// learner's steps there, told before, lies in each.
+fn own_mean(entries: &[Entry], device: &str) -> f64 {
+    let (mut learnt, mut own) = (Vec::new(), Vec::new());
+    for e in entries {
+        let Change::Step {
+            part,
+            device: on,
+            seconds,
+            settled,
+            ..
+        } = &e.change
+        else {
+            continue;
+        };
+        if name(on) != device {
+            continue;
+        }
+        let began = e.at - seconds;
+        if part == "learn" {
+            learnt.push((began, e.at));
+        } else if *settled {
+            let within = |(from, to): &(f64, f64)| (to - from.max(began)).max(0.0);
+            own.push(seconds - learnt.iter().map(within).sum::<f64>());
+        }
+    }
+    own.iter().sum::<f64>() / own.len() as f64
+}
+
+/// Each device's results too old stand beside what the pool's device rule weighed of it: the very
+/// figures it takes the phone's copy off by, over its bound then, and the others' within it to the
+/// end; an item's seconds each the mean of the device's settled steps, what of the learner's lies
+/// in them taken off.
+#[test]
+fn a_device_s_stale_results_stand_beside_its_share_of_the_rule_s_bound() {
+    let run = first_as(LATE.iter().map(|&s| one_slow("phone", s)), |run| {
+        run.late().is_some()
+    });
+    let (late, whose) = run.late().unwrap();
+    assert_eq!(whose, ["phone"]);
+    let entry = &run.ledger.entries[late];
+    let (seconds, bound) = (entry.record.candidates.iter())
+        .flat_map(|c| &c.left_out)
+        .find_map(|(_, r)| match r {
+            Removal::Late { seconds, bound, .. } => Some((*seconds, *bound)),
+            _ => None,
+        })
+        .expect("the record says why");
+    // The largest share each had, and the first line it had it at, of a pool told the ledger again.
+    let mut most: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    let l = &run.ledger;
+    let mut pool = Pool::new(l.members.clone(), l.offers.clone());
+    for (index, e) in l.entries.iter().enumerate() {
+        pool.apply(e.change.clone(), e.at).unwrap();
+        for a in pool.aged("loop") {
+            let of = most.entry(name(&a.device)).or_insert((0.0, 0));
+            if a.share() > of.0 {
+                *of = (a.share(), line(index));
+            }
+        }
+    }
+    let lines = run.reported();
+    let stale = of(&lines, "stale");
+    assert_eq!(stale.len(), 4);
+    assert!(
+        (stale.iter()).any(|s| s["device_rule"]["most_line"] != s["device_rule"]["line"]),
+        "a device's largest share is not its last"
+    );
+    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} for {b}");
+    for s in stale {
+        let rule = &s["device_rule"];
+        let f = |k: &str| rule[k].as_f64().unwrap();
+        let told = &run.ledger.entries[..rule["line"].as_u64().unwrap() as usize - 1];
+        close(f("item"), own_mean(told, s["device"].as_str().unwrap()));
+        let (own, step, period) = (f("item") + f("lag"), f("learner"), f("period"));
+        let s_is = STALE as f64;
+        let share = match rule["beside_the_learner"] == true {
+            true => own / (s_is * (period - step)),
+            false => (own + step) / (s_is * period),
+        };
+        close(f("share_of_its_bound"), share);
+        let (largest, at) = most[s["device"].as_str().unwrap()];
+        close(f("most"), largest);
+        assert_eq!(rule["most_line"], at, "{rule}");
+        if s["device"] == "phone/0" {
+            close(own, seconds);
+            close(s_is * period - step, bound);
+            assert!(f("most") > 1.0, "{rule}");
+            assert!(rule["line"].as_u64().unwrap() < line(late) as u64, "{rule}");
+        } else {
+            assert!(f("share_of_its_bound") < 1.0, "{rule}");
+            assert!(rule["line"].as_u64().unwrap() > line(late) as u64, "{rule}");
+        }
+    }
 }
 
 /// The other way round: the copy beside the learner is taken off as late, and put back with the
