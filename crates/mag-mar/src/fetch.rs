@@ -820,4 +820,85 @@ mod tests {
             "{rate} B/s, {bytes} bytes and the holder waited {WAIT:?}"
         );
     }
+
+    /// Of a loop's blobs, the one place of the versions' lane is a version's: a batch given to
+    /// the learner here, whose hash comes before the version's, has a lane of its own. In the
+    /// versions' lane it would hold the next version back until its own bytes had come.
+    #[cfg(feature = "issue")]
+    #[test]
+    fn a_batch_given_does_not_take_the_place_of_the_next_version() {
+        use crate::Credentials;
+        use crate::issue::Authority;
+        use mag_by::{Arrangement, DeviceId, InputItems, Place, Trust};
+
+        let issued = Authority::new(1).unwrap();
+        let laptop = issued.issue("laptop", 1).unwrap();
+        let credentials = Credentials::from_pem(
+            "laptop",
+            issued.certificate(),
+            &laptop.certificate,
+            &laptop.key,
+        )
+        .unwrap();
+        let holding = |hash: &str| Holding {
+            job: "loop".into(),
+            hash: hash.into(),
+            bytes: 8,
+            keep: Trust::Owner,
+            holder: "server".into(),
+            reader: "laptop".into(),
+        };
+        let device = DeviceId {
+            member: "laptop".into(),
+            index: 0,
+        };
+        let graph = crate::rollouts::tests::graph(2, true);
+        let placed = Placed {
+            jobs: vec![Arrangement::new(
+                "loop",
+                vec![Place::Copies(vec![device.clone()]), Place::On(device)],
+            )],
+            blobs: ["sha256:batch", "sha256:item", "sha256:v0", "sha256:v1"]
+                .map(holding)
+                .to_vec(),
+            work: vec![Work {
+                submission: 3,
+                arrangement: 4,
+                items: vec![InputItems {
+                    input: "x".into(),
+                    dtype: mag_by::Dtype::F32,
+                    shape: vec![1],
+                    items: vec!["sha256:item".into()],
+                }],
+                pending: vec![0],
+                service: false,
+                interactive: Vec::new(),
+                graph,
+            }],
+            ..Placed::default()
+        };
+        let dir = std::env::temp_dir().join(format!("mag-mar-fetch-lane-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fetcher = Fetcher {
+            name: "laptop".into(),
+            link: Arc::new(TlsLink::new(credentials).unwrap()),
+            peers: Vec::new(),
+            placed: Arc::new(Mutex::new(placed)),
+            store: Arc::new(Store::open(&dir).unwrap()),
+            wants: Arc::default(),
+            fetching: Fetching::default(),
+            taking: Taking::default(),
+            fetched: Fetched::default(),
+        };
+        let asks = |lane| -> Vec<String> {
+            (wanted(&fetcher, ("loop", lane), "server").0.into_iter())
+                .map(|h| h.hash)
+                .collect()
+        };
+        fetcher.wants.batch(("loop", 3), "sha256:batch");
+        assert_eq!(asks(Lane::Versions), ["sha256:v1"]);
+        assert_eq!(asks(Lane::Batches), ["sha256:batch"]);
+        assert_eq!(asks(Lane::Submitted), ["sha256:v0", "sha256:item"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
