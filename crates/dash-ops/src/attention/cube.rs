@@ -347,23 +347,36 @@ pub(super) fn kernels_take(
 ) -> bool {
     let [b, tq, tk, hq, hkv, d] = dims;
     let properties = client.properties();
+    // First, so that what follows neither divides by nor multiplies past what it can.
+    if !matches!(dtype, DType::BF16 | DType::F16)
+        || !matches!(d, 64 | 128 | 256)
+        || [b, tq, tk, hq, hkv].contains(&0)
+        || tq.saturating_add(tk) >= 1 << 29
+        || elements(&[
+            b,
+            tq.next_multiple_of(BLOCK_KV as usize).max(tk),
+            hq.max(hkv),
+            d,
+        ]) >= 1 << 32
+        || b > properties.hardware.max_cube_count.2 as usize
+    {
+        return false;
+    }
     let requirements = if backward {
         backward_requirements(dims, splits(client, dims))
     } else {
         forward_requirements(dims)
     };
-    matches!(dtype, DType::BF16 | DType::F16)
-        && matches!(d, 64 | 128 | 256)
-        && b * tq * hq > 0
-        && tk > 0
-        && tq + tk < 1 << 29
-        && (b * tq.next_multiple_of(BLOCK_KV as usize).max(tk) * hq.max(hkv) * d) < 1 << 32
-        && b <= properties.hardware.max_cube_count.2 as usize
-        && (tensor_cores(properties, dtype)
-            && (!backward || float_atomics(properties))
-            && requirements.met_on(client, &[dtype, DType::F32, DType::I32])
-            || !backward && forward_on_wmma(client, dtype, dims)
-            || backward && backward_on_wmma(client, dtype, dims))
+    tensor_cores(properties, dtype)
+        && (!backward || float_atomics(properties))
+        && requirements.met_on(client, &[dtype, DType::F32, DType::I32])
+        || !backward && forward_on_wmma(client, dtype, dims)
+        || backward && backward_on_wmma(client, dtype, dims)
+}
+
+/// The elements of a tensor of `shape`, `usize::MAX` where they are more.
+fn elements(shape: &[usize]) -> usize {
+    shape.iter().fold(1, |n, dim| n.saturating_mul(*dim))
 }
 
 /// What the decoding kernels ask for `[B, S, Hq, Hkv, D]` in `splits` splits: 128 units per
@@ -405,16 +418,19 @@ fn decode_splits(client: &Client, [b, s, _, hkv, d]: [usize; 5], left: usize) ->
 /// their partial sums in shared memory).
 pub(super) fn decode_kernels_take(client: &Client, dtype: DType, dims: [usize; 5]) -> bool {
     let [b, s, hq, hkv, d] = dims;
-    let properties = client.properties();
+    // As in `kernels_take`.
+    if !matches!(dtype, DType::BF16 | DType::F16)
+        || !matches!(d, 64 | 128 | 256)
+        || [b, s, hq, hkv].contains(&0)
+        || s >= 1 << 29
+        || hq / hkv > 16
+        || elements(&[b, s, hkv, d]) >= 1 << 32
+        || b > client.properties().hardware.max_cube_count.2 as usize
+    {
+        return false;
+    }
     let (_, splits) = decode_splits(client, dims, usize::MAX);
-    matches!(dtype, DType::BF16 | DType::F16)
-        && matches!(d, 64 | 128 | 256)
-        && b * hq > 0
-        && s > 0
-        && s < 1 << 29
-        && hq / hkv <= 16
-        && (b * s * hkv * d).max(b * hq * splits * d) < 1 << 32
-        && b <= properties.hardware.max_cube_count.2 as usize
+    elements(&[b, hq, splits, d]) < 1 << 32
         && decode_requirements(dims, splits).met_on(client, &[dtype, DType::F32, DType::I32])
 }
 

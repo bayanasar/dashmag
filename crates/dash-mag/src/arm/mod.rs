@@ -123,6 +123,11 @@ pub(crate) trait Arm {
     /// gateway takes it inside [`crate::vjp`].
     const QUANTIZED_BACKWARD: bool = false;
 
+    /// [`crate::kernels::attention`].
+    fn attention_runs_a_kernel(dtype: DType, dims: [usize; 6]) -> bool;
+    /// [`crate::kernels::attention_decode`].
+    fn decoding_runs_a_kernel(dtype: DType, dims: [usize; 5]) -> bool;
+
     fn describe() -> String;
     fn clear_cache();
     /// Chooses the side's device by its index, before its first array; by default the side has one

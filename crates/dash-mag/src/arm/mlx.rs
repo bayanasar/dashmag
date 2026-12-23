@@ -129,6 +129,17 @@ impl Arm for Mlx {
     const LORA_AS_ROWS: bool = false;
     const QUANTIZED_BACKWARD: bool = true;
 
+    // What dash-ops' kernels are written for, and not what MLX does.
+    fn attention_runs_a_kernel(dtype: DType, [.., hq, hkv, d]: [usize; 6]) -> bool {
+        Self::decoding_runs_a_kernel(dtype, [1, 1, hq, hkv, d])
+    }
+
+    fn decoding_runs_a_kernel(dtype: DType, [.., hq, hkv, d]: [usize; 5]) -> bool {
+        matches!(dtype, DType::BF16 | DType::F16)
+            && matches!(d, 64 | 128 | 256)
+            && hq / hkv.max(1) <= 16
+    }
+
     fn describe() -> String {
         format!("MLX {}, Metal", version().unwrap_or_default())
     }

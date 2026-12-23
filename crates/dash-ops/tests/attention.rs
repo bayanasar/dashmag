@@ -524,6 +524,30 @@ mod cube {
         );
     }
 
+    /// Which kernels run is asked ahead of a call too, of shapes no call could have: heads
+    /// narrower than a vector, sizes past every index, nothing at all.
+    #[test]
+    fn a_shape_no_kernel_takes_is_told_and_not_computed_with() {
+        let device = common::cube_device();
+        let (some, most) = (128, usize::MAX);
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            for d in [0, 1, 4, 7, 32, 96, 512, most] {
+                assert_eq!(kernels_take(&device, dtype, [1, 8, 8, 2, 2, d]), [false; 2]);
+                assert!(!decode_kernels_take(&device, dtype, [1, 8, 2, 2, d]));
+            }
+            for at in 0..5 {
+                for size in [0, 1 << 33, most / 2, most] {
+                    let mut dims = [2, some, some, 4, 4, 64];
+                    dims[at] = size;
+                    assert_eq!(kernels_take(&device, dtype, dims), [false; 2], "{dims:?}");
+                    let mut dims = [2, some, 4, 4, 64];
+                    dims[at.min(3)] = size;
+                    assert!(!decode_kernels_take(&device, dtype, dims), "{dims:?}");
+                }
+            }
+        }
+    }
+
     /// Decoding against the reference, including a cache read through a slice of a longer one.
     #[test]
     fn decode_matches_the_reference() {

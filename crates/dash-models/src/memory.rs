@@ -74,14 +74,27 @@
 //!   [`dash_mag::device_memory`] is the card's whole memory, not what is free of it: a caller that
 //!   compares with it takes these off first.
 //! - Adapters, a caller's own tensors, logits of more than one position a sequence, and gradients.
-//! - What the operations' definitions hold where a device runs them in the kernels' place. The sum
-//!   takes attention's kernels to run in bf16 and f16 with heads of 64, 128 or 256 features, as
-//!   on CUDA and ROCm cards with cooperative matrices, and the definition otherwise, whose scores
-//!   grow with the square of a prompt: in f32, 8192 tokens of 14 heads take 7.5 GB for them. It
-//!   takes linear attention's to run in every dtype, as they do on such cards. Flex runs the
+//! - What the definitions of the operations beside attention hold where a device runs them in the
+//!   kernels' place: the sum takes linear attention's kernels to run in every dtype. Flex runs the
 //!   definitions alone, in f32, beside working buffers of its products, and the state of a prompt
 //!   just read by linear attention holds there, until a step has replaced it, the whole projection
 //!   the convolution read.
+//!
+//! # Which attention it counts
+//!
+//! Attention's definition holds the scores of every query and key in f32, which grow with the
+//! square of a prompt: 8192 tokens of 14 heads take 7.5 GB for them. The kernels hold none. Which
+//! of the two runs is asked of the device in use ([`dash_mag::kernels`]), for reading prompts and
+//! for a step apart, so that a sum is of the device it is made on:
+//!
+//! - CUDA cards of compute capability 8.0 and later, and AMD's RDNA4 under ROCm, have kernels for
+//!   both in bf16 and f16, for heads of 64, 128 or 256 features; a step's take at most 16 query
+//!   heads to a key-value head.
+//! - ROCm devices without RDNA4's matrix products, as the integrated GPUs of RDNA 3.5, run the
+//!   definition to read prompts, in every dtype, and the kernels in a step. There a prompt read
+//!   alone and in pieces ([`Reading::Extend`]) holds fewer scores at once.
+//! - Any device runs the definition in f32 and for heads of other sizes, and Flex always.
+//! - On MLX the answer is by dtype and shape alone, as for the first of these.
 //!
 //! # What it was held to
 //!
@@ -93,13 +106,13 @@
 //!   models of the tests are within the sum there, whichever way they read and step.
 //! - Flex: the small models in f32, every byte counted, with what the last section says that the
 //!   sum leaves out allowed for: the products' buffers and the projection the convolution read.
-//! - ROCm: not measured. The sum pads each row as CubeCL does on CUDA; a ROCm card has an
-//!   alignment of its own.
+//! - ROCm on an RDNA4 card, which has attention's kernels: not run there. The sum pads each row as
+//!   CubeCL does on CUDA; a ROCm device has an alignment of its own.
 //! - MLX: not measured. It pads nothing, and what its operations hold beside their outputs is not
 //!   what is summed here.
 
 use dash_mag::ops::QuantOptions;
-use dash_mag::{DType, Error, Result};
+use dash_mag::{DType, Error, Result, kernels};
 use safetensors::tensor::Dtype;
 
 use crate::checkpoint::Checkpoint;
@@ -426,9 +439,7 @@ struct Attention {
     gate: bool,
     /// The queries' and keys' norms, if they have them.
     norm: Option<Norm>,
-    /// Whether attention runs as its definition, in f32: f32 inputs, or a shape the kernels do not
-    /// take.
-    reference: bool,
+    dtype: DType,
     q: Projection,
     k: Projection,
     v: Projection,
@@ -630,7 +641,7 @@ impl Attention {
             }
         }
         let output = rows(&[tokens, self.heads], d, size);
-        let beside = if self.reference {
+        let beside = if !self.runs_a_kernel(pass) {
             self.definition(pass)
         } else if pass.reads() {
             // A log-sum-exp a query and, on devices whose matrix products want the values
@@ -661,6 +672,27 @@ impl Attention {
             live.hold(rows(&[tokens], self.o.inp, size));
         }
         self.o.run(live, tokens, size);
+    }
+
+    /// Whether the device runs a kernel for the pass, or the definition: asked of the operation
+    /// with the dimensions [`crate::Decoder`] calls it with. Sequences end to end are one batch
+    /// element, their keys end to end too.
+    fn runs_a_kernel(&self, pass: &Pass) -> bool {
+        let (h, kv, d) = (self.heads, self.kv_heads, self.head_dim);
+        let whole = |dims| kernels::attention(self.dtype, dims);
+        match pass.call {
+            Call::Prefill => {
+                let each = pass.tokens.div_ceil(pass.batch);
+                whole([pass.batch, each, pass.seen, h, kv, d])
+            }
+            Call::Extend { .. } => {
+                let keys = pass.batch.saturating_mul(pass.seen);
+                whole([1, pass.tokens, keys, h, kv, d])
+            }
+            Call::InPlace | Call::Grown => {
+                kernels::attention_decode(self.dtype, [pass.batch, pass.seen, h, kv, d])
+            }
+        }
     }
 
     /// What the definition holds beside its output: the keys and the values repeated for every
@@ -874,9 +906,7 @@ impl<'a> Shape<'a> {
                     rotary: c.rotary_dim,
                     gate: c.attention_gate,
                     norm: c.qk_norm.then(|| Norm::of(c)),
-                    reference: dtype == DType::F32
-                        || !matches!(c.head_dim, 64 | 128 | 256)
-                        || c.heads / c.kv_heads > 16,
+                    dtype,
                     q: projection(
                         "self_attn.q_proj",
                         d,
@@ -1054,8 +1084,17 @@ impl<'a> Shape<'a> {
 }
 
 /// The bytes the decoder `config` describes needs, its weights held as `weights` says and its
-/// activations at `dtype` (f32, bf16 or f16), for `run`. Allocates nothing on the device and reads
-/// no tensor. Refuses a run that holds nothing or passes the configuration's positions.
+/// activations at `dtype` (f32, bf16 or f16), for `run`, on the device in use: it is asked which
+/// kernels it has, which fixes it ([`dash_mag::use_device`] comes before). No tensor is made or
+/// read.
+///
+/// The figures are of this process's device, whatever machine the model will run on. Summed on a
+/// device with attention's kernels for one without, they leave out the scores that one holds, and
+/// come out short; summed on Flex, or on a device without them, for a card that has them, they
+/// count scores it never holds. Ask on the machine that will run the model, in a build for its
+/// device ([this module](self) says which device runs which).
+///
+/// Refuses a run that holds nothing or passes the configuration's positions.
 pub fn need(config: &DecoderConfig, dtype: DType, weights: &Weights, run: &Run) -> Result<Need> {
     config.check()?;
     let shape = Shape::new(config, dtype, weights)?;

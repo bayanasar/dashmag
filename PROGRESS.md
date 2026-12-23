@@ -2489,19 +2489,23 @@ On `main`, and re-runnable by anyone who checks it out.
   32768 tokens, 1 to 8 sequences; on Flex every byte is counted by the test's allocator. A packed
   model's step holds the partial sums of its products, which the sum has since a review measured it
   3% past; conversations of unequal lengths that take their turns in one call hold up to the
-  longest's length each, which the caller states. Outside the sum: the allocator's pools (2 to 29%
-  past the peak on those models), and, in about one read in a thousand on CUDA, a tensor or two in
-  use past it, for which the tests drop the two highest of 48 sampled peaks. What the kernels hold
-  beside their outputs is held on CUDA alone, by a run a person makes, and not by the forge, which
-  runs Flex: the gated delta rule's states and prepared inputs, the keys and values that `extend`
-  lays end to end and gathers, a packed product's partial sums. Each was cut out of the sum there
-  and failed a test, named in the head of `tests/memory.rs`. One term is held by no test, the f32
-  norm's extra tensor (`Norm::run` for `Norm::Wide`): over 1350 runs of seven configurations it was
-  never at the peak. Not measured on ROCm or MLX, whose rows are laid out otherwise. For Qwen3.8-27B
-  (`Qwen/Qwen3.8-27B` on Hugging Face at `37561816`, its published configuration) in 4 bits,
-  computed and not run: 17.7 GB of weights, and at the peak 24.7 GB for eight conversations of 8192
-  tokens read and 1024 written, their prompts read one at a time in pieces of 1024. `cargo test -p
-  dash-models --test memory`.
+  longest's length each, which the caller states. Whether attention runs a kernel or its definition,
+  which holds every score in f32, is asked of the device in use, for reading and for a step apart
+  (`dash_mag::kernels`), so that a sum is of the device it is made on: a Radeon 890M (RDNA 3.5,
+  ROCm) has a kernel for the step alone. Flex runs the definition in every dtype, where one test
+  holds the sum in bf16 and f16 too and fails if the device is not asked. Outside the sum: the
+  allocator's pools (2 to 29% past the peak on those models), and, in about one read in a thousand
+  on CUDA, a tensor or two in use past it, for which the tests drop the two highest of 48 sampled
+  peaks. What the kernels hold beside their outputs is held on CUDA alone, by a run a person makes,
+  and not by the forge, which runs Flex: the gated delta rule's states and prepared inputs, the keys
+  and values that `extend` lays end to end and gathers, a packed product's partial sums. Each was
+  cut out of the sum there and failed a test, named in the head of `tests/memory.rs`. One term is
+  held by no test, the f32 norm's extra tensor (`Norm::run` for `Norm::Wide`): over 1350 runs of
+  seven configurations it was never at the peak. Not run on an RDNA4 card or MLX, whose rows are
+  laid out otherwise. For Qwen3.8-27B (`Qwen/Qwen3.8-27B` on Hugging Face at `37561816`, its
+  published configuration) in 4 bits, computed for CUDA and not run: 17.7 GB of weights, and at the
+  peak 24.7 GB for eight conversations of 8192 tokens read and 1024 written, their prompts read one
+  at a time in pieces of 1024. `cargo test -p dash-models --test memory`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the

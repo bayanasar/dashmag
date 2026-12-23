@@ -553,6 +553,16 @@ impl Arm for Burn {
 
     const QUANTIZED_BACKWARD: bool = true;
 
+    fn attention_runs_a_kernel(dtype: DType, dims: [usize; 6]) -> bool {
+        let takes = |dtype| dash_ops::attention::kernels_take(device(), dtype, dims)[0];
+        burn_dtype(dtype).is_ok_and(takes)
+    }
+
+    fn decoding_runs_a_kernel(dtype: DType, dims: [usize; 5]) -> bool {
+        let takes = |dtype| dash_ops::attention::decode_kernels_take(device(), dtype, dims);
+        burn_dtype(dtype).is_ok_and(takes)
+    }
+
     fn describe() -> String {
         format!("Burn, {:?}", device())
     }

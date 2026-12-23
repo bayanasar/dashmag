@@ -808,9 +808,9 @@ pub fn causal_attention_backward(
 /// Whether the CubeCL kernels take a forward and a backward pass over inputs of `dtype` and
 /// dimensions `[B, Tq, Tk, Hq, Hkv, D]` on `device`, rather than the reference, whatever the mask
 /// and options: bf16 or f16 with a head dimension of 64, 128 or 256, on a device with what the
-/// kernels ask (module documentation). `[false, false]` on any device not CubeCL's. For tests,
-/// as the [`probe`] counters are.
-#[doc(hidden)]
+/// kernels ask (module documentation). `[false, false]` on any device not CubeCL's, and past the
+/// sizes the kernels index. [`attention`] and its backward go by the same; asked apart, it tells
+/// a caller that sums memory whether the T x T scores are to be held.
 pub fn kernels_take(device: &Device, dtype: DType, dims: [usize; 6]) -> [bool; 2] {
     #[cfg(feature = "cubecl")]
     if let Some(client) = crate::cube::client(device.as_dispatch()) {
@@ -850,8 +850,9 @@ pub fn wmma_backward_takes(device: &Device, dtype: DType, dims: [usize; 6]) -> b
 
 /// Whether the CubeCL kernels take a decoding step over inputs of `dtype` and dimensions
 /// `[B, S, Hq, Hkv, D]` on `device`, rather than the reference: as [`kernels_take`], with at
-/// most 16 query heads per key-value head. For tests.
-#[doc(hidden)]
+/// most 16 query heads per key-value head, and asking less of the device, no cooperative matrix
+/// among it, so that a device can run these and the reference for a whole pass.
+/// [`attention_decode`] goes by the same.
 pub fn decode_kernels_take(device: &Device, dtype: DType, dims: [usize; 5]) -> bool {
     #[cfg(feature = "cubecl")]
     if let Some(client) = crate::cube::client(device.as_dispatch()) {

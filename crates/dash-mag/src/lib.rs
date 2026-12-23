@@ -65,6 +65,7 @@ mod arm;
 mod autodiff;
 pub mod calibrate;
 pub mod dropout;
+pub mod kernels;
 pub mod lora;
 pub mod loss;
 pub mod metrics;
@@ -136,12 +137,13 @@ pub fn f32_products_in_tf32() -> bool {
 }
 
 /// Chooses the device this process runs on, by its index, before the first [`Tensor`], the first
-/// [`device_memory`] and the first [`f32_products_in_tf32`]: on CUDA and ROCm, among the cards the
-/// process sees (`CUDA_VISIBLE_DEVICES`, `HIP_VISIBLE_DEVICES`); Flex and MLX have one device, 0.
-/// Without a call it is device 0. Choosing again the device in use is nothing; choosing another
-/// once a tensor is made, or on CUDA and ROCm once the memory or TF32 is asked about, is refused,
-/// as is an index the side has not: on CUDA and ROCm, while no device is fixed, one past the cards
-/// the process sees, as CubeCL counts them with no context made on any.
+/// [`device_memory`], the first [`f32_products_in_tf32`] and the first question to [`kernels`]: on
+/// CUDA and ROCm, among the cards the process sees (`CUDA_VISIBLE_DEVICES`,
+/// `HIP_VISIBLE_DEVICES`); Flex and MLX have one device, 0. Without a call it is device 0.
+/// Choosing again the device in use is nothing; choosing another once a tensor is made, or on CUDA
+/// and ROCm once the memory, TF32 or the kernels are asked about, is refused, as is an index the
+/// side has not: on CUDA and ROCm, while no device is fixed, one past the cards the process sees,
+/// as CubeCL counts them with no context made on any.
 ///
 /// One process runs on one device: a machine's other cards are other processes, each choosing its
 /// own.

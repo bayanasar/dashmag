@@ -18,6 +18,13 @@
 //!   `a_short_turn_…`;
 //! - a packed product's partial sums: `a_packed_models_…`.
 //!
+//! What attention's definition holds, its scores above all, is in the sum where the device runs it:
+//! in f32 on every device, in bf16 and f16 on Flex and, to read prompts, on a card without the
+//! kernels for that. `turns_added_…` reads in both dtypes on Flex too, and fails there if the sum
+//! does not ask the device. On such a card so do `prompts_and_steps_…`,
+//! `prompts_read_end_to_end_…`, `a_short_turn_…` and `sequences_put_in_a_batch_…`. On a card with
+//! the kernels none can tell.
+//!
 //! One is held by none: the tensor `Norm::run` adds for a weight taken in f32 (`Norm::Wide`). It
 //! is never at the peak: over 1350 runs of seven configurations the sum is the same without it.
 
@@ -477,11 +484,14 @@ fn prompts_and_steps_stay_within_the_sum() {
     }
 }
 
-/// Flex runs bf16 as the operations' definitions, in f32, which the sum does not count.
+const DTYPES: [DType; 3] = [DType::F32, DType::BF16, DType::F16];
+
+/// Flex multiplies matrices in f32, whatever their dtype: in bf16 and f16 it holds a product's
+/// weight in f32 too, which the sum does not count.
 fn dtypes() -> &'static [DType] {
     match on_flex() {
-        true => &[DType::F32],
-        false => &[DType::F32, DType::BF16, DType::F16],
+        true => &DTYPES[..1],
+        false => &DTYPES,
     }
 }
 
@@ -648,7 +658,8 @@ fn prompts_read_end_to_end_and_in_pieces_stay_within_the_sum() {
 
 /// A call in which one sequence that holds little gets much, and those that hold much get a token
 /// or none: every sequence's keys have room for the longest before the call and after it. Many
-/// narrow layers, so that the states are most of what is held.
+/// narrow layers, so that the states are most of what is held and attention's definition, where the
+/// device runs it, the most beside them: on Flex in every dtype.
 #[test]
 fn turns_added_to_conversations_of_unequal_lengths_stay_within_the_sum() {
     let _alone = alone();
@@ -663,7 +674,7 @@ fn turns_added_to_conversations_of_unequal_lengths_stay_within_the_sum() {
         ..small(true)
     };
     let rows = 4;
-    for &dtype in dtypes() {
+    for dtype in DTYPES {
         let model = Decoder::init(&config, &mut Rng::new(1), dtype).unwrap();
         for (before, counts) in [
             ([255, 255, 255, 1], [1, 1, 1, 255]),
@@ -822,9 +833,10 @@ fn sequences_put_in_a_batch_and_joined_stay_within_the_sum() {
             let what = format!("{}, {dtype:?}, joined", kind(&config));
             holds(&what, summed.prefill, got, beside, 0.6);
 
-            // One more joined to many, where the two copies are more than reading its prompt. All
-            // are of one length, so that none is lengthened, which the sum has room for.
-            let many = 16;
+            // One more joined to so many that the two copies are more than reading its prompt, by
+            // attention's definition too. All are of one length, so that none is lengthened, which
+            // the sum has room for.
+            let many = 48;
             let run = Run::new(many, tokens, 0).with_together(1);
             let summed = sum(&config, dtype, run.with_stepping(Stepping::Growing));
             let start = held();
