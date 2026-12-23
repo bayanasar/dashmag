@@ -26,7 +26,7 @@
 //! | `group_size` | 128 | 32 and 64 run on Burn's devices too, and MLX refuses them |
 //! | `lm_head` | false | the output layer and the embeddings stay in floating point |
 //! | `checkpoint_format` | `gptq` | preferred; or `gptq_v2`: the two conventions below |
-//! | `pack_dtype` | `int32` | |
+//! | `pack_dtype` | `int32` | or not given |
 //!
 //! Each packed projection then has `qweight`, `qzeros` and, if the file gives it, `g_idx` in
 //! `I32`, and `scales` in `F16`; its bias, where the family has one, and every other tensor are
@@ -293,6 +293,9 @@ pub fn gptq_options(config_json: &str, format: QuantFormat) -> Result<Option<Qua
     }
     if is("lm_head", true.into()) {
         return refuse("lm_head", "false");
+    }
+    if q.get("pack_dtype").is_some_and(|p| p != "int32") {
+        return refuse("pack_dtype", "\"int32\"");
     }
     let Some(group) = q
         .get("group_size")

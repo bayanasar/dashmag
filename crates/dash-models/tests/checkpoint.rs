@@ -346,6 +346,7 @@ fn a_quantization_this_reader_does_not_run_is_refused_by_its_settings() {
         ("lm_head", true.into()),
         ("group_size", (-1).into()),
         ("checkpoint_format", "marlin".into()),
+        ("pack_dtype", "int16".into()),
     ] {
         let why = gptq_options(&with(name, value), v1).unwrap_err();
         assert!(why.0.contains(name), "{why:?}");
