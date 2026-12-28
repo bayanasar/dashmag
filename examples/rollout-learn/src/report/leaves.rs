@@ -108,8 +108,8 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
         };
         // The pool takes a copy off as late with whatever line it finds it late at: what one of
         // another member lost so is not lost by this one's going.
-        let stays = run.entries[w.index].record.candidates.first();
-        let late = |device: &DeviceId| {
+        let late = |by: usize, device: &DeviceId| {
+            let stays = run.entries[by].record.candidates.first();
             (stays.iter().flat_map(|c| &c.left_out)).any(|(_, why)| match why {
                 Removal::Late {
                     part, device: d, ..
@@ -117,11 +117,15 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
                 _ => false,
             })
         };
+        // A joining again may change the copies with a line before the one that says it, which is
+        // its own unless a device went with that.
+        let by_it =
+            |by: usize| by == w.index || w.is_by(by) && !run.went.iter().any(|x| x.index == by);
         let lost: Vec<usize> = (0..run.rolls.len())
             .filter(|&i| match fates[i] {
                 Fate::Dropped(by) => {
-                    let its_rule_s = !own(i) && late(&run.rolls[i].device);
-                    by == w.index && !(its_rule_s && taken_off(i) == Some(by))
+                    let its_rule_s = !own(i) && late(by, &run.rolls[i].device);
+                    by_it(by) && !(its_rule_s && taken_off(i) == Some(by))
                 }
                 // Never run again: lost all the same, as its copy was taken off, or by its
                 // member's next going.
@@ -200,11 +204,7 @@ pub fn some_was_free(run: &Run<'_>, by: &Roll) -> bool {
 /// since when each item was free again, by the entry that freed it and its time.
 fn held(run: &Run<'_>, w: &Went, freed: &mut Vec<(usize, f64, u64)>) -> Held {
     // Its copies, and since when the first of them to be free was.
-    let left = |d: &DeviceId| {
-        let with = |x: &&Went| (w.since..w.index).contains(&x.index);
-        run.went.iter().filter(with).any(|x| x.is_of(d))
-    };
-    let copies = (run.places).copies_of(|d| w.is_of(d) && !left(d), w.since);
+    let copies = run.places.copies_of(|d| w.is_of(d), w.since);
     let free = |&copy: &(&DeviceId, u32)| free_since(run, copy, w.since, w.since - 1);
     let ended = (copies.iter().filter_map(free)).min_by(f64::total_cmp);
     // With no copy, as one that joins again until then, it held nothing.

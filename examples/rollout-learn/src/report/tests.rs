@@ -2444,17 +2444,68 @@ fn a_member_that_comes_back_otherwise_lost_what_its_copies_before_held() {
     });
 }
 
-/// One that comes back without a device it had: what ran there went with that device's leaving, and
-/// its coming back counts the copies of the others alone.
+/// What a member that stayed lost by a line of another's coming back is lost by that, though the
+/// line is the join's before the one that says it; unless the pool took its copy off there as late.
 #[test]
-fn a_member_that_comes_back_without_a_device_counts_the_copies_of_the_others() {
+fn what_the_join_of_a_coming_back_drops_of_another_is_lost_by_it() {
+    let join = json!({ "join": { "member": member("server"), "offer": offer("server") } });
+    let without = [("workstation", 1), ("server", 1)];
+    for late in [false, true] {
+        let mut m = made();
+        let mut joined = placing(entry(20.5, join.clone()), without);
+        if late {
+            let laptop = json!({ "member": "laptop", "index": 0 });
+            joined["record"]["candidates"][0]["left_out"] = json!([["the laptop's copy", { "late": {
+                "part": "rollout", "device": laptop, "seconds": 9.0, "bound": 1.0
+            }}]]);
+        }
+        let back = comes_back(20.5, "server", &["loop"], &[]);
+        let back = changes_at(&mut m, 20.5, vec![joined, back]);
+        read(&m, |run| {
+            let its = |r: &super::run::Roll| r.device.member == "laptop" && r.at < 20.5;
+            let fate = |r| match its(r) {
+                true => Fate::Dropped(back - 1),
+                false => Fate::Beside,
+            };
+            let fates: Vec<Fate> = run.rolls.iter().map(fate).collect();
+            let lost = run.rolls.iter().filter(|r| its(r)).count();
+            assert!(lost > 0);
+            let costs = super::leaves::costs(run, &fates);
+            let others = if late { 0 } else { lost };
+            assert_eq!(costs[0].others.len(), others, "{late}");
+        });
+    }
+}
+
+/// What a member that stayed lost by a device's leaving is that leaving's, and not again that of
+/// the coming back it is a line of.
+#[test]
+fn what_a_leaving_dropped_of_another_is_not_lost_twice() {
     let mut m = made();
     let leave = json!({ "leave": { "device": { "member": "server", "index": 1 } } });
-    let lines = vec![
-        entry(20.5, leave),
-        comes_back(20.5, "server", &["loop"], &[]),
-    ];
-    let back = changes_at(&mut m, 20.5, lines);
+    let back = comes_back(20.5, "server", &["loop"], &[]);
+    let back = changes_at(&mut m, 20.5, vec![entry(20.5, leave), back]);
+    read(&m, |run| {
+        let mut fates = vec![Fate::Beside; run.rolls.len()];
+        let its = |r: &super::run::Roll| r.device.member == "laptop" && r.at < 20.5;
+        fates[run.rolls.iter().position(its).unwrap()] = Fate::Dropped(back - 1);
+        let costs = super::leaves::costs(run, &fates);
+        let others: Vec<usize> = costs.iter().map(|c| c.others.len()).collect();
+        assert_eq!(others, [1, 0]);
+    });
+}
+
+/// One that comes back without two devices it had: what ran on each went with that device's own
+/// leaving, and its coming back counts the copies of the one it kept alone, and loses no other's.
+#[test]
+fn a_member_that_comes_back_without_a_device_lost_what_it_kept_alone() {
+    let mut m = made();
+    let leave = |index: u32| {
+        let device = json!({ "member": "server", "index": index });
+        entry(20.5, json!({ "leave": { "device": device } }))
+    };
+    let back = comes_back(20.5, "server", &["loop"], &[]);
+    let back = changes_at(&mut m, 20.5, vec![leave(1), leave(2), back]);
     let (_dir, text) = m.written();
     let read = mag_by::Ledger::from_lines(&text).unwrap();
     let mut run = Run::of(&read.ledger, None).unwrap();
@@ -2464,7 +2515,8 @@ fn a_member_that_comes_back_without_a_device_counts_the_copies_of_the_others() {
         index,
     };
     for (index, at, copies) in [
-        (run.submitted, 0.0, vec![(on(0), 1), (on(1), 2)]),
+        (run.submitted, 0.0, vec![(on(0), 1), (on(1), 2), (on(2), 3)]),
+        (back - 2, 20.5, vec![(on(0), 1), (on(2), 3)]),
         (back - 1, 20.5, vec![(on(0), 1)]),
     ] {
         let copies = copies.into_iter().collect();
@@ -2472,7 +2524,43 @@ fn a_member_that_comes_back_without_a_device_counts_the_copies_of_the_others() {
     }
     let costs = super::leaves::costs(&run, &run.fates(|_| None));
     let copies = costs.iter().map(|c| c.held.as_ref().unwrap().copies);
-    assert_eq!(copies.collect::<Vec<_>>(), [2, 1]);
+    assert_eq!(copies.collect::<Vec<_>>(), [2, 3, 1]);
+    // To the one it kept, what the two that left held is another's.
+    assert!(run.lost_by_another(&run.went[2], 20.4, 20.6));
+    let its = run.rolls.iter().find(|r| r.device == on(0) && r.at < 20.5);
+    let gone = [0, 1, 2].map(|index| {
+        let its = super::run::Roll {
+            device: on(index),
+            ..*its.unwrap()
+        };
+        run.gone(&its, usize::MAX)
+    });
+    assert_eq!(gone, [Some(back), Some(back - 2), Some(back - 1)]);
+}
+
+/// A member adds a device, and comes back some time after with no line of another between: that
+/// joining is not of its coming back, which the arrangement placed on it as it came back says.
+#[test]
+fn a_joining_before_is_not_of_the_coming_back_after_it() {
+    let mut second = offer("server");
+    second["device"]["index"] = json!(1);
+    let join = json!({ "join": { "member": member("server"), "offer": second } });
+    for (own, since) in [(false, 1), (true, 0)] {
+        let mut m = made();
+        let at = m
+            .entries
+            .iter()
+            .position(|e| e["at"].as_f64() >= Some(20.5));
+        let joined = at.unwrap();
+        let mut back = comes_back(20.5, "server", &["loop"], &[]);
+        let before = if own { joined - 1 } else { joined };
+        back["change"]["differs"]["placed"][0]["arrangement"] = json!(before);
+        changes_at(&mut m, 20.5, vec![entry(20.5, join.clone()), back]);
+        read(&m, |run| {
+            let w = &run.went[0];
+            assert_eq!((w.since, w.index), (joined + since, joined + 1), "{own}");
+        });
+    }
 }
 
 /// A copy of its own that is taken off some time after a member came back held an item too, and

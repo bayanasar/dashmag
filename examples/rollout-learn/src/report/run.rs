@@ -96,6 +96,8 @@ pub struct Went {
     /// The first of its lines: a member that comes back may join otherwise than it was, and what
     /// that changes of its devices is written before the line that says it came back.
     pub since: usize,
+    /// The devices it came back without. Each went with its own line, among these.
+    pub left: Vec<DeviceId>,
     pub at: f64,
     pub member: String,
     /// The device that went, of a member that may have others; none where the member came back.
@@ -106,8 +108,30 @@ pub struct Went {
 impl Went {
     /// Whether what ran on `device` went, or came back, with it.
     pub fn is_of(&self, device: &DeviceId) -> bool {
-        self.member == device.member && self.device.as_ref().is_none_or(|d| d == device)
+        self.member == device.member
+            && self.device.as_ref().is_none_or(|d| d == device)
+            && !self.left.contains(device)
     }
+
+    /// Whether the entry `by` is one of its lines.
+    pub fn is_by(&self, by: usize) -> bool {
+        (self.since..=self.index).contains(&by)
+    }
+}
+
+/// The first of the lines that `member`'s joining again wrote before the entry `index`, which says
+/// it came back; that entry, if none. The coordinator writes them at once: the devices that left,
+/// those that joined, or a report. An earlier line of the member may stand right before them: none
+/// up to `before`, the job's arrangement as the member joined, is of this joining.
+fn joined_since(entries: &[Entry], member: &str, before: usize, index: usize) -> usize {
+    let its = |e: &&Entry| match &e.change {
+        Change::Join { offer, .. } => offer.device.member == member,
+        Change::Leave { device } => device.member == member,
+        Change::Report { member: m } => m.name == member,
+        _ => false,
+    };
+    let lines = entries.get(before + 1..index).unwrap_or(&[]);
+    index - lines.iter().rev().take_while(its).count()
 }
 
 /// What became of a rollout's step.
@@ -228,21 +252,24 @@ impl<'a> Run<'a> {
                     open.1 = open.1.min(e.at);
                 }
                 if index > submitted && run.ended.is_none() {
-                    let joins = |e: &&Entry| match &e.change {
-                        Change::Join { offer, .. } => offer.device.member == *member,
-                        Change::Leave { device } => device.member == *member,
-                        Change::Report { member: m } => m.name == *member,
-                        _ => false,
+                    let since = match (&how, &e.change) {
+                        (How::CameBack, Change::Differs { placed, .. }) => {
+                            let of = placed.iter().find(|r| r.job == graph.job.name);
+                            let before = of.map_or(submitted, |r| r.arrangement as usize);
+                            joined_since(entries, member, before.max(submitted), index)
+                        }
+                        _ => index,
                     };
-                    let before = match how {
-                        How::CameBack => (entries[submitted + 1..index].iter().rev())
-                            .take_while(joins)
-                            .count(),
-                        _ => 0,
-                    };
+                    let left = (entries[since..index].iter())
+                        .filter_map(|e| match &e.change {
+                            Change::Leave { device } => Some(device.clone()),
+                            _ => None,
+                        })
+                        .collect();
                     run.went.push(Went {
                         index,
-                        since: index - before,
+                        since,
+                        left,
                         at: e.at,
                         member: member.clone(),
                         device: device.cloned(),
@@ -290,9 +317,7 @@ impl<'a> Run<'a> {
             let its = |r: &Roll| (&r.device, r.copy) == (device, copy);
             (self.rolls.iter()).any(|r| r.arrangement < by && r.index > by && its(r))
         };
-        let its = |by: usize, device: &DeviceId| {
-            went.is_of(device) && (went.since..=went.index).contains(&by)
-        };
+        let its = |by: usize, device: &DeviceId| went.is_of(device) && went.is_by(by);
         (self.places.off(from, to).into_iter())
             .any(|(by, device, copy)| !its(by, device) && !told(by, device, copy))
             || self.went.iter().any(back)
