@@ -7,7 +7,7 @@ mod common;
 
 use common::*;
 use mag_by::{Backend, Change, DeviceId, Dtype, Graph, Mark, Member, Place, Record};
-use mag_mortar::{Pool, TRIAL_STEPS};
+use mag_mortar::{Aged, Pool, TRIAL_STEPS};
 
 /// The loop `rl`, K = 4 and a staleness of 2, its `rollout` of 2 GiB and its `learn` of 6.
 fn looped() -> Graph {
@@ -381,6 +381,25 @@ fn a_copy_exactly_at_its_bound_is_in_time_and_stays() {
             }
             false => assert_eq!(places(&pool, "rl"), [copies(&["a"]), on("l")]),
         }
+    }
+}
+
+/// Beside a learner whose steps are the whole period the bound leaves no time: whatever a copy takes
+/// is past all of it, also where it takes none.
+#[test]
+fn a_share_of_a_bound_that_leaves_no_time_is_infinite() {
+    for item in [1.0, 0.0] {
+        let aged = Aged {
+            part: "rollout".into(),
+            device: device("l", 0),
+            item,
+            lag: 0.0,
+            learner: 3.0,
+            period: 3.0,
+            stale: 2.0,
+            beside: true,
+        };
+        assert_eq!(aged.share(), f64::INFINITY, "{item} s");
     }
 }
 

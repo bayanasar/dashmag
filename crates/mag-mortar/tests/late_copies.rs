@@ -541,6 +541,55 @@ fn the_last_copy_is_placed_and_stays_past_the_bound() {
     assert_eq!(rollouts(&pool), ["a"]);
 }
 
+/// Of two copies past the rule, the one further past its own bound is the first left out, and what
+/// it took from the period is not held against the other, though that one's item is the longer.
+/// Under K = 4 and a staleness of 2, a step of 1 s, and copies of 1 s on `a`, 5.5 s on `b` and 5.1 s
+/// beside the learner, a period is 3.05 s: `b` is 0.4 s past 2 × 3.05 - 1, and the copy beside the
+/// learner 1 s past 2 × (3.05 - 1). Without that one a period is 3.38 s, and `b` is within 5.77 s.
+#[test]
+fn the_copy_furthest_past_its_own_bound_is_the_first_left_out() {
+    let mut pool = Pool::new(
+        ["l", "a", "b"].map(|m| member(m, Owner)).to_vec(),
+        vec![
+            offer(
+                device("l", 0),
+                Backend::Cuda,
+                8,
+                &[("roll", 1.0), ("learn", 1.0)],
+            ),
+            offer(device("a", 0), Backend::Cuda, 2, &[("roll", 1.0)]),
+            offer(device("b", 0), Backend::Cuda, 2, &[("roll", 1.0)]),
+        ],
+    );
+    pool.apply(submit_items(looped(4, 2), 4000), 0.0).unwrap();
+    assert_eq!(rollouts(&pool), ["a", "b", "l"]);
+    let mut at = 0.0;
+    // The learner's figure settles last, and nothing is late before it.
+    for (n, (m, seconds)) in [("a", 1.0), ("b", 5.5), ("l", 5.1)].into_iter().enumerate() {
+        for i in 0..TRIAL_STEPS {
+            at += seconds;
+            step(&mut pool, ROLL, m, 1000 * (n as u64 + 1) + i, seconds, at);
+        }
+    }
+    assert_eq!(ticks(&mut pool, 3, &mut at), (0, 0));
+    for i in 0..TRIAL_STEPS {
+        at += 1.0;
+        step(&mut pool, LEARN, "l", i, 1.0, at);
+    }
+    let shares = |pool: &Pool| -> Vec<(String, bool)> {
+        (pool.aged("rl").iter())
+            .map(|a| (a.device.member.clone(), a.share() > 1.0))
+            .collect()
+    };
+    let late_alone = [("a", false), ("b", false), ("l", true)].map(|(m, l)| (m.to_string(), l));
+    assert_eq!(shares(&pool), late_alone);
+    at += TICK;
+    let record = pool.apply(Change::Tick, at).unwrap().clone();
+    assert_eq!(late(&record), ["l"]);
+    assert_eq!(rollouts(&pool), ["a", "b"]);
+    assert_eq!(ticks(&mut pool, 20, &mut at), (0, 0));
+}
+
 /// A copy is not late against a figure that has not settled: not another copy's, whose offer says
 /// 0.2 s where it takes 2.5 s, nor a twin's that has told no step, nor the learner's.
 #[test]

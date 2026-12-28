@@ -1454,9 +1454,10 @@ impl Taking {
     ///
     /// P_d is the period with d's copy counted ([`Taking::period`]): one device has one answer, for
     /// placing and for taking off alike, and a copy taken off does not raise its own bound. Of
-    /// several that break it, the one whose item and lag are longest is left out first, the period
+    /// several that break it, the one furthest past its own bound is left out first, the period
     /// worked again without it, until every copy counted keeps the rule: what a slow copy left out
-    /// takes from the sum is not held against a faster one. Every copy counts where the edge states
+    /// takes from the sum is not held against one that keeps the rule without it, and beside the
+    /// learner, where the bound is the lesser, the slow one may be the shorter. Every copy counts where the edge states
     /// no staleness.
     ///
     /// The copy beside the learner has another s periods to be learnt from in: it stands still for
@@ -1503,11 +1504,12 @@ impl Taking {
             true => stale * (period - self.learner_seconds),
             false => stale * period - self.learner_seconds,
         };
+        let past = |c: &CopyOn, period: f64| c.seconds + c.lag - bound(c, period);
         while counted.len() > 1 {
             let period = self.period(&|d| counted.contains(d));
             let worst = (self.copies.iter())
-                .filter(|c| counted.contains(&c.device) && c.seconds + c.lag > bound(c, period))
-                .max_by(|a, b| (a.seconds + a.lag).total_cmp(&(b.seconds + b.lag)));
+                .filter(|c| counted.contains(&c.device) && past(c, period) > 0.0)
+                .max_by(|a, b| past(a, period).total_cmp(&past(b, period)));
             match worst {
                 Some(c) => {
                     counted.remove(&c.device);
@@ -1602,12 +1604,17 @@ pub struct Aged {
 
 impl Aged {
     /// How much of its bound the copy takes, over 1 where it is late: T + F + L over s × P; and
-    /// beside the learner, T + F over s × (P − L).
+    /// beside the learner, T + F over s × (P − L). Infinite where the bound leaves it no time, as
+    /// beside a learner whose steps are the whole period.
     pub fn share(&self) -> f64 {
         let own = self.item + self.lag;
-        match self.beside {
-            true => own / (self.stale * (self.period - self.learner)),
-            false => (own + self.learner) / (self.stale * self.period),
+        let (takes, bound) = match self.beside {
+            true => (own, self.stale * (self.period - self.learner)),
+            false => (own + self.learner, self.stale * self.period),
+        };
+        match bound > 0.0 {
+            true => takes / bound,
+            false => f64::INFINITY,
         }
     }
 }
