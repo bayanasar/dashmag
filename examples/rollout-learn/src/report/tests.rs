@@ -13,7 +13,7 @@ use mag_by::{Change, Place};
 use serde_json::{Value, json};
 
 use super::places::{Placed, Places};
-use super::run::Run;
+use super::run::{Fate, Run};
 use super::{Asked, Check, judge};
 use crate::policy::Sampled;
 use crate::pool::{Layout, Learned, Rolled, Under};
@@ -87,6 +87,16 @@ fn entry(at: f64, change: Value) -> Value {
     json!({ "at": at, "change": change, "record": record })
 }
 
+/// The line of `member`, back within its grace, whose runners of the jobs `began` begin again.
+fn comes_back(at: f64, member: &str, began: &[&str]) -> Value {
+    let mut e = entry(
+        at,
+        json!({ "differs": { "member": member, "placed": [], "said": [] } }),
+    );
+    e["record"]["event"] = json!({ "differs": { "member": member, "began": began } });
+    e
+}
+
 fn submit(at: f64) -> Value {
     let blob = json!({ "hash": "sha256:00", "bytes": 1, "keep": "site" });
     let part = |name: &str, mark: &str| {
@@ -132,7 +142,7 @@ fn counted(at: f64, part: &str, item: u64, member: &str) -> Value {
 
 /// The entry `e`, its record placing the job: a rollout's copies on the members, as many as said,
 /// and the learner on the workstation.
-fn placing(mut e: Value, copies: [(&str, u32); 3]) -> Value {
+fn placing<const N: usize>(mut e: Value, copies: [(&str, u32); N]) -> Value {
     let device = |m: &str| json!({ "member": m, "index": 0 });
     let on: Vec<Value> = (copies.iter().filter(|c| c.1 > 0))
         .map(|c| device(c.0))
@@ -293,14 +303,14 @@ impl Made {
                 1 | 2 => {
                     let joins = goes.is_none() && !alive[1] && copies[1].is_none();
                     let device = json!({ "member": "server", "index": 0 });
-                    let change = match (what, joins) {
-                        (1, _) => json!({ "leave": { "device": device } }),
+                    let e = match (what, joins) {
+                        (1, _) => entry(now, json!({ "leave": { "device": device } })),
                         (_, true) => {
-                            json!({ "join": { "member": member("server"), "offer": offer("server") } })
+                            let (member, offer) = (member("server"), offer("server"));
+                            entry(now, json!({ "join": { "member": member, "offer": offer } }))
                         }
-                        _ => json!({ "differs": { "member": "server", "placed": [], "said": [] } }),
+                        _ => comes_back(now, "server", &["loop"]),
                     };
-                    let e = entry(now, change);
                     let places = what != 1 && joins;
                     (m.entries).push(if places { placing(e, ONE_EACH) } else { e });
                     arrangement = m.entries.len() - 1;
@@ -1492,16 +1502,17 @@ fn results_a_leaving_member_had_made_and_lost_are_told() {
     let went = of(&lines, "went")[0];
     assert_eq!(went["made_before"].as_array().unwrap().len(), 5);
     assert_eq!(went["result_on_its_way"].as_array().unwrap().len(), 1);
-    // The lines show it by themselves: so too where the ledger does not replay, as this one, of
-    // records no pool wrote, does not.
+    // Where the ledger does not replay, as this one, of records no pool wrote, does not, the copy
+    // may have been taken off between, and they lost by that: they are said, and not judged.
     let (dir, text) = m.written();
     let ledger = dir.0.join("ledger.jsonl");
     std::fs::write(&ledger, text).unwrap();
     let (lines, _) = super::report(&ledger, &dir.0, &alone()).unwrap();
-    assert_eq!(of(&lines, "went")[0]["in_flight"], Value::Null);
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["in_flight"], Value::Null);
+    assert_eq!(went["made_before"].as_array().unwrap().len(), 5);
     let leaving = verdict(&lines, Check::Leaving);
-    assert_eq!(leaving["holds"], false, "{leaving}");
-    assert_eq!(leaving["line"], leave + 8);
+    assert_eq!(leaving["holds"], "not judged", "{leaving}");
     let mut m = made_with_a_leave();
     m.insert(last + 1, made[..1].to_vec());
     m.breaks(&[]);
@@ -1686,15 +1697,19 @@ fn a_copy_that_never_told_a_step_may_have_held_one() {
 fn an_item_another_may_have_lost_does_not_try_the_condition() {
     // Just before the leave a second copy of the laptop's was taken off, or its program began again
     // within its grace: the item may have been that one's.
-    let back = json!({ "differs": { "member": "laptop", "placed": [], "said": [] } });
-    for (change, copies) in [(json!("tick"), 2), (back, 1)] {
+    let line = [
+        entry(0.0, json!("tick")),
+        comes_back(0.0, "laptop", &["loop"]),
+    ];
+    for (mut line, copies) in line.into_iter().zip([2, 1]) {
         let mut m = made_with_a_leave();
         let (_, leave) = left(&m);
         let submitted = m.of("submit", |_| true)[0].0;
         let before = [("workstation", 1), ("server", 1), ("laptop", copies)];
         m.entries[submitted] = placing(m.entries[submitted].clone(), before);
         let at = m.entries[leave]["at"].as_f64().unwrap() - 1e-3;
-        m.insert(leave, vec![placing(entry(at, change), ONE_EACH)]);
+        line["at"] = json!(at);
+        m.insert(leave, vec![placing(line, ONE_EACH)]);
         let lines = m.breaks(&[]);
         let went = of(&lines, "went");
         let went = went.iter().find(|w| w["member"] == "server").unwrap();
@@ -2083,6 +2098,287 @@ fn a_member_back_within_its_grace_has_not_left() {
     assert_eq!(went["result_on_its_way"][0]["item"], *item);
 }
 
+/// Puts `lines` in at the time `at`, the last of them a change of the job's arrangement: what ends
+/// after it ends under it. Its index.
+fn changes_at(m: &mut Made, at: f64, lines: Vec<Value>) -> usize {
+    let next = |e: &Value| e["at"].as_f64().unwrap() >= at;
+    let first = m.entries.iter().position(next).unwrap();
+    let change = first + lines.len() - 1;
+    m.insert(first, lines);
+    for step in m
+        .of("step", |_| true)
+        .iter()
+        .map(|s| s.0)
+        .collect::<Vec<_>>()
+    {
+        if step > change {
+            m.at(step)["arrangement"] = json!(change);
+        }
+    }
+    change
+}
+
+/// The step of index `like` as `member` told it of `item` at `at`, having begun at `began`.
+fn step_like(m: &Made, like: usize, member: &str, item: u64, (began, at): (f64, f64)) -> Value {
+    let mut told = m.entries[like].clone();
+    told["at"] = json!(at);
+    let step = &mut told["change"]["step"];
+    step["device"]["member"] = json!(member);
+    step["item"] = json!(item);
+    step["seed"] = json!(mag_by::item_seed(SEED, item));
+    step["seconds"] = json!(at - began);
+    told
+}
+
+fn ran(m: &Made, step: usize) -> (f64, f64) {
+    let at = m.entries[step]["at"].as_f64().unwrap();
+    let seconds = m.entries[step]["change"]["step"]["seconds"].as_f64();
+    (at - seconds.unwrap(), at)
+}
+
+/// What became of each run of `item`, by the report's `again`.
+fn became(lines: &[Value], item: u64) -> Vec<String> {
+    let again = of(lines, "again").into_iter().find(|a| a["item"] == item);
+    (again.unwrap()["steps"].as_array().unwrap().iter())
+        .map(|s| s["became"].as_str().unwrap().to_string())
+        .collect()
+}
+
+const BESIDE: &str = "another run of the item was counted";
+
+/// Near the end an idle copy takes over what another holds, and its result is counted. A member
+/// left meanwhile: the other's run was not lost by that, whether the copy took the item over before
+/// the leave, and ended it after, or only after it, with no item free by then. With items free
+/// after the leave, or where its own member runs it again, one of a member that stayed was given
+/// again for it alone.
+#[test]
+fn an_item_taken_over_across_a_leave_is_not_lost_by_it() {
+    let free = |m: &Made| {
+        // One the workstation ran long before the job's end.
+        let its = m.of("step", |b| {
+            b["device"]["member"] == "workstation" && b["part"] == "rollout"
+        });
+        its.iter().find(|s| ran(m, s.0).0 > 40.0).unwrap().0
+    };
+    let last = |m: &Made| m.step_of(ITEMS - 1);
+    type Which = fn(&Made) -> usize;
+    // When the member left, in seconds after the second run began; whether that is of the member
+    // that ran it first; and whether the first was lost.
+    let ways: [(Which, f64, bool, bool); 5] = [
+        (last, 0.1, false, false),
+        (last, -0.1, false, false),
+        (last, -0.1, true, true),
+        (free, -0.1, false, true),
+        (free, 0.1, false, false),
+    ];
+    for (which, after, own, lost) in ways {
+        let mut m = made();
+        let step = which(&m);
+        let item = m.entries[step]["change"]["step"]["item"].as_u64().unwrap();
+        let by = m.entries[step]["change"]["step"]["device"]["member"].clone();
+        let stayed = match (by == "laptop") == own {
+            true => "laptop",
+            false => "workstation",
+        };
+        let (began, _) = ran(&m, step);
+        // The other's step ends, its result on its way, and the server leaves.
+        let at = began + after;
+        let other = step_like(&m, step, stayed, item, (at - 0.5, at - 1e-3));
+        let leave = json!({ "leave": { "device": { "member": "server", "index": 0 } } });
+        // What the server still had to tell the workstation tells.
+        let its = m.of("step", |b| b["device"]["member"] == "server");
+        let told: Vec<usize> = (its.iter().map(|s| s.0))
+            .filter(|&s| ran(&m, s).1 > at)
+            .collect();
+        for step in told {
+            m.at(step)["device"]["member"] = json!("workstation");
+            let item = m.entries[step]["change"]["step"]["item"].as_u64().unwrap();
+            let counted = m.count_of("rollout", item);
+            m.at(counted)["member"] = json!("workstation");
+        }
+        let leave = changes_at(&mut m, at, vec![other, entry(at, leave)]);
+        let (lines, _) = m.reported(&alone()).unwrap();
+        let first = &became(&lines, item)[0];
+        let others = &of(&lines, "went")[0]["of_the_others"];
+        let holds = &verdict(&lines, Check::Leaving)["holds"];
+        match lost {
+            true => {
+                assert_eq!(
+                    *first,
+                    format!("dropped at line {}: server left", leave + 2)
+                );
+                assert_eq!(others[0]["item"], item);
+                assert_eq!(holds, false);
+            }
+            false => {
+                assert_eq!(first, BESIDE, "{after}");
+                assert_eq!(*others, json!([]));
+                assert_ne!(holds, false);
+            }
+        }
+    }
+}
+
+/// An item no line says was given is free, unless a copy that was there then and is gone, with no
+/// step told of it, may have had it. The laptop ends an item, the pool changes the copies, and the
+/// workstation runs the item again; what else is known is the server's: that it stayed, that it
+/// left after, that its copy was taken off, or that it was back within its grace. Nor did the
+/// change lose the laptop's where the workstation had begun the item before it.
+#[test]
+fn an_item_one_that_is_gone_may_have_had_is_not_said_to_have_been_free() {
+    let leave = json!({ "leave": { "device": { "member": "server", "index": 0 } } });
+    let without = [("workstation", 1), ("laptop", 1)];
+    let after = [
+        (None, 2.5, true),
+        (None, 1.5, false),
+        (Some(entry(4.0, leave)), 2.5, false),
+        (
+            Some(placing(entry(4.0, json!("tick")), without)),
+            2.5,
+            false,
+        ),
+        (Some(comes_back(4.0, "server", &["loop"])), 2.5, false),
+    ];
+    let whole = made();
+    let step = whole.steps("rollout")[0].0;
+    for (line, began, lost) in after {
+        let mut m = Made {
+            entries: whole.entries[..whole.of("submit", |_| true)[0].0 + 1].to_vec(),
+            ..made()
+        };
+        let submitted = m.entries.len() - 1;
+        let told = |by, times, under: usize| {
+            let mut told = step_like(&whole, step, by, 0, times);
+            told["change"]["step"]["arrangement"] = json!(under);
+            told
+        };
+        m.entries.push(told("laptop", (0.0, 1.0), submitted));
+        m.entries.push(entry(2.0, json!("tick")));
+        m.entries
+            .push(told("workstation", (began, 3.5), submitted + 2));
+        m.entries.extend(line.clone());
+        let (_dir, text) = m.written();
+        let read = mag_by::Ledger::from_lines(&text).unwrap();
+        let mut run = Run::of(&read.ledger, None).unwrap();
+        run.places = by_hand(&run);
+        let first = match lost {
+            true => Fate::Dropped(submitted + 2),
+            false => Fate::Unheard,
+        };
+        assert_eq!(
+            run.fates(|_| None),
+            [first, Fate::Unheard],
+            "{line:?} {began}"
+        );
+    }
+}
+
+/// The server had run the item first, under the same version, and its result was lost as it came
+/// back: the one too old is of the laptop's run after.
+#[test]
+fn a_result_too_old_is_not_that_of_a_run_lost_before() {
+    let mut m = made();
+    let (_, item, slow) = m.stale();
+    let (began, _) = ran(&m, slow);
+    let lost = step_like(&m, slow, "server", item, (began - 0.5, began - 2e-3));
+    let at = began - 1e-3;
+    let back = changes_at(&mut m, at, vec![lost, comes_back(at, "server", &["loop"])]);
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let became = became(&lines, item);
+    assert_eq!(
+        became[0],
+        format!("dropped at line {}: server came back", back + 2)
+    );
+    assert!(became[1].starts_with("too old at line"), "{became:?}");
+    let stale = |device: &str| -> u64 {
+        let of = of(&lines, "stale")
+            .into_iter()
+            .find(|s| s["device"] == device);
+        of.unwrap()["stale"].as_u64().unwrap()
+    };
+    assert_eq!((stale("server/0"), stale("laptop/0")), (0, 1));
+    let went = of(&lines, "went")[0];
+    assert_eq!(went["result_on_its_way"][0]["item"], item);
+}
+
+/// A member may have more devices than one. One that goes takes what ran there, and what another of
+/// the member's holds, or loses, is not its own.
+#[test]
+fn a_device_that_goes_is_not_its_member_s_others() {
+    let mut m = made();
+    let mut second = offer("server");
+    second["device"]["index"] = json!(1);
+    let join = json!({ "join": { "member": member("server"), "offer": second } });
+    m.insert(0, vec![entry(0.0, join)]);
+    let leave = json!({ "leave": { "device": { "member": "server", "index": 1 } } });
+    let mut lost = m.clone();
+    let gone = changes_at(&mut m, 20.5, vec![entry(20.5, leave.clone())]);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went")[0];
+    assert_eq!(
+        (&went["line"], &went["device"]),
+        (&json!(gone + 2), &json!("server/1"))
+    );
+    assert_eq!(
+        (&went["ran_at_a_time"], &went["in_flight"]),
+        (&json!(0), &json!([]))
+    );
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], "not judged");
+    // The first device's rollout, run again after it by the same copy.
+    let its = lost.of("step", |b| b["device"]["member"] == "server");
+    let step = its.iter().find(|s| ran(&lost, s.0).0 > 21.0).unwrap().0;
+    let item = lost.entries[step]["change"]["step"]["item"]
+        .as_u64()
+        .unwrap();
+    let mut before = step_like(&lost, step, "server", item, (20.0, 20.4));
+    let given = lost.of("weights_given", |b| b["member"] == "server");
+    let given = given
+        .iter()
+        .rfind(|g| lost.entries[g.0]["at"].as_f64().unwrap() < 20.4);
+    before["change"]["step"]["version"] = given.unwrap().1["version"].clone();
+    let gone = changes_at(&mut lost, 20.5, vec![before, entry(20.5, leave)]);
+    lost.breaks(&[(Check::Leaving, gone, "of a member that stayed")]);
+}
+
+/// One that ran on, and missed a word alone, or that began the runners of another job again, lost
+/// nothing of this one: it did not come back to it.
+#[test]
+fn a_member_that_differs_and_begins_nothing_of_the_job_again_has_not_come_back() {
+    for began in [&[][..], &["another"], &["loop"]] {
+        let mut m = made();
+        changes_at(&mut m, 20.5, vec![comes_back(20.5, "server", began)]);
+        let (lines, _) = m.reported(&alone()).unwrap();
+        assert_eq!(
+            of(&lines, "went").len(),
+            usize::from(began == ["loop"]),
+            "{began:?}"
+        );
+    }
+}
+
+/// An item that one of two may have held is still to be told of the second, that went after: the
+/// first, a member that told no step, left just before the server did.
+#[test]
+fn what_one_that_went_may_have_held_may_be_the_next_one_s() {
+    let mut m = made_with_a_leave();
+    let submitted = m.of("submit", |_| true)[0].0;
+    let [w, s, l] = ONE_EACH;
+    let four = [w, s, l, ("phone", 1)];
+    m.entries[submitted] = placing(m.entries[submitted].clone(), four);
+    let (_, leave) = left(&m);
+    let at = m.entries[leave]["at"].as_f64().unwrap() - 1e-3;
+    let phone = json!({ "leave": { "device": { "member": "phone", "index": 0 } } });
+    m.insert(leave, vec![entry(at, phone)]);
+    let lines = m.breaks(&[]);
+    let went = of(&lines, "went");
+    let held =
+        |member: &str| went.iter().find(|w| w["member"] == member).unwrap()["in_flight"].clone();
+    assert_eq!(held("phone").as_array().unwrap().len(), 1);
+    assert_eq!(held("phone"), held("server"));
+    assert_eq!(held("server")[0]["or_another_s"], true);
+    assert_eq!(verdict(&lines, Check::Leaving)["holds"], "not judged");
+}
+
 // The run whole.
 
 #[test]
@@ -2105,6 +2401,59 @@ fn a_run_with_steps_missing_is_told() {
     m.remove(&gone);
     let lines = m.breaks(&[(Check::Whole, m.done(), "16 of the 36 learner's steps")]);
     assert_eq!(verdict(&lines, Check::Leaving)["holds"], "not judged");
+}
+
+/// The learner's step took them, and the ledger ends before its results: no gap of theirs was seen.
+#[test]
+fn a_run_that_ended_before_the_learner_s_results_judges_no_gap() {
+    let mut m = made();
+    let last = m.steps("learn").last().unwrap().0;
+    let learned = m.of("result", |b| b["part"] == "learn");
+    let mut gone: Vec<usize> = learned.iter().map(|r| r.0).filter(|&r| r > last).collect();
+    assert_eq!(gone.len(), K);
+    gone.push(m.done());
+    m.remove(&gone);
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let gaps = verdict(&lines, Check::Gaps);
+    assert_eq!(gaps["holds"], "not judged");
+    let why = "the learner's results of 4 rollouts it took are not in the ledger";
+    assert_eq!(gaps["why"], why);
+}
+
+/// The coordinator's clock was set back between the joins and the submission: no device was in the
+/// pool by it as the rollouts ran, and what they would have made alone is not known.
+#[test]
+fn a_run_in_which_no_device_was_there_by_the_clock_judges_no_throughput() {
+    let mut m = made();
+    let submitted = m.of("submit", |_| true)[0].0;
+    for e in &mut m.entries[submitted..] {
+        e["at"] = json!(e["at"].as_f64().unwrap() - 1e6);
+    }
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let throughput = verdict(&lines, Check::Throughput);
+    assert_eq!(throughput["holds"], "not judged", "{throughput}");
+    assert!(
+        throughput["why"]
+            .as_str()
+            .unwrap()
+            .contains("no device was in the pool")
+    );
+}
+
+/// A device's share of a bound that leaves it no time is said as it is, and not as not known.
+#[test]
+fn a_share_of_no_time_is_said_in_the_table() {
+    let rule = |share: Value| json!({ "share_of_its_bound": share, "most": share });
+    let line = |rule: Value| {
+        super::table(&[json!({ "stale": {
+            "device": "server/0", "steps": 9, "stale": 1, "device_rule": rule
+        }})])
+    };
+    assert!(
+        line(rule(json!("inf"))).contains("at inf of the device rule's bound, inf at the most")
+    );
+    assert!(line(rule(json!(0.5))).contains("at 50.0% of"));
+    assert!(line(Value::Null).contains("at not known of"));
 }
 
 #[test]
@@ -2295,59 +2644,6 @@ fn quantiles_are_by_nearest_rank() {
     assert_eq!(super::quantile(&v, 0.99), 99.0);
     assert_eq!(super::quantile(&v[..1], 0.99), 1.0);
     assert_eq!(super::quantile(&[], 0.5), 0.0);
-}
-
-/// The learner's step took them, and the ledger ends before its results: no gap of theirs was seen.
-#[test]
-fn a_run_that_ended_before_the_learner_s_results_judges_no_gap() {
-    let mut m = made();
-    let last = m.steps("learn").last().unwrap().0;
-    let learned = m.of("result", |b| b["part"] == "learn");
-    let mut gone: Vec<usize> = learned.iter().map(|r| r.0).filter(|&r| r > last).collect();
-    assert_eq!(gone.len(), K);
-    gone.push(m.done());
-    m.remove(&gone);
-    let (lines, _) = m.reported(&alone()).unwrap();
-    let gaps = verdict(&lines, Check::Gaps);
-    assert_eq!(gaps["holds"], "not judged");
-    let why = "the learner's results of 4 rollouts it took are not in the ledger";
-    assert_eq!(gaps["why"], why);
-}
-
-/// The coordinator's clock was set back between the joins and the submission: no device was in the
-/// pool by it as the rollouts ran, and what they would have made alone is not known.
-#[test]
-fn a_run_in_which_no_device_was_there_by_the_clock_judges_no_throughput() {
-    let mut m = made();
-    let submitted = m.of("submit", |_| true)[0].0;
-    for e in &mut m.entries[submitted..] {
-        e["at"] = json!(e["at"].as_f64().unwrap() - 1e6);
-    }
-    let (lines, _) = m.reported(&alone()).unwrap();
-    let throughput = verdict(&lines, Check::Throughput);
-    assert_eq!(throughput["holds"], "not judged", "{throughput}");
-    assert!(
-        throughput["why"]
-            .as_str()
-            .unwrap()
-            .contains("no device was in the pool")
-    );
-}
-
-/// A device's share of a bound that leaves it no time is said as it is, and not as not known.
-#[test]
-fn a_share_of_no_time_is_said_in_the_table() {
-    let rule = |share: Value| json!({ "share_of_its_bound": share, "most": share });
-    let line = |rule: Value| {
-        super::table(&[json!({ "stale": {
-            "device": "server/0", "steps": 9, "stale": 1, "device_rule": rule
-        }})])
-    };
-    assert!(
-        line(rule(json!("inf"))).contains("at inf of the device rule's bound, inf at the most")
-    );
-    assert!(line(rule(json!(0.5))).contains("at 50.0% of"));
-    assert!(line(Value::Null).contains("at not known of"));
 }
 
 #[test]

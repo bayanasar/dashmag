@@ -30,10 +30,12 @@
 //!    rest went, and whether that names it is the reader's to judge.
 //! 5. **A member's leaving**: it lost at most the rollout each of its copies was running and the
 //!    result on its way, no other member's rollout ran again for it or for its coming back, and
-//!    each item was counted once ([`leaves`], which also says what the ledger cannot show). Not
-//!    judged where none left with a rollout that was surely in flight; nor, unless its lines alone
-//!    show the condition broken, where the ledger does not replay, so that it is not known where
-//!    the copies were ([`places`]).
+//!    each item was counted once ([`leaves`], which also says what the ledger cannot show). A
+//!    rollout whose item another copy ran again, but where an idle copy may as well have taken it
+//!    over with none free, is not said to be lost ([`Run::fates`](run::Run::fates)). Not judged
+//!    where none left with a rollout that was surely in flight; nor, unless its lines alone show
+//!    the condition broken, where the ledger does not replay, so that it is not known where the
+//!    copies were ([`places`]).
 //!
 //! One JSON line a finding, on standard output, each an object of one key, its kind; a `line` in
 //! it is a line of the ledger's file:
@@ -906,15 +908,12 @@ fn leaving(run: &Run<'_>, fates: &[Fate], judged: &mut Judged, out: &mut Vec<Val
     let costs = leaves::costs(run, fates);
     for c in &costs {
         out.push(leaves::finding(c, run, fates));
-        // Where the copies were not known, nor is what took another member's off.
-        let others = match c.held {
-            Some(_) => c.others.as_slice(),
-            None => &[],
-        };
+        // Where the copies were not known, nor is what took one off, another member's or its own.
+        let known = |of| if c.held.is_some() { of } else { &[][..] };
         for (of, why) in [
-            (others, "of a member that stayed"),
+            (known(c.others.as_slice()), "of a member that stayed"),
             (
-                c.made.as_slice(),
+                known(c.made.as_slice()),
                 "made before the last of its copy, and so not in flight",
             ),
         ] {

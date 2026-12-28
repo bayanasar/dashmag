@@ -19,21 +19,23 @@
 //! that told no step after. What such a one held was free from then on and went before a later
 //! item, so it is none that went before the last sure sign that the item was out.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mag_by::{DeviceId, Removal};
 use serde_json::{Value, json};
 
-use super::run::{Fate, How, Roll, Run, Went, line};
+use super::run::{Fate, How, Roll, Run, Went, line, name};
 
 /// Seconds within which two of the ledger's times are one: a step's beginning is its line's time
 /// less its seconds, which another clock counted.
-const NEAR: f64 = 1e-3;
+pub const NEAR: f64 = 1e-3;
 
 /// What one going, or coming back, cost.
 pub struct Cost<'a> {
     pub index: usize,
     pub member: &'a str,
+    /// The device that went ([`Went::device`]).
+    pub device: Option<&'a DeviceId>,
     pub how: How,
     /// What its copies held, if it is known where the copies were.
     pub held: Option<Held>,
@@ -98,7 +100,7 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
     let mut costs = Vec::new();
     for w in &run.went {
         let mut held = (run.places.unknown.is_none()).then(|| held(run, w, &mut freed));
-        let own = |i: usize| run.rolls[i].device.member == w.member;
+        let own = |i: usize| w.is_of(&run.rolls[i].device);
         let taken_off = |i: usize| {
             let r = &run.rolls[i];
             run.places.taken_off(&r.device, r.copy, r.arrangement)
@@ -124,7 +126,7 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
                 // member's next going.
                 Fate::Unheard => {
                     let next = (run.went.iter())
-                        .find(|x| x.member == w.member && x.index > run.rolls[i].index)
+                        .find(|x| x.is_of(&run.rolls[i].device) && x.index > run.rolls[i].index)
                         .map(|x| x.index);
                     own(i) && next.into_iter().chain(taken_off(i)).min() == Some(w.index)
                 }
@@ -150,6 +152,7 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
         costs.push(Cost {
             index: w.index,
             member: &w.member,
+            device: w.device.as_ref(),
             how: w.how,
             held,
             on_the_way,
@@ -178,11 +181,36 @@ pub fn free_since(
     Some(told.unwrap_or(there))
 }
 
+/// Whether some item was surely free as `by` was given its own: one that ran only after, and was
+/// given only then, with nothing lost between that may have held it. A copy is given an item that is
+/// out only where none is free.
+pub fn some_was_free(run: &Run<'_>, by: &Roll) -> bool {
+    // The earliest it can have been given its item.
+    let given = |r: &Roll| {
+        let free = free_since(run, (&r.device, r.copy), r.index, r.arrangement);
+        free.map_or(r.began(), |free| free.min(r.began()))
+    };
+    let from = given(by);
+    let mut first: BTreeMap<u64, f64> = BTreeMap::new();
+    let mut before = BTreeSet::from([by.item]);
+    for r in &run.rolls {
+        if given(r) <= by.began() + NEAR {
+            before.insert(r.item);
+        }
+        let began = first.entry(r.item).or_insert(f64::INFINITY);
+        *began = began.min(r.began());
+    }
+    (0..run.items).filter(|i| !before.contains(i)).any(|item| {
+        let to = first.get(&item).copied().unwrap_or(f64::INFINITY);
+        !run.lost_by_another(None, from, to)
+    })
+}
+
 /// What the copies of `w`'s member held as it went, each item freed again by it added to `freed`:
 /// since when each item was free again, by the entry that freed it and its time.
 fn held(run: &Run<'_>, w: &Went, freed: &mut Vec<(usize, f64, u64)>) -> Held {
     // Its copies, and since when the first of them to be free was.
-    let copies = run.places.copies_of(w.member.as_str(), w.index);
+    let copies = run.places.copies_of(|d| w.is_of(d), w.index);
     let free = |&copy: &(&DeviceId, u32)| free_since(run, copy, w.index, w.index - 1);
     let ended = (copies.iter().filter_map(free)).min_by(f64::total_cmp);
     // With no copy, as one that joins again until then, it held nothing.
@@ -202,7 +230,7 @@ fn held(run: &Run<'_>, w: &Went, freed: &mut Vec<(usize, f64, u64)>) -> Held {
     let (mut in_flight, mut or_another_s) = (Vec::new(), Vec::new());
     for item in 0..run.items {
         let since = (freed.iter())
-            .filter(|&&(index, _, i)| i == item && index < w.index)
+            .filter(|&&(index, at, i)| i == item && index < w.index && at <= w.at)
             .map(|f| f.1)
             .fold(f64::NEG_INFINITY, f64::max);
         let begun = |r: &Roll| (r.began() >= since).then(|| r.began());
@@ -237,9 +265,9 @@ fn held(run: &Run<'_>, w: &Went, freed: &mut Vec<(usize, f64, u64)>) -> Held {
             .filter_map(before)
             .fold(ended, f64::max);
         // It may have been another's that went since, or that of a copy taken off.
-        let mut anothers = run.lost_by_another(&w.member, out_at, began);
+        let mut anothers = run.lost_by_another(Some(w), out_at, began);
         if let Some(by) = next {
-            let its_own = by.device.member == w.member;
+            let its_own = w.is_of(&by.device);
             let held = !its_own && held(by);
             // Begun late by the copy that held it, or nothing says it was out before.
             if began < w.at && (its_own || held) || out >= w.at && held {
@@ -251,7 +279,10 @@ fn held(run: &Run<'_>, w: &Went, freed: &mut Vec<(usize, f64, u64)>) -> Held {
             or_another_s.push(item);
         }
         in_flight.push(item);
-        freed.push((w.index, w.at.min(began), item));
+        // One that may have been another's was free by the time it ran again, for all that is known:
+        // until then it may be what the next to go held.
+        let free = if anothers { began } else { w.at.min(began) };
+        freed.push((w.index, free, item));
     }
     Held {
         copies: copies.len(),
@@ -295,6 +326,7 @@ pub fn finding(cost: &Cost<'_>, run: &Run<'_>, fates: &[Fate]) -> Value {
     json!({ "went": {
         "line": line(cost.index),
         "member": cost.member,
+        "device": cost.device.map(name),
         "how": match cost.how {
             How::Left => "left",
             How::TakenBack => "taken back",

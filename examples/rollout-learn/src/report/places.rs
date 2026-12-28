@@ -118,11 +118,15 @@ impl Places {
         }
     }
 
-    /// The copies `member` had when the entry of index `before` was written.
-    pub fn copies_of(&self, member: &str, before: usize) -> Vec<(&DeviceId, u32)> {
+    /// The copies on the devices `its` says when the entry of index `before` was written.
+    pub fn copies_of(
+        &self,
+        its: impl Fn(&DeviceId) -> bool,
+        before: usize,
+    ) -> Vec<(&DeviceId, u32)> {
         let placed = self.changes.iter().rfind(|p| p.index < before);
         (placed.iter().flat_map(|p| &p.copies))
-            .filter(|(d, _)| d.member == member)
+            .filter(|(d, _)| its(d))
             .flat_map(|(d, &n)| (0..n).map(move |copy| (d, copy)))
             .collect()
     }
@@ -146,15 +150,21 @@ impl Places {
             .map(|p| p.index)
     }
 
-    /// The copies of other members than `member` taken off between the times `from` and `to`, each
-    /// after the index of the entry that did.
-    pub fn others_off(&self, member: &str, from: f64, to: f64) -> Vec<(usize, &DeviceId, u32)> {
+    /// The copies on other devices than `its` says taken off between the times `from` and `to`,
+    /// each after the index of the entry that did.
+    pub fn others_off(
+        &self,
+        its: impl Fn(&DeviceId) -> bool,
+        from: f64,
+        to: f64,
+    ) -> Vec<(usize, &DeviceId, u32)> {
+        let its = &its;
         (self.changes.windows(2))
             .filter(|p| from < p[1].at && p[1].at < to)
             .flat_map(|p| {
                 let left = move |d: &DeviceId| p[1].copies.get(d).copied().unwrap_or(0);
                 (p[0].copies.iter())
-                    .filter(|(d, _)| d.member != member)
+                    .filter(|(d, _)| !its(d))
                     .flat_map(move |(d, &n)| (left(d)..n).map(move |copy| (p[1].index, d, copy)))
             })
             .collect()

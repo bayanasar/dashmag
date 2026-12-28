@@ -460,7 +460,7 @@ fn a_count_set_back_takes_off_the_copies_past_it() {
         let copies = BTreeMap::from([(laptop.clone(), n), (phone.clone(), 1)]);
         places.change(Placed { index, at, copies });
     }
-    let off = |member, from, to| places.others_off(member, from, to);
+    let off = |member, from, to| places.others_off(|d| d.member == member, from, to);
     assert_eq!(off("phone", 1.5, 2.5), [(5, &laptop, 1), (5, &laptop, 2)]);
     assert_eq!(off("laptop", 1.5, 2.5), []);
     assert_eq!(off("phone", 2.0, 2.5), []);

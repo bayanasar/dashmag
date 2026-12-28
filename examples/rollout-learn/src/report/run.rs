@@ -5,8 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mag_by::{Change, DeviceId, Entry, Graph, Ledger};
+use mag_by::{Change, DeviceId, Entry, Event, Graph, Ledger};
 
+use super::leaves::{NEAR, some_was_free};
 use super::places::Places;
 
 /// The line in the ledger's file of the entry of index `index`: from 1, the header's.
@@ -94,7 +95,16 @@ pub struct Went {
     pub index: usize,
     pub at: f64,
     pub member: String,
+    /// The device that went, of a member that may have others; none where the member came back.
+    pub device: Option<DeviceId>,
     pub how: How,
+}
+
+impl Went {
+    /// Whether what ran on `device` went, or came back, with it.
+    pub fn is_of(&self, device: &DeviceId) -> bool {
+        self.member == device.member && self.device.as_ref().is_none_or(|d| d == device)
+    }
 }
 
 /// What became of a rollout's step.
@@ -106,8 +116,8 @@ pub enum Fate {
     Stale(usize),
     /// Its item ran again under a later arrangement: that entry dropped it.
     Dropped(usize),
-    /// Another run of the item was counted, and nothing dropped this one: near the job's end an
-    /// idle copy runs an item another holds.
+    /// Another run of the item was counted, and nothing shows that this one was dropped: near the
+    /// job's end an idle copy runs an item another holds.
     Beside,
     /// Nothing of it is in the ledger after its line.
     Unheard,
@@ -196,7 +206,14 @@ impl<'a> Run<'a> {
                 Change::GiveUp { device, .. } => {
                     Some((&device.member, How::TakenBack, Some(device)))
                 }
-                Change::Differs { member, .. } => Some((member, How::CameBack, None)),
+                // One that runs on, though it missed a word, lost nothing of this job; nor did
+                // one that differs in another job.
+                Change::Differs { member, .. } => match &e.record.event {
+                    Event::Differs { began, .. } if began.contains(&graph.job.name) => {
+                        Some((member, How::CameBack, None))
+                    }
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some((member, how, device)) = went {
@@ -209,6 +226,7 @@ impl<'a> Run<'a> {
                         index,
                         at: e.at,
                         member: member.clone(),
+                        device: device.cloned(),
                         how,
                     });
                 }
@@ -241,18 +259,21 @@ impl<'a> Run<'a> {
         again
     }
 
-    /// Whether something of another member than `member`, no step says what, may have been lost
-    /// between the times `from` and `to`: a copy of it was taken off, or it came back within its
-    /// grace.
-    pub fn lost_by_another(&self, member: &str, from: f64, to: f64) -> bool {
-        let back =
-            |w: &Went| w.how == How::CameBack && w.member != member && from < w.at && w.at < to;
+    /// Whether something of another than `went`, no step says what, may have been lost between the
+    /// times `from` and `to`: a copy was taken off that is not of what went, or another member came
+    /// back within its grace. Of any at all, with no `went`.
+    pub fn lost_by_another(&self, went: Option<&Went>, from: f64, to: f64) -> bool {
+        let member = went.map(|w| w.member.as_str());
+        let back = |w: &Went| {
+            w.how == How::CameBack && Some(w.member.as_str()) != member && from < w.at && w.at < to
+        };
         // A copy that told a step after was in that one, and in no other.
         let told = |&(by, device, copy): &(usize, &DeviceId, u32)| {
             let its = |r: &Roll| (&r.device, r.copy) == (device, copy);
             (self.rolls.iter()).any(|r| r.arrangement < by && r.index > by && its(r))
         };
-        let off = self.places.others_off(member, from, to);
+        let its = |d: &DeviceId| went.is_some_and(|w| w.is_of(d));
+        let off = self.places.others_off(its, from, to);
         off.iter().any(|off| !told(off)) || self.went.iter().any(back)
     }
 
@@ -406,24 +427,46 @@ impl<'a> Run<'a> {
     /// says it was made under, where its bytes are at hand.
     ///
     /// A result's line names its item and its member, not its step. A result thrown away is the
-    /// first step's of its version not told yet. The one counted is a step's of its member before
+    /// first step's of its version not told yet, but for one that was lost, its item run again
+    /// under that version once its copy had gone. The one counted is a step's of its member before
     /// it: under one arrangement the first's, as the coordinator puts a member's first result with
     /// its first step; of two arrangements, the one whose version the result says, or the later.
+    ///
     /// Any other whose item ran again under a later arrangement was dropped as its copy was taken
-    /// off or its own member went or came back, if that lies between the two, or by the first
-    /// change between them.
+    /// off or its own member went or came back, if that lies between the two. Of a copy that
+    /// stayed, it was dropped by the first change between them if the item was given again for
+    /// that: after the change, and to its own member or while some other item was free. An idle
+    /// copy of another member takes over an item that is out once none is free, over a change as
+    /// without one, and the two cannot be told apart then: it is said to have run beside.
     pub fn fates(&self, says: impl Fn(u64) -> Option<u64>) -> Vec<Fate> {
         let mut fates: Vec<Option<Fate>> = self.rolls.iter().map(|_| None).collect();
         let mut of: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for (i, r) in self.rolls.iter().enumerate() {
             of.entry(r.item).or_default().push(i);
         }
+        // The goings and comings back of a step's own device since `after`, in the ledger's order.
+        let own = |r: &'_ Roll, after: usize| {
+            let device = r.device.clone();
+            (self.went.iter())
+                .filter(move |w| w.index > after && w.is_of(&device))
+                .map(|w| w.index)
+        };
+        let since = |o: &Roll, by: usize| o.began() >= self.entries[by].at - NEAR;
         for t in &self.thrown {
-            let mut its = of.get(&t.item).into_iter().flatten();
-            if let Some(&i) = its.find(|&&i| {
+            let its: Vec<usize> = (of.get(&t.item).into_iter().flatten().copied())
+                .filter(|&i| {
+                    let r = &self.rolls[i];
+                    fates[i].is_none() && r.version == t.version && r.index < t.index
+                })
+                .collect();
+            let lost = |&&i: &&usize| {
                 let r = &self.rolls[i];
-                fates[i].is_none() && r.version == t.version && r.index < t.index
-            }) {
+                let gone = own(r, r.index)
+                    .chain(self.places.taken_off(&r.device, r.copy, r.index))
+                    .min();
+                gone.is_some_and(|by| its.iter().any(|&o| o != i && since(&self.rolls[o], by)))
+            };
+            if let Some(&i) = its.iter().find(|i| !lost(i)).or(its.first()) {
                 fates[i] = Some(Fate::Stale(t.index));
             }
         }
@@ -455,22 +498,26 @@ impl<'a> Run<'a> {
                 }
                 let r = &self.rolls[i];
                 let others = || its.iter().filter(|&&o| o != i);
-                let again = (others().map(|&o| self.rolls[o].arrangement))
-                    .filter(|&a| a > r.arrangement)
-                    .min();
-                fates[i] = Some(match again {
-                    Some(again) => {
-                        let between = r.arrangement + 1..=again;
-                        let own = (self.went.iter())
-                            .filter(|w| w.member == r.device.member)
-                            .map(|w| w.index);
-                        let off = self.places.taken_off(&r.device, r.copy, r.arrangement);
-                        let by = (own.chain(off)).filter(|by| between.contains(by)).min();
-                        Fate::Dropped(match by {
-                            Some(by) => by,
-                            None => *(arrangements.range(between).next()).expect("`again` is one"),
-                        })
-                    }
+                let later = || {
+                    (others().map(|&o| &self.rolls[o])).filter(|o| o.arrangement > r.arrangement)
+                };
+                let by = later().map(|o| o.arrangement).min().and_then(|again| {
+                    let between = r.arrangement + 1..=again;
+                    let off = self.places.taken_off(&r.device, r.copy, r.arrangement);
+                    let its = (own(r, r.arrangement).chain(off))
+                        .filter(|by| between.contains(by))
+                        .min();
+                    its.or_else(|| {
+                        let by = *(arrangements.range(between).next()).expect("`again` is one");
+                        let for_it = |o: &Roll| {
+                            since(o, by)
+                                && (o.device.member == r.device.member || some_was_free(self, o))
+                        };
+                        later().any(for_it).then_some(by)
+                    })
+                });
+                fates[i] = Some(match by {
+                    Some(by) => Fate::Dropped(by),
                     None if others().any(|&o| matches!(fates[o], Some(Fate::Counted(_)))) => {
                         Fate::Beside
                     }
