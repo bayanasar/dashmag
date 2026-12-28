@@ -310,8 +310,14 @@ impl<'a> Run<'a> {
     /// line, or a member came back within its grace.
     pub fn lost_by_another(&self, went: &Went, from: f64, to: f64) -> bool {
         let (from, to) = (from - NEAR, to + NEAR);
-        let back =
-            |w: &Went| w.how == How::CameBack && w.index != went.index && from < w.at && w.at < to;
+        // One that comes back with no copy it had before held nothing.
+        let back = |w: &Went| {
+            w.how == How::CameBack
+                && w.index != went.index
+                && from < w.at
+                && w.at < to
+                && !self.places.copies_of(|d| w.is_of(d), w.since).is_empty()
+        };
         // A copy that told a step after was in that one, and in no other.
         let told = |by: usize, device: &DeviceId, copy: u32| {
             let its = |r: &Roll| (&r.device, r.copy) == (device, copy);

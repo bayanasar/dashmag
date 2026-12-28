@@ -2538,6 +2538,23 @@ fn a_member_that_comes_back_without_a_device_lost_what_it_kept_alone() {
     assert_eq!(gone, [Some(back), Some(back - 2), Some(back - 1)]);
 }
 
+/// One that comes back without the only device it ran copies on: what was in flight there is surely
+/// that device's, since the coming back kept no copy that may have held it.
+#[test]
+fn a_coming_back_with_no_copy_holds_nothing_a_leaving_lost() {
+    for (left, lost) in [(0, false), (1, true)] {
+        let mut m = made();
+        let leave = json!({ "leave": { "device": { "member": "server", "index": left } } });
+        let back = comes_back(20.5, "server", &["loop"], &[]);
+        changes_at(&mut m, 20.5, vec![entry(20.5, leave), back]);
+        read(&m, |run| {
+            assert_eq!(run.went.len(), 2);
+            let another = run.lost_by_another(&run.went[0], 20.4, 20.6);
+            assert_eq!(another, lost, "{left}");
+        });
+    }
+}
+
 /// A member adds a device, and comes back some time after with no line of another between: that
 /// joining is not of its coming back, which the arrangement placed on it as it came back says.
 #[test]
