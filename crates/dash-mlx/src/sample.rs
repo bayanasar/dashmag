@@ -366,7 +366,6 @@ pub fn sample(logits: &Array, options: &SampleOptions) -> Result<Sampled> {
         )));
     }
     options.check(v as usize).map_err(contract)?;
-    let temperature = options.temperature;
     let masked = options.normalised().masked;
     let empty = || zeros::<f32>(&[0]);
     if b == 0 {
