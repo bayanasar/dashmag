@@ -543,9 +543,10 @@ fn the_last_copy_is_placed_and_stays_past_the_bound() {
 
 /// Of two copies past the rule, the one further past its own bound is the first left out, and what
 /// it took from the period is not held against the other, though that one's item is the longer.
-/// Under K = 4 and a staleness of 2, a step of 1 s, and copies of 1 s on `a`, 5.5 s on `b` and 5.1 s
-/// beside the learner, a period is 3.05 s: `b` is 0.4 s past 2 × 3.05 - 1, and the copy beside the
-/// learner 1 s past 2 × (3.05 - 1). Without that one a period is 3.38 s, and `b` is within 5.77 s.
+/// Under K = 4 and a staleness of 2, a step of 1 s, and copies of 1 s on `a`, 5.5 s on `b` and 5.1
+/// s beside the learner, a period is 3.05 s: `b` is 0.4 s past 2 × 3.05 - 1, and the copy beside
+/// the learner 1 s past 2 × (3.05 - 1). Without that one a period is 3.38 s, and `b` is within 5.77
+/// s.
 #[test]
 fn the_copy_furthest_past_its_own_bound_is_the_first_left_out() {
     let mut pool = Pool::new(

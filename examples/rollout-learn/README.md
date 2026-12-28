@@ -479,11 +479,11 @@ known to have been given, it may have been that copy's, which `or_another_s` say
 alone does not show a leaving. Near the job's end an idle copy takes over an item that is out, so
 one that ran twice over a change of the copies was lost by that change only if it was given again
 after it while another item was free; where the ledger does not show that, both runs are said to
-have been beside each other, and a member that stayed is not said to have lost one. A result's line names its item and member and not its step. Of two
-steps of one item on one member, the report takes the first under one arrangement, as the
-coordinator does, and between two arrangements the one whose version the rollout's own row says. And
-a step that was not taken has no row in the results, so its wait for the device is counted with its
-work.
+have been beside each other, and a member that stayed is not said to have lost one. A result's line
+names its item and member and not its step. Of two steps of one item on one member, the report takes
+the first under one arrangement, as the coordinator does, and between two arrangements the one whose
+version the rollout's own row says. And a step that was not taken has no row in the results, so its
+wait for the device is counted with its work.
 
 **What is held, and where.** On Flex, in the workflow, over the small Qwen2-shaped decoder
 dash-models' tests hold to transformers' (f32) and a tokenizer of its ids word by word, so that

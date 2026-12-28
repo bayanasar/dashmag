@@ -1947,8 +1947,8 @@ mod tests {
         assert!(rows.iter().all(|r| r.gap_max <= TOLERANCE), "{rows:?}");
     }
 
-    /// Two copies on one device, each given a version and sampling under it, over and over: one lets
-    /// its recording go as it takes a version, and the other records its own next.
+    /// Two copies on one device, each given a version and sampling under it, over and over: one
+    /// lets its recording go as it takes a version, and the other records its own next.
     #[test]
     fn copies_that_take_versions_in_turn_sample_the_same_each_time() {
         let run = Run {

@@ -370,23 +370,23 @@ impl Case {
     /// What two paths may differ by in the loss, reduced to its sum, and in each row's
     /// log-probability, both forming them in f32 from this case's values: Flex's and a device's,
     /// whose matrix instructions may add towards zero ([`TRUNCATED`]). For a [`random_case`] alone,
-    /// whose hidden states and weight are drawn around 0. In the terms of [`Case::entropy_allowed`],
-    /// with `l = m + ln s`, `t` the target, `eps` the smoothing over the `K` unmasked tokens and
-    /// `lambda` the z-loss:
+    /// whose hidden states and weight are drawn around 0. In the terms of
+    /// [`Case::entropy_allowed`], with `l = m + ln s`, `t` the target, `eps` the smoothing over the
+    /// `K` unmasked tokens and `lambda` the z-loss:
     ///
     /// - A logit's `d` products are independent and centred on 0, so that its partial sums are a
-    ///   random walk in whatever order they are added: after `k` of them of size `sqrt(k)` times the
-    ///   products' root mean square `r`. The roundings, each at most `u` times the partial sum, come
-    ///   to `2/3 u r d^1.5` for a walk of that size, and three times it is allowed, `2 u r d^1.5`.
-    ///   The bound that holds for any products, `gamma(d) sum_k |h_k w_k|`, is seven times that at
-    ///   1024 of them, and would let logits rounded to bf16 pass.
+    ///   random walk in whatever order they are added: after `k` of them of size `sqrt(k)` times
+    ///   the products' root mean square `r`. The roundings, each at most `u` times the partial sum,
+    ///   come to `2/3 u r d^1.5` for a walk of that size, and three times it is allowed,
+    ///   `2 u r d^1.5`. The bound that holds for any products, `gamma(d) sum_k |h_k w_k|`, is seven
+    ///   times that at 1024 of them, and would let logits rounded to bf16 pass.
     /// - An error in logit `j` moves `z_t - l` by `[j = t] - p` times itself, and the loss
     ///   `(1 - eps) (l - z_t) + eps (l - mean z) + lambda l^2` by
     ///   `p (1 + 2 lambda l) - (1 - eps) [j = t] - eps / K`.
     /// - `l` is off by the roundings of the distances, `u a`, of the terms and their sum,
     ///   `gamma(term)`, of the logarithm, `2 u ln s`, and of its own sum, `u |l|`.
-    /// - The sum of the logits takes at most `K` roundings, and what is left of a row's loss at most
-    ///   8 on any of its terms; the rows' losses are all `>= 0`, and their sum takes `n`.
+    /// - The sum of the logits takes at most `K` roundings, and what is left of a row's loss at
+    ///   most 8 on any of its terms; the rows' losses are all `>= 0`, and their sum takes `n`.
     #[cfg(all(feature = "cubecl", feature = "flex"))]
     fn paths_allowed(&self, options: &CrossEntropyOptions) -> (Vec<f64>, Vec<f64>) {
         assert_eq!(options.reduction, Reduction::Sum);
@@ -627,7 +627,8 @@ fn check_rows(label: &str, got: &[f32], want: &[f32], allowed: &[f64]) -> f64 {
 }
 
 /// Asserts each output's relative error is within its tolerance, and each row's within what the
-/// reference says it is allowed, if it does; and prints the measured ones. An empty `got` is not checked (not computed in that run).
+/// reference says it is allowed, if it does; and prints the measured ones. An empty `got` is not
+/// checked (not computed in that run).
 fn check(label: &str, got: &Outputs, want: &Outputs, mut tolerance: Tolerance) {
     tolerance[0] += want.loss_sum;
     let none = &vec![];
@@ -1426,8 +1427,8 @@ mod cube {
     }
 
     /// Large row blocks: 1800 rows in one block and in two.
-    /// Some of their targets are masked, so that the summed loss is infinite on both paths, and what
-    /// is compared is each row's log-probability and entropy, and the gradients.
+    /// Some of their targets are masked, so that the summed loss is infinite on both paths, and
+    /// what is compared is each row's log-probability and entropy, and the gradients.
     #[cfg(feature = "flex")]
     #[test]
     fn agrees_with_flex_with_large_row_blocks() {

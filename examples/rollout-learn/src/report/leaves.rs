@@ -182,8 +182,8 @@ pub fn free_since(
 }
 
 /// Whether some item was surely free as `by` was given its own: one that ran only after, and was
-/// given only then, with nothing lost between that may have held it. A copy is given an item that is
-/// out only where none is free.
+/// given only then, with nothing lost between that may have held it. A copy is given an item that
+/// is out only where none is free.
 pub fn some_was_free(run: &Run<'_>, by: &Roll) -> bool {
     // The earliest it can have been given its item.
     let given = |r: &Roll| {
@@ -279,8 +279,8 @@ fn held(run: &Run<'_>, w: &Went, freed: &mut Vec<(usize, f64, u64)>) -> Held {
             or_another_s.push(item);
         }
         in_flight.push(item);
-        // One that may have been another's was free by the time it ran again, for all that is known:
-        // until then it may be what the next to go held.
+        // One that may have been another's was free by the time it ran again, for all that is
+        // known: until then it may be what the next to go held.
         let free = if anothers { began } else { w.at.min(began) };
         freed.push((w.index, free, item));
     }

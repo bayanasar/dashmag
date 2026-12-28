@@ -242,8 +242,8 @@ fn pool(devices: &[Device]) -> Description {
 }
 
 /// A loopback address whose port no one listened on a moment ago, below those Linux and macOS give
-/// a socket that asks for any: a connection of another test's could be given one of those before the
-/// coordinator takes it.
+/// a socket that asks for any: a connection of another test's could be given one of those before
+/// the coordinator takes it.
 fn free_address() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     const PORTS: std::ops::Range<u32> = 20_000..32_000;

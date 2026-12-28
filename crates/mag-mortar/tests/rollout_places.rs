@@ -384,8 +384,8 @@ fn a_copy_exactly_at_its_bound_is_in_time_and_stays() {
     }
 }
 
-/// Beside a learner whose steps are the whole period the bound leaves no time: whatever a copy takes
-/// is past all of it, also where it takes none.
+/// Beside a learner whose steps are the whole period the bound leaves no time: whatever a copy
+/// takes is past all of it, also where it takes none.
 #[test]
 fn a_share_of_a_bound_that_leaves_no_time_is_infinite() {
     for item in [1.0, 0.0] {

@@ -1457,8 +1457,8 @@ impl Taking {
     /// several that break it, the one furthest past its own bound is left out first, the period
     /// worked again without it, until every copy counted keeps the rule: what a slow copy left out
     /// takes from the sum is not held against one that keeps the rule without it, and beside the
-    /// learner, where the bound is the lesser, the slow one may be the shorter. Every copy counts where the edge states
-    /// no staleness.
+    /// learner, where the bound is the lesser, the slow one may be the shorter. Every copy counts
+    /// where the edge states no staleness.
     ///
     /// The copy beside the learner has another s periods to be learnt from in: it stands still for
     /// the learner's step in each, and its result, which comes only while the learner waits, is
