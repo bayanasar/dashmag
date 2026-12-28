@@ -2228,10 +2228,11 @@ fn an_item_taken_over_across_a_leave_is_not_lost_by_it() {
     }
 }
 
-/// A ledger of the submission and `after`, each a line or, for a rollout, its member, its item, its
-/// beginning and end and whether it ended under the submission's arrangement or the last line's:
-/// what became of each rollout, by the index of `after`.
-fn fates(after: &[Line]) -> Vec<Fate> {
+/// A ledger of the submission, of a run of each item but the first `left`, and of `after`, each a
+/// line or, for a rollout, its member, its item, its beginning and end, whether it ended under
+/// the submission's arrangement or the last line's, and its version: what became of each rollout of
+/// `after`, by the index there.
+fn fates(left: u64, after: &[Line]) -> Vec<Fate> {
     let whole = made();
     let submitted = whole.of("submit", |_| true)[0].0;
     let step = whole.steps("rollout")[0].0;
@@ -2239,6 +2240,12 @@ fn fates(after: &[Line]) -> Vec<Fate> {
         entries: whole.entries[..=submitted].to_vec(),
         ..made()
     };
+    for item in left..ITEMS {
+        (m.entries).push(step_like(&whole, step, "workstation", item, (-1.0, 0.0)));
+        let step = m.entries.last_mut().unwrap();
+        step["change"]["step"]["arrangement"] = json!(submitted);
+    }
+    let first = m.entries.len();
     let mut last = submitted;
     for line in after {
         m.entries.push(match line {
@@ -2246,10 +2253,11 @@ fn fates(after: &[Line]) -> Vec<Fate> {
                 last = m.entries.len();
                 line.clone()
             }
-            &Line::Ran(by, item, times, before) => {
+            &Line::Ran(by, item, times, before, version) => {
                 let mut told = step_like(&whole, step, by, item, times);
                 let under = if before { submitted } else { last };
                 told["change"]["step"]["arrangement"] = json!(under);
+                told["change"]["step"]["version"] = json!(version);
                 told
             }
         });
@@ -2258,92 +2266,76 @@ fn fates(after: &[Line]) -> Vec<Fate> {
     let read = mag_by::Ledger::from_lines(&text).unwrap();
     let mut run = Run::of(&read.ledger, None).unwrap();
     run.places = by_hand(&run);
-    let of = |by: usize| by - submitted - 1;
-    (run.fates(|_| None).into_iter())
-        .map(|f| match f {
-            Fate::Dropped(by) => Fate::Dropped(of(by)),
-            Fate::Stale(by) => Fate::Stale(of(by)),
-            f => f,
-        })
-        .collect()
+    let of = |by: usize| by - first;
+    (run.fates(|_| None)
+        .into_iter()
+        .skip((ITEMS - left) as usize))
+    .map(|f| match f {
+        Fate::Dropped(by) => Fate::Dropped(of(by)),
+        Fate::Stale(by) => Fate::Stale(of(by)),
+        f => f,
+    })
+    .collect()
 }
 
 enum Line {
     Is(Value),
-    Ran(&'static str, u64, (f64, f64), bool),
+    Ran(&'static str, u64, (f64, f64), bool, u64),
 }
 
-/// An item that ran only after was free, unless a copy that was there then and is gone, with no
-/// step told of it, may have had it. The laptop ends an item, the pool changes the copies, the
-/// workstation runs the item again and then another; what else is known is the server's: that it
-/// stayed, that it left after, that its copy was taken off, or that it was back within its grace.
-/// Nor did the change lose the laptop's where the workstation had begun the item before it. And an
-/// item that never ran may be what the server was in as the ledger ends.
+/// The laptop ends an item, the pool changes the copies, and the workstation runs the item again.
+/// It was given it for that change if more items are left that were given to none before than there
+/// are copies that may be in them: else it may have taken it over, with none free. Nor was it for
+/// that where it had begun it before the change.
 #[test]
-fn an_item_one_that_is_gone_may_have_had_is_not_said_to_have_been_free() {
-    let leave = json!({ "leave": { "device": { "member": "server", "index": 0 } } });
-    let left = leave.clone();
-    let leaves = || Some(entry(4.0, left.clone()));
-    let without = [("workstation", 1), ("laptop", 1)];
-    let off = Some(placing(entry(4.0, json!("tick")), without));
-    let back = Some(comes_back(4.0, "server", &["loop"], &[]));
-    let cases = [
-        (None, 2.5, Some(4.5), true),
-        (None, 1.5, Some(4.5), false),
-        (None, 2.5, None, false),
-        (leaves(), 2.5, Some(4.5), false),
-        // Given again as it was lost.
-        (leaves(), 2.5, Some(4.0), false),
-        (off, 2.5, Some(4.5), false),
-        (back, 2.5, Some(4.5), false),
-    ];
-    for (line, began, other, lost) in cases {
-        let says = format!("{line:?} {began} {other:?}");
-        let mut after = vec![
-            Line::Ran("laptop", 0, (0.0, 1.0), true),
-            Line::Is(entry(2.0, json!("tick"))),
-            Line::Ran("workstation", 0, (began, 3.5), false),
-        ];
-        after.extend(line.map(Line::Is));
-        after.extend(other.map(|other| Line::Ran("workstation", 1, (other, 5.5), false)));
+fn an_item_is_said_to_have_been_free_where_the_copies_cannot_hold_all_that_are_left() {
+    // The item itself is one of those left; three copies.
+    for (left, began, lost) in [(5, 2.5, true), (4, 2.5, false), (5, 1.5, false)] {
+        let run = fates(
+            left,
+            &[
+                Line::Ran("laptop", 0, (0.0, 1.0), true, 0),
+                Line::Is(entry(2.0, json!("tick"))),
+                Line::Ran("workstation", 0, (began, 3.5), false, 0),
+                Line::Ran("workstation", 1, (3.5, 4.5), false, 0),
+            ],
+        );
         let first = if lost {
             Fate::Dropped(1)
         } else {
             Fate::Unheard
         };
-        assert_eq!(fates(&after)[0], first, "{says}");
+        assert_eq!(run, [first, Fate::Unheard, Fate::Unheard], "{left} {began}");
     }
-    // The server left just as the workstation, its item ended, was given the laptop's: the other
-    // may have been the server's until then.
-    let run = fates(&[
-        Line::Ran("laptop", 0, (0.0, 1.0), true),
-        Line::Is(entry(2.0, json!("tick"))),
-        Line::Ran("workstation", 2, (0.5, 2.5), false),
-        Line::Is(entry(2.5, leave)),
-        Line::Ran("workstation", 0, (2.5, 3.5), false),
-        Line::Ran("workstation", 1, (3.5, 4.5), false),
-    ]);
-    assert_eq!(run[0], Fate::Unheard);
 }
 
 /// The laptop took over the item the workstation ran, its result came first, and was too old: the
 /// workstation is given the item again for that, and not for the change of the copies between.
 #[test]
 fn a_run_beside_one_too_old_is_not_lost_by_a_change_after() {
-    let stale = |at| {
-        let stale =
-            json!({ "job": "loop", "part": "rollout", "item": 0, "version": 0, "current": 3 });
+    let stale = |at, version| {
+        let stale = json!({ "job": "loop", "part": "rollout", "item": 0, "version": version, "current": 3 });
         Line::Is(entry(at, json!({ "stale": stale })))
     };
     let tick = |at| Line::Is(entry(at, json!("tick")));
-    let first = || Line::Ran("workstation", 0, (0.0, 1.0), true);
-    let again = || Line::Ran("workstation", 0, (2.5, 3.5), false);
-    let taken_over = Line::Ran("laptop", 0, (0.3, 0.8), true);
-    let run = fates(&[taken_over, first(), stale(1.5), tick(2.0), again()]);
+    let first = || Line::Ran("workstation", 0, (0.0, 1.0), true, 0);
+    let again = || Line::Ran("workstation", 0, (2.5, 3.5), false, 0);
+    let taken_over = Line::Ran("laptop", 0, (0.3, 0.8), true, 0);
+    let run = fates(
+        ITEMS,
+        &[taken_over, first(), stale(1.5, 0), tick(2.0), again()],
+    );
     assert_eq!(run, [Fate::Stale(2), Fate::Unheard, Fate::Unheard]);
     // With none thrown away between, the change it is.
-    let run = fates(&[first(), tick(2.0), again()]);
+    let run = fates(ITEMS, &[first(), tick(2.0), again()]);
     assert_eq!(run, [Fate::Dropped(1), Fate::Unheard]);
+    // Nor is it by a run that the change did bring, whose own result was too old at once.
+    let soon = Line::Ran("laptop", 0, (2.1, 2.1005), false, 1);
+    let run = fates(
+        ITEMS,
+        &[first(), tick(2.0), soon, stale(2.1006, 1), again()],
+    );
+    assert_eq!(run, [Fate::Dropped(1), Fate::Stale(3), Fate::Unheard]);
 }
 
 /// A copy taken off in the middle of an item, or whose device is taken back, tells the step after,
@@ -2359,31 +2351,152 @@ fn a_result_too_old_is_not_that_of_a_copy_that_had_gone() {
     }});
     let off = placing(entry(1.0, json!("tick")), without);
     for gone in [off, entry(1.0, back)] {
-        let run = fates(&[
-            Line::Is(gone),
-            Line::Ran("server", 0, (0.5, 1.5), true),
-            Line::Ran("laptop", 0, (1.1, 2.0), false),
-            Line::Is(entry(3.0, json!({ "stale": stale }))),
-        ]);
+        let run = fates(
+            ITEMS,
+            &[
+                Line::Is(gone),
+                Line::Ran("server", 0, (0.5, 1.5), true, 0),
+                Line::Ran("laptop", 0, (1.1, 2.0), false, 0),
+                Line::Is(entry(3.0, json!({ "stale": stale }))),
+            ],
+        );
         assert_eq!(run, [Fate::Dropped(0), Fate::Stale(3)]);
     }
 }
 
-/// What a member that came back lost was on any of its devices: of one of them that went before, it
-/// is another's; of the member whole, its own.
-#[test]
-fn what_a_member_that_came_back_lost_is_not_a_device_s_that_went_before() {
-    let mut m = made();
-    let leave = json!({ "leave": { "device": { "member": "server", "index": 1 } } });
-    let back = comes_back(20.7, "server", &["loop"], &[]);
-    changes_at(&mut m, 20.5, vec![entry(20.5, leave)]);
-    changes_at(&mut m, 20.7, vec![back]);
+/// `m` as the report reads it, by hand, for `does` to look at.
+fn read<T>(m: &Made, does: impl FnOnce(&Run<'_>) -> T) -> T {
     let (_dir, text) = m.written();
     let read = mag_by::Ledger::from_lines(&text).unwrap();
     let mut run = Run::of(&read.ledger, None).unwrap();
     run.places = by_hand(&run);
-    let lost = |w: usize| run.lost_by_another(Some(&run.went[w]), 20.0, 21.0);
-    assert_eq!((lost(0), lost(1)), (true, false));
+    does(&run)
+}
+
+/// What a member that came back lost was on any of its devices: of one of them that went before, it
+/// is another's; and of the member's coming back again, not this one's.
+#[test]
+fn what_a_member_that_came_back_lost_is_not_a_device_s_that_went_before() {
+    let mut m = made();
+    let leave = json!({ "leave": { "device": { "member": "server", "index": 1 } } });
+    let back = || comes_back(0.0, "server", &["loop"], &[]);
+    changes_at(&mut m, 20.5, vec![entry(20.5, leave)]);
+    for at in [20.7, 20.9] {
+        let mut back = back();
+        back["at"] = json!(at);
+        changes_at(&mut m, at, vec![entry(at, json!("tick")), back]);
+    }
+    read(&m, |run| {
+        let lost = |w: usize, to| run.lost_by_another(&run.went[w], 20.6, to);
+        assert_eq!([lost(0, 20.65), lost(0, 20.8)], [false, true]);
+        assert_eq!([lost(1, 20.8), lost(1, 21.0)], [false, true]);
+        // Given again at the very time it was lost.
+        assert!(lost(1, 20.9));
+        assert!(run.lost_by_another(&run.went[1], 20.9, 21.0));
+    });
+}
+
+/// A member that comes back with less room is placed otherwise by its own join, on the line before
+/// the one that says it came back: what its copies held, as many as it had, went with that.
+#[test]
+fn a_member_that_comes_back_otherwise_lost_what_its_copies_before_held() {
+    let mut m = made();
+    let submitted = m.of("submit", |_| true)[0].0;
+    let two = [("workstation", 1), ("server", 2), ("laptop", 1)];
+    m.entries[submitted] = placing(m.entries[submitted].clone(), two);
+    let join = json!({ "join": { "member": member("server"), "offer": offer("server") } });
+    let lines = vec![
+        placing(entry(20.5, join), ONE_EACH),
+        comes_back(20.5, "server", &["loop"], &[]),
+    ];
+    let last = |m: &Made| {
+        let its = m.of("step", |b| b["device"]["member"] == "server");
+        its.iter().rfind(|s| ran(m, s.0).1 < 20.5).unwrap().0
+    };
+    let step = last(&m);
+    let back = changes_at(&mut m, 20.5, lines);
+    // The arrangement is the join's: the line that says it came back changes none after it.
+    for step in m
+        .of("step", |_| true)
+        .iter()
+        .map(|s| s.0)
+        .collect::<Vec<_>>()
+    {
+        if step > back {
+            m.at(step)["arrangement"] = json!(back - 1);
+        }
+    }
+    read(&m, |run| {
+        let w = &run.went[0];
+        assert_eq!((w.since, w.index), (back - 1, back));
+        let costs = super::leaves::costs(run, &run.fates(|_| None));
+        assert_eq!(costs[0].held.as_ref().unwrap().copies, 2);
+        // Its copies' steps went with its coming back, the second's too, which is gone since.
+        let mut r = run.rolls.iter().find(|r| r.index == step).unwrap();
+        assert_eq!(run.gone(r, usize::MAX), Some(back));
+        let second = super::run::Roll {
+            device: r.device.clone(),
+            copy: 1,
+            ..*r
+        };
+        r = &second;
+        assert_eq!(run.gone(r, usize::MAX), Some(back));
+    });
+}
+
+/// One that comes back without a device it had: what ran there went with that device's leaving, and
+/// its coming back counts the copies of the others alone.
+#[test]
+fn a_member_that_comes_back_without_a_device_counts_the_copies_of_the_others() {
+    let mut m = made();
+    let leave = json!({ "leave": { "device": { "member": "server", "index": 1 } } });
+    let lines = vec![
+        entry(20.5, leave),
+        comes_back(20.5, "server", &["loop"], &[]),
+    ];
+    let back = changes_at(&mut m, 20.5, lines);
+    let (_dir, text) = m.written();
+    let read = mag_by::Ledger::from_lines(&text).unwrap();
+    let mut run = Run::of(&read.ledger, None).unwrap();
+    run.places = Places::default();
+    let on = |index| mag_by::DeviceId {
+        member: "server".into(),
+        index,
+    };
+    for (index, at, copies) in [
+        (run.submitted, 0.0, vec![(on(0), 1), (on(1), 2)]),
+        (back - 1, 20.5, vec![(on(0), 1)]),
+    ] {
+        let copies = copies.into_iter().collect();
+        run.places.change(Placed { index, at, copies });
+    }
+    let costs = super::leaves::costs(&run, &run.fates(|_| None));
+    let copies = costs.iter().map(|c| c.held.as_ref().unwrap().copies);
+    assert_eq!(copies.collect::<Vec<_>>(), [2, 1]);
+}
+
+/// A copy of its own that is taken off some time after a member came back held an item too, and
+/// what is lost with it is not lost by the coming back.
+#[test]
+fn a_copy_taken_off_later_is_another_s_loss() {
+    let mut m = made();
+    let without = [("workstation", 1), ("laptop", 1)];
+    let back = comes_back(20.5, "server", &["loop"], &[]);
+    changes_at(&mut m, 20.5, vec![back]);
+    let off = placing(entry(20.9, json!("tick")), without);
+    // Its copy tells no step after.
+    let its = m.of("step", |b| b["device"]["member"] == "server");
+    let told: Vec<usize> = its
+        .iter()
+        .map(|s| s.0)
+        .filter(|&s| ran(&m, s).1 > 20.9)
+        .collect();
+    m.remove(&told);
+    changes_at(&mut m, 20.9, vec![off]);
+    read(&m, |run| {
+        let lost = |to| run.lost_by_another(&run.went[0], 20.4, to);
+        assert_eq!([lost(20.8), lost(21.0)], [false, true]);
+    });
 }
 
 /// The server had run the item first, under the same version, and its result was lost as it came

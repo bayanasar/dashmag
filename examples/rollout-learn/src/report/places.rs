@@ -150,21 +150,14 @@ impl Places {
             .map(|p| p.index)
     }
 
-    /// The copies on other devices than `its` says taken off between the times `from` and `to`,
-    /// each after the index of the entry that did.
-    pub fn others_off(
-        &self,
-        its: impl Fn(&DeviceId) -> bool,
-        from: f64,
-        to: f64,
-    ) -> Vec<(usize, &DeviceId, u32)> {
-        let its = &its;
+    /// The copies taken off between the times `from` and `to`, each after the index of the entry
+    /// that did.
+    pub fn off(&self, from: f64, to: f64) -> Vec<(usize, &DeviceId, u32)> {
         (self.changes.windows(2))
             .filter(|p| from < p[1].at && p[1].at < to)
             .flat_map(|p| {
                 let left = move |d: &DeviceId| p[1].copies.get(d).copied().unwrap_or(0);
                 (p[0].copies.iter())
-                    .filter(|(d, _)| !its(d))
                     .flat_map(move |(d, &n)| (left(d)..n).map(move |copy| (p[1].index, d, copy)))
             })
             .collect()

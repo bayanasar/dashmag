@@ -24,6 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use mag_by::{DeviceId, Removal};
 use serde_json::{Value, json};
 
+use super::places::Placed;
 use super::run::{Fate, How, Roll, Run, Went, line, name};
 
 /// Seconds within which two of the ledger's times are one: a step's beginning is its line's time
@@ -124,12 +125,7 @@ pub fn costs<'a>(run: &'a Run<'_>, fates: &[Fate]) -> Vec<Cost<'a>> {
                 }
                 // Never run again: lost all the same, as its copy was taken off, or by its
                 // member's next going.
-                Fate::Unheard => {
-                    let next = (run.went.iter())
-                        .find(|x| x.is_of(&run.rolls[i].device) && x.index > run.rolls[i].index)
-                        .map(|x| x.index);
-                    own(i) && next.into_iter().chain(taken_off(i)).min() == Some(w.index)
-                }
+                Fate::Unheard => own(i) && run.gone(&run.rolls[i], usize::MAX) == Some(w.index),
                 _ => false,
             })
             .collect();
@@ -181,36 +177,35 @@ pub fn free_since(
     Some(told.unwrap_or(there))
 }
 
-/// Whether some item was surely free as `by` was given its own: one that ran only after, and was
-/// given only then, with nothing lost between that may have held it. A copy is given an item that
-/// is out only where none is free.
+/// Whether some item was surely free as `by` was given its own. A copy is given an item that is out
+/// only where none is free, and holds one at a time: where more items than there were copies had
+/// been given to none that said so, as far as any line shows, not all of them were out.
 pub fn some_was_free(run: &Run<'_>, by: &Roll) -> bool {
     // The earliest it can have been given its item.
     let given = |r: &Roll| {
         let free = free_since(run, (&r.device, r.copy), r.index, r.arrangement);
         free.map_or(r.began(), |free| free.min(r.began()))
     };
-    let from = given(by);
-    let mut first: BTreeMap<u64, f64> = BTreeMap::new();
-    let mut before = BTreeSet::from([by.item]);
-    for r in &run.rolls {
-        if given(r) <= by.began() + NEAR {
-            before.insert(r.item);
-        }
-        let began = first.entry(r.item).or_insert(f64::INFINITY);
-        *began = began.min(r.began());
-    }
-    // One that never ran may be what a copy that stayed was in as the job ended.
-    (first.iter().filter(|(item, _)| !before.contains(item)))
-        .any(|(_, &to)| !run.lost_by_another(None, from - NEAR, to))
+    let before: BTreeSet<u64> = (run.rolls.iter())
+        .filter(|r| r.item == by.item || given(r) <= by.began() + NEAR)
+        .map(|r| r.item)
+        .collect();
+    let copies = |p: &Placed| p.copies.values().map(|&n| u64::from(n)).sum();
+    let placed = run.places.changes.iter().filter(|p| p.index < by.index);
+    let most: Option<u64> = placed.map(copies).max();
+    most.is_some_and(|most| run.items.saturating_sub(before.len() as u64) > most)
 }
 
 /// What the copies of `w`'s member held as it went, each item freed again by it added to `freed`:
 /// since when each item was free again, by the entry that freed it and its time.
 fn held(run: &Run<'_>, w: &Went, freed: &mut Vec<(usize, f64, u64)>) -> Held {
     // Its copies, and since when the first of them to be free was.
-    let copies = run.places.copies_of(|d| w.is_of(d), w.index);
-    let free = |&copy: &(&DeviceId, u32)| free_since(run, copy, w.index, w.index - 1);
+    let left = |d: &DeviceId| {
+        let with = |x: &&Went| (w.since..w.index).contains(&x.index);
+        run.went.iter().filter(with).any(|x| x.is_of(d))
+    };
+    let copies = (run.places).copies_of(|d| w.is_of(d) && !left(d), w.since);
+    let free = |&copy: &(&DeviceId, u32)| free_since(run, copy, w.since, w.since - 1);
     let ended = (copies.iter().filter_map(free)).min_by(f64::total_cmp);
     // With no copy, as one that joins again until then, it held nothing.
     let ended = ended.unwrap_or(f64::INFINITY);
@@ -264,7 +259,7 @@ fn held(run: &Run<'_>, w: &Went, freed: &mut Vec<(usize, f64, u64)>) -> Held {
             .filter_map(before)
             .fold(ended, f64::max);
         // It may have been another's that went since, or that of a copy taken off.
-        let mut anothers = run.lost_by_another(Some(w), out_at, began);
+        let mut anothers = run.lost_by_another(w, out_at, began);
         if let Some(by) = next {
             let its_own = w.is_of(&by.device);
             let held = !its_own && held(by);
