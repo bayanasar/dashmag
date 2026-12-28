@@ -447,7 +447,8 @@ one run or two.
   on. The pair of a device with itself is the baseline: the decoding step against the whole
   sequence's forward, with no other device's arithmetic in it. A gap that is no number, one worked
   under another version than the rollout's, or fewer gaps than tokens break the condition; a gap's
-  size does not, since M-2 sets no bound on it: it is for the reader to judge.
+  size does not, since M-2 sets no bound on it: it is for the reader to judge. Not judged where the
+  ledger ends without the learner's result of a rollout it took.
 - **4, throughput**: the tokens of the rollouts taken, from the first rollout's beginning to the
   last taken one's end, against what each device makes alone in the time it was in the pool. Not
   judged unless every device of the pool has its `--standalone`. Below 90% the condition does not

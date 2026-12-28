@@ -23,6 +23,7 @@
 //!    and the ledger has no line of its giving.
 //! 3. **The gaps**: the learner's row of every rollout taken is the result the ledger counts, has a
 //!    gap for each token the rollout sampled, each a number, worked under the rollout's version.
+//!    Not judged where the ledger ends without the learner's result of one.
 //! 4. **Throughput**: the rollouts taken made at least 90% of the tokens the pool's devices make
 //!    alone in the time each was in the pool ([`rate`]). Not judged without a standalone figure of
 //!    every device. Below it, M-2 takes a gap whose mechanism is named: the report says where the
@@ -792,8 +793,15 @@ fn gaps(
             "by_staleness": by_staleness,
         }}));
     }
-    if taken.is_empty() {
-        judged.not_judged(check, "no rollout was taken");
+    let unsaid = |t: &&Taken<'_>| !run.learned.contains_key(&t.item);
+    match taken.iter().filter(unsaid).count() {
+        _ if taken.is_empty() => judged.not_judged(check, "no rollout was taken"),
+        0 => {}
+        n => {
+            let why =
+                format!("the learner's results of {n} rollouts it took are not in the ledger");
+            judged.not_judged(check, why);
+        }
     }
 }
 
@@ -877,8 +885,17 @@ fn throughput(
             rate.without.join(", ")
         );
         judged.not_judged(check, why);
-    } else if rate.share.is_some_and(|(share, _)| share < rate::LEAST) {
-        judged.breaks(check, run.end(), rate.why());
+    } else {
+        match rate.share {
+            None => judged.not_judged(
+                check,
+                "by the ledger's times no device was in the pool while the rollouts ran",
+            ),
+            Some((share, _)) if share < rate::LEAST => {
+                judged.breaks(check, run.end(), rate.why());
+            }
+            Some(_) => {}
+        }
     }
     out.extend(rate.lines);
 }
@@ -991,9 +1008,11 @@ pub fn table(lines: &[Value]) -> String {
         None => v.to_string(),
     };
     let rate = |v: &Value| v.as_f64().map_or("no".into(), |x| format!("{x:.1}"));
-    let share = |v: &Value| {
-        v.as_f64()
-            .map_or("not known".into(), |x| format!("{:.1}%", 100.0 * x))
+    let share = |v: &Value| match (v.as_f64(), v.as_str()) {
+        (Some(x), _) => format!("{:.1}%", 100.0 * x),
+        // No finite number: a share of a bound that leaves no time.
+        (None, Some(word)) => word.to_string(),
+        _ => "not known".into(),
     };
     let count = |v: &Value| v.as_array().map_or(0, Vec::len);
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();

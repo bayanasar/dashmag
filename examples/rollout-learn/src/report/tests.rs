@@ -2297,6 +2297,59 @@ fn quantiles_are_by_nearest_rank() {
     assert_eq!(super::quantile(&[], 0.5), 0.0);
 }
 
+/// The learner's step took them, and the ledger ends before its results: no gap of theirs was seen.
+#[test]
+fn a_run_that_ended_before_the_learner_s_results_judges_no_gap() {
+    let mut m = made();
+    let last = m.steps("learn").last().unwrap().0;
+    let learned = m.of("result", |b| b["part"] == "learn");
+    let mut gone: Vec<usize> = learned.iter().map(|r| r.0).filter(|&r| r > last).collect();
+    assert_eq!(gone.len(), K);
+    gone.push(m.done());
+    m.remove(&gone);
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let gaps = verdict(&lines, Check::Gaps);
+    assert_eq!(gaps["holds"], "not judged");
+    let why = "the learner's results of 4 rollouts it took are not in the ledger";
+    assert_eq!(gaps["why"], why);
+}
+
+/// The coordinator's clock was set back between the joins and the submission: no device was in the
+/// pool by it as the rollouts ran, and what they would have made alone is not known.
+#[test]
+fn a_run_in_which_no_device_was_there_by_the_clock_judges_no_throughput() {
+    let mut m = made();
+    let submitted = m.of("submit", |_| true)[0].0;
+    for e in &mut m.entries[submitted..] {
+        e["at"] = json!(e["at"].as_f64().unwrap() - 1e6);
+    }
+    let (lines, _) = m.reported(&alone()).unwrap();
+    let throughput = verdict(&lines, Check::Throughput);
+    assert_eq!(throughput["holds"], "not judged", "{throughput}");
+    assert!(
+        throughput["why"]
+            .as_str()
+            .unwrap()
+            .contains("no device was in the pool")
+    );
+}
+
+/// A device's share of a bound that leaves it no time is said as it is, and not as not known.
+#[test]
+fn a_share_of_no_time_is_said_in_the_table() {
+    let rule = |share: Value| json!({ "share_of_its_bound": share, "most": share });
+    let line = |rule: Value| {
+        super::table(&[json!({ "stale": {
+            "device": "server/0", "steps": 9, "stale": 1, "device_rule": rule
+        }})])
+    };
+    assert!(
+        line(rule(json!("inf"))).contains("at inf of the device rule's bound, inf at the most")
+    );
+    assert!(line(rule(json!(0.5))).contains("at 50.0% of"));
+    assert!(line(Value::Null).contains("at not known of"));
+}
+
 #[test]
 fn the_flags_read() {
     let flags = |f: &[&str]| -> Result<Asked, String> {

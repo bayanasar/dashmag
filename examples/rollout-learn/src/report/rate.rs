@@ -282,7 +282,9 @@ pub fn rate(
         "nothing_ran_seconds": size(&nothing),
     }}));
     for &(from, to) in nothing.iter().filter(|s| s.1 - s.0 >= STALL) {
-        let next = work.iter().filter(|w| w.began >= to).map(|w| w.index).min();
+        let next = (work.iter().filter(|w| w.began >= to))
+            .min_by(|a, b| a.began.total_cmp(&b.began))
+            .map(|w| w.index);
         lines.push(json!({ "nothing_ran": {
             "from": from - first,
             "seconds": to - from,
@@ -382,5 +384,36 @@ mod tests {
         let made = rate(&work, &present, &one).unwrap();
         assert!(made.share.is_none());
         assert_eq!(made.without, ["other/0"]);
+    }
+
+    /// Where nothing ran for two seconds, the step that ended it is the one that began first, and
+    /// not the one that ended first.
+    #[test]
+    fn what_ended_a_time_nothing_ran_in_is_the_step_that_began_first() {
+        let (card, other) = (device("card"), device("other"));
+        let step = |index, device, began, at| Work {
+            index,
+            device,
+            began,
+            at,
+            waited: 0.0,
+            kind: Kind::Taken { tokens: 10 },
+        };
+        let work = [
+            step(0, &card, 0.0, 1.0),
+            step(1, &other, 3.5, 4.0),
+            step(2, &card, 3.0, 5.0),
+        ];
+        let present = [&card, &other].map(|d| (d.clone(), vec![(0.0, f64::INFINITY)]));
+        let made = rate(&work, &present.into(), &BTreeMap::new()).unwrap();
+        let nothing = made
+            .lines
+            .iter()
+            .find_map(|l| l.get("nothing_ran"))
+            .unwrap();
+        assert_eq!(
+            nothing["until_the_step_of_line"],
+            super::super::run::line(2)
+        );
     }
 }
