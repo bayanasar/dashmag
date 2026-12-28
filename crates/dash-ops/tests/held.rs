@@ -15,7 +15,7 @@ use dash_ops::gated_delta::chunk::{CHUNK_SIZE, chunks};
 use dash_ops::quant::decoding_runs;
 
 /// Sequences end to end, each chunked on its own, never take more chunks than is said, and take
-/// that many where every one but the first is of one token past a chunk's end.
+/// that many where each is of one token past a chunk's end.
 #[test]
 fn sequences_take_no_more_chunks_than_is_said() {
     let mut state = 7u64;
@@ -32,11 +32,9 @@ fn sequences_take_no_more_chunks_than_is_said() {
             let tokens = lens.iter().sum();
             assert!(taken <= chunks(tokens, sequences), "{lens:?}");
         }
-        let tokens = CHUNK_SIZE + (sequences - 1);
-        assert_eq!(
-            chunks(tokens, sequences),
-            tokens.div_ceil(CHUNK_SIZE) + sequences - 1
-        );
+        // Each takes two chunks: one for its first 64 tokens, one for the last.
+        let tokens = sequences * (CHUNK_SIZE + 1);
+        assert_eq!(chunks(tokens, sequences), 2 * sequences);
     }
 }
 
@@ -75,7 +73,7 @@ mod common;
 
 #[cfg(feature = "cubecl")]
 mod on_the_device {
-    use super::common::{cube_device, on_cuda};
+    use super::common::{cube_device, has, on_cuda};
     use burn::tensor::{DType, Device, Int, Tensor, TensorData};
     use dash_ops::attention::{
         AttentionMask, AttentionOptions, attention, attention_decode, blocked_keys,
@@ -159,6 +157,9 @@ mod on_the_device {
     fn a_packed_product_holds_its_runs_sums() {
         let _alone = alone();
         let device = cube_device();
+        if !has(&device, DType::F16) || !has(&device, DType::BF16) {
+            return;
+        }
         let (inp, group) = (4096, 128);
         for out in [1024, 4096] {
             let words = TensorData::new(vec![0x7654_3210i32; inp / 8 * out], [inp / 8, out]);

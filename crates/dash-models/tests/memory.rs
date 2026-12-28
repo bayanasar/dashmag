@@ -820,15 +820,21 @@ fn a_packed_models_prompts_and_steps_stay_within_the_sum() {
 
 /// Many query heads of one key-value head over a long cache, in a narrow model of one layer: at the
 /// peak of a step is what attention's kernel sums of each split of the cache, and little but the
-/// states beside.
+/// states beside. The sum is of a card of the most processors; one of few splits the cache in few,
+/// and may hold little more than the states, a third of the sum. The heads are as many as the
+/// kernel's shared memory has room for on AMD's cards too.
 #[test]
 fn a_step_over_a_long_cache_stays_within_the_sum() {
     let _alone = alone();
+    if on_flex() {
+        eprintln!("skipped: its products' working buffers, not in the sum, grow with its threads");
+        return;
+    }
     let config = DecoderConfig {
         vocab: 256,
         hidden: 64,
         layers: 1,
-        heads: 16,
+        heads: 8,
         kv_heads: 1,
         head_dim: 256,
         rotary_dim: 256,
@@ -848,7 +854,7 @@ fn a_step_over_a_long_cache_stays_within_the_sum() {
         let from = held() - start;
         let got = from + most_of_steps(&model, state);
         let what = format!("{dtype:?}, a step over a long cache");
-        holds(&what, sum(&config, dtype, run).step, got, 0, 0.6);
+        holds(&what, sum(&config, dtype, run).step, got, 0, 0.3);
     }
 }
 
