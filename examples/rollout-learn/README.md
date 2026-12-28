@@ -263,8 +263,8 @@ What was seen of the checkpoint at K = 4 and groups of 8 to 384 tokens:
 |---|---|---|
 | R9700, the card's memory over the desktop's | 2.6 GB | 9.5 GB with a copy beside it, by the difference of two readings |
 | Apple M5, the process's footprint | live arrays 2.3 GB at the most, the cache beside them | 9.1 GB at the most, 7.6 GB of it live arrays |
-| RTX 5070 Ti, as `prepare` prints it | 2.23 GB | 8.26 GB |
-| RTX 5070 Ti, the card's memory over the desktop's | 2.45 GB | 8.51 GB; 10.85 GB with a copy beside it, over 8 steps |
+| RTX 5070 Ti, as `prepare` prints it | 1.92 GB | 8.50 GB |
+| RTX 5070 Ti, the card's memory over the desktop's | 2.14 GB | 8.74 GB; 9.74 GB with a copy beside it, over 8 steps, whose prompts are shorter |
 
 The process's own context on a card, some hundreds of MB, is in the card's figure and not in
 `prepare`'s. On the Mac the program bounds MLX's cache of freed buffers at 2 GiB, whatever
@@ -299,13 +299,13 @@ CUDA machine with L after a comma: those here are of the three cards above. `loo
 directory for each member, `$RUN/workstation`, `$RUN/server` and `$RUN/laptop`, with its
 `start.json` and its certificate and key under `certs/`. Each start file lists the whole pool, an
 offer a device. The CUDA machine's, from the graph `prepare` wrote on the RTX 5070 Ti, with
-2,227,175,424 bytes for `rollout` and 8,261,730,304 for `learn`:
+1,916,796,928 bytes for `rollout` and 8,503,951,360 for `learn`:
 
 ```json
 {
   "device": { "member": "workstation", "index": 0 },
   "backend": "cuda",
-  "memory_bytes": 10488905728,
+  "memory_bytes": 10420748288,
   "tolerances": ["f32", "bf16"],
   "dtypes": ["f32"],
   "costs": [
