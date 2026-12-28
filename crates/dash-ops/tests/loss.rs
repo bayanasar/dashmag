@@ -1188,12 +1188,12 @@ fn a_masked_id_outside_the_vocabulary_is_refused() {
 mod cube {
     use super::*;
 
-    /// bf16 inputs: the tensor-core path, the gradient of the logits rounded to bf16 for the
-    /// matmuls of the second pass, the gradients rounded to bf16 on the way out. Measured:
-    /// 1.4e-7, 1.4e-7, 2.6e-7, 4.4e-3, 4.9e-3, each the same whichever of the seven kernels
-    /// autotune weighs forms the logits, but for the entropy: 2.6e-7 with the four on tensor cores,
-    /// 4.3e-7 with the three on the ordinary ones, which add a logit's products one after another.
-    /// Either is at most 0.023 of a row's allowance.
+    /// bf16 inputs where the kernels run, on CUDA and on ROCm: the tensor-core path, the gradient
+    /// of the logits rounded to bf16 for the matmuls of the second pass, the gradients rounded to
+    /// bf16 on the way out. Measured on CUDA: 1.4e-7, 1.4e-7, 2.6e-7, 4.4e-3, 4.9e-3, each the same
+    /// whichever of the seven kernels autotune weighs forms the logits, but for the entropy: 2.6e-7
+    /// with the four on tensor cores, 4.3e-7 with the three on the ordinary ones, which add a
+    /// logit's products one after another. Either is at most 0.023 of a row's allowance.
     const CUBE_BF16: Tolerance = [2e-7, 2e-7, BY_ROW, 5e-3, 5e-3];
     /// f32 inputs: f32 matmuls (IEEE, `CUBECL_CUDA_TF32=0`), nothing rounded. Measured: 1.4e-7,
     /// 9.3e-8, 7.4e-7, 2.7e-6, 3.6e-6.
@@ -1206,9 +1206,9 @@ mod cube {
     /// to what the roundings allow ([`Case::paths_allowed`]).
     #[cfg(feature = "flex")]
     const CUBE_VS_FLEX: Tolerance = [3e-7, 5e-7, 1e-6, 5e-3, 5e-3];
-    /// bf16 inputs on the other CubeCL runtimes, where the reference runs. Measured on CubeCL's
-    /// CPU runtime, whose exp and log round differently: 1.4e-7, 9.3e-8, 4.3e-7, 2.9e-3, 3.4e-3
-    /// (lavapipe and OpenGL have no bf16).
+    /// bf16 inputs where the reference runs. Measured on CubeCL's CPU runtime, whose exp and log
+    /// round differently: 1.4e-7, 9.3e-8, 4.3e-7, 2.9e-3, 3.4e-3 (lavapipe and OpenGL have no
+    /// bf16).
     const OTHER_BF16: Tolerance = [2e-7, 2e-7, 4.4e-7, 5e-3, 5e-3];
 
     fn device() -> Device {
@@ -1217,7 +1217,9 @@ mod cube {
 
     /// The bounds of bf16 inputs on `device`.
     fn bf16_bounds(device: &Device) -> Tolerance {
-        match common::on_cuda(device) {
+        let targets = Tensor::<1, Int>::zeros([1], device).dtype();
+        let dtypes = [DType::BF16, DType::BF16, targets];
+        match kernels_take(device, dtypes, 1, SMALL_CHUNKS)[0] {
             true => CUBE_BF16,
             false => OTHER_BF16,
         }
