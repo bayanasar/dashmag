@@ -237,7 +237,7 @@ impl Policy {
             .collect();
         adapter.apply(layers, &()).map_err(err)?;
         // The recorded step read the old factors' buffers.
-        self.stepper.reset();
+        self.release();
         self.adapter = adapter.config;
         self.optimiser = AdamW::new((0.9, 0.999), 1e-8, 0.0);
         Ok(())
@@ -246,7 +246,8 @@ impl Policy {
     /// Gives back what the policy holds recorded, waiting until the device has let it go. CubeCL
     /// waits for the replays of a recording before it lets one go, on its own thread and some time
     /// after the drop, and such a wait spoils another unit's recording if it falls within it: so a
-    /// policy that has recorded is dropped after this, in its unit's turn on the device.
+    /// policy that has recorded is dropped after this, and takes another adapter with it, in its
+    /// unit's turn on the device.
     pub fn release(&mut self) {
         self.stepper.reset();
         let _ = dash_mag::synchronize();

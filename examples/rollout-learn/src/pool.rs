@@ -1931,6 +1931,33 @@ mod tests {
         assert!(rows.iter().all(|r| r.gap_max <= TOLERANCE), "{rows:?}");
     }
 
+    /// Two copies on one device, each given a version and sampling under it, over and over: one lets
+    /// its recording go as it takes a version, and the other records its own next.
+    #[test]
+    fn copies_that_take_versions_in_turn_sample_the_same_each_time() {
+        let run = Run {
+            replay: true,
+            ..small(1e-2)
+        };
+        let files = Files::new("versions", &run);
+        let path = &files.dir.join("adapter");
+        std::thread::scope(|s| {
+            for i in 0..2 {
+                let files = &files;
+                s.spawn(move || {
+                    let mut copy = files.rollout();
+                    let first = copy.roll(&turn(), i, seed(i)).unwrap();
+                    for _ in 0..10 {
+                        let blob = &files.blob;
+                        assert!(copy.weight(ADAPTER, Weight { blob, path }).unwrap());
+                        let again = copy.roll(&turn(), i, seed(i)).unwrap();
+                        assert_eq!(again.samples, first.samples);
+                    }
+                });
+            }
+        });
+    }
+
     /// Each step says what it waited for the device, here another unit's for a second, apart from
     /// what it worked, and the learner's row carries its rollout's two figures.
     #[test]
