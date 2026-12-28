@@ -414,14 +414,15 @@ impl Learned {
         if row.len() < LEARNED_HEAD {
             return Err(format!("a learner's row of {} f32s", row.len()));
         }
-        let tokens = row[7] as usize;
-        if row[7] < 0.0 || LEARNED_HEAD + tokens > row.len() {
-            return Err(format!("{} tokens in a row of {}", row[7], row.len()));
-        }
-        let under = match row[16] as u8 {
-            0 => Under::Gradient,
-            1 => Under::Held,
-            2 => Under::Older,
+        let whole = |v: f32| (v >= 0.0 && v.fract() == 0.0).then_some(v as usize);
+        let most = row.len() - LEARNED_HEAD;
+        let tokens = whole(row[7])
+            .filter(|&n| n <= most)
+            .ok_or_else(|| format!("{} tokens in a row of {}", row[7], row.len()))?;
+        let under = match whole(row[16]) {
+            Some(0) => Under::Gradient,
+            Some(1) => Under::Held,
+            Some(2) => Under::Older,
             _ => return Err(format!("scored under {}", row[16])),
         };
         Ok(Learned {
@@ -1289,6 +1290,21 @@ mod tests {
         let row = learned.row(layout()).unwrap();
         assert_eq!(row.len(), layout().learned());
         assert_eq!(Learned::from_row(&row).unwrap(), learned);
+        // The count of its tokens and how it was scored are whole numbers, or it is no row.
+        for (at, no) in [
+            (7, f32::NAN),
+            (7, 0.5),
+            (7, -1.0),
+            (7, 1e9),
+            (16, f32::NAN),
+            (16, 0.5),
+            (16, -1.0),
+            (16, 3.0),
+        ] {
+            let mut row = row.clone();
+            row[at] = no;
+            assert!(Learned::from_row(&row).is_err(), "{no} at {at}");
+        }
     }
 
     #[test]
