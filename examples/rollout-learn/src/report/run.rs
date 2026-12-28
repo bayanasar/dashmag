@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mag_by::{Change, DeviceId, Entry, Event, Graph, Ledger};
+use mag_by::{Change, DeviceId, Entry, Graph, Ledger, Runs};
 
 use super::leaves::{NEAR, some_was_free};
 use super::places::Places;
@@ -206,14 +206,17 @@ impl<'a> Run<'a> {
                 Change::GiveUp { device, .. } => {
                     Some((&device.member, How::TakenBack, Some(device)))
                 }
-                // One that runs on, though it missed a word, lost nothing of this job; nor did
-                // one that differs in another job.
-                Change::Differs { member, .. } => match &e.record.event {
-                    Event::Differs { began, .. } if began.contains(&graph.job.name) => {
-                        Some((member, How::CameBack, None))
-                    }
-                    _ => None,
-                },
+                // What it ran of this job is gone where it had some placed on it as it joined, and
+                // says it runs none. One that runs on, though it missed a word, lost nothing of it;
+                // nor did one that differs in another job.
+                Change::Differs {
+                    member,
+                    placed,
+                    said,
+                } => {
+                    let names = |runs: &[Runs]| runs.iter().any(|r| r.job == graph.job.name);
+                    (names(placed) && !names(said)).then_some((member, How::CameBack, None))
+                }
                 _ => None,
             };
             if let Some((member, how, device)) = went {
@@ -260,12 +263,18 @@ impl<'a> Run<'a> {
     }
 
     /// Whether something of another than `went`, no step says what, may have been lost between the
-    /// times `from` and `to`: a copy was taken off that is not of what went, or another member came
-    /// back within its grace. Of any at all, with no `went`.
+    /// times `from` and `to`, what is given again at once among it: a copy was taken off that is
+    /// not of what went, or another member, or the member of a device that went, came back within
+    /// its grace. Of any at all, with no `went`.
     pub fn lost_by_another(&self, went: Option<&Went>, from: f64, to: f64) -> bool {
-        let member = went.map(|w| w.member.as_str());
+        let to = to + NEAR;
+        // A device that went is one of its member's: the others' runs are lost as that comes back.
+        let whole = went.filter(|w| w.device.is_none());
         let back = |w: &Went| {
-            w.how == How::CameBack && Some(w.member.as_str()) != member && from < w.at && w.at < to
+            w.how == How::CameBack
+                && whole.is_none_or(|whole| whole.member != w.member)
+                && from < w.at
+                && w.at < to
         };
         // A copy that told a step after was in that one, and in no other.
         let told = |&(by, device, copy): &(usize, &DeviceId, u32)| {
@@ -428,11 +437,13 @@ impl<'a> Run<'a> {
     ///
     /// A result's line names its item and its member, not its step. A result thrown away is the
     /// first step's of its version not told yet, but for one that was lost, its item run again
-    /// under that version once its copy had gone. The one counted is a step's of its member before
-    /// it: under one arrangement the first's, as the coordinator puts a member's first result with
-    /// its first step; of two arrangements, the one whose version the result says, or the later.
+    /// under that version once its copy had gone, or its member had come back. The one counted is a
+    /// step's of its member before it: under one arrangement the first's, as the coordinator puts a
+    /// member's first result with its first step; of two arrangements, the one whose version the
+    /// result says, or the later.
     ///
-    /// Any other whose item ran again under a later arrangement was dropped as its copy was taken
+    /// Any other whose item ran again under a later arrangement, and not for another run's result
+    /// thrown away since, was dropped as its copy was taken
     /// off or its own member went or came back, if that lies between the two. Of a copy that
     /// stayed, it was dropped by the first change between them if the item was given again for
     /// that: after the change, and to its own member or while some other item was free. An idle
@@ -460,9 +471,10 @@ impl<'a> Run<'a> {
                 })
                 .collect();
             let lost = |&&i: &&usize| {
+                // Also where its copy went first, and told the step it was in after.
                 let r = &self.rolls[i];
-                let gone = own(r, r.index)
-                    .chain(self.places.taken_off(&r.device, r.copy, r.index))
+                let gone = own(r, r.arrangement)
+                    .chain(self.places.taken_off(&r.device, r.copy, r.arrangement))
                     .min();
                 gone.is_some_and(|by| its.iter().any(|&o| o != i && since(&self.rolls[o], by)))
             };
@@ -498,8 +510,17 @@ impl<'a> Run<'a> {
                 }
                 let r = &self.rolls[i];
                 let others = || its.iter().filter(|&&o| o != i);
+                // Not those the item was given to as another run's result was too old: that one had
+                // come first, and this one was dropped for it, or beside it.
+                let too_old = |o: &Roll| {
+                    self.thrown.iter().any(|t| {
+                        let at = self.entries[t.index].at;
+                        t.item == *item && r.began() < at && at <= o.began() + NEAR
+                    })
+                };
                 let later = || {
-                    (others().map(|&o| &self.rolls[o])).filter(|o| o.arrangement > r.arrangement)
+                    (others().map(|&o| &self.rolls[o]))
+                        .filter(|o| o.arrangement > r.arrangement && !too_old(o))
                 };
                 let by = later().map(|o| o.arrangement).min().and_then(|again| {
                     let between = r.arrangement + 1..=again;

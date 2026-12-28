@@ -200,10 +200,9 @@ pub fn some_was_free(run: &Run<'_>, by: &Roll) -> bool {
         let began = first.entry(r.item).or_insert(f64::INFINITY);
         *began = began.min(r.began());
     }
-    (0..run.items).filter(|i| !before.contains(i)).any(|item| {
-        let to = first.get(&item).copied().unwrap_or(f64::INFINITY);
-        !run.lost_by_another(None, from, to)
-    })
+    // One that never ran may be what a copy that stayed was in as the job ended.
+    (first.iter().filter(|(item, _)| !before.contains(item)))
+        .any(|(_, &to)| !run.lost_by_another(None, from - NEAR, to))
 }
 
 /// What the copies of `w`'s member held as it went, each item freed again by it added to `freed`:
