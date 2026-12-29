@@ -39,7 +39,7 @@ def read(ledger, job):
     """The copies' steps by member, those of them whose result was counted, and the learner's, each
     as (began, ended, item); the learner's member; and the run's K and staleness."""
     copies, learner, on = collections.defaultdict(list), [], None
-    counted, graph = {}, None
+    counted, graph = collections.defaultdict(dict), None
     with open(ledger) as f:
         for line in f:
             entry = json.loads(line)
@@ -49,7 +49,8 @@ def read(ledger, job):
             if "submit" in change and change["submit"]["graph"]["job"]["name"] == job:
                 # The last submission of the name is the one the results are of.
                 graph = change["submit"]["graph"]
-                copies, learner, counted = collections.defaultdict(list), [], {}
+                copies, learner, on = collections.defaultdict(list), [], None
+                counted = collections.defaultdict(dict)
             step, result = change.get("step"), change.get("result")
             if step and step["job"] == job:
                 at = entry["at"]
@@ -59,18 +60,16 @@ def read(ledger, job):
                     on = step["device"]["member"]
                 else:
                     copies[step["device"]["member"]].append(ran)
-            if result and result["job"] == job:
-                counted[result["part"], result["item"]] = result["member"]
+            if result and result["job"] == job and result["part"] == "rollout":
+                # Of an item run twice, the run that counted is its member's last before the result.
+                m, item = result["member"], result["item"]
+                counted[m].update({item: s for s in copies[m] if s[2] == item})
     if graph is None:
         sys.exit(f"{ledger} has no job {job}")
     (take,) = [e for e in graph["edges"] if e.get("take")]
     for steps in copies.values():
         steps.sort()
-    # Of an item run twice the results have the run that counted, its member's last.
-    counts = {
-        m: {s[2]: s for s in steps if counted.get(("rollout", s[2])) == m}
-        for m, steps in copies.items()
-    }
+    counts = {m: runs for m, runs in counted.items() if runs}
     return copies, counts, sorted(learner), on, take["take"], take["stale"]
 
 
