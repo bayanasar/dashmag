@@ -68,12 +68,17 @@ struct Device {
 }
 
 /// The two members a run that nothing disturbs has: room for both parts on each, no costs.
+/// On MLX `prepare` counts the 2 GiB its cache may keep in each part's memory.
 const TWO: [Device; 2] = [plain("workstation"), plain("laptop")];
 
 const fn plain(member: &'static str) -> Device {
     Device {
         member,
-        mib: 1024,
+        mib: if cfg!(target_os = "macos") {
+            5120
+        } else {
+            1024
+        },
         costs: false,
     }
 }

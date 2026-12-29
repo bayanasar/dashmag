@@ -42,6 +42,11 @@
 //!   over 1350 runs of seven configurations the sum is the same without it.
 //! - the copy CubeCL makes of a part of each row that does not begin at a multiple of 512 bytes
 //!   (`in_place`): without it every test here passes on CUDA.
+//!
+//! Not on macOS: MLX runs nothing until a value is read, so that these calls hold nothing there as
+//! they return, and the sum has not been measured on it.
+
+#![cfg(not(target_os = "macos"))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::PathBuf;
