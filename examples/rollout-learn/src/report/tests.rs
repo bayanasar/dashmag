@@ -1386,6 +1386,35 @@ fn a_run_too_slow_is_told_and_where_its_time_went() {
     assert!(!of(&lines, "nothing_ran").is_empty());
 }
 
+/// Condition 4's 90%, from both sides: the share is worked out here, from the run's own steps and
+/// tokens, and each device's figure alone is made the one that gives it.
+#[test]
+fn a_throughput_just_under_the_90_percent_breaks_and_just_over_it_holds() {
+    let mut m = made();
+    let steps: Vec<(f64, f64)> = (m.entries.iter())
+        .filter_map(|e| {
+            let step = e.pointer("/change/step")?;
+            let at = e["at"].as_f64().unwrap();
+            (step["part"] == "rollout").then(|| (at - step["seconds"].as_f64().unwrap(), at))
+        })
+        .collect();
+    let first = steps.iter().map(|s| s.0).fold(f64::INFINITY, f64::min);
+    let last = steps.iter().map(|s| s.1).fold(0.0, f64::max);
+    let tokens: f64 = (0..ITEMS).map(|i| f64::from(m.rolled_row(i)[TOKENS])).sum();
+    // No member comes or goes: each device is in the pool all along.
+    let device_seconds = MEMBERS.len() as f64 * (last - first);
+    for (share, holds) in [(0.8999, false), (0.9001, true)] {
+        let mut asked = alone();
+        for figure in asked.standalone.values_mut() {
+            *figure = tokens / (share * device_seconds);
+        }
+        let (lines, all) = m.reported(&asked).unwrap();
+        let verdict = verdict(&lines, Check::Throughput);
+        assert_eq!(verdict["holds"], holds, "{share}: {verdict:#}");
+        assert_eq!(all, holds, "{share}");
+    }
+}
+
 #[test]
 fn a_throughput_wants_every_device_s_figure_and_no_other_s() {
     let m = made();
