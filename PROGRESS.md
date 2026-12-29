@@ -2581,8 +2581,12 @@ On `main`, and re-runnable by anyone who checks it out.
   makes 80.9% of A and 82.5% of B from their own seconds, and with the learner first 85.3% and
   86.4%, with K = 8 87.0% and 88.3%: neither reaches 90%, and neither has been run. The rest of the
   idle time in A, by device: the copy beside the learner 51 s, nearly all while a learner's step
-  lasted; the R9700 9 s with a version on its way and 11 s with neither, the M5 2 s and 6 s. The
-  prediction took the step for 2.1 s, its work without its wait. Sealed with M-2.
+  lasted, read as its wait for its device (the ledger has no line for that, nor for a pull's round
+  trip); the R9700 9 s with a version on its way and 11 s with neither, the M5 2 s and 6 s. The
+  prediction took the step for 2.1 s, its work without its wait. Still to be run: the loop with no
+  copy beside the learner, judged by the model's 94 to 97% of the other two devices alone (85 to
+  93% was said first, by a model that put the learner first and fitted the time between items). The
+  learner first on its device comes after M-2. Sealed with M-2.
 - M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined by a
   `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
   version 4, ledger version 5, wire version 4, open until M-2 is accepted). Each item's seed is the
@@ -2643,6 +2647,9 @@ On `main`, and re-runnable by anyone who checks it out.
   The Mac's steps, 29.9 ms over (46.5 against 16.6): its member's thread asleep while it waits for
   the card, measured on the Mac alone with a sleep between items (3.2 times after 36 ms, 1.38 after
   a spin as long, the device idle in both; the issue on a divided training job's steps on the Mac).
+  Measured again on an Apple M5 (2026-12-29): 2.6 times after a sleep, 2.5 with the runner's thread
+  user-interactive, 1.4 after a spin, so the thread's class is not raised. A sleep of 36 ms lasted
+  41 there; the 3.2 took out 36, so it may be about 5 ms an item too high.
   The crossings, 20.8 ms over (23.8 between the members against 3.0 priced): about 10 ms each way
   against `CROSSING_SECONDS`'s 1 ms, a stated estimate (a link's latency is measured after M-6). The
   card's steps, 9.9 ms over (19.3 against 9.4 at train-100, where at train-10 they met their costs,
