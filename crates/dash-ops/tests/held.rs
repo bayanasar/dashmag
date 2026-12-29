@@ -57,6 +57,9 @@ fn runs_are_of_whole_groups() {
         }
     }
     assert_eq!(decoding_runs(17, 32, 4096), None);
+    #[cfg(feature = "cubecl")]
+    let device = common::cube_device();
+    #[cfg(not(feature = "cubecl"))]
     let device = Default::default();
     for (rows, runs) in [(1, 16), (9, 16), (16, 16), (17, 0)] {
         let held = runs_held(&device, DType::F32, [rows, 4096, 4096], 128);
@@ -66,6 +69,9 @@ fn runs_are_of_whole_groups() {
         let most = usize::MAX;
         assert_eq!(runs_held(&device, dtype, [most, 512, 512], 128), None);
         assert_eq!(runs_held(&device, dtype, [16, 0, 128], 128), Some(1));
+    }
+    for dtype in [DType::F64, DType::I32] {
+        assert_eq!(runs_held(&device, dtype, [1, 4096, 4096], 128), None);
     }
 }
 

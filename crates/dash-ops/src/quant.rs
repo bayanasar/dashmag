@@ -66,13 +66,17 @@ pub fn decoding_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
 /// The runs whose sums a product of `x` `[rows, inp]` in `dtype` with a weight of `out` outputs in
 /// groups of `group` holds beside its output on `device`, f32 `[runs, rows, out]`: those of the
 /// kernel that takes it there, 0 where that adds up into the output. `None` where the weight is
-/// unpacked to `dtype` first, `[in, out]`. For a caller that sums what a call holds.
+/// unpacked to `dtype` first, `[in, out]`, and for a dtype no kernel takes. For a caller that sums
+/// what a call holds.
 pub fn runs_held(
     device: &burn::tensor::Device,
     dtype: DType,
     [rows, inp, out]: [usize; 3],
     group: usize,
 ) -> Option<usize> {
+    if !matches!(dtype, DType::F32 | DType::BF16 | DType::F16) {
+        return None;
+    }
     match matrix_runs(device, dtype, [rows, inp, out], group) {
         0 => decoding_runs(rows, inp / group.max(1), out),
         1 => Some(0),

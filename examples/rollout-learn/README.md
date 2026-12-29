@@ -220,6 +220,10 @@ The variables are those each member is started with below. Without the first, da
 first tensor on that card; without the second, ROCm finds no card under WSL2; and without the
 third, MLX may run f32 products in TF32, and the figure is of other arithmetic than the member's.
 
+A Mac that ssh reached asleep is in a dark wake, where an M5 made half its rate and slept again in
+the middle of a run: `caffeinate -u -t 5` wakes it fully, and `caffeinate -i -s` beside the member
+keeps it so. One without a fan slows as it runs, so rate it over as long as the job will last.
+
 Two figures are taken from the line it prints: `rollout_tokens_per_second`, which `report` is
 given in the end, and T, the seconds of one item, a group: `rollout_seconds` over the 16 prompts.
 A copy in the pool also records its decoding step again after each version it takes, which `bench`
@@ -229,6 +233,9 @@ over the lines this prints, of `score_seconds` and `learn_seconds` together.
 ```sh
 CUBECL_CUDA_TF32=0 $B standalone $SNAP $TRAIN --steps 10 --prompts 4 --group 8 --max-new 384
 ```
+
+In the pool a step of a learner with a copy beside it is longer than L by its wait for the group
+the copy has in hand, 2.5 s on average in M-2's runs, and the other copies stand idle for part of it.
 
 **2. The run's files**, on the CUDA machine:
 
@@ -358,8 +365,8 @@ cd $DATA/laptop && MLX_ENABLE_TF32=0 MAG_START=start.json $B
 ```
 
 Built on the Mac with a prebuilt MLX (`MLX_SYS_PREBUILT`), the program looks for `libmlx` where the
-build found it, by the rpath `build.rs` adds. That has not been run on a Mac yet: where `libmlx` is
-not found, set `DYLD_LIBRARY_PATH` to its directory, and start the member through none of `nohup`,
+build found it, by the rpath `build.rs` adds, and starts without a variable. Where `libmlx` has
+moved since, set `DYLD_LIBRARY_PATH` to its directory, and start the member through none of `nohup`,
 `nice` and `caffeinate`: macOS takes the variable from what those start.
 
 **5. The job**, at the CUDA machine's door, in another terminal there, in bash:

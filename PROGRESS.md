@@ -2553,9 +2553,32 @@ On `main`, and re-runnable by anyone who checks it out.
   second, in two runs of the same tokens (`bench --prompts 16 --group 8 --max-new 384`), the
   decoding step replayed, which on that card takes 12 to 14 ms a step from 1 to 16 samples and 20
   at 64, against 25 to 26 and 37 run as written. On the Radeon 890M it runs and
-  learns at 208 to 216 tokens a second, with or without replay. Not measured: the R9700 and the
-  Mac, which ran other work; their figures come before M-2's run, for its throughput item and the
-  staleness bound. Sealed with M-2.
+  learns at 208 to 216 tokens a second, with or without replay. Before M-2's runs, 2026-12-29 UTC:
+  the RTX 5070 Ti 531 tokens a second, a Radeon AI PRO R9700 551 to 553 in three runs, and an Apple
+  M5 without a fan 454 and 456 over 16 problems and 411 over 128, 12.5 minutes. The M5 made 199 to
+  226 in a dark wake, as ssh leaves a sleeping Mac: wake it fully first (`caffeinate -u`). Sealed
+  with M-2.
+- M-2's runs (M-2.4, 2026-12-29 UTC, the program of `e9a5e745`): the loop over an RTX 5070 Ti (CUDA;
+  the coordinator, and the learner with a copy beside it), a Radeon AI PRO R9700 (ROCm) and an Apple
+  M5 (MLX), at the sizes of the example above, K = 4, `stale` 2, rate 2e-5. Two runs of 100 learner
+  steps, 400 groups each: run A left alone (776 s, 938,693 tokens), and run B, in which the ROCm
+  machine's member had SIGKILL at step 35 and came back after its `leave` line (957,065 tokens).
+  `rollout-learn report` over the ledger and the results: items 1, 2 and 3 hold in both and item 5
+  in B, where the one group in the killed member's hands was run again elsewhere and counted once.
+  No result was too old, each device at 62 to 68% of the device rule's bound. The gaps between the
+  rollout's log-probability and the learner's, by the rollout's device, mean and 99th percentile in
+  A: the learner's own card 0.0084 and 0.115, the R9700 0.0090 and 0.124, the M5 0.0096 and 0.130;
+  the clip acted on 0.2% of tokens in each.
+  Item 4's 90% is not reached: 81.4% of the devices' rates alone in A and 81.0% in B, against 89.5%
+  predicted. The devices were hardly slower while they worked (0.8% of the whole in A); 15.1% went
+  to devices with nothing to run and 2.6% to the copy that waits for the learner's step. The
+  mechanism: the units of one device take it in turn, so a learner's step that worked 1.9 s, as
+  alone, first waited 2.5 s on average, 4.9 at the most, for the group the copy beside it had in
+  hand; and while a learner's step lasts, no more than K groups may be out or waiting, so the copies
+  stand idle once four are. Of the idle time in A 77% was at that bound. The prediction took the
+  step for 2.1 s, its work without its wait. Not tried: a larger K, the learner with no copy beside
+  it, or another bound while it waits for its card; a larger `stale` leaves that bound as it is.
+  Sealed with M-2.
 - M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined by a
   `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
   version 4, ledger version 5, wire version 4, open until M-2 is accepted). Each item's seed is the
@@ -2573,8 +2596,8 @@ On `main`, and re-runnable by anyone who checks it out.
   all. The rule aims and `Stale` holds: in `mag-mar`'s pool test, on CPU over loopback, no result
   was taken over its staleness; in 60 runs under load none came stale of a copy a quarter of a
   period inside the bound; one period past the bound the slow copy was taken off; and a member
-  leaving lost only its item in flight, run again elsewhere and counted once. Not measured: anything
-  on a GPU, or across machines; M-2's run does both. Sealed with M-2.
+  leaving lost only its item in flight, run again elsewhere and counted once. On GPUs and across
+  machines it is M-2's runs, above. Sealed with M-2.
 - After a member is cut off, a job's results may come from it and from the member its parts were
   placed on again, the first counted: the coordinator counts each part's result for an item once
   and refuses a later one (`take_result`), and ignores a failure said by a member a part no longer

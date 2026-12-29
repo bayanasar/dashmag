@@ -156,8 +156,10 @@ What has run, and how:
   as a job and as a service; and its training divided between a Mac and a CUDA card. The [recipe's
   README](examples/machine-list/README.md) and `PROGRESS.md` give each run, its figures and what it
   did not show.
-- **In tests alone:** a loop of rollouts and a learner, the learner's new weights going back to the
-  copies (`mag-mar`'s `tests/rollouts.rs`), on CPU over loopback. It has not run across machines.
+- **By hand, a loop** of rollouts and a learner, the learner's new weights going back to the copies:
+  100 learner steps, twice, over a CUDA card, a ROCm card and a Mac, a member killed in the second
+  ([`examples/rollout-learn`](examples/rollout-learn/README.md)). It made 81% of what the three make
+  alone; `PROGRESS.md` says where the rest went.
 
 ### What mag covers, and what it leaves to the host
 
@@ -196,11 +198,11 @@ It is designed for:
 
 Of these, what has run is copies of an inference job sharing its items on three machines, a chain
 divided over two and three devices, a service that gives a device up to another job and spreads
-back, jobs placed against each other, and jobs placed again when the host takes a machine back. A
-loop of rollouts and a learner has run in tests, on one machine. A teacher and a student have not
-run. A part's copies are placed, and share the items only if the part reads the job's inputs and
-makes its results, or a learner takes them; else the first works through them all. When a job runs,
-the coordinator, which holds the data handed in at the door, gives it only to a member it named that
+back, jobs placed against each other, jobs placed again when the host takes a machine back, and a
+loop of rollouts and a learner on three machines. A teacher and a student have not run. A part's
+copies are placed, and share the items only if the part reads the job's inputs and makes its
+results, or a learner takes them; else the first works through them all. When a job runs, the
+coordinator, which holds the data handed in at the door, gives it only to a member it named that
 data's reader, trusted at its level.
 
 **Planning, before anything runs.** [`mag-by`](crates/mag-by) reads a graph file, refuses one
