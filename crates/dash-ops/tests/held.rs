@@ -3,7 +3,8 @@
 //! held on a CubeCL device alone, as Flex runs the definitions, which hold none of this: to the
 //! byte on CUDA. Not run on ROCm.
 //!
-//! - `quant::decoding_runs`: a packed product's partial sums.
+//! - `quant::decoding_runs`, and `quant::runs_held` where the device is asked: a packed product's
+//!   partial sums.
 //! - `gated_delta::chunk::chunks`: the states and the working rows of a prompt's chunks.
 //! - `attention::blocked_keys`: the copy of the values that the forward on RDNA4's products reads.
 //!   Elsewhere the test holds that there is none.
@@ -83,7 +84,7 @@ mod on_the_device {
         self, CHUNK_SIZE, ChunkGatedDeltaOptions, chunk_gated_delta_rule, chunks,
     };
     use dash_ops::memory_usage;
-    use dash_ops::quant::{self, QuantOptions, QuantizedWeight, decoding_runs, quantized_linear};
+    use dash_ops::quant::{self, QuantOptions, QuantizedWeight, quantized_linear, runs_held};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
     /// One test at a time: the bytes in use are the device's.
@@ -181,8 +182,10 @@ mod on_the_device {
                 let what = format!("{rows} rows by {inp} x {out}");
                 let run = || quantized_linear(x.clone(), &weight, None);
                 let dims = [rows, inp, out];
-                match decoding_runs(rows, inp / group, out) {
-                    Some(runs) if quant::kernels_take(&device, DType::BF16, dims, group) => {
+                let takes = quant::kernels_take(&device, DType::BF16, dims, group)
+                    || quant::matrix_takes(&device, DType::BF16, dims, group);
+                match runs_held(&device, DType::BF16, dims, group) {
+                    Some(runs) if takes => {
                         holds(&device, &what, y + runs * rows * out * 4, run);
                     }
                     None if quant::prefill_takes(&device, DType::BF16, dims, group) => {

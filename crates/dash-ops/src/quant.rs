@@ -58,9 +58,26 @@ fn split(groups: usize, out: usize) -> (usize, usize) {
 /// `[runs, rows, out]`. `None` past the rows those kernels take, where the weight is unpacked to
 /// `x`'s dtype first, `[in, out]`, and multiplied by. For a caller that sums what a call holds;
 /// the kernels split by the same rule. The kernel on RDNA4's matrix products, which takes calls of
-/// more than 8 rows there, splits by the device and not by this.
+/// more than 8 rows there, splits by the device and not by this: [`runs_held`] is of every kernel.
 pub fn decoding_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
     (rows <= MAX_ROWS).then(|| split(groups.max(1), out.max(1)).0)
+}
+
+/// The runs whose sums a product of `x` `[rows, inp]` in `dtype` with a weight of `out` outputs in
+/// groups of `group` holds beside its output on `device`, f32 `[runs, rows, out]`: those of the
+/// kernel that takes it there, 0 where that adds up into the output. `None` where the weight is
+/// unpacked to `dtype` first, `[in, out]`. For a caller that sums what a call holds.
+pub fn runs_held(
+    device: &burn::tensor::Device,
+    dtype: DType,
+    [rows, inp, out]: [usize; 3],
+    group: usize,
+) -> Option<usize> {
+    match matrix_runs(device, dtype, [rows, inp, out], group) {
+        0 => decoding_runs(rows, inp / group.max(1), out),
+        1 => Some(0),
+        runs => Some(runs),
+    }
 }
 
 /// Counters a test reads to tell which code ran. Not part of the API.

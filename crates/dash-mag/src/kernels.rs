@@ -11,7 +11,8 @@
 //! MLX, whose own kernels these are not, the answer is by dtype and shape: what dash-ops' kernels
 //! are written for.
 //!
-//! The splits are the same whatever the device, and asking for them fixes none. On Burn they are
+//! The splits are the same whatever the device, and asking for them fixes none, but for a packed
+//! product's ([`packed_runs`]), which the device is asked for. On Burn they are
 //! dash-ops', by which its kernels allocate; Flex runs none of those. On MLX the gated delta rule's
 //! chunk is dash-mlx's own; the others are the same figures written out again, which nothing holds
 //! to dash-ops', so that a sum comes to the same there: what MLX holds was not measured.
@@ -34,11 +35,12 @@ pub fn attention_decode(dtype: DType, dims: [usize; 5]) -> bool {
 }
 
 /// The runs a product with a packed weight ([`quantized_linear`](crate::ops::quantized_linear)) is
-/// added up in, for `rows` rows of inputs, `groups` groups of them and `out` outputs: each run's
-/// sums are held beside the output, f32 `[runs, rows, out]`. `None` where the weight is unpacked
-/// first instead.
-pub fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
-    Selected::packed_runs(rows, groups, out)
+/// added up in, for inputs of `dtype` and dimensions `[rows, in, out]` and groups of `group`: each
+/// run's sums are held beside the output, f32 `[runs, rows, out]`, 0 where there are none. `None`
+/// where the weight is unpacked first instead. On an RDNA4 card more than 8 rows of bf16 or f16
+/// are read packed too, in more runs the more compute units it has.
+pub fn packed_runs(dtype: DType, dims: [usize; 3], group: usize) -> Option<usize> {
+    Selected::packed_runs(dtype, dims, group)
 }
 
 /// The tokens of a chunk of the gated delta rule

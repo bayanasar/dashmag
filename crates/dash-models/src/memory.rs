@@ -117,8 +117,9 @@
 //!   read prompts: the small models of the tests are within the sum, but for what CubeCL
 //!   keeps of new shapes (above), up to 20 KB of it after 16 steps. No published model was run
 //!   there.
-//! - ROCm on an RDNA4 card, which has attention's kernels: not run. The sum pads each row as CubeCL
-//!   does on CUDA, which held on the integrated GPU and was not looked at on this one.
+//! - ROCm on an RDNA4 card (a Radeon AI PRO R9700), which has attention's kernels: the small models
+//!   of the tests are within the sum, rows padded as on CUDA. Buffers let go are counted beside the
+//!   next ones for a moment more often there than on CUDA. No published model was run there.
 //! - MLX: not measured. It pads nothing, and what its operations hold beside their outputs is not
 //!   what is summed here.
 
@@ -344,8 +345,10 @@ impl Live {
     }
 }
 
-/// One projection: its features, whether it adds a bias, and the group it is packed in, if it is.
+/// One projection: its features, whether it adds a bias, the dtype of what it multiplies, and the
+/// group it is packed in, if it is.
 struct Projection {
+    dtype: DType,
     inp: usize,
     out: usize,
     bias: bool,
@@ -375,9 +378,10 @@ impl Projection {
         let out = rows(&[tokens], self.out, size);
         if let Some(group) = self.packed {
             // A few rows' kernel reads it packed, the inputs split into runs of groups, and adds
-            // up the runs' f32 sums after. For more the weight is unpacked to the activations'
-            // dtype first.
-            let beside = match kernels::packed_runs(tokens, self.inp / group, self.out) {
+            // up the runs' f32 sums after, as RDNA4's does for more. Elsewhere the weight is
+            // unpacked to the activations' dtype first for more.
+            let dims = [tokens, self.inp, self.out];
+            let beside = match kernels::packed_runs(self.dtype, dims, group) {
                 Some(runs) => bytes(&[runs, tokens, self.out, 4]),
                 None => rows(&[self.inp], self.out, size).max(rows(&[self.out], self.inp, size)),
             };
@@ -880,6 +884,7 @@ impl<'a> Shape<'a> {
                     )));
                 }
                 Ok(Projection {
+                    dtype,
                     inp,
                     out,
                     bias,

@@ -2422,7 +2422,8 @@ On `main`, and re-runnable by anyone who checks it out.
   causal convolution, then the gated delta rule) in the layers `layer_types` says and, in the
   others, attention with norms on its queries and keys, a gate on its output and a quarter of a
   head's features rotated. Held to transformers 5.15.1 (torch 2.13, CPU) on Flex and CUDA (RTX 5070
-  Ti), the small models on ROCm (a Radeon 890M) and MLX (an Apple M5) too; not run on an RDNA4 card.
+  Ti), the small models on ROCm (a Radeon 890M; a Radeon AI PRO R9700, 2026-12-28) and MLX (an
+  Apple M5) too.
   A small drawn model's logits in f32 are within 1.4e-6 of 1.01; in bf16 their rms from
   transformers' f32 is 4.2e-3 to 4.4e-3 on the four, against 4.5e-3 for transformers' own bf16 (the
   bound 1.5 times that). Qwen3.5-0.8B's logits at 32 greedy tokens after a prompt longer than a
@@ -2506,9 +2507,12 @@ On `main`, and re-runnable by anyone who checks it out.
   whatever the layers, the width or the sequences, and 8 MiB at the most. No published model was run
   there. Flex runs the definition in every dtype, where one test holds the sum in bf16 and f16 too
   and fails if the device is not asked. Outside the sum: the allocator's pools (2 to 29% past the
-  peak on those models), and, in about one read in a thousand on CUDA, a tensor or two in use past
-  it, for which the tests drop the two highest of 48 sampled peaks. What the kernels hold beside
-  their outputs is held on CUDA alone, by a run a person makes, and not by the forge, which runs
+  peak on those models), and buffers let go that CubeCL now and then still counts beside those
+  allocated after them, as it does around Burn's own operations with no kernel of ours: in about one
+  read in a thousand on CUDA, for which the tests drop the two highest of 48 sampled peaks, and in 5
+  to 9 runs of 48 on a Radeon AI PRO R9700 under Linux without WSL2, where they drop twelve. Read
+  after every operation, a prompt's bytes were those summed on both. What the kernels hold beside
+  their outputs is held on a card alone, by a run a person makes, and not by the forge, which runs
   Flex: the gated delta rule's states and prepared inputs, the keys and values that `extend`
   gathers, a packed product's partial sums, its weight unpacked for a prompt, and rows padded to 512
   bytes. Each was cut out of the sum there and failed a test, named in the head of
@@ -2517,17 +2521,23 @@ On `main`, and re-runnable by anyone who checks it out.
   no less, but for one position's keys at most; the f32 norm's extra tensor (`Norm::run` for
   `Norm::Wide`), over 1350 runs of seven configurations never at the peak; and the copy CubeCL makes
   of a part of each row that does not begin at a multiple of 512 bytes, without which every test
-  passes on CUDA. Not run on an RDNA4 card or MLX, whose rows are laid out otherwise. For
+  passes on CUDA. On the R9700 (gfx1201, ROCm 7.2.1, Ubuntu 24.04 without WSL2, 2026-12-29 UTC) the
+  small models are within the sum, padded as on CUDA. The first run there found it short for a
+  packed model's prompts, 1.40 times it in use: past 8 rows RDNA4's matrix kernel reads the weight
+  packed and holds f32 sums of each run of the inputs, which the sum took for a weight unpacked. It
+  asks the device now (`dash_ops::quant::runs_held`), 0.998 in use, and the test fails there without
+  it. No published model was run there. Not measured on MLX, whose rows are laid out otherwise. For
   Qwen3.8-27B (`Qwen/Qwen3.8-27B` on Hugging Face at `37561816`, its published configuration) in 4
   bits, computed for CUDA and not run: 17.7 GB of weights, and at the peak 24.7 GB for eight
   conversations of 8192 tokens read and 1024 written, their prompts read one at a time in pieces of
   1024. `cargo test -p dash-models --test memory`.
-- What the kernels hold beside their outputs, said by the operations: `quant::decoding_runs`,
+- What the kernels hold beside their outputs, said by the operations: `quant::runs_held`,
   `gated_delta::chunk::chunks`, and in `attention` the block of the values' copy and `most_splits`,
   each used by the kernel itself, and reached by the sum above through `dash_mag::kernels`. The
-  rules run on every build; the bytes of a call are held to them on CUDA (RTX 5070 Ti), all but the
-  values' copy, which RDNA4 alone makes: not run there. On MLX the figures but the chunk's are
-  written out again, held to nothing. `cargo test -p dash-ops --features cuda --test held`.
+  rules run on every build; the bytes of a call are held to them on CUDA (RTX 5070 Ti) and, with the
+  values' copy and the matrix kernel's sums, which RDNA4 alone makes, on a Radeon AI PRO R9700. On
+  MLX the figures but the chunk's are written out again, held to nothing. `cargo test -p dash-ops
+  --features cuda --test held`, or `rocm`.
 - M-2's rollout-and-learn example on one device (M-2.2; `examples/rollout-learn`, its README):
   Qwen2.5-0.5B-Instruct with a LoRA adapter of rank 16 on attention, sampled on GSM8K's training
   problems and trained by a policy gradient with group-normalised rewards, the algorithm the

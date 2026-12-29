@@ -564,8 +564,9 @@ impl Arm for Burn {
         burn_dtype(dtype).is_ok_and(takes)
     }
 
-    fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize> {
-        dash_ops::quant::decoding_runs(rows, groups, out)
+    fn packed_runs(dtype: DType, dims: [usize; 3], group: usize) -> Option<usize> {
+        let dtype = burn_dtype(dtype).ok()?;
+        dash_ops::quant::runs_held(device(), dtype, dims, group)
     }
 
     fn chunks(tokens: usize, sequences: usize) -> usize {

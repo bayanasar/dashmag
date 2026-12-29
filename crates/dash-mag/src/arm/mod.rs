@@ -130,7 +130,7 @@ pub(crate) trait Arm {
     /// [`crate::kernels::attention_decode`].
     fn decoding_runs_a_kernel(dtype: DType, dims: [usize; 5]) -> bool;
     /// [`crate::kernels::packed_runs`].
-    fn packed_runs(rows: usize, groups: usize, out: usize) -> Option<usize>;
+    fn packed_runs(dtype: DType, dims: [usize; 3], group: usize) -> Option<usize>;
     /// [`crate::kernels::chunks`].
     fn chunks(tokens: usize, sequences: usize) -> usize;
     /// [`crate::kernels::blocked_keys`].
