@@ -1,7 +1,7 @@
 //! What the kernels hold of the device's memory beside their outputs, against what the crate says
 //! they do for a caller that sums it. The rules themselves are held on every build. The bytes are
 //! held on a CubeCL device alone, as Flex runs the definitions, which hold none of this: to the
-//! byte on CUDA. Not run on ROCm.
+//! byte on CUDA, and on an RDNA4 card under ROCm.
 //!
 //! - `quant::decoding_runs`, and `quant::runs_held` where the device is asked: a packed product's
 //!   partial sums.
@@ -11,9 +11,10 @@
 //! - `attention::most_splits`: a decoding step's partial sums, whole splits of them and no more
 //!   than this. That no size of device makes more, a test of the module holds on every build.
 
+use burn::tensor::DType;
 use dash_ops::attention::blocked_keys;
 use dash_ops::gated_delta::chunk::{CHUNK_SIZE, chunks};
-use dash_ops::quant::decoding_runs;
+use dash_ops::quant::{decoding_runs, runs_held};
 
 /// Sequences end to end, each chunked on its own, never take more chunks than is said, and take
 /// that many where each is of one token past a chunk's end.
@@ -40,7 +41,8 @@ fn sequences_take_no_more_chunks_than_is_said() {
 }
 
 /// A product's runs: none past the rows the kernels take, one at least, never more than the
-/// groups there are to split.
+/// groups there are to split. In f32 every device holds these, RDNA4's matrix kernel taking none;
+/// and sizes past any device, or none, are asked about like others.
 #[test]
 fn runs_are_of_whole_groups() {
     for rows in 1..=16 {
@@ -55,6 +57,16 @@ fn runs_are_of_whole_groups() {
         }
     }
     assert_eq!(decoding_runs(17, 32, 4096), None);
+    let device = Default::default();
+    for (rows, runs) in [(1, 16), (9, 16), (16, 16), (17, 0)] {
+        let held = runs_held(&device, DType::F32, [rows, 4096, 4096], 128);
+        assert_eq!(held, (runs > 0).then_some(runs), "{rows} rows");
+    }
+    for dtype in [DType::F32, DType::BF16] {
+        let most = usize::MAX;
+        assert_eq!(runs_held(&device, dtype, [most, 512, 512], 128), None);
+        assert_eq!(runs_held(&device, dtype, [16, 0, 128], 128), Some(1));
+    }
 }
 
 /// The values' copy has room for every key, in whole pairs of blocks, and no pair more.
@@ -176,20 +188,22 @@ mod on_the_device {
                 QuantOptions::default(),
             )
             .unwrap();
-            for rows in [1, 5, 16, 17] {
-                let x = zeros([rows, inp], DType::BF16, &device);
-                let y = rows * out * 2;
-                let what = format!("{rows} rows by {inp} x {out}");
+            // With 1024 rows RDNA4's matrix kernel splits no inputs for the wider weight.
+            let cases = [1, 5, 16, 17, 1024].map(|rows| (DType::BF16, 2, rows));
+            for (dtype, size, rows) in cases.into_iter().chain([(DType::F32, 4, 16)]) {
+                let x = zeros([rows, inp], dtype, &device);
+                let y = rows * out * size;
+                let what = format!("{dtype:?}, {rows} rows by {inp} x {out}");
                 let run = || quantized_linear(x.clone(), &weight, None);
                 let dims = [rows, inp, out];
-                let takes = quant::kernels_take(&device, DType::BF16, dims, group)
-                    || quant::matrix_takes(&device, DType::BF16, dims, group);
-                match runs_held(&device, DType::BF16, dims, group) {
+                let takes = quant::kernels_take(&device, dtype, dims, group)
+                    || quant::matrix_takes(&device, dtype, dims, group);
+                match runs_held(&device, dtype, dims, group) {
                     Some(runs) if takes => {
                         holds(&device, &what, y + runs * rows * out * 4, run);
                     }
-                    None if quant::prefill_takes(&device, DType::BF16, dims, group) => {
-                        holds(&device, &what, y + inp * out * 2, run);
+                    None if quant::prefill_takes(&device, dtype, dims, group) => {
+                        holds(&device, &what, y + inp * out * size, run);
                     }
                     _ => elsewhere(&device, &what),
                 }

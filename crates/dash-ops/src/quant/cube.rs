@@ -236,9 +236,12 @@ pub(super) fn matrix_takes(
         && rows > MATRIX_ROWS_FROM
         && group > 0
         && group.is_multiple_of(8)
+        && inp > 0
         && inp.is_multiple_of(group)
         && inp.is_multiple_of(BLOCK_K)
         && out > 0
+        // So that nothing below multiplies past what it can: a caller asks it of any sizes.
+        && rows.checked_mul(inp).and_then(|n| n.checked_mul(out)).is_some()
         && matrix_requirements([rows, inp, out])
             .met_on(client, &[dtype, DType::F32, DType::I32, DType::F16])
         && crate::wmma::rdna4_products(client, dtype)

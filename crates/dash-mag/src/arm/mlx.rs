@@ -141,10 +141,11 @@ impl Arm for Mlx {
             && hq / hkv.max(1) <= 16
     }
 
-    fn packed_runs(_: DType, [rows, inp, out]: [usize; 3], group: usize) -> Option<usize> {
+    fn packed_runs(dtype: DType, [rows, inp, out]: [usize; 3], group: usize) -> Option<usize> {
         let groups = (inp / group.max(1)).max(1);
         let run = groups.div_ceil((1usize << 16).div_ceil(out.max(1)).clamp(1, groups));
-        (rows <= 16).then(|| groups.div_ceil(run))
+        let floats = matches!(dtype, DType::F32 | DType::BF16 | DType::F16);
+        (floats && rows <= 16).then(|| groups.div_ceil(run))
     }
 
     fn chunks(tokens: usize, sequences: usize) -> usize {

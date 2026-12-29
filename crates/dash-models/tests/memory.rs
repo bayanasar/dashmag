@@ -395,7 +395,8 @@ fn flex_states(config: &DecoderConfig, rows: usize, tokens: usize) -> usize {
 /// What was in use over a number of runs.
 #[derive(Clone, Copy)]
 struct Got {
-    /// The most, but for the few highest ([`rare`]): held to be within a sum.
+    /// The most, but for the few highest ([`rare`]) of runs that are alike: held to be within a
+    /// sum.
     often: usize,
     /// The most in any: held to come near it.
     most: usize,
@@ -432,10 +433,12 @@ impl From<usize> for Got {
 /// that were let go beside those allocated after them, with Burn's own operations alone too. Read
 /// after every operation of a prompt, the bytes in use were those summed. An RTX 5070 Ti under WSL2
 /// had it in about one read in a thousand, a Radeon AI PRO R9700 under Linux in 5 to 9 runs of 48.
+/// On Flex every byte is counted as it is taken, and none may.
 fn rare() -> usize {
-    match dash_mag::describe().to_lowercase().contains("cuda") {
-        true => 2,
-        false => 12,
+    match dash_mag::describe().to_lowercase() {
+        _ if on_flex() => 0,
+        name if name.contains("cuda") => 2,
+        _ => 12,
     }
 }
 
@@ -632,20 +635,20 @@ fn runs(config: &DecoderConfig) {
             0.6,
         );
 
-        let mut peaks = Vec::new();
-        for _ in 1..answer {
-            let from = held() - start;
-            let (logits, step) = peak(|| {
-                let hidden = model.step(&next, &mut cache).unwrap();
-                model.logits(&hidden).unwrap()
-            });
-            peaks.push(from + step);
-            drop(logits);
+        // The last step, from states that hold every position but its own.
+        for _ in 2..answer {
+            model.step(&next, &mut cache).unwrap();
         }
+        let from = held() - start;
+        let step = most(|| {
+            let hidden = model.step(&next, &mut cache.clone()).unwrap();
+            model.logits(&hidden).unwrap()
+        });
+        model.step(&next, &mut cache).unwrap();
         holds(
             &format!("{kind}, {dtype:?}, a growing step"),
             growing.step,
-            Got::of(peaks),
+            step.past(from),
             0,
             0.6,
         );
@@ -1083,6 +1086,9 @@ fn a_need_past_the_limit_is_refused_before_anything_is_allocated() {
             .within(u64::MAX - 1)
             .is_err()
     );
+    let packed = Weights::Packed(QuantOptions::default());
+    let packed = dash_models::memory::need(&endless, DType::BF16, &packed, &run_on).unwrap();
+    assert!(packed.within(u64::MAX - 1).is_err());
     // What the configuration or the run does not hold is refused.
     let refused = |run: Run| need_of(&config, run).unwrap_err();
     for run in [
