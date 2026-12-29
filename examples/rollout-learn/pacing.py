@@ -182,10 +182,14 @@ def main(ledger, results, job, rates):
     print(f"the copy went first in {lost}, and the learner waited {cost:.0f} s for those")
 
     def show(name, k, stale, first, without=()):
+        # A member with no result counted is not in the model, nor its rate in the whole.
+        some = {m: s for m, s in seconds.items() if m not in without}
+        if not some:
+            print(f"{name:<32}  no member with a result counted")
+            return
+        alone = sum(rates[m] for m in some)
         shares, periods = [], []
-        alone = sum(r for m, r in rates.items() if m not in without)
         for seed in range(DRAWS):
-            some = {m: s for m, s in seconds.items() if m not in without}
             made, ends = model(some, work, between, on, k, stale, 100 * k, seed, first)
             shares.append(sum(worked * rates[m] for m, worked in made.items()) / (alone * ends))
             periods.append(ends / 100)
