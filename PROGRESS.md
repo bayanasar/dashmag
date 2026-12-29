@@ -2558,27 +2558,31 @@ On `main`, and re-runnable by anyone who checks it out.
   M5 without a fan 454 and 456 over 16 problems and 411 over 128, 12.5 minutes. The M5 made 199 to
   226 in a dark wake, as ssh leaves a sleeping Mac: wake it fully first (`caffeinate -u`). Sealed
   with M-2.
-- M-2's runs (M-2.4, 2026-12-29 UTC, the program of `e9a5e745`): the loop over an RTX 5070 Ti (CUDA;
-  the coordinator, and the learner with a copy beside it), a Radeon AI PRO R9700 (ROCm) and an Apple
-  M5 (MLX), at the sizes of the example above, K = 4, `stale` 2, rate 2e-5. Two runs of 100 learner
-  steps, 400 groups each: run A left alone (776 s, 938,693 tokens), and run B, in which the ROCm
-  machine's member had SIGKILL at step 35 and came back after its `leave` line (957,065 tokens).
-  `rollout-learn report` over the ledger and the results: items 1, 2 and 3 hold in both and item 5
-  in B, where the one group in the killed member's hands was run again elsewhere and counted once.
-  No result was too old, each device at 62 to 68% of the device rule's bound. The gaps between the
-  rollout's log-probability and the learner's, by the rollout's device, mean and 99th percentile in
-  A: the learner's own card 0.0084 and 0.115, the R9700 0.0090 and 0.124, the M5 0.0096 and 0.130;
-  the clip acted on 0.2% of tokens in each.
-  Item 4's 90% is not reached: 81.4% of the devices' rates alone in A and 81.0% in B, against 89.5%
-  predicted. The devices were hardly slower while they worked (0.8% of the whole in A); 15.1% went
-  to devices with nothing to run and 2.6% to the copy that waits for the learner's step. The
-  mechanism: the units of one device take it in turn, so a learner's step that worked 1.9 s, as
-  alone, first waited 2.5 s on average, 4.9 at the most, for the group the copy beside it had in
-  hand; and while a learner's step lasts, no more than K groups may be out or waiting, so the copies
-  stand idle once four are. Of the idle time in A 77% was at that bound. The prediction took the
-  step for 2.1 s, its work without its wait. Not tried: a larger K, the learner with no copy beside
-  it, or another bound while it waits for its card; a larger `stale` leaves that bound as it is.
-  Sealed with M-2.
+- M-2's runs (M-2.4, 2026-12-29 UTC, the program of `e9a5e745`): the loop over an RTX 5070 Ti
+  (CUDA; the coordinator, and the learner with a copy beside it), a Radeon AI PRO R9700 (ROCm) and
+  an Apple M5 (MLX), at the sizes of the example above, K = 4, `stale` 2, rate 2e-5. Two runs of
+  100 learner steps, 400 groups each: run A left alone (776 s, 938,693 tokens), and run B, in which
+  the ROCm machine's member had SIGKILL at step 35 and came back after its `leave` line (957,065
+  tokens). `rollout-learn report` over the ledger and the results: items 1, 2 and 3 hold in both
+  and item 5 in B, where the one group in the killed member's hands was run again elsewhere and
+  counted once. No result was too old, each device at 62 to 68% of the device rule's bound. The
+  gaps between the rollout's log-probability and the learner's, by the rollout's device, mean and
+  99th percentile in A: the learner's own card 0.0084 and 0.115, the R9700 0.0090 and 0.124, the M5
+  0.0096 and 0.130; the clip acted on 0.2% of tokens in each. Item 4's 90% is not reached: 81.4% of
+  the devices' rates alone in A and 81.0% in B, against 89.5% predicted. The devices were hardly
+  slower while they worked (0.8% of the whole in A); 15.1% went to devices with nothing to run and
+  2.6% to the copy that waits for the learner's step. The mechanism has two parts. While a
+  learner's step lasts, its wait for its card counted, no more than K groups may be out or waiting,
+  so the copies stand idle once four are: 77% of the idle time in A. And that wait is long, 2.5 s
+  on average for 1.9 s of work, mostly because the copy beside the learner goes first when both
+  want the card: of A's 100 steps 34 began as that copy ended a group, and in 31 it had taken the
+  card again before the learner asked, which cost the learner 136 s (30 of 35 and 133 s in B).
+  `examples/rollout-learn/pacing.py`, a model of the pacing on a virtual clock with nothing fitted,
+  makes 79.6% of A and 81.5% of B from their own seconds, and with the learner first 85.2% and
+  86.4%, with K = 8 87.1% and 88.3%: neither reaches 90%, and neither has been run. The rest of the
+  idle time in A, by device: the copy beside the learner 51 s, nearly all while a learner's step
+  lasted; the R9700 9 s with a version on its way and 11 s with neither, the M5 2 s and 6 s. The
+  prediction took the step for 2.1 s, its work without its wait. Sealed with M-2.
 - M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined by a
   `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
   version 4, ledger version 5, wire version 4, open until M-2 is accepted). Each item's seed is the

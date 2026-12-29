@@ -236,6 +236,8 @@ CUBECL_CUDA_TF32=0 $B standalone $SNAP $TRAIN --steps 10 --prompts 4 --group 8 -
 
 In the pool a step of a learner with a copy beside it is longer than L by its wait for the group
 the copy has in hand, 2.5 s on average in M-2's runs, and the other copies stand idle for part of it.
+[`pacing.py`](pacing.py) says of a run that was made how much of its throughput that took, and what a
+model of the pacing gives with the learner first on its device, a larger K, or no copy beside it.
 
 **2. The run's files**, on the CUDA machine:
 
