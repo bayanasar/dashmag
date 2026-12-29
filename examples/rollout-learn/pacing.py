@@ -5,19 +5,20 @@
 LEDGER, RESULTS and JOB are what `rollout-learn report` takes, and the rates each member's alone.
 The seconds of the items and of the learner's steps, their own work without a wait, are drawn from
 the run's; each other member's time from one item to the next, where the pacing did not hold it, is
-its mean there. No number is fitted. A member has one device and one copy; the learner shares its
-member's device with a copy, in turn.
+its mean there. No number is fitted. A member has one device and one copy, which has one item at a
+time; the learner shares its member's device with a copy, in turn. Not modelled: a result's way, in
+which its copy may have a second item, and a copy's share (`share` of mag-mar's coordinator), which
+bounds nothing here.
 
 Printed: how often the copy beside the learner took the device first as both wanted it, from the
 ledger; then the share of the members' rates alone that the model makes, as the run was and with one
-thing changed.
+thing changed; with no copy beside the learner, the share of the other members' rates.
 """
 
 import collections
 import glob
 import heapq
 import json
-import os
 import random
 import struct
 import sys
@@ -34,37 +35,53 @@ def row(path):
     return struct.unpack(f"<{len(data) // 4}f", data)
 
 
-def read(ledger, results, job):
-    """The copies' steps by member and the learner's, as (began, ended, item), its member, and the
-    run's K and staleness."""
+def read(ledger, job):
+    """The copies' steps by member, those of them whose result was counted, and the learner's, each
+    as (began, ended, item); the learner's member; and the run's K and staleness."""
     copies, learner, on = collections.defaultdict(list), [], None
+    counted, graph = {}, None
     with open(ledger) as f:
         for line in f:
-            change = json.loads(line).get("change") or {}
+            entry = json.loads(line)
+            change = entry.get("change")
+            if not isinstance(change, dict):  # A tick is a word alone.
+                continue
             if "submit" in change and change["submit"]["graph"]["job"]["name"] == job:
+                # The last submission of the name is the one the results are of.
                 graph = change["submit"]["graph"]
-            step = change.get("step")
+                copies, learner, counted = collections.defaultdict(list), [], {}
+            step, result = change.get("step"), change.get("result")
             if step and step["job"] == job:
-                at = json.loads(line)["at"]
-                line = (at - step["seconds"], at, step["item"])
+                at = entry["at"]
+                ran = (at - step["seconds"], at, step["item"])
                 if step["part"] == "learn":
-                    learner.append(line)
+                    learner.append(ran)
                     on = step["device"]["member"]
                 else:
-                    copies[step["device"]["member"]].append(line)
+                    copies[step["device"]["member"]].append(ran)
+            if result and result["job"] == job:
+                counted[result["part"], result["item"]] = result["member"]
+    if graph is None:
+        sys.exit(f"{ledger} has no job {job}")
     (take,) = [e for e in graph["edges"] if e.get("take")]
     for steps in copies.values():
         steps.sort()
-    return copies, sorted(learner), on, take["take"], take["stale"]
+    # Of an item run twice the results have the run that counted, its member's last.
+    counts = {
+        m: {s[2]: s for s in steps if counted.get(("rollout", s[2])) == m}
+        for m, steps in copies.items()
+    }
+    return copies, counts, sorted(learner), on, take["take"], take["stale"]
 
 
-def free(steps, copies, learner, k):
+def free(steps, copies, counts, learner, k):
     """The mean seconds from an item to the next where fewer than K were out or waiting."""
     every = [s for m in copies.values() for s in m]
+    made = [s for m in counts.values() for s in m.values()]
     gaps = []
     for (_, ended, _), (began, _, _) in zip(steps, steps[1:]):
         out = sum(a <= ended < b for a, b, _ in every)
-        waiting = sum(b <= ended for _, b, _ in every) - k * sum(a <= ended for a, _, _ in learner)
+        waiting = sum(b <= ended for _, b, _ in made) - k * sum(a <= ended for a, _, _ in learner)
         if out + waiting < k and began - ended < 5:
             gaps.append(max(0, began - ended))
     return sum(gaps) / max(1, len(gaps))
@@ -83,40 +100,48 @@ def race(copies, learner, on):
 
 
 def model(seconds, work, between, on, k, stale, items, seed, learner_first):
-    """The items each member makes and the seconds the loop takes."""
+    """The seconds each member works on its items and the seconds the loop takes. Unless it is
+    `learner_first`, the copy on the learner's device goes before it where that copy's own result
+    filled the batch: it has its next item by then, and the learner is still to hear of its batch.
+    """
     draw, now, events, serial = random.Random(seed), 0.0, [], 0
-    out, made, idle = dict.fromkeys(seconds, 0), dict.fromkeys(seconds, 0), list(seconds)
+    out, made, idle = dict.fromkeys(seconds, 0), dict.fromkeys(seconds, 0.0), list(seconds)
     waiting = given = taken = 0
-    busy, asking, state = None, [], "pulls"
+    busy, asking, state = False, [], "pulls"
 
     def after(delay, who):
         nonlocal serial
         serial += 1
         heapq.heappush(events, (now + delay, serial, who))
 
+    def length(who):
+        made[who] += (drawn := draw.choice(seconds[who]))
+        return drawn
+
     def begin(who):
         # A step's work is its groups', so that a K other than the run's costs in proportion.
         if who is None:
             after(sum(draw.choice(work) for _ in range(k)), who)
         else:
-            after(draw.choice(seconds[who]), who)
+            after(length(who), who)
 
     def ask(who):
         nonlocal busy
-        if busy is None:
-            busy = [who]
+        if not busy:
+            busy = True
             begin(who)
         else:
             asking.append(who)
 
-    def settle():
+    def settle(ended):
         nonlocal waiting, given, taken, state
         batch = state == "pulls" and waiting >= k
         if batch:
             waiting, taken, state = waiting - k, taken + k, "steps"
-            if learner_first:
+            last = ended == on and not learner_first
+            if not last:
                 ask(None)
-        # `cap` and `share` of mag-mar's coordinator.
+        # `cap` of mag-mar's coordinator.
         most = k if state == "steps" else stale * k
         while idle and given < items and sum(out.values()) + waiting < most:
             who = idle.pop(0)
@@ -125,50 +150,45 @@ def model(seconds, work, between, on, k, stale, items, seed, learner_first):
             if who == on:
                 ask(who)
             else:
-                after(draw.choice(seconds[who]) + between[who], who)
-        if batch and not learner_first:
+                after(length(who) + between[who], who)
+        if batch and last:
             ask(None)
 
-    settle()
+    settle(None)
     while taken < items or state == "steps":
         now, _, who = heapq.heappop(events)
         if who is None:
             state = "pulls"
         else:
             out[who] -= 1
-            made[who] += 1
             waiting += 1
             idle.append(who)
         if who is None or who == on:
-            busy = None
+            busy = False
             if asking:
                 ask(asking.pop(0))
-        settle()
+        settle(who)
     return made, now
 
 
 def main(ledger, results, job, rates):
-    copies, learner, on, k, stale = read(ledger, results, job)
-    seconds, tokens = {}, {}
-    for m, steps in copies.items():
-        # Written there is the run of an item that was counted.
-        paths = [f"{results}/rollout-{item}.safetensors" for _, _, item in steps]
-        seconds[m] = [row(p)[9] for p in paths if os.path.exists(p)]
-    work = [row(p)[22] / k for p in glob.glob(f"{results}/learn-*[0-9].safetensors")]
-    between = {m: 0 if m == on else free(s, copies, learner, k) for m, s in copies.items()}
+    copies, counts, learner, on, k, stale = read(ledger, job)
+    seconds = {}
+    for m, items in sorted(counts.items()):
+        seconds[m] = [row(f"{results}/rollout-{item}.safetensors")[9] for item in sorted(items)]
+    work = [row(p)[22] / k for p in sorted(glob.glob(f"{results}/learn-*[0-9].safetensors"))]
+    between = {m: 0 if m == on else free(copies[m], copies, counts, learner, k) for m in seconds}
     both, lost, cost = race(copies, learner, on)
     print(f"{job}: of {len(learner)} learner steps {both} began as the copy beside it ended;")
     print(f"the copy went first in {lost}, and the learner waited {cost:.0f} s for those")
-    alone = sum(rates.values())
 
     def show(name, k, stale, first, without=()):
         shares, periods = [], []
+        alone = sum(r for m, r in rates.items() if m not in without)
         for seed in range(DRAWS):
             some = {m: s for m, s in seconds.items() if m not in without}
             made, ends = model(some, work, between, on, k, stale, 100 * k, seed, first)
-            # An item is worth its mean seconds at the member's rate alone.
-            worth = sum(n * rates[m] * sum(seconds[m]) / len(seconds[m]) for m, n in made.items())
-            shares.append(worth / (alone * ends))
+            shares.append(sum(worked * rates[m] for m, worked in made.items()) / (alone * ends))
             periods.append(ends / 100)
         shares.sort()
         mean, low, high = sum(shares) / DRAWS, shares[DRAWS // 20], shares[-DRAWS // 20]
@@ -179,7 +199,7 @@ def main(ledger, results, job, rates):
     show("the learner first on its device", k, stale, True)
     show(f"K = {2 * k}", 2 * k, stale, False)
     show(f"K = {2 * k}, the learner first", 2 * k, stale, True)
-    show("no copy beside the learner", k, stale, False, (on,))
+    show("no copy beside it, of the rest", k, stale, False, (on,))
 
 
 if __name__ == "__main__":

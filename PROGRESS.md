@@ -2578,8 +2578,7 @@ On `main`, and re-runnable by anyone who checks it out.
   want the card: of A's 100 steps 34 began as that copy ended a group, and in 31 it had taken the
   card again before the learner asked, which cost the learner 136 s (30 of 35 and 133 s in B).
   `examples/rollout-learn/pacing.py`, a model of the pacing on a virtual clock with nothing fitted,
-  makes 79.6% of A and 81.5% of B from their own seconds, and with the learner first 85.2% and
-  86.4%, with K = 8 87.1% and 88.3%: neither reaches 90%, and neither has been run. The rest of the
+  makes 80.9% of A and 82.5% of B from their own seconds, and with the learner first 85.3% and 86.4%, with K = 8 87.0% and 88.3%: neither reaches 90%, and neither has been run. The rest of the
   idle time in A, by device: the copy beside the learner 51 s, nearly all while a learner's step
   lasted; the R9700 9 s with a version on its way and 11 s with neither, the M5 2 s and 6 s. The
   prediction took the step for 2.1 s, its work without its wait. Sealed with M-2.
