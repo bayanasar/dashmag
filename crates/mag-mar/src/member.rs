@@ -69,7 +69,8 @@
 //! The member's `give_back_seconds` bound step 8 whatever any peer does. The notice sets a
 //! deadline on a thread of its own, at a tenth of them before their end and never more than 1 s
 //! before it ([`deadline`]), and at that deadline the process exits 0, wherever [`run`] is
-//! waiting: on a coordinator that stopped answering, on a dial, on anything. A link's keepalive
+//! waiting: on a coordinator that stopped answering, on a dial, on a step longer than that, whose
+//! work it leaves on the device. A link's keepalive
 //! cannot promise this, since TCP does not probe while data is unacknowledged.
 //!
 //! Not built yet: giving back with the parts' state, reporting what it measured while the
@@ -587,7 +588,7 @@ pub(crate) fn say(member: &str, what: impl fmt::Display) {
 
 /// Waits for the notice on a thread of its own, calls `tell` when it comes, and at the
 /// [`deadline`] it sets ends the process with status 0, whatever any other thread waits on: so
-/// the process ends by `give_back`.
+/// the process ends by `give_back` ([`end_at_once`]).
 pub(crate) fn give_back_by(
     notice: Notice,
     give_back: Duration,
@@ -607,8 +608,23 @@ pub(crate) fn give_back_by(
                 at.elapsed().as_secs_f64()
             ),
         );
-        std::process::exit(0);
+        end_at_once()
     });
+}
+
+/// Ends the process with status 0 and runs none of what libraries left to be run as it ends. A
+/// unit may be in a step then, its thread waiting for a device: the HIP library's handler shuts its
+/// runtime down under that wait, and the process died of a segmentation fault in place of ending
+/// (status 139), 10 times of 10 on a Radeon 890M, and 1.4 s after its deadline.
+fn end_at_once() -> ! {
+    #[cfg(unix)]
+    // SAFETY: _exit(2) ends the process and touches nothing of it. What is said here goes to
+    // standard error, which nothing buffers.
+    unsafe {
+        libc::_exit(0)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(0)
 }
 
 /// The wait before the next dial, after one of `wait` that failed: twice as long, up to
@@ -1659,6 +1675,38 @@ mod tests {
         fn close(self) -> Result<(), LinkError> {
             Err(LinkError::Io(io::Error::from(io::ErrorKind::NotConnected)))
         }
+    }
+
+    /// Set for the process that the test below starts of itself: the one that ends.
+    #[cfg(unix)]
+    const ENDS: &str = "MAG_MAR_TEST_ENDS_AT_ITS_DEADLINE";
+
+    #[cfg(unix)]
+    #[test]
+    fn the_deadline_runs_nothing_that_a_library_left_for_the_end() {
+        extern "C" fn library() {
+            std::process::abort();
+        }
+        if std::env::var_os(ENDS).is_some() {
+            let notice = Notice::sigterm().unwrap();
+            // SAFETY: `library` is a function that takes nothing; raise(3) has its handler.
+            unsafe {
+                assert_eq!(libc::atexit(library), 0);
+                assert_eq!(libc::raise(libc::SIGTERM), 0);
+            }
+            give_back_by(notice, Duration::from_millis(10), "it".into(), || ());
+            thread::sleep(Duration::from_secs(60));
+            unreachable!("its deadline did not end it");
+        }
+        let name = "member::tests::the_deadline_runs_nothing_that_a_library_left_for_the_end";
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(ENDS, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ended.stderr);
+        assert!(said.contains("at its deadline"), "{said}");
+        assert_eq!(ended.status.code(), Some(0), "{:?}: {said}", ended.status);
     }
 
     #[test]

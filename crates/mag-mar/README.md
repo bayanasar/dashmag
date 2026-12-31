@@ -455,8 +455,11 @@ start file (`mag-by`'s `Start`):
 - **Its `give_back_seconds` hold whatever any peer does.** The signal sets a deadline on a thread
   of its own, a tenth of the time before its end and never more than 1 s before it, and at that
   deadline the process exits 0, wherever the program is waiting: on a coordinator that stopped
-  answering, or on a dial that has not opened. A link's keepalive cannot promise this, since TCP
-  does not probe while data is unacknowledged.
+  answering, on a dial that has not opened, or on a step that is longer, whose work it leaves on
+  the device. It runs no library's exit handlers then: the HIP library's shuts its runtime down
+  under a step that waits for the device, which crashed the process (on a Radeon 890M, 10 times of
+  10). A link's keepalive cannot promise the time, since TCP does not probe while data is
+  unacknowledged.
 - **What it does goes to standard error**, a line at a time. It exits 2 when it cannot start:
   `MAG_START` unset, a start file that cannot be read or is refused, credentials refused, an
   address it cannot bind, an argument it does not take, or, as coordinator, a door another
