@@ -86,8 +86,9 @@ struct Pool {
 
 impl Pool {
     fn new(test: &str) -> Pool {
-        let dir =
-            std::env::temp_dir().join(format!("mag-mar-member-{test}-{}", std::process::id()));
+        // Short: the door's socket is in it, whose path holds at most 97 bytes on macOS, and its
+        // directory of temporary files takes 49 of them.
+        let dir = std::env::temp_dir().join(format!("mag-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Pool {
