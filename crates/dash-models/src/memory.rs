@@ -119,7 +119,8 @@
 //!   there.
 //! - ROCm on an RDNA4 card (a Radeon AI PRO R9700), which has attention's kernels: the small models
 //!   of the tests are within the sum, rows padded as on CUDA. Buffers let go are counted beside the
-//!   next ones for a moment more often there than on CUDA. No published model was run there.
+//!   next ones for a moment more often there than on CUDA: up to 1.19 times the sum in reading a
+//!   prompt, by one feed-forward's activation. No published model was run there.
 //! - MLX: not measured. It pads nothing, and what its operations hold beside their outputs is not
 //!   what is summed here.
 

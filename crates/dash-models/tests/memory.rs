@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use dash_mag::ops::{QuantFormat, QuantOptions};
 use dash_mag::random::Rng;
 use dash_mag::step::{State, StepOptions, Stepper};
-use dash_mag::{DType, Tensor};
+use dash_mag::{DType, Tensor, kernels};
 use dash_models::decoder::{Cache, LayerType, LinearAttentionConfig};
 use dash_models::memory::{Need, Reading, Run, Stepping, Weights, need};
 use dash_models::{Checkpoint, Decoder, DecoderConfig};
@@ -400,6 +400,9 @@ struct Got {
     often: usize,
     /// The most in any: held to come near it.
     most: usize,
+    /// How far past the sum `most` may be, where it is held to that: a tensor let go and counted
+    /// still.
+    late: Option<usize>,
 }
 
 impl Got {
@@ -409,6 +412,16 @@ impl Got {
         Self {
             often: peaks[last - peaks.len() * rare() / 48],
             most: peaks[last],
+            late: None,
+        }
+    }
+
+    /// Of a call whose widest tensor is of `late` bytes: the highest is past the sum by it at the
+    /// most.
+    fn let_go(self, late: usize) -> Self {
+        Self {
+            late: Some(late),
+            ..self
         }
     }
 
@@ -416,8 +429,173 @@ impl Got {
         Self {
             often: from + self.often,
             most: from + self.most,
+            late: self.late,
         }
     }
+}
+
+/// What a call reads, for the widest tensor it has.
+#[derive(Clone, Copy)]
+struct Reads {
+    /// The sequences.
+    rows: usize,
+    /// The tokens, of all of them.
+    tokens: usize,
+    /// The positions each sequence has room for after them.
+    seen: usize,
+    /// Of sequences end to end, the keys their tokens see, end to end too, and the positions the
+    /// cache had room for before, a sequence. None of a batch of prompts of one length.
+    end_to_end: Option<(usize, usize)>,
+}
+
+impl Reads {
+    /// `rows` prompts of `each` tokens, a batch.
+    fn batch(rows: usize, each: usize) -> Self {
+        Self {
+            rows,
+            tokens: rows * each,
+            seen: each,
+            end_to_end: None,
+        }
+    }
+
+    /// `counts` tokens to sequences that hold `held`, end to end.
+    fn turns(held: &[usize], counts: &[usize]) -> Self {
+        let after = || held.iter().zip(counts).map(|(h, n)| (h + n, *n));
+        Self {
+            rows: counts.len(),
+            tokens: counts.iter().sum(),
+            seen: after().map(|(all, _)| all).max().unwrap(),
+            end_to_end: Some((
+                after().filter(|(_, n)| *n > 0).map(|(all, _)| all).sum(),
+                *held.iter().max().unwrap(),
+            )),
+        }
+    }
+}
+
+/// The bytes of an element of `dtype`, one of [`DTYPES`].
+fn size_of(dtype: DType) -> usize {
+    match dtype {
+        DType::F32 => 4,
+        _ => 2,
+    }
+}
+
+/// The bytes of a row of `width` elements of `size`: begun at a multiple of the next power of two
+/// of its length, to 512 bytes, as the sum has it.
+fn row(width: usize, size: usize) -> usize {
+    let length = width * size;
+    length.next_multiple_of(length.next_power_of_two().clamp(16, 512))
+}
+
+/// The keys, or the values, of `positions` positions in one tensor.
+fn keys(config: &DecoderConfig, dtype: DType, positions: usize) -> usize {
+    positions * config.kv_heads * row(config.head_dim, size_of(dtype))
+}
+
+/// The widest tensor of the states of `rows` sequences of `positions`: the keys or the values, or
+/// linear attention's matrices or its convolution's positions, both in f32.
+fn widest_state(config: &DecoderConfig, dtype: DType, rows: usize, positions: usize) -> usize {
+    let linear = config.linear.as_ref().map_or(0, |l| {
+        let delta = l.value_heads * l.key_dim * row(l.value_dim, 4);
+        rows * delta.max((l.conv_kernel - 1) * row(channels(l), 4))
+    });
+    keys(config, dtype, rows * positions).max(linear)
+}
+
+/// The features of linear attention's queries, keys and values side by side.
+fn channels(l: &LinearAttentionConfig) -> usize {
+    2 * l.key_heads * l.key_dim + l.value_heads * l.value_dim
+}
+
+/// The widest tensor of a call that reads `reads`, any of which may be counted still once it is
+/// let go. A card may have it beside the next ones, so that this is how far past the sum the
+/// highest may be. A projection's weight may be packed in groups of `packed`.
+fn widest(config: &DecoderConfig, dtype: DType, packed: Option<usize>, reads: Reads) -> usize {
+    let Reads {
+        rows,
+        tokens,
+        seen,
+        end_to_end,
+    } = reads;
+    let (c, size) = (config, size_of(dtype));
+    let (h, kv, d) = (c.heads, c.kv_heads, c.head_dim);
+    let mut all = vec![
+        // The norms' squares, in f32, and the last logits.
+        tokens * row(c.hidden, 4),
+        rows * row(c.vocab, size),
+        widest_state(c, dtype, rows, seen),
+    ];
+
+    // Each projection's inputs and outputs.
+    let q = if c.attention_gate { 2 * h * d } else { h * d };
+    let mut projections = vec![
+        (c.hidden, c.intermediate),
+        (c.intermediate, c.hidden),
+        (c.hidden, q),
+        (c.hidden, kv * d),
+        (h * d, c.hidden),
+    ];
+    if let Some(l) = &c.linear {
+        let values = l.value_heads * l.value_dim;
+        projections.extend([
+            (c.hidden, channels(l)),
+            (c.hidden, values),
+            (values, c.hidden),
+        ]);
+    }
+    for (inp, out) in projections {
+        all.push(tokens * row(out, size));
+        // Packed, the runs' sums where the device reads it so, and elsewhere the weight unpacked.
+        if let Some(group) = packed {
+            all.push(
+                match kernels::packed_runs(dtype, [tokens, inp, out], group) {
+                    Some(runs) => runs * tokens * out * 4,
+                    None => (inp * row(out, size)).max(out * row(inp, size)),
+                },
+            );
+        }
+    }
+    if packed.is_some() && c.qkv_bias {
+        // A packed product its bias is added to, in f32.
+        all.push(tokens * row(q.max(kv * d), 4));
+    }
+
+    // Attention: the queries' norm in f32, then the definition's scores and keys repeated for
+    // every query head, or the copy of the values that a card's kernel may make.
+    if c.qk_norm {
+        all.push(tokens * h * row(d, 4));
+    }
+    let (batch, across) = match end_to_end {
+        Some((across, _)) => (1, across),
+        None => (rows, seen),
+    };
+    let dims = [batch, tokens.div_ceil(batch), across, h, kv, d];
+    match kernels::attention(dtype, dims) {
+        true => all.push(keys(c, dtype, batch * kernels::blocked_keys(across))),
+        false => {
+            all.push(tokens * h * row(across, 4));
+            all.push(batch * across * h * row(d, 4));
+        }
+    }
+    if let Some((_, before)) = end_to_end {
+        // Every sequence's keys as they were, the tokens' own after them and one of zeros.
+        all.push(keys(c, dtype, rows * before + tokens + 1));
+    }
+
+    // The gated delta rule's inputs in f32 and, for every chunk of tokens, what it prepares of
+    // them and the state the chunk starts from.
+    if let Some(l) = &c.linear {
+        let (dk, dv) = (l.key_dim, l.value_dim);
+        let chunks = match end_to_end {
+            Some(_) => kernels::chunks(tokens, rows),
+            None => rows * kernels::chunks(tokens / rows, 1),
+        };
+        all.push(tokens * l.value_heads * row(dk.max(dv), 4));
+        all.push(chunks * l.value_heads * 4 * (kernels::CHUNK * dk.max(dv)).max(dk * dv));
+    }
+    all.into_iter().max().unwrap()
 }
 
 impl From<usize> for Got {
@@ -425,6 +603,7 @@ impl From<usize> for Got {
         Self {
             often: got,
             most: got,
+            late: None,
         }
     }
 }
@@ -432,8 +611,13 @@ impl From<usize> for Got {
 /// Of 48 runs, how many may read past every other's peak. CubeCL now and then still counts buffers
 /// that were let go beside those allocated after them, with Burn's own operations alone too. Read
 /// after every operation of a prompt, the bytes in use were those summed. An RTX 5070 Ti under WSL2
-/// had it in about one read in a thousand, a Radeon AI PRO R9700 under Linux in 5 to 9 runs of 48.
-/// On Flex every byte is counted as it is taken, and none may.
+/// had it in about one read in a thousand, a Radeon AI PRO R9700 under Linux in 5 to 9 runs of 48,
+/// a Radeon 890M in none of ten runs of these tests. The most past the sum was one feed-forward's
+/// activation: 1.16 MB of 7.50 for a dense model 512 wide on both of the first two, and 6.28 of
+/// 33.2 on the R9700 for a packed one 2048 wide, which was printed to three decimals of the sum
+/// (17 KB). Of the run that had 9, the count alone was kept. Any tensor let go could be the one
+/// counted, so that the highest is held to the call's widest ([`widest`]). On Flex every byte is
+/// counted as it is taken, and none may.
 fn rare() -> usize {
     match dash_mag::describe().to_lowercase() {
         _ if on_flex() => 0,
@@ -447,14 +631,23 @@ fn holds(what: &str, sum: u64, got: impl Into<Got>, beside: usize, least: f64) {
     let Got {
         often: got,
         most: highest,
+        late,
     } = got.into();
     let share = highest as f64 / sum as f64;
     eprintln!(
-        "{what}: {got} bytes of the {sum} summed ({:.3}; most {share:.3}), {beside} beside it",
-        got as f64 / sum as f64
+        "{what}: {got} bytes of the {sum} summed ({:.3}; most {share:.3}, {highest} bytes), {beside} \
+         beside it, {} let go",
+        got as f64 / sum as f64,
+        late.unwrap_or(0)
     );
     let most = sum as usize + beside + (64 << 10);
     assert!(got <= most, "{what}: {got} bytes, past the {sum} summed");
+    if let Some(late) = late {
+        assert!(
+            highest <= most + late,
+            "{what}: {highest} bytes at the highest, past the {sum} summed by more than {late}"
+        );
+    }
     assert!(
         share >= least,
         "{what}: {highest} bytes, far below the {sum} summed"
@@ -592,7 +785,8 @@ fn runs(config: &DecoderConfig) {
         let run = Run::new(rows, tokens, answer);
         let fixed = sum(config, dtype, run);
         let growing = sum(config, dtype, run.with_stepping(Stepping::Growing));
-        let got = most(|| read(&model, rows, tokens));
+        let late = widest(config, dtype, None, Reads::batch(rows, tokens));
+        let got = most(|| read(&model, rows, tokens)).let_go(late);
         let start = held();
         let (logits, mut cache) = read(&model, rows, tokens);
         holds(
@@ -727,9 +921,14 @@ fn prompts_read_end_to_end_and_in_pieces_stay_within_the_sum() {
                 };
                 let summed = sum(&config, dtype, run).prefill;
                 let beside = flex_beside(&config, rows * piece);
-                let got = most(|| read(&[piece; 3]));
-                holds(&what("one length"), summed, got, beside, 0.6);
-                let got = most(|| read(&[piece, piece / 2, piece / 16]));
+                let got = |counts: [usize; 3]| {
+                    // The last piece, which finds the most held.
+                    let held = counts.map(|n| n * (tokens / piece - 1));
+                    let reads = Reads::turns(&held, &counts);
+                    most(|| read(&counts)).let_go(widest(&config, dtype, None, reads))
+                };
+                holds(&what("one length"), summed, got([piece; 3]), beside, 0.6);
+                let got = got([piece, piece / 2, piece / 16]);
                 holds(&what("other lengths"), summed, got, beside, 0.1);
             }
         }
@@ -771,7 +970,9 @@ fn turns_added_to_conversations_of_unequal_lengths_stay_within_the_sum() {
             drop(hidden);
             let from = held() - start;
             let ids = end_to_end(&counts);
+            let reads = Reads::turns(&before, &counts);
             let got = most(|| model.extend(&ids, &counts, &mut cache.clone()).unwrap()).past(from);
+            let got = got.let_go(widest(&config, dtype, None, reads));
             let what = format!("{dtype:?}, {counts:?} to {before:?}");
             holds(&what, summed(before[0]), got, 0, 0.6);
             // As if all held what the one that gets the most does, it would not have been.
@@ -821,7 +1022,9 @@ fn a_short_turn_of_long_conversations_stays_within_the_sum() {
         let from = held() - start;
         let turn = vec![tokens; rows];
         let ids = end_to_end(&turn);
+        let reads = Reads::turns(&counts, &turn);
         let got = most(|| model.extend(&ids, &turn, &mut cache.clone()).unwrap()).past(from);
+        let got = got.let_go(widest(&config, dtype, None, reads));
         holds(&format!("{dtype:?}, a short turn"), summed, got, 0, 0.6);
     }
 }
@@ -857,7 +1060,9 @@ fn a_packed_models_prompts_and_steps_stay_within_the_sum() {
         let run = Run::new(rows, tokens, answer);
         let summed = |run| need(&config, DType::BF16, &weights, &run).unwrap();
         let growing = summed(run.with_stepping(Stepping::Growing));
-        let got = most(|| read(&model, rows, tokens));
+        let group = Some(QuantOptions::default().group);
+        let late = widest(&config, DType::BF16, group, Reads::batch(rows, tokens));
+        let got = most(|| read(&model, rows, tokens)).let_go(late);
         let what = format!("{}, packed, the prompts", kind(&config));
         holds(&what, growing.prefill, got, 0, 0.6);
         let next = end_to_end(&[rows]);
@@ -923,6 +1128,11 @@ fn sequences_put_in_a_batch_and_joined_stay_within_the_sum() {
             let capacity = run.positions();
             let next = |rows| end_to_end(&[rows]);
             let beside = flex_beside(&config, tokens);
+            // The widest of reading one prompt, and of a state of `rows` sequences.
+            let late = |rows, positions| {
+                let reading = widest(&config, dtype, None, Reads::batch(1, tokens));
+                reading.max(widest_state(&config, dtype, rows, positions))
+            };
 
             // One state for the batch, and each sequence put in its row as it has been read.
             let summed = sum(&config, dtype, run.with_stepping(Stepping::Rows));
@@ -939,6 +1149,7 @@ fn sequences_put_in_a_batch_and_joined_stay_within_the_sum() {
                     batch = stepper.put(batch, at, &own).unwrap();
                 }
             });
+            let got = got.let_go(late(rows, capacity));
             let what = format!("{}, {dtype:?}, put in a batch", kind(&config));
             holds(&what, summed.prefill, got, beside, 0.6);
 
@@ -956,6 +1167,7 @@ fn sequences_put_in_a_batch_and_joined_stay_within_the_sum() {
                     });
                 }
             });
+            let got = got.let_go(late(rows, tokens));
             let what = format!("{}, {dtype:?}, joined", kind(&config));
             holds(&what, summed.prefill, got, beside, 0.6);
 
@@ -970,6 +1182,7 @@ fn sequences_put_in_a_batch_and_joined_stay_within_the_sum() {
             let others = Cache::join(&vec![&one; many - 1]).unwrap();
             let from = held() - start;
             let got = most(|| Cache::join(&[&others, &one]).unwrap()).past(from);
+            let got = got.let_go(late(many, tokens));
             let what = format!("{}, {dtype:?}, joined to many", kind(&config));
             let beside = flex_states(&config, 1, tokens);
             holds(&what, summed.prefill, got, beside, 0.6);
