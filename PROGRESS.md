@@ -2591,11 +2591,13 @@ On `main`, and re-runnable by anyone who checks it out.
   within that step: a segmentation fault, status 139, 10 of 10, 3.2 to 3.3 s after the signal. In
   all ten stacks the HIP library's exit handler was shutting its runtime down while the step's
   thread waited for the device. A member, and the coordinator, whose deadline is the same function,
-  ends without the libraries' exit handlers now: status 0 at 1.84 to 1.86 s, 10 of 10. `cargo test
-  -p mag-mar --lib the_deadline_runs`, which fails with the old ending. Not run on an RDNA4 card.
-  Still to be run: the loop with no copy beside the learner, judged by the model's 94 to 97% of the
-  other two devices alone (85 to 93% was said first, by a model that put the learner first and
-  fitted the time between items). The learner first on its device comes after M-2. Sealed with M-2.
+  ends without the libraries' exit handlers now: status 0 at 1.84 to 1.86 s, 10 of 10. An Apple M5
+  (macOS, MLX) with the same ending, 2 s to give back: 0, 10 of 10, nine at the deadline and one
+  whose rollout ended first. `cargo test -p mag-mar --lib the_deadline_runs`, which fails with the
+  old ending. Not run on an RDNA4 card. Still to be run: the loop with no copy beside the learner,
+  judged by the model's 94 to 97% of the other two devices alone (85 to 93% was said first, by a
+  model that put the learner first and fitted the time between items). The learner first on its
+  device comes after M-2. Sealed with M-2.
 - M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined by a
   `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
   version 4, ledger version 5, wire version 4, open until M-2 is accepted). Each item's seed is the
