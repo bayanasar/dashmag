@@ -29,9 +29,9 @@ pub const GRAPH_FORMAT: &str = "mag-graph";
 /// most versions old a result may be when it is taken ([`Edge::stale`]); an edge on which a part
 /// that holds state gives the next version of a weight of the part whose results it takes
 /// ([`Edge::version_of`]); the job's seed ([`Job::seed`]); and a part with no `with` that holds
-/// state, which its state edge marks once a `take` edge enters it ([`Graph::holds_state`]). It is
-/// open until M-2's acceptance, with the ledger's version 5 and the wire's version 4, which carry
-/// a graph.
+/// state, which its state edge marks once a `take` edge enters it ([`Graph::holds_state`]). It
+/// closed with M-2's acceptance on 2027-01-01, with the ledger's version 5 and the wire's version
+/// 4, which carry a graph.
 pub const GRAPH_VERSION: u64 = 4;
 
 /// The least [`Edge::stale`] a graph may state: 2, so that a graph the check takes is one the loop

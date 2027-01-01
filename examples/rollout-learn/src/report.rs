@@ -22,12 +22,13 @@
 //!    again, which its line says. Version 0 is the submitted blob: it goes with the job's weights,
 //!    and the ledger has no line of its giving.
 //! 3. **The gaps**: the learner's row of every rollout taken is the result the ledger counts, has a
-//!    gap for each token the rollout sampled, each a number, worked under the rollout's version.
-//!    Not judged where the ledger ends without the learner's result of one.
-//! 4. **Throughput**: the rollouts taken made at least 90% of the tokens the pool's devices make
-//!    alone in the time each was in the pool ([`rate`]). Not judged without a standalone figure of
-//!    every device. Below it, M-2 takes a gap whose mechanism is named: the report says where the
-//!    rest went, and whether that names it is the reader's to judge.
+//!    gap for each token the rollout sampled, each a number, worked under the rollout's version;
+//!    and the gaps of each pair of a rollout's device and the learner's are at most [`GAP_MEAN`] in
+//!    the mean and [`GAP_P99`] at the 99th percentile. Not judged where the ledger ends without the
+//!    learner's result of one.
+//! 4. **Throughput**: the rollouts taken made at least 81% of the tokens the pool's devices make
+//!    alone in the time each was in the pool ([`rate::LEAST`]). Not judged without a standalone
+//!    figure of every device. The report says where the rest went.
 //! 5. **A member's leaving**: it lost at most the rollout each of its copies was running and the
 //!    result on its way, no other member's rollout ran again for it or for its coming back, and
 //!    each item was counted once ([`leaves`], which also says what the ledger cannot show). A
@@ -232,6 +233,13 @@ fn number(v: f64) -> Value {
         false => json!(format!("{v}")),
     }
 }
+
+/// The most the mean of a device pair's gaps may be in a run, and [`GAP_P99`] their 99th
+/// percentile: Bayanasar's decision of 2027-01-01 on M-2's first runs, whose largest, of eight
+/// pairs in three runs, were 0.0096 and 0.130.
+pub const GAP_MEAN: f64 = 0.015;
+/// See [`GAP_MEAN`].
+pub const GAP_P99: f32 = 0.20;
 
 fn mean(gaps: &[f32]) -> f64 {
     gaps.iter().map(|&g| g as f64).sum::<f64>() / gaps.len().max(1) as f64
@@ -780,15 +788,23 @@ fn gaps(
             })
             .collect();
         let clipped = (pair.learned > 0.0).then(|| number(pair.clipped / pair.learned));
+        let (mean_of, p99) = (mean(&all), quantile(&all, 0.99));
+        if mean_of > GAP_MEAN || p99 > GAP_P99 {
+            let why = format!(
+                "the gaps {rollout} -> {on} are {mean_of:.4} in the mean and {p99:.3} at the 99th \
+                 percentile, and M-2 takes at most {GAP_MEAN} and {GAP_P99}"
+            );
+            judged.breaks(check, run.end(), why);
+        }
         out.push(json!({ "gaps": {
             "rollout": rollout,
             "learner": on,
             "baseline": rollout == on,
             "count": all.len(),
-            "mean": mean(&all),
+            "mean": mean_of,
             "p50": quantile(&all, 0.5),
             "p90": quantile(&all, 0.9),
-            "p99": quantile(&all, 0.99),
+            "p99": p99,
             "max": all.last().copied().unwrap_or(0.0),
             "nan": pair.odd,
             "clipped": clipped,

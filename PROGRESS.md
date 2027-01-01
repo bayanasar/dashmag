@@ -2577,8 +2577,9 @@ On `main`, and re-runnable by anyone who checks it out.
   counted once. No result was too old, each device at 62 to 68% of the device rule's bound. The
   gaps between the rollout's log-probability and the learner's, by the rollout's device, mean and
   99th percentile in A: the learner's own card 0.0084 and 0.115, the R9700 0.0090 and 0.124, the M5
-  0.0096 and 0.130; the clip acted on 0.2% of tokens in each. Item 4's 90% is not reached: 81.4% of
-  the devices' rates alone in A and 81.0% in B, against 89.5% predicted. The devices were hardly
+  0.0096 and 0.130; the clip acted on 0.2% of tokens in each. Item 4 asked 90%, which is not
+  reached: 81.4% of the devices' rates alone in A and 81.0% in B, against 89.5% predicted. It asks
+  81% since (Decisions, 2027-01-01), and holds in both, in B by 0.02 points. The devices were hardly
   slower while they worked (0.8% of the whole in A); 15.1% went to devices with nothing to run and
   2.6% to the copy that waits for the learner's step. The mechanism has two parts. While a
   learner's step lasts, its wait for its card counted, no more than K groups may be out or waiting,
@@ -2605,9 +2606,10 @@ On `main`, and re-runnable by anyone who checks it out.
   whose rollout ended first. `cargo test -p mag-mar --lib the_deadline_runs`, which fails with the
   old ending. The R9700 (ROCm 7.2.1, 2026-12-31) with the same ending, 2 s to give back: 0, 14 of
   14, twelve at the deadline and two whose rollout ended first. Run C, the loop with no copy beside
-  the learner (2026-12-31, the program of `0b9385cd`, the same 400 groups and 100 steps, 1013 s,
-  937,124 tokens): items 1, 2 and 3 hold, no result was too old, no group was run again, and all
-  three members ended with status 0. The other two devices made 925 tokens a second, 96.0% of their
+  the learner (2027-01-01, 02:53 to 03:10 UTC, the program of `0b9385cd`, the same 400 groups and
+  100 steps, 1013 s, 937,124 tokens): items 1, 2 and 3 hold, no result was too old, and all three
+  members ended with status 0. The last group was run twice, as the idle M5 took it over from the
+  R9700 at the end of the items and ended after the job's last step: it is counted once. The other two devices made 925 tokens a second, 96.0% of their
   rates alone; 94 to 97% was predicted, from run A by the model (94.2%) and from B. The M5, rated
   again that evening over 128 problems, made 430.8 alone and not 410.9: with that it is 94.0%.
   Slower while they worked took 2.2 points of the 4.0, idling 1.8. A learner's step took 2.1 s, its
@@ -2620,7 +2622,7 @@ On `main`, and re-runnable by anyone who checks it out.
   first on its device comes after M-2. Sealed with M-2.
 - M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined by a
   `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
-  version 4, ledger version 5, wire version 4, open until M-2 is accepted). Each item's seed is the
+  version 4, ledger version 5, wire version 4, closed with M-2). Each item's seed is the
   job's and its index's; the coordinator holds the rollouts' results for the learner, gives it K
   whose versions are at most `stale` behind, writes a result over the bound as `Stale` and runs its
   item again under the same seed; the learner's versions go to the members from the coordinator
@@ -4318,6 +4320,23 @@ On `main`, and re-runnable by anyone who checks it out.
   file's version 3 with them, since both carry a graph: a record added after it is ledger version
   5, a word added on a link wire version 4, a word added to a graph its version 4, each with its
   behaviour.
+- 2027-01-01 M-2 is accepted — by Bayanasar's answers to the three questions its acceptance was put
+  to them with, on M-2 as it stands on main `c77dcde8`. M-2.1 to M-2.4 made the decoder, the
+  rollout-and-learn example, mag's loop of rollouts and a learner, and ran it over an RTX 5070 Ti,
+  an R9700 and an Apple M5 (Not sealed, M-2's runs).
+  Item 4, the pool's throughput against its devices' alone, asks 81% in place of 90%:
+  「那把標準降低到81％好了。」 Run A made 81.37% and run B 81.02%, so the bar stands where the runs
+  are, and a run that varies a little may fall under it. The other way the item had, a gap measured
+  with its mechanism named, is not what it was accepted by. No change modelled so far reaches 90%
+  with a copy beside the learner.
+  Item 3's bound, set from the first measurement: for each pair of a rollout's device and the
+  learner's, in each run, the gaps of a token's log-probability are at most 0.015 in the mean and
+  0.20 at the 99th percentile, 「3 按你的建議可以」. The largest in runs A, B and C are 0.0096 and
+  0.130.
+  The mends of dash that M-2 needed went in with it, in one pull request: 「dash 的修正這次一起合」
+  (2026-12-29), and 「2 可以」 when asked again.
+  `rollout-learn report` judges by both bounds. With M-2 ledger version 5, wire version 4 and the
+  graph file's version 4 close as they are: what is added after is the next version of each.
 ## Open
 - While a job waits, `Pool::wants` says no device, and not what stops it, when no kind it tries
   gains at every place its device's id could sort at, even grown to the memory of every waiting part

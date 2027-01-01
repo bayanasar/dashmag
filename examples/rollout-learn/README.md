@@ -205,7 +205,7 @@ RUN=$DATA/run-1              # the CUDA machine: everything of this run
 ```
 
 **1. Each machine alone.** Its standalone rollout throughput first, nothing else on its card, with
-the run's group and length: M-2 asks the pool's at least 90% of their sum.
+the run's group and length: M-2 asks the pool's at least 81% of their sum.
 
 ```sh
 # The CUDA machine:
@@ -456,14 +456,14 @@ one run or two.
 - **3, the gaps**: one line a pair of devices, with the share of tokens the learner's clip acted
   on. The pair of a device with itself is the baseline: the decoding step against the whole
   sequence's forward, with no other device's arithmetic in it. A gap that is no number, one worked
-  under another version than the rollout's, or fewer gaps than tokens break the condition; a gap's
-  size does not, since M-2 sets no bound on it: it is for the reader to judge. Not judged where the
-  ledger ends without the learner's result of a rollout it took.
+  under another version than the rollout's, or fewer gaps than tokens break the condition; so do a
+  pair's gaps over 0.015 in the mean or over 0.20 at the 99th percentile, the bound set on M-2's
+  first runs, whose largest were 0.0096 and 0.130. Not judged where the ledger ends without the
+  learner's result of a rollout it took.
 - **4, throughput**: the tokens of the rollouts taken, from the first rollout's beginning to the
   last taken one's end, against what each device makes alone in the time it was in the pool. Not
-  judged unless every device of the pool has its `--standalone`. Below 90% the condition does not
-  hold as it stands, and M-2 takes the gap if its mechanism is named; the report says where it
-  went: `behind`, waiting for the card behind the learner; `idle`, with no rollout to run, and how
+  judged unless every device of the pool has its `--standalone`. Below 81% the condition does not
+  hold, and M-2's runs made little more, 81.4%. The report says where the rest went: `behind`, waiting for the card behind the learner; `idle`, with no rollout to run, and how
   much of that while the learner stepped; `again`, on rollouts too old or run twice;
   `nothing_ran`, while no device ran anything, each such span of a second or more with a line; and
   `slower`, fewer tokens a second than alone while it worked, the decoding step's recording after

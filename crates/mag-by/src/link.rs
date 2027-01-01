@@ -35,8 +35,8 @@ use crate::{Arrangement, DeviceId, Dtype, Graph, InputItems, Member, Offer, Trus
 /// running a copy of the part ([`Control::Weights`]); the blob that holds a learner's batch
 /// ([`Control::Given`]'s `batch`); and a work's graph of version 4
 /// ([`crate::Edge::take`], [`crate::Edge::stale`], [`crate::Edge::version_of`],
-/// [`crate::Job::seed`], in [`Work`] and [`WorkTold`]). It is open until M-2's acceptance, with
-/// the graph file's version 4 and the ledger's version 5.
+/// [`crate::Job::seed`], in [`Work`] and [`WorkTold`]). It closed, as it is, with M-2's
+/// acceptance on 2027-01-01, with the graph file's version 4 and the ledger's version 5.
 pub const WIRE_VERSION: u64 = 4;
 
 /// The job a control channel is opened for: none, written as the empty name, which no job may

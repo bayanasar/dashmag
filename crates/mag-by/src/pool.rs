@@ -62,8 +62,9 @@ pub const LEDGER_FORMAT: &str = "mag-ledger";
 /// version ([`Change::Weights`], [`Event::Weights`]) and each version given to a member
 /// ([`Change::WeightsGiven`], [`Event::WeightsGiven`]); the version a step began under, its item's
 /// seed and the items it took ([`Change::Step`]'s `version`, `seed` and `took`); and a result too
-/// old to be taken ([`Change::Stale`], [`Event::Stale`]). It is open until M-2's acceptance, with
-/// the graph file's version 4 and the wire's version 4.
+/// old to be taken ([`Change::Stale`], [`Event::Stale`]). It closed, as it is, with M-2's
+/// acceptance on 2027-01-01, with the graph file's version 4 and the wire's version 4: a record
+/// added after it is version 6.
 pub const LEDGER_VERSION: u64 = 5;
 
 /// The pool file's `format`: a pool's [`Description`].
