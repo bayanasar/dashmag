@@ -831,6 +831,33 @@ impl Made {
     fn done(&self) -> usize {
         self.of("done", |_| true)[0].0
     }
+
+    /// Gives the tokens of `member`'s rollouts the gaps `gap`, of a token's place among them all
+    /// and their count.
+    fn gaps_of(&mut self, member: &str, gap: impl Fn(usize, usize) -> f32) {
+        let items = self.items_of(member);
+        let tokens = |m: &mut Made, item| m.learned_row(item)[TOKENS] as usize;
+        let n = items.iter().map(|&item| tokens(self, item)).sum();
+        let mut i = 0;
+        for &item in &items {
+            let of_item = tokens(self, item);
+            let head = crate::pool::LEARNED_HEAD;
+            for g in &mut self.learned_row(item)[head..head + of_item] {
+                *g = gap(i, n);
+                i += 1;
+            }
+        }
+    }
+
+    /// Takes a token each from as many of `member`'s rollouts as leave it a multiple of 25.
+    fn tokens_by_25(&mut self, member: &str) {
+        let items = self.items_of(member);
+        let n: f32 = items.iter().map(|&i| self.learned_row(i)[TOKENS]).sum();
+        for &item in &items[..n as usize % 25] {
+            self.learned_row(item)[TOKENS] -= 1.0;
+            self.rolled_row(item)[TOKENS] -= 1.0;
+        }
+    }
 }
 
 /// Whether the report has, among all it says is broken, this too.
@@ -1341,6 +1368,134 @@ fn a_row_with_fewer_gaps_than_tokens_is_told() {
         m.count_of("rollout", 40),
         "0 gaps, of the 0 tokens",
     )]);
+}
+
+/// The gaps of each device's pair with the learner's that are said to be over M-2's bounds: the
+/// pair's rollouts' device, and the line.
+fn over(lines: &[Value]) -> Vec<(&'static str, u64)> {
+    let mut over = Vec::new();
+    for b in of(lines, "broken") {
+        let why = b["why"].as_str().unwrap();
+        for member in MEMBERS {
+            if why.contains(&format!("the gaps {member}/0 -> workstation/0 are")) {
+                assert_eq!(b["condition"], Check::Gaps as usize, "{why}");
+                over.push((member, b["line"].as_u64().unwrap()));
+            }
+        }
+    }
+    over
+}
+
+/// Gaps over 0.015 in the mean alone: their 99th percentile is as small.
+fn mean_over(_: usize, _: usize) -> f32 {
+    0.016
+}
+
+/// Gaps over 0.20 at the 99th percentile alone, 2% of them large: their mean is about 0.005.
+fn p99_over(i: usize, n: usize) -> f32 {
+    if i <= n / 50 { 0.25 } else { 1e-4 }
+}
+
+/// One device's alone, which over all three together are within both bounds; the learner's own
+/// device is bound as the others are.
+#[test]
+fn a_device_pair_over_either_bound_is_told_and_no_other_is() {
+    for gap in [mean_over, p99_over] {
+        for member in MEMBERS {
+            let mut m = made();
+            m.gaps_of(member, gap);
+            let pair = format!("{member}/0 -> workstation/0");
+            let lines = m.breaks(&[(Check::Gaps, m.done(), &pair)]);
+            assert_eq!(over(&lines), [(member, m.done() as u64 + 2)]);
+            assert_eq!(of(&lines, "broken").len(), 1, "{pair}");
+        }
+    }
+}
+
+#[test]
+fn each_device_pair_over_the_bounds_is_told_once() {
+    let mut m = made();
+    // The laptop's over both bounds, the server's over one.
+    m.gaps_of("laptop", |_, _| 0.25);
+    m.gaps_of("server", p99_over);
+    let lines = m.breaks(&[(Check::Gaps, m.done(), " -> workstation/0")]);
+    let line = m.done() as u64 + 2;
+    assert_eq!(over(&lines), [("laptop", line), ("server", line)]);
+    assert_eq!(of(&lines, "broken").len(), 2);
+}
+
+/// Of every 25 gaps 24 are 1/64 and one is 0, which is 0.015 in the mean with nothing rounded.
+#[test]
+fn a_mean_gap_at_its_bound_holds_and_just_over_it_breaks() {
+    let mut m = made();
+    for member in MEMBERS {
+        m.tokens_by_25(member);
+        m.gaps_of(member, |i, n| if i < n / 25 { 0.0 } else { 1.0 / 64.0 });
+    }
+    let lines = m.breaks(&[]);
+    assert_eq!(verdict(&lines, Check::Gaps)["holds"], true);
+    for pair in of(&lines, "gaps") {
+        assert_eq!(pair["mean"], 0.015, "{pair:#}");
+    }
+    for member in MEMBERS {
+        let mut m = m.clone();
+        // One gap of them all larger, by 1/64.
+        m.gaps_of(member, |i, n| if i + 1 < n / 25 { 0.0 } else { 1.0 / 64.0 });
+        let lines = m.breaks(&[(Check::Gaps, m.done(), member)]);
+        assert_eq!(over(&lines), [(member, m.done() as u64 + 2)]);
+    }
+}
+
+/// The hundredth of the gaps above the 99th percentile may be as large as they are.
+#[test]
+fn a_99th_percentile_at_its_bound_holds_and_just_over_it_breaks() {
+    let at = |p99: f32| {
+        move |i: usize, n: usize| match i.cmp(&(n / 100)) {
+            std::cmp::Ordering::Less => 0.5,
+            std::cmp::Ordering::Equal => p99,
+            std::cmp::Ordering::Greater => 0.0,
+        }
+    };
+    let mut m = made();
+    for member in MEMBERS {
+        m.gaps_of(member, at(0.2));
+    }
+    let lines = m.breaks(&[]);
+    assert_eq!(verdict(&lines, Check::Gaps)["holds"], true);
+    for pair in of(&lines, "gaps") {
+        assert_eq!((&pair["p99"], &pair["max"]), (&json!(0.2f32), &json!(0.5)));
+    }
+    for member in MEMBERS {
+        let mut m = m.clone();
+        m.gaps_of(member, at(0.2f32.next_up()));
+        let lines = m.breaks(&[(Check::Gaps, m.done(), member)]);
+        assert_eq!(over(&lines), [(member, m.done() as u64 + 2)]);
+    }
+}
+
+/// They break the condition themselves, and neither put a pair over a bound nor hide that it is.
+#[test]
+fn gaps_that_are_no_number_are_in_neither_the_mean_nor_the_percentile() {
+    for odd in [f32::NAN, f32::INFINITY] {
+        // Half of them, and all.
+        for share in [2, 1] {
+            let mut m = made();
+            m.gaps_of("laptop", |i, _| if i % share == 0 { odd } else { 1e-4 });
+            let first = m.first_count("rollout", &m.items_of("laptop"));
+            let lines = m.breaks(&[(Check::Gaps, first, "gaps are no number")]);
+            assert_eq!(over(&lines), [], "{odd}, one of {share}");
+        }
+        for gap in [mean_over, p99_over] {
+            let mut m = made();
+            m.gaps_of("laptop", |i, n| match i % 2 {
+                0 => odd,
+                _ => gap(i / 2, n / 2),
+            });
+            let first = m.first_count("rollout", &m.items_of("laptop"));
+            let lines = m.breaks(&[(Check::Gaps, first, "gaps are no number")]);
+            assert_eq!(over(&lines), [("laptop", m.done() as u64 + 2)], "{odd}");
+        }
+    }
 }
 
 // Condition 4: the throughput against the devices' alone.
