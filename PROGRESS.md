@@ -2609,17 +2609,17 @@ On `main`, and re-runnable by anyone who checks it out.
   the learner (2027-01-01, 02:53 to 03:10 UTC, the program of `0b9385cd`, the same 400 groups and
   100 steps, 1013 s, 937,124 tokens): items 1, 2 and 3 hold, no result was too old, and all three
   members ended with status 0. The last group was run twice, as the idle M5 took it over from the
-  R9700 at the end of the items and ended after the job's last step: it is counted once. The other two devices made 925 tokens a second, 96.0% of their
-  rates alone; 94 to 97% was predicted, from run A by the model (94.2%) and from B. The M5, rated
-  again that evening over 128 problems, made 430.8 alone and not 410.9: with that it is 94.0%.
-  Slower while they worked took 2.2 points of the 4.0, idling 1.8. A learner's step took 2.1 s, its
-  wait for the card counted, against 4.4 in A. `report` counts the learner's device among the
-  three, so that its own line for item 4 says 61.9%, and with the copy the loop makes more in all,
-  1210 tokens a second in A: this run shows the mechanism and is no better way to run. (The first
-  prediction was 85 to 93%, by a model that put the learner first and fitted the time between
-  items.) A try before it is not counted: the R9700's member had the checkpoint still to fetch and
-  began 113 s late, and the pool was ended before the learner's last result was in. The learner
-  first on its device comes after M-2. Sealed with M-2.
+  R9700 at the end of the items and ended after the job's last step: it is counted once. The other
+  two devices made 925 tokens a second, 96.0% of their rates alone; 94 to 97% was predicted, from
+  run A by the model (94.2%) and from B. The M5, rated again that evening over 128 problems, made
+  430.8 alone and not 410.9: with that it is 94.0%. Slower while they worked took 2.2 points of the
+  4.0, idling 1.8. A learner's step took 2.1 s, its wait for the card counted, against 4.4 in A.
+  `report` counts the learner's device among the three, so that its own line for item 4 says 61.9%,
+  and with the copy the loop makes more in all, 1210 tokens a second in A: this run shows the
+  mechanism and is no better way to run. (The first prediction was 85 to 93%, by a model that put
+  the learner first and fitted the time between items.) A try before it is not counted: the R9700's
+  member had the checkpoint still to fetch and began 113 s late, and the pool was ended before the
+  learner's last result was in. The learner first on its device comes after M-2. Sealed with M-2.
 - M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined by a
   `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
   version 4, ledger version 5, wire version 4, closed with M-2). Each item's seed is the

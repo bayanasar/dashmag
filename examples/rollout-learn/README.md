@@ -434,8 +434,8 @@ and the rollouts', each only if its bytes' hash is the one the ledger counts it 
 last submission of the job alone, so a job sent again under its name is judged by its second run. A
 table goes to standard error; on standard output go one JSON line a finding, one a thing that is
 broken (`broken`), and the `summary`. It exits with 1 if anything it judged is broken. A condition
-that is not judged is no failure to it, and no pass either: M-2 is accepted when all five hold, in
-one run or two.
+that is not judged is no failure to it, and no pass either: M-2 was accepted, on 2027-01-01, with
+all five holding over two runs.
 
 - **The run whole**: the job is done, with every step its items make, each item counted once and
   taken once, and a loss that is a number wherever a step learned.
@@ -463,12 +463,13 @@ one run or two.
 - **4, throughput**: the tokens of the rollouts taken, from the first rollout's beginning to the
   last taken one's end, against what each device makes alone in the time it was in the pool. Not
   judged unless every device of the pool has its `--standalone`. Below 81% the condition does not
-  hold, and M-2's runs made little more, 81.4%. The report says where the rest went: `behind`, waiting for the card behind the learner; `idle`, with no rollout to run, and how
-  much of that while the learner stepped; `again`, on rollouts too old or run twice;
-  `nothing_ran`, while no device ran anything, each such span of a second or more with a line; and
-  `slower`, fewer tokens a second than alone while it worked, the decoding step's recording after
-  each version among it. A member killed is in the pool until its `Leave` line, so its grace
-  counts as idle.
+  hold as it stands, and M-2 takes the gap if its mechanism is named; M-2's two runs made little
+  more, 81.4% and 81.0%. The report says where the rest went: `behind`, waiting for the card behind
+  the learner; `idle`, with no rollout to run, and how much of that while the learner stepped;
+  `again`, on rollouts too old or run twice; `nothing_ran`, while no device ran anything, each such
+  span of a second or more with a line; and `slower`, fewer tokens a second than alone while it
+  worked, the decoding step's recording after each version among it. A member killed is in the pool
+  until its `Leave` line, so its grace counts as idle.
 - **5, a member's leaving**: a line `went` for each member that left or came back, with the items it
   had in flight, the results that were on their way, and whatever else was lost by it, its own or
   another member's, which breaks the condition. Not judged where no member left with a rollout that

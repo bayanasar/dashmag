@@ -142,7 +142,7 @@ impl Rate {
             .map(|(part, what)| format!("{:.1}% {what}", 100.0 * part))
             .collect();
         format!(
-            "the pool made {:.1}% of the tokens its devices make alone in the time each was in it, \
+            "the pool made {:.2}% of the tokens its devices make alone in the time each was in it, \
              and M-2 asks {:.0}%; the rest: {}",
             100.0 * share,
             100.0 * LEAST,

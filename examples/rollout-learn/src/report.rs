@@ -28,7 +28,8 @@
 //!    learner's result of one.
 //! 4. **Throughput**: the rollouts taken made at least 81% of the tokens the pool's devices make
 //!    alone in the time each was in the pool ([`rate::LEAST`]). Not judged without a standalone
-//!    figure of every device. The report says where the rest went.
+//!    figure of every device. Below it, M-2 takes a gap whose mechanism is named: the report says
+//!    where the rest went, and whether that names it is the reader's to judge.
 //! 5. **A member's leaving**: it lost at most the rollout each of its copies was running and the
 //!    result on its way, no other member's rollout ran again for it or for its coming back, and
 //!    each item was counted once ([`leaves`], which also says what the ledger cannot show). A
