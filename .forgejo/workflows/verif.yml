@@ -43,19 +43,18 @@ jobs:
         run: |
           version=$(sed 's/.*:v//' verif/lean-toolchain)
           name="lean-$version-linux"
-          # A runner may keep it unpacked here; otherwise it is fetched.
-          if [ ! -x "/usr/local/lean/$name/bin/lake" ]; then
-            if ! command -v zstd >/dev/null 2>&1; then
-              apt-get update -qq
-              apt-get install -y -qq zstd
-            fi
-            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o /tmp/lean.tar.zst \
-              "https://github.com/leanprover/lean4/releases/download/v$version/$name.tar.zst"
-            echo "$LEAN_SHA256  /tmp/lean.tar.zst" | sha256sum --check
-            mkdir -p /usr/local/lean
-            tar --zstd -xf /tmp/lean.tar.zst -C /usr/local/lean
-            rm /tmp/lean.tar.zst
+          # Fetched each time, so that what checks the proofs is always what the sum names.
+          rm -rf "/usr/local/lean/$name"
+          if ! command -v zstd >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq zstd
           fi
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o /tmp/lean.tar.zst \
+            "https://github.com/leanprover/lean4/releases/download/v$version/$name.tar.zst"
+          echo "$LEAN_SHA256  /tmp/lean.tar.zst" | sha256sum --check
+          mkdir -p /usr/local/lean
+          tar --zstd -xf /tmp/lean.tar.zst -C /usr/local/lean
+          rm /tmp/lean.tar.zst
           echo "/usr/local/lean/$name/bin" >> "$GITHUB_PATH"
           "/usr/local/lean/$name/bin/lean" --version
 

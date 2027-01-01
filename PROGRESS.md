@@ -2403,10 +2403,11 @@ On `main`, and re-runnable by anyone who checks it out.
   order the words come (2027-01-01, `verif/`): lose an item or have it twice; have one out to no
   copy, or to a copy that was not told and did not say so; forget a pull; or, once it has answered
   the pulls held, hold one back beside free items with neither limit reached. The Rust is held to
-  the model by test, not by proof: 20,000 jobs drawn at random, 409,734 events, the whole state the
-  same after each. Of twelve rules cut out of the Rust one at a time, the model's kept answers
-  caught all, and the tests there were before ten — `lake build --wfail` and `lake exe axioms` in
-  `verif/`; `cargo test -p mag-mar --lib queue::`, with its ignored test against the model.
+  the model by test, not by proof: 20,000 jobs drawn at random, 5,000 by each of `MAG_QUEUE_SEED` 1
+  to 4, 409,734 events, the whole state the same after each. Of twelve rules cut out of the Rust one
+  at a time, the model's kept answers caught all, and the tests there were before ten — `lake build
+  --wfail` and `lake exe axioms` in `verif/`; `cargo test -p mag-mar --lib queue::`, with its
+  ignored test against the model, by `verif/README.md`.
 
 ## Not sealed
 - The decoder family (M-2.1; `dash_models::decoder`): the Llama and Qwen2 decoder-only transformer,
