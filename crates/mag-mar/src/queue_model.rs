@@ -65,7 +65,7 @@ fn run(queue: &mut Option<Queue>, event: &Event) -> Vec<(CopyAt, On, Vec<u64>)> 
         each,
     } = event
     {
-        // As the coordinator makes it (`Keeper::set_placed`).
+        // As the coordinator makes it (`Keeper::refresh`).
         let mut now = Queue::new(copies.clone(), items.iter().copied());
         now.add(interactive.iter().copied(), true);
         if let Some(before) = queue.as_ref() {

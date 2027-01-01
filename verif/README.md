@@ -29,11 +29,14 @@ the names given here.
 
 ## What is assumed
 
-Claims 1 and 2 need the coordinator to keep to three things
-(`Event.allowed`):
+Claims 1 and 2 need the coordinator to keep to four things. `Event.allowed`
+says all but the second, which is in what `Event.wants` calls wanted:
 
 - **Items added are not out.** They are new ones: the coordinator numbers them
   on from those there were.
+- **Items added have no result yet.** An item added is one that wants a result,
+  by the meaning of the word here: were it one that has its result, it would run
+  again, and no claim would be broken.
 - **A pull is by a copy of the arrangement.** The coordinator asks the queue
   first, and takes no other pull to it.
 - **The interactive items of an arrangement are among its items.**

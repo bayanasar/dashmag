@@ -1,7 +1,7 @@
 # PROGRESS — dashmag
 
 <!-- progress -->
-updated: 2026-12-22
+updated: 2027-01-01
 owner: bayanasar
 stage: one model, correct on every target tried, written once over dash-mag and run on Burn's devices and on MLX; training has one stack, dash-mag's modules held to PyTorch's arithmetic, and the loops are the applications'; the five-seed comparison with PyTorch, rerun on the new stack by the application, holds its line on all ten cells
 <!-- /progress -->
@@ -2399,6 +2399,15 @@ On `main`, and re-runnable by anyone who checks it out.
   `frame_bench` use.
   Not measured: each operation's own time at 1 and 20 threads, which wants a sampling profiler that
   neither machine has; the region's cost is measured instead, with no model in it.
+- What mag's queue of a job's items can never do is proved in Lean of a model of it, in whatever
+  order the words come (2027-01-01, `verif/`): lose an item or have it twice; have one out to no
+  copy, or to a copy that was not told and did not say so; forget a pull; or, once it has answered
+  the pulls held, hold one back beside free items with neither limit reached. The Rust is held to
+  the model by test, not by proof: 20,000 jobs drawn at random, 409,734 events, the whole state the
+  same after each. Of twelve rules cut out of the Rust one at a time, the model's kept answers
+  caught all, and the tests there were before ten — `lake build --wfail` and `lake exe axioms` in
+  `verif/`; `cargo test -p mag-mar --lib queue::`, with its ignored test against the model.
+
 ## Not sealed
 - The decoder family (M-2.1; `dash_models::decoder`): the Llama and Qwen2 decoder-only transformer,
   loaded from transformers' checkpoint by its names, a cache and a decoding step at a fixed
