@@ -613,9 +613,9 @@ impl From<usize> for Got {
 /// after every operation of a prompt, the bytes in use were those summed. An RTX 5070 Ti under WSL2
 /// had it in about one read in a thousand, a Radeon AI PRO R9700 under Linux in 5 to 9 runs of 48,
 /// a Radeon 890M in none of ten runs of these tests. The most past the sum was one feed-forward's
-/// activation: 1.16 MB of 7.50 for a dense model 512 wide on both of the first two, and 6.28 of
-/// 33.2 on the R9700 for a packed one 2048 wide, which was printed to three decimals of the sum
-/// (17 KB). Of the run that had 9, the count alone was kept. Any tensor let go could be the one
+/// activation: 1.16 MB of 7.50 for a dense model 512 wide on both of the first two, and 6.29 of
+/// 33.2 on the R9700 for a packed one 2048 wide, to the byte that call's widest tensor. Of the run
+/// that had 9, the count alone was kept. Any tensor let go could be the one
 /// counted, so that the highest is held to the call's widest ([`widest`]). On Flex every byte is
 /// counted as it is taken, and none may.
 fn rare() -> usize {

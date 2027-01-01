@@ -2594,10 +2594,21 @@ On `main`, and re-runnable by anyone who checks it out.
   ends without the libraries' exit handlers now: status 0 at 1.84 to 1.86 s, 10 of 10. An Apple M5
   (macOS, MLX) with the same ending, 2 s to give back: 0, 10 of 10, nine at the deadline and one
   whose rollout ended first. `cargo test -p mag-mar --lib the_deadline_runs`, which fails with the
-  old ending. Not run on an RDNA4 card. Still to be run: the loop with no copy beside the learner,
-  judged by the model's 94 to 97% of the other two devices alone (85 to 93% was said first, by a
-  model that put the learner first and fitted the time between items). The learner first on its
-  device comes after M-2. Sealed with M-2.
+  old ending. The R9700 (ROCm 7.2.1, 2026-12-31) with the same ending, 2 s to give back: 0, 14 of
+  14, twelve at the deadline and two whose rollout ended first. Run C, the loop with no copy beside
+  the learner (2026-12-31, the program of `0b9385cd`, the same 400 groups and 100 steps, 1013 s,
+  937,124 tokens): items 1, 2 and 3 hold, no result was too old, no group was run again, and all
+  three members ended with status 0. The other two devices made 925 tokens a second, 96.0% of their
+  rates alone; 94 to 97% was predicted, from run A by the model (94.2%) and from B. The M5, rated
+  again that evening over 128 problems, made 430.8 alone and not 410.9: with that it is 94.0%.
+  Slower while they worked took 2.2 points of the 4.0, idling 1.8. A learner's step took 2.1 s, its
+  wait for the card counted, against 4.4 in A. `report` counts the learner's device among the
+  three, so that its own line for item 4 says 61.9%, and with the copy the loop makes more in all,
+  1210 tokens a second in A: this run shows the mechanism and is no better way to run. (The first
+  prediction was 85 to 93%, by a model that put the learner first and fitted the time between
+  items.) A try before it is not counted: the R9700's member had the checkpoint still to fetch and
+  began 113 s late, and the pool was ended before the learner's last result was in. The learner
+  first on its device comes after M-2. Sealed with M-2.
 - M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined by a
   `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
   version 4, ledger version 5, wire version 4, open until M-2 is accepted). Each item's seed is the
