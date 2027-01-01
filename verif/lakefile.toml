@@ -1,0 +1,17 @@
+name = "dashmag-verif"
+defaultTargets = ["Spec", "Proofs"]
+
+[[lean_lib]]
+name = "Spec"
+
+[[lean_lib]]
+name = "Proofs"
+
+[[lean_exe]]
+name = "model"
+root = "Tools.Model"
+
+[[lean_exe]]
+name = "axioms"
+root = "Tools.Axioms"
+supportInterpreter = true

@@ -1,0 +1,87 @@
+name: verif
+
+# The Lean model of a job's queue: its proofs, and the Rust held to its answers. See
+# verif/README.md.
+
+on:
+  pull_request:
+    paths:
+      - verif/**
+      - crates/mag-mar/src/queue*
+      - .forgejo/workflows/verif.yml
+  push:
+    branches: [main]
+    paths:
+      - verif/**
+      - crates/mag-mar/src/queue*
+      - .forgejo/workflows/verif.yml
+
+jobs:
+  queue:
+    runs-on: linux-docker
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Of lean-4.36.0-linux.tar.zst. verif/lean-toolchain names the version.
+      LEAN_SHA256: 2b7ab1ed8b92d2e6abfaf41344823b510064dbc9c0260cac73eb496ab2dea6eb
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustc --version
+
+      - name: Lean from verif/lean-toolchain
+        run: |
+          version=$(sed 's/.*:v//' verif/lean-toolchain)
+          name="lean-$version-linux"
+          # A runner may keep it unpacked here; otherwise it is fetched.
+          if [ ! -x "/usr/local/lean/$name/bin/lake" ]; then
+            if ! command -v zstd >/dev/null 2>&1; then
+              apt-get update -qq
+              apt-get install -y -qq zstd
+            fi
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o /tmp/lean.tar.zst \
+              "https://github.com/leanprover/lean4/releases/download/v$version/$name.tar.zst"
+            echo "$LEAN_SHA256  /tmp/lean.tar.zst" | sha256sum --check
+            mkdir -p /usr/local/lean
+            tar --zstd -xf /tmp/lean.tar.zst -C /usr/local/lean
+            rm /tmp/lean.tar.zst
+          fi
+          echo "/usr/local/lean/$name/bin" >> "$GITHUB_PATH"
+          "/usr/local/lean/$name/bin/lean" --version
+
+      # A file that Proofs.lean does not import is not built, and so is not checked.
+      - name: Every file of proofs is among those checked
+        working-directory: verif
+        run: |
+          for file in $(find Proofs -name '*.lean'); do
+            module=$(echo "${file%.lean}" | tr / .)
+            grep -qx "import $module" Proofs.lean || { echo "$file is not imported"; exit 1; }
+          done
+
+      - name: Proofs
+        working-directory: verif
+        run: lake build --wfail
+
+      - name: Every claim proved, on Lean's own axioms alone
+        working-directory: verif
+        run: lake exe axioms
+
+      # A new seed each run, printed with the result.
+      - name: The queue answers as the model does
+        run: |
+          (cd verif && lake build --wfail model)
+          export MAG_QUEUE_MODEL="$PWD/verif/.lake/build/bin/model"
+          export MAG_QUEUE_JOBS=20000 MAG_QUEUE_SEED="$GITHUB_RUN_NUMBER"
+          cargo test --locked -p mag-mar --lib the_queue_answers_as_its_model_does \
+            -- --ignored --nocapture | tee answers.txt
+          grep -q '^test result: ok. 1 passed' answers.txt

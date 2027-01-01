@@ -347,6 +347,11 @@ impl Queue {
     }
 }
 
+/// The queue held to the answers of its Lean model, in `verif/`.
+#[cfg(test)]
+#[path = "queue_model.rs"]
+mod model;
+
 #[cfg(test)]
 mod tests {
     use super::*;
