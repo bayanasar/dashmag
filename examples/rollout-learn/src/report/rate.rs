@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 use super::run::name;
 
 /// The least share of the devices' standalone throughput M-2 asks of the pool's: 90% until its
-/// runs, which made 81.4%, and 81% by Bayanasar's decision on them (2027-01-01).
+/// runs, which made 81.4% and 81.0%, and 81% by the decision on them of 2027-01-01 (PROGRESS,
+/// Decisions).
 pub const LEAST: f64 = 0.81;
 
 /// Seconds nothing ran anywhere that have a line of their own.

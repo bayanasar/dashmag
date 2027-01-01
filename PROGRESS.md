@@ -2612,15 +2612,16 @@ On `main`, and re-runnable by anyone who checks it out.
   members ended with status 0. The last group was run twice, as the idle M5 took it over from the
   R9700 at the end of the items and ended after the job's last step: it is counted once. The other
   two devices made 925 tokens a second, 96.0% of their rates alone; 94 to 97% was predicted, from
-  run A by the model (94.2%) and from B. The M5, rated again that evening over 128 problems, made
-  430.8 alone and not 410.9: with that it is 94.0%. Slower while they worked took 2.2 points of the
-  4.0, idling 1.8. A learner's step took 2.1 s, its wait for the card counted, against 4.4 in A.
-  `report` counts the learner's device among the three, so that its own line for item 4 says 61.9%,
-  and with the copy the loop makes more in all, 1210 tokens a second in A: this run shows the
-  mechanism and is no better way to run. (The first prediction was 85 to 93%, by a model that put
-  the learner first and fitted the time between items.) A try before it is not counted: the R9700's
-  member had the checkpoint still to fetch and began 113 s late, and the pool was ended before the
-  learner's last result was in. The learner first on its device comes after M-2. Sealed with M-2.
+  run A by the model (94.2%) and from B. The M5, rated again that day, before the run, over 128
+  problems, made 430.8 alone and not 410.9: with that it is 94.0%. Slower while they worked took 2.2
+  points of the 4.0, idling 1.8. A learner's step took 2.1 s, its wait for the card counted, against
+  4.4 in A. `report` counts the learner's device among the three, so that its own line for item 4
+  says 61.9%, and with the copy the loop makes more in all, 1210 tokens a second in A: this run
+  shows the mechanism and is no better way to run. (The first prediction was 85 to 93%, by a model
+  that put the learner first and fitted the time between items.) A try before it is not counted: the
+  R9700's member had the checkpoint still to fetch and began 113 s late, and the pool was ended
+  before the learner's last result was in. The learner first on its device comes after M-2. Sealed
+  with M-2.
 - M-2's loop in `mag` (M-2.3): a job of rollout copies and one learner that holds state, joined by a
   `take` edge of K, a staleness bound `stale`, a `version_of` edge and the job's `seed` (graph
   version 4, ledger version 5, wire version 4, closed with M-2). Each item's seed is the
@@ -4322,9 +4323,11 @@ On `main`, and re-runnable by anyone who checks it out.
   5, a word added on a link wire version 4, a word added to a graph its version 4, each with its
   behaviour.
 - 2027-01-01 M-2 is accepted — by Bayanasar's answers to the three questions its acceptance was put
-  to them with, on M-2 as it stands on main `c77dcde8`. M-2.1 to M-2.4 made the decoder, the
-  rollout-and-learn example, mag's loop of rollouts and a learner, and ran it over an RTX 5070 Ti,
-  an R9700 and an Apple M5 (Not sealed, M-2's runs).
+  to them with, put down that day on M-2.4's pull request, on M-2 as it stands on main `c77dcde8`.
+  Asked then whether M-2 is accepted with the two bounds below and the three versions closed, they
+  answered 「確認」. M-2.1 to M-2.4 made the decoder, the rollout-and-learn example, mag's loop of
+  rollouts and a learner, and ran it over an RTX 5070 Ti, an R9700 and an Apple M5 (Not sealed,
+  M-2's runs).
   Item 4, the pool's throughput against its devices' alone, asks 81% in place of 90%:
   「那把標準降低到81％好了。」 Run A made 81.37% and run B 81.02%, so the bar stands where the runs
   are, and a run that varies a little may fall under it. The other way the item had, a gap measured

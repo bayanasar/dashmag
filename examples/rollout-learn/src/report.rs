@@ -236,8 +236,8 @@ fn number(v: f64) -> Value {
 }
 
 /// The most the mean of a device pair's gaps may be in a run, and [`GAP_P99`] their 99th
-/// percentile: Bayanasar's decision of 2027-01-01 on M-2's first runs, whose largest, of eight
-/// pairs in three runs, were 0.0096 and 0.130.
+/// percentile: the decision of 2027-01-01 (PROGRESS, Decisions) on M-2's first runs, whose
+/// largest, of eight pairs in three runs, were 0.0096 and 0.130.
 pub const GAP_MEAN: f64 = 0.015;
 /// See [`GAP_MEAN`].
 pub const GAP_P99: f32 = 0.20;
